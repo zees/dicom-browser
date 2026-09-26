@@ -1,5 +1,7 @@
 use std::sync::{Arc, mpsc};
 
+use crate::model::RoiKind;
+
 use super::{
     MprViewer,
     structure_cache::{build_structure_slice_cache_with_progress, estimate_structure_voxel_volume},
@@ -60,6 +62,20 @@ impl MprViewer {
                                 // megabytes.
                                 global_cache.per_structure[index] = Some(Arc::new(mesh));
                             }
+                        }
+                        // An External or prescription-target mesh enters every
+                        // target's conformity metrics (body restriction, merged
+                        // isodoses), so those computed without it are stale.
+                        let feeds_conformity = self
+                            .structures
+                            .get(index)
+                            .is_some_and(|s| s.roi_kind() == Some(RoiKind::External))
+                            || self
+                                .prescription_targets()
+                                .iter()
+                                .any(|(si, _)| *si == index);
+                        if feeds_conformity {
+                            self.conformity_cache.clear();
                         }
                         if self
                             .structure_auto_activate_pending
@@ -160,14 +176,20 @@ impl MprViewer {
             });
         }
 
-        let mut auto_changed = false;
-        for i in 0..self.structures.len() {
-            let est = estimate_structure_voxel_volume(&self.structures[i], spacing);
-            let is_large = est > DEFER_LARGE_ROI_VOXEL_THRESHOLD;
-            if self.structure_deferred_large[i] != is_large {
+        // Never shown without the user asking: large ROIs (costly to build)
+        // and SUPPORT ROIs (couch/immobilisation — noise, whatever their size).
+        let never_auto: Vec<bool> = (0..self.structures.len())
+            .map(|i| {
+                let est = estimate_structure_voxel_volume(&self.structures[i], spacing);
+                let is_large = est > DEFER_LARGE_ROI_VOXEL_THRESHOLD;
                 self.structure_deferred_large[i] = is_large;
-            }
-            if is_large && !self.structure_visibility_touched[i] && self.structures[i].visible {
+                is_large || self.structures[i].roi_kind() == Some(RoiKind::Support)
+            })
+            .collect();
+
+        let mut auto_changed = false;
+        for (i, &never) in never_auto.iter().enumerate() {
+            if never && !self.structure_visibility_touched[i] && self.structures[i].visible {
                 self.structures[i].visible = false;
                 auto_changed = true;
             }
@@ -195,8 +217,8 @@ impl MprViewer {
             .unwrap_or(false);
 
         if !has_any_cached {
-            for i in 0..self.structures.len() {
-                if self.structure_deferred_large[i] && !self.structure_visibility_touched[i] {
+            for (i, &never) in never_auto.iter().enumerate() {
+                if never && !self.structure_visibility_touched[i] {
                     self.structure_auto_activate_pending[i] = false;
                     continue;
                 }

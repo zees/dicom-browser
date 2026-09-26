@@ -1,6 +1,15 @@
 # DICOM Browser
 
-A DICOM-Query-Browser in Rust using `egui` / `eframe`.
+A DICOM-Query-Browser written in Rust using `egui` / `eframe`.
+
+## Motivation
+
+The main motivations for this project are:
+
+- Create a viewer that natively supports DICOMWeb
+- Create an application that natively can handle TLS encrypted connections
+- Create an application that can work with DIMSE, DICOMWeb and file system interchangeably
+- ... and while doing all of the provide some "amenities" (see below)
 
 ## Features
 
@@ -29,8 +38,9 @@ A DICOM-Query-Browser in Rust using `egui` / `eframe`.
   - **Dose Reference Viewer** - show all Dose References in an RT Plan and the beam contributions
   - **XML View** - show embedded XML data
 - **Attribute Differ** – View differences between DICOM messages
-- **Image Series Viewer** – View image series in a multi-planar reconstruction (axial, sagittal, coronal)
-- **RT Viewer** - View RT Structure Set ROIs, RT Dose volumes and MLC positions as overlays on the MPR views/reconstructed views
+- **Patient Overview** - View Series and "RT Bundles" of a selected patient
+  - **Image Series Viewer** – View image series in a multi-planar reconstruction (axial, sagittal, coronal)
+  - **RT Viewer** - View RT Structure Set ROIs, RT Dose volumes and MLC positions as overlays on the MPR views/reconstructed views
 - **Structured Report Viewer** - View content of SR documents as textual reports
 - **Registration Viewer** - View registration between two Frame of References in a fused view
   - View contours from RT Structure Sets (including "HDSS" contours)
@@ -56,7 +66,3 @@ A DICOM-Query-Browser in Rust using `egui` / `eframe`.
 ```bash
 cargo run
 ```
-
-## Next Steps
-
-- WASM-Export: `cargo build --target wasm32-unknown-unknown` (eframe supports this out-of-the-box)

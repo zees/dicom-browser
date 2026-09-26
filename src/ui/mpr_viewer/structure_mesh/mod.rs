@@ -28,7 +28,7 @@ use types::SignedDistanceField;
 
 use super::types::ResolvedContourSampling;
 
-pub(super) use query::{intersect_mesh_with_oblique_plane, point_in_mesh};
+pub(super) use query::{intersect_mesh_with_oblique_plane, point_in_mesh, ray_mesh_crossings};
 pub(super) use shadow::beam_shadow_outline;
 pub(super) use types::StructureMesh;
 
@@ -98,21 +98,30 @@ fn mesh_from_sdf(sdf: SignedDistanceField) -> Option<StructureMesh> {
 
 // ── Volume (divergence theorem) ──────────────────────────────────────────────
 
+/// Closed-surface volume as the sum of signed tetrahedra (apex, a, b, c).
+///
+/// The apex is a mesh vertex, not the coordinate origin, and the arithmetic is
+/// f64: mesh coordinates are MPR-local, often ~250 mm from the origin, where
+/// each tetrahedron against the origin is ~10⁷ mm³ while the whole ROI may be
+/// 15 mm³. In f32 that cancellation turned a 3 mm sphere into 6–23 mm³.
 fn mesh_volume_mm3(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> f32 {
+    let Some(apex) = vertices.first() else {
+        return 0.0;
+    };
+    let rel = |i: u32| -> [f64; 3] {
+        let v = vertices[i as usize];
+        std::array::from_fn(|k| v[k] as f64 - apex[k] as f64)
+    };
     let mut sum = 0.0f64;
     for t in triangles {
-        let a = vertices[t[0] as usize];
-        let b = vertices[t[1] as usize];
-        let c = vertices[t[2] as usize];
-        // Signed volume of tet (origin, a, b, c) = (a · (b × c)) / 6.
+        let (a, b, c) = (rel(t[0]), rel(t[1]), rel(t[2]));
+        // Signed volume of tet (apex, a, b, c) = (a · (b × c)) / 6.
         let bxc = [
             b[1] * c[2] - b[2] * c[1],
             b[2] * c[0] - b[0] * c[2],
             b[0] * c[1] - b[1] * c[0],
         ];
-        let v =
-            a[0] as f64 * bxc[0] as f64 + a[1] as f64 * bxc[1] as f64 + a[2] as f64 * bxc[2] as f64;
-        sum += v / 6.0;
+        sum += (a[0] * bxc[0] + a[1] * bxc[1] + a[2] * bxc[2]) / 6.0;
     }
     sum.abs() as f32
 }
@@ -288,6 +297,47 @@ mod tests {
             expected,
             ratio,
         );
+    }
+
+    /// A structure a few image pixels across gets a finer SDF grid instead of
+    /// being rounded away: a 3 mm sphere on 1 mm pixels used to lose a quarter
+    /// of its volume. What remains is the flat caps at the end contours.
+    #[test]
+    fn small_sphere_mesh_keeps_its_volume() {
+        let radius = 1.5;
+        let resolved = synthetic_sphere([5.0, 5.0, 5.0], radius, 12, 64);
+        let mesh = build_structure_mesh(&resolved, (2.0, 1.0, 1.0)).expect("sphere mesh");
+
+        let expected = (4.0 / 3.0) * std::f32::consts::PI * radius.powi(3);
+        let ratio = mesh.voxel_mm3 / expected;
+        assert!(
+            (0.95..=1.02).contains(&ratio),
+            "mesh volume {} mm³ vs analytical {} mm³ (ratio {})",
+            mesh.voxel_mm3,
+            expected,
+            ratio,
+        );
+    }
+
+    /// The volume must not depend on where the mesh sits. MPR-local
+    /// coordinates are often ~250 mm from the origin, where the signed
+    /// tetrahedra against the origin cancelled catastrophically in f32 and a
+    /// 3 mm sphere measured anywhere from 6 to 23 mm³.
+    #[test]
+    fn mesh_volume_is_translation_invariant() {
+        let near = build_structure_mesh(&synthetic_sphere([5.0; 3], 1.5, 12, 64), (2.0, 1.0, 1.0))
+            .expect("sphere mesh");
+        for c in [[255.5, 255.5, 255.0], [-240.0, 310.0, -600.0]] {
+            let far = build_structure_mesh(&synthetic_sphere(c, 1.5, 12, 64), (2.0, 1.0, 1.0))
+                .expect("sphere mesh");
+            let ratio = far.voxel_mm3 / near.voxel_mm3;
+            assert!(
+                (0.99..=1.01).contains(&ratio),
+                "at {c:?}: {} mm³ vs {} mm³ near the origin",
+                far.voxel_mm3,
+                near.voxel_mm3,
+            );
+        }
     }
 
     /// Fill a padded occupancy grid with a solid sphere and check the SEG

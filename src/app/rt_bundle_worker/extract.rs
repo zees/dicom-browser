@@ -253,11 +253,14 @@ fn dose_extent_mm(obj: &DefaultDicomObject) -> Option<([f32; 3], [f32; 3])> {
     ];
 
     // Per-frame offsets along the normal; a single frame defaults to [0].
+    // Taken relative to the first entry: an absolute vector (starting at the
+    // IPP's position) would otherwise shift the extent by that position again.
     let offsets = float_list(obj, TAG_GRID_FRAME_OFFSET_VEC).unwrap_or_else(|| vec![0.0; nframes]);
-    let (off_first, off_last) = (
-        offsets.first().copied().unwrap_or(0.0),
-        offsets.last().copied().unwrap_or(0.0),
-    );
+    let off_first = offsets.first().copied().unwrap_or(0.0);
+    let (off_lo, off_hi) = offsets
+        .iter()
+        .map(|o| o - off_first)
+        .fold((0.0_f32, 0.0_f32), |(lo, hi), o| (lo.min(o), hi.max(o)));
     let slice_sp = if offsets.len() >= 2 {
         ((offsets[1] - offsets[0]).abs()).max(f32::EPSILON)
     } else {
@@ -267,10 +270,7 @@ fn dose_extent_mm(obj: &DefaultDicomObject) -> Option<([f32; 3], [f32; 3])> {
     // Voxel-centre parameter ranges padded by half a spacing on every side.
     let c_range = [-0.5, cols as f32 - 0.5];
     let r_range = [-0.5, rows as f32 - 0.5];
-    let k_range = [
-        off_first.min(off_last) - slice_sp / 2.0,
-        off_first.max(off_last) + slice_sp / 2.0,
-    ];
+    let k_range = [off_lo - slice_sp / 2.0, off_hi + slice_sp / 2.0];
 
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
@@ -476,13 +476,21 @@ mod tests {
     }
 
     fn geometry_object(ipp: &str, iop: Option<&str>) -> DefaultDicomObject {
+        geometry_object_with_offsets(ipp, iop, "0\\3\\6\\9\\12")
+    }
+
+    fn geometry_object_with_offsets(
+        ipp: &str,
+        iop: Option<&str>,
+        offsets: &str,
+    ) -> DefaultDicomObject {
         let mut elems = vec![
             DataElement::new(TAG_IMAGE_POSITION, VR::DS, ipp),
             DataElement::new(TAG_ROWS, VR::US, dicom_core::PrimitiveValue::from(10_u16)),
             DataElement::new(TAG_COLS, VR::US, dicom_core::PrimitiveValue::from(20_u16)),
             DataElement::new(TAG_NUMBER_OF_FRAMES, VR::IS, "5"),
             DataElement::new(TAG_PIXEL_SPACING, VR::DS, "2\\1"),
-            DataElement::new(TAG_GRID_FRAME_OFFSET_VEC, VR::DS, "0\\3\\6\\9\\12"),
+            DataElement::new(TAG_GRID_FRAME_OFFSET_VEC, VR::DS, offsets),
         ];
         if let Some(iop) = iop {
             elems.push(DataElement::new(TAG_IMAGE_ORIENTATION, VR::DS, iop));
@@ -499,6 +507,19 @@ mod tests {
         assert!((min[0] - 99.5).abs() < 1e-3 && (max[0] - 119.5).abs() < 1e-3);
         assert!((min[1] - 199.0).abs() < 1e-3 && (max[1] - 219.0).abs() < 1e-3);
         assert!((min[2] - 298.5).abs() < 1e-3 && (max[2] - 313.5).abs() < 1e-3);
+    }
+
+    /// An absolute vector (starting at the IPP's z) and a descending one give
+    /// the extent of the planes they actually describe.
+    #[test]
+    fn dose_extent_absolute_and_descending_offsets() {
+        let iop = Some("1\\0\\0\\0\\1\\0");
+        let abs = geometry_object_with_offsets("100\\200\\300", iop, "300\\303\\306\\309\\312");
+        let (min, max) = dose_extent_mm(&abs).expect("extent");
+        assert!((min[2] - 298.5).abs() < 1e-3 && (max[2] - 313.5).abs() < 1e-3);
+        let desc = geometry_object_with_offsets("100\\200\\300", iop, "0\\-3\\-6\\-9\\-12");
+        let (min, max) = dose_extent_mm(&desc).expect("extent");
+        assert!((min[2] - 286.5).abs() < 1e-3 && (max[2] - 301.5).abs() < 1e-3);
     }
 
     /// Rows/columns swapped into Y/X by a rotated IOP still produce a valid box.

@@ -67,7 +67,7 @@ grouped by patient (`app::tabs::patient_tab_strip`); within a group, a
 Current tab types (`TabContent`):
 | Variant | Description |
 |---------|-------------|
-| `PatientOverview` | Series Overview (left) + RT Bundles (right) for one patient, resizable split. At most one per patient — see `src/doc/plan-39-patient-overview-tab.md`. |
+| `PatientOverview` | Series Overview (left) + RT Bundles (right) for one patient from one source, resizable split. At most one per patient per browser tab (the same patient opened from two folders/archives gets two, each querying its own backend) — see `src/doc/plan-39-patient-overview-tab.md`. |
 | `Attribute` | DICOM attribute tree for a single instance |
 | `Series` | 2D image stack (frame-by-frame) |
 | `Mpr` | 3D MPR viewer (axial / coronal / sagittal) with optional RT Struct overlay |

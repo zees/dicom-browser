@@ -286,6 +286,8 @@ mod delete_tests {
                 name: None,
                 address: root.to_owned(),
                 query_on_connect: true,
+                default_query: None,
+                send_only: false,
                 store_layout: crate::config::StoreLayout::default(),
                 watch: crate::config::WatchMode::default(),
             },

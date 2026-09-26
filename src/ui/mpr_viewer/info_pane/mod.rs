@@ -71,7 +71,7 @@ const INFO_PANES: &[InfoPanePlugin] = &[
         kind: InfoPaneKind::MlcView,
         label: "MLC",
         category: PaneCategory::View,
-        is_visible: |viewer| viewer.rt_plan.is_some(),
+        is_visible: |viewer| viewer.has_beams(),
         render: render_mlc_view,
     },
     InfoPanePlugin {

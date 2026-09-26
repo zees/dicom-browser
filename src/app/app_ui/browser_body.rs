@@ -18,6 +18,26 @@ enum CheckinAnswer {
     Stop,
 }
 
+/// Absolute floor so the Structure View drawer stays usable on a narrow Tree
+/// View (its attribute table scrolls horizontally when it can't fit — see
+/// `structure_view.rs`). The drawer may occupy at most half the Tree View.
+const STRUCTURE_VIEW_MIN: f32 = 190.0;
+/// The drawer width is user-controlled via its drag handle and persisted
+/// across sessions in egui's data store under this id.
+const STRUCTURE_VIEW_WIDTH_KEY: &str = "structure_view_overlay_width";
+
+fn structure_view_max_width(area_rect: egui::Rect) -> f32 {
+    (area_rect.width() / 2.0).max(STRUCTURE_VIEW_MIN)
+}
+
+/// The drawer's current width, clamped to the current half-width cap each
+/// frame, so moving the Tree↔Viewer splitter re-clamps it.
+fn structure_view_overlay_width(ctx: &egui::Context, area_rect: egui::Rect) -> f32 {
+    ctx.data_mut(|d| d.get_persisted::<f32>(egui::Id::new(STRUCTURE_VIEW_WIDTH_KEY)))
+        .unwrap_or(360.0)
+        .clamp(STRUCTURE_VIEW_MIN, structure_view_max_width(area_rect))
+}
+
 impl DicomBrowserApp {
     /// The loaded attribute-viewer tabs that an instance can be diffed against,
     /// as `(SOP Instance UID, menu label)`. Feeds the "Diff against open file"
@@ -115,9 +135,10 @@ impl DicomBrowserApp {
     /// connection picker), with the Structure View floating on top of its right
     /// side as an opaque drawer.
     ///
-    /// The tree is drawn across the full width first; the Structure View is then
-    /// painted *on top* of it in a separate overlay layer, so the tree keeps its
-    /// own layout and is simply hidden where the two overlap — instead of the two
+    /// The tree is drawn first (its header across the full width, its scroll
+    /// area ending at the drawer's left edge so the scrollbar stays visible);
+    /// the Structure View is then painted *on top* of it in a separate overlay
+    /// layer, so the tree is simply hidden where the two overlap — instead of the two
     /// sets of text rendering over each other. The overlay is capped at half the
     /// Tree View width; that cap depends only on the current Tree View width, so
     /// there is no cross-panel feedback loop.
@@ -138,7 +159,15 @@ impl DicomBrowserApp {
         if self.browser_tabs[self.active_browser].connection.is_none() {
             self.show_browser_tab_picker(ui);
         } else {
-            self.show_browser_body(ui);
+            // The tree's scrollbar belongs at the visible right edge of the
+            // tree: the drawer's left edge while the Structure View is open,
+            // the Tree↔Viewer splitter otherwise.
+            let tree_right = if self.show_structure_view {
+                area_rect.right() - structure_view_overlay_width(ui.ctx(), area_rect)
+            } else {
+                area_rect.right()
+            };
+            self.show_browser_body(ui, tree_right);
 
             // Ctrl+F opens the Search panel for the currently selected tree
             // node (patient / study / series / instance scope). Scoped to when
@@ -270,10 +299,6 @@ impl DicomBrowserApp {
     /// Viewer's patient strip next door — the three baselines then read as one
     /// horizontal line across the window.
     fn show_structure_view_overlay(&mut self, ui: &mut egui::Ui, area_rect: egui::Rect) {
-        // Absolute floor so the drawer stays usable on a narrow Tree View (its
-        // attribute table scrolls horizontally when it can't fit — see
-        // `structure_view.rs`). The drawer may occupy at most half the Tree View.
-        const STRUCTURE_VIEW_MIN: f32 = 190.0;
         const MARGIN_X: i8 = 8;
         // No top margin: the drawer's tab strip has to start at the very top of
         // the Tree View content rect, which is where the browser strip (and, in
@@ -287,16 +312,8 @@ impl DicomBrowserApp {
         // the shared line would break a margin's width short of the Viewer.
         let parent_right = ui.clip_rect().right();
 
-        // Width is user-controlled via the drag handle and persisted across
-        // sessions in egui's data store. Clamped to the current half-width cap
-        // each frame, so moving the Tree↔Viewer splitter re-clamps it.
-        let width_id = egui::Id::new("structure_view_overlay_width");
-        let max_width = (area_rect.width() / 2.0).max(STRUCTURE_VIEW_MIN);
-        let mut width = ui
-            .ctx()
-            .data_mut(|d| d.get_persisted::<f32>(width_id))
-            .unwrap_or(360.0)
-            .clamp(STRUCTURE_VIEW_MIN, max_width);
+        let max_width = structure_view_max_width(area_rect);
+        let mut width = structure_view_overlay_width(ui.ctx(), area_rect);
 
         let overlay_rect = egui::Rect::from_min_max(
             egui::pos2(area_rect.right() - width, area_rect.top()),
@@ -373,7 +390,8 @@ impl DicomBrowserApp {
                     .vline(overlay_rect.left(), overlay_rect.y_range(), stroke);
             });
 
-        ui.ctx().data_mut(|d| d.insert_persisted(width_id, width));
+        ui.ctx()
+            .data_mut(|d| d.insert_persisted(egui::Id::new(STRUCTURE_VIEW_WIDTH_KEY), width));
     }
 
     /// Render the Structure View pane: its tab strip, then the Attributes tab's
@@ -433,7 +451,10 @@ impl DicomBrowserApp {
     }
     /// Browser panel body for a connected tab: header, load progress,
     /// empty-state hints and the patient/study tree.
-    pub(super) fn show_browser_body(&mut self, ui: &mut egui::Ui) {
+    ///
+    /// `tree_right` is the x the tree's scroll area ends at (its scrollbar's
+    /// position).
+    pub(super) fn show_browser_body(&mut self, ui: &mut egui::Ui, tree_right: f32) {
         ui.horizontal(|ui| {
             ui.heading("Patients");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -615,6 +636,7 @@ impl DicomBrowserApp {
         let tab_id = tab.id;
         let actions = ui
             .push_id(("browser_tab", tab_id), |ui| {
+                ui.set_max_width((tree_right - ui.max_rect().left()).max(0.0));
                 tree_view::show_tree(
                     ui,
                     &tab.patients,
@@ -737,7 +759,7 @@ impl DicomBrowserApp {
             .width(320.0)
             .selected_text("Choose a connection…")
             .show_ui(ui, |ui| {
-                for conn in &self.address_bar.history {
+                for conn in self.address_bar.history.iter().filter(|c| !c.send_only()) {
                     if ui.selectable_label(false, conn.display_label()).clicked() {
                         picked = Some(conn.address().to_owned());
                     }

@@ -43,14 +43,15 @@ pub use registration_graph::{
 };
 pub use rigid_transform::{RigidAdjustment, RigidComponents, decompose_rigid};
 pub use rt_bundle::{
-    PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtImageRef, RtPlanInfo,
-    RtStructInfo, assemble_bundles, classify_plan_doses, extents_identical, extents_overlap,
+    PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtFetchProgress,
+    RtFetchStage, RtImageRef, RtPlanInfo, RtStructInfo, assemble_bundles, classify_plan_doses,
+    extents_identical, extents_overlap,
 };
 pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview};
 pub use rt_plan::{
     BeamTrajectory, DosimeterUnit, LEAF_MOVE_EPS_MM, MetersetSource, MetersetUnit, MlcEncoding,
     MlcStrip, PlanPatient, PlanSite, PlanSiteCode, RtControlPoint, RtDoseRefPoint, RtMlcDefinition,
-    RtMlcLayer, RtPlan, RtPlanBeam, Run, SegmentMeterset,
+    RtMlcLayer, RtPlan, RtPlanBeam, RtPrescriptionTarget, Run, SegmentMeterset,
 };
 pub use series_overview::{
     SeriesOverviewPhase, SeriesOverviewState, SeriesPreviewRow, ThumbImage, ThumbState,
@@ -58,7 +59,7 @@ pub use series_overview::{
 };
 pub use slice_lattice::{SliceLattice, plan_slice_lattice};
 pub use structures::{
-    ContourGeometricType, ContourGeometry, ContourSamplingMetadata, SamplingGeometry,
+    ContourGeometricType, ContourGeometry, ContourSamplingMetadata, RoiKind, SamplingGeometry,
     SamplingGeometrySource, SegMask, Structure3D, StructureGeometry, StructureSource,
 };
 pub use windowing::{compute_auto_window, frame_to_color_image, hu_slice_to_color_image};

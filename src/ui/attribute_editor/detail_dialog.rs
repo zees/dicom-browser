@@ -2,7 +2,7 @@ use super::AttributeEditorDialog;
 use crate::model::{RawFrame, compute_auto_window, frame_to_color_image};
 use crate::ui::attribute_renderers::RenderContext;
 use dicom_core::Tag;
-use dicom_object::DefaultDicomObject;
+use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use egui::{Color32, RichText, Window};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -19,10 +19,11 @@ pub(super) struct AttributeDetailState {
     pub(super) raw_value: String,
     pub(super) render_context: RenderContext,
     pub(super) view_mode: ViewMode,
-    pub(super) pixel_texture: Option<egui::TextureHandle>,
+    pub(super) pixel_preview: Option<PixelPreview>,
     pub(super) pixel_frame_count: u32,
     pub(super) pixel_frame: u32,
-    pub(super) pixel_window: (f64, f64),
+    pub(super) pixel_zoom: f32,
+    pub(super) pixel_pan: egui::Vec2,
     pub(super) pixel_error: Option<String>,
     pub(super) pixel_decode_attempted: bool,
 }
@@ -46,10 +47,10 @@ impl AttributeEditorDialog {
             if let Some(s) = self.detail_dialog.as_mut() {
                 s.pixel_decode_attempted = true;
                 match result {
-                    Ok((tex, nframes, window)) => {
-                        s.pixel_texture = Some(tex);
+                    Ok((preview, nframes)) => {
+                        s.pixel_preview = Some(preview);
                         s.pixel_frame_count = nframes;
-                        s.pixel_window = window;
+                        s.pixel_error = None;
                     }
                     Err(e) => s.pixel_error = Some(e),
                 }
@@ -143,75 +144,7 @@ impl AttributeEditorDialog {
                         }
                         ViewMode::Adapted => {
                             if is_pixel_data {
-                                if state.pixel_frame_count > 1 {
-                                    ui.horizontal(|ui| {
-                                        let can_prev = state.pixel_frame > 0;
-                                        let can_next =
-                                            state.pixel_frame + 1 < state.pixel_frame_count;
-                                        if ui
-                                            .add_enabled(can_prev, egui::Button::new("◀"))
-                                            .clicked()
-                                        {
-                                            state.pixel_frame -= 1;
-                                            state.pixel_decode_attempted = false;
-                                            state.pixel_texture = None;
-                                        }
-                                        ui.label(format!(
-                                            "Frame {} / {}",
-                                            state.pixel_frame + 1,
-                                            state.pixel_frame_count,
-                                        ));
-                                        if ui
-                                            .add_enabled(can_next, egui::Button::new("▶"))
-                                            .clicked()
-                                        {
-                                            state.pixel_frame += 1;
-                                            state.pixel_decode_attempted = false;
-                                            state.pixel_texture = None;
-                                        }
-                                    });
-                                    ui.separator();
-                                }
-
-                                if let Some(err) = &state.pixel_error {
-                                    ui.label(
-                                        RichText::new(err).color(Color32::from_rgb(200, 60, 60)),
-                                    );
-                                } else if let Some(tex) = &state.pixel_texture {
-                                    let tex_size =
-                                        egui::vec2(tex.size()[0] as f32, tex.size()[1] as f32);
-                                    let scale = (ui.available_width() / tex_size.x).min(1.0);
-                                    let display_size = tex_size * scale;
-                                    let (rect, _) =
-                                        ui.allocate_exact_size(display_size, egui::Sense::hover());
-                                    ui.painter().image(
-                                        tex.id(),
-                                        rect,
-                                        egui::Rect::from_min_max(
-                                            egui::Pos2::ZERO,
-                                            egui::Pos2::new(1.0, 1.0),
-                                        ),
-                                        Color32::WHITE,
-                                    );
-                                    ui.add_space(4.0);
-                                    let (wc, ww) = state.pixel_window;
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}×{} px   W: {:.0}  L: {:.0}",
-                                            tex.size()[0],
-                                            tex.size()[1],
-                                            ww,
-                                            wc,
-                                        ))
-                                        .small()
-                                        .color(Color32::GRAY),
-                                    );
-                                } else {
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label("Decoding pixel data…");
-                                    });
-                                }
+                                show_pixel_view(ui, state);
                             } else {
                                 let tag = state.tag;
                                 let keyword = state.keyword.clone();
@@ -239,31 +172,282 @@ impl AttributeEditorDialog {
     }
 }
 
+/// One decoded frame of the pixel-data preview: the texture plus what the
+/// hover tooltip needs to report value and position.
+pub(super) struct PixelPreview {
+    texture: egui::TextureHandle,
+    /// Window (centre, width) in rescaled units.
+    window: (f64, f64),
+    frame: RawFrame,
+    /// Unit of the rescaled values (DoseUnits, RescaleType, `HU`), if known.
+    unit: Option<String>,
+    position: Option<FramePosition>,
+}
+
+/// Plane geometry of one frame, in patient mm.
+struct FramePosition {
+    /// Centre of the first transmitted pixel (ImagePositionPatient).
+    ipp: [f64; 3],
+    /// ImageOrientationPatient: `[0..3]` along a row (increasing column),
+    /// `[3..6]` along a column (increasing row).
+    iop: [f64; 6],
+    /// PixelSpacing as `(row spacing, column spacing)`.
+    spacing: (f64, f64),
+}
+
+impl FramePosition {
+    fn patient_mm(&self, row: u32, col: u32) -> [f64; 3] {
+        let (dr, dc) = self.spacing;
+        let (r, c) = (row as f64 * dr, col as f64 * dc);
+        std::array::from_fn(|k| self.ipp[k] + c * self.iop[k] + r * self.iop[k + 3])
+    }
+}
+
+const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
+const TAG_IPP: Tag = Tag(0x0020, 0x0032);
+const TAG_IOP: Tag = Tag(0x0020, 0x0037);
+const TAG_PLANE_POSITION_SEQ: Tag = Tag(0x0020, 0x9113);
+const TAG_PLANE_ORIENTATION_SEQ: Tag = Tag(0x0020, 0x9116);
+const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
+const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
+const TAG_WINDOW_CENTER: Tag = Tag(0x0028, 0x1050);
+const TAG_WINDOW_WIDTH: Tag = Tag(0x0028, 0x1051);
+const TAG_RESCALE_INTERCEPT: Tag = Tag(0x0028, 0x1052);
+const TAG_RESCALE_SLOPE: Tag = Tag(0x0028, 0x1053);
+const TAG_RESCALE_TYPE: Tag = Tag(0x0028, 0x1054);
+const TAG_PIXEL_MEASURES_SEQ: Tag = Tag(0x0028, 0x9110);
+const TAG_DOSE_UNITS: Tag = Tag(0x3004, 0x0002);
+const TAG_GRID_FRAME_OFFSET_VECTOR: Tag = Tag(0x3004, 0x000C);
+const TAG_DOSE_GRID_SCALING: Tag = Tag(0x3004, 0x000E);
+const TAG_SHARED_FG: Tag = Tag(0x5200, 0x9229);
+const TAG_PER_FRAME_FG: Tag = Tag(0x5200, 0x9230);
+
+/// The frame selector, the zoomable/pannable image with its value tooltip,
+/// and the size/window footer.
+fn show_pixel_view(ui: &mut egui::Ui, state: &mut AttributeDetailState) {
+    let nframes = state.pixel_frame_count;
+    let mut target_frame = state.pixel_frame;
+
+    if nframes > 1 {
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(target_frame > 0, egui::Button::new("◀"))
+                .clicked()
+            {
+                target_frame -= 1;
+            }
+            ui.label("Frame");
+            let mut shown = target_frame + 1;
+            if ui
+                .add(
+                    egui::DragValue::new(&mut shown)
+                        .range(1..=nframes)
+                        .speed(0.1),
+                )
+                .on_hover_text("Click to type a frame number, or drag")
+                .changed()
+            {
+                target_frame = shown - 1;
+            }
+            ui.label(format!("/ {nframes}"));
+            if ui
+                .add_enabled(target_frame + 1 < nframes, egui::Button::new("▶"))
+                .clicked()
+            {
+                target_frame += 1;
+            }
+        });
+    }
+    ui.label(
+        RichText::new(if nframes > 1 {
+            "Scroll: frame · Ctrl+scroll: zoom · drag: pan · double-click: fit"
+        } else {
+            "Ctrl+scroll: zoom · drag: pan · double-click: fit"
+        })
+        .small()
+        .color(Color32::GRAY),
+    );
+    ui.separator();
+
+    if let Some(err) = &state.pixel_error {
+        ui.label(RichText::new(err).color(Color32::from_rgb(200, 60, 60)));
+    } else if let Some(preview) = &state.pixel_preview {
+        let tex = &preview.texture;
+        let tex_size = tex.size_vec2();
+        // Canvas: the image shrunk to fit the width, never upscaled — zoom
+        // does that. The view is clipped to the canvas.
+        let fit = (ui.available_width() / tex_size.x).min(1.0);
+        let canvas = egui::vec2(ui.available_width(), (tex_size.y * fit).max(64.0));
+        let (resp, painter) = ui.allocate_painter(canvas, egui::Sense::click_and_drag());
+        let rect = resp.rect;
+
+        if let Some(pos) = resp.hover_pos() {
+            // Ctrl+scroll arrives as `zoom_delta`; the plain wheel steps
+            // frames. Raw wheel events, not `smooth_scroll_delta`: the smoothed
+            // delta spreads one notch over several frames and would step
+            // several times. It is cleared so the dialog's ScrollArea does
+            // not scroll underneath the image.
+            let (factor, wheel) = ui.input_mut(|i| {
+                i.smooth_scroll_delta = egui::Vec2::ZERO;
+                let wheel: f32 = i
+                    .events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::MouseWheel {
+                            delta, modifiers, ..
+                        } if !modifiers.command => Some(delta.y),
+                        _ => None,
+                    })
+                    .sum();
+                (i.zoom_delta(), wheel)
+            });
+            if factor != 1.0 {
+                let new_zoom = (state.pixel_zoom * factor).clamp(0.1, 64.0);
+                // Keep the image point under the cursor fixed.
+                let offset = pos - rect.center() - state.pixel_pan;
+                state.pixel_pan = pos - rect.center() - offset * (new_zoom / state.pixel_zoom);
+                state.pixel_zoom = new_zoom;
+            }
+            if wheel != 0.0 && nframes > 1 {
+                target_frame = if wheel > 0.0 {
+                    target_frame.saturating_sub(1)
+                } else {
+                    (target_frame + 1).min(nframes - 1)
+                };
+            }
+        }
+        if resp.dragged() {
+            state.pixel_pan += resp.drag_delta();
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        if resp.double_clicked() {
+            state.pixel_zoom = 1.0;
+            state.pixel_pan = egui::Vec2::ZERO;
+        }
+
+        let scale = fit * state.pixel_zoom;
+        let draw = egui::Rect::from_center_size(rect.center() + state.pixel_pan, tex_size * scale);
+        painter.image(
+            tex.id(),
+            draw,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+
+        if let Some(pos) = resp.hover_pos().filter(|_| !resp.dragged()) {
+            let p = (pos - draw.min) / scale;
+            let (rows, cols) = preview.frame.dims();
+            if p.x >= 0.0 && p.y >= 0.0 && (p.x as u32) < cols && (p.y as u32) < rows {
+                egui::Tooltip::for_widget(&resp)
+                    .at_pointer()
+                    .gap(12.0)
+                    .show(|ui| pixel_tooltip(ui, preview, p.y as u32, p.x as u32));
+            }
+        }
+
+        ui.add_space(4.0);
+        let (wc, ww) = preview.window;
+        ui.label(
+            RichText::new(format!(
+                "{}×{} px   W: {}  L: {}   Zoom: {:.0}%",
+                tex.size()[0],
+                tex.size()[1],
+                fmt_value(ww),
+                fmt_value(wc),
+                scale * 100.0,
+            ))
+            .small()
+            .color(Color32::GRAY),
+        );
+    } else {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Decoding pixel data…");
+        });
+    }
+
+    if target_frame != state.pixel_frame {
+        // The current frame stays on screen until the new one is decoded.
+        state.pixel_frame = target_frame;
+        state.pixel_decode_attempted = false;
+    }
+}
+
+fn pixel_tooltip(ui: &mut egui::Ui, preview: &PixelPreview, row: u32, col: u32) {
+    let value = match &preview.frame {
+        RawFrame::Rgb { rgba, cols, .. } => {
+            let i = ((row * cols + col) * 4) as usize;
+            rgba.get(i..i + 3)
+                .map(|px| format!("R {}  G {}  B {}", px[0], px[1], px[2]))
+        }
+        gray => gray.gray_value_at(row, col).map(|v| match &preview.unit {
+            Some(unit) => format!("{} {unit}", fmt_value(v)),
+            None => fmt_value(v),
+        }),
+    };
+    egui::Grid::new("pixel_hover_grid")
+        .num_columns(2)
+        .spacing([12.0, 2.0])
+        .show(ui, |ui| {
+            ui.label("Value:");
+            ui.label(RichText::new(value.unwrap_or_else(|| "—".to_owned())).monospace());
+            ui.end_row();
+            ui.label("Pixel (col, row):");
+            ui.label(RichText::new(format!("{col}, {row}")).monospace());
+            ui.end_row();
+            if let Some(position) = &preview.position {
+                let [x, y, z] = position.patient_mm(row, col);
+                ui.label("Patient (mm):");
+                ui.label(RichText::new(format!("{x:.2}, {y:.2}, {z:.2}")).monospace());
+                ui.end_row();
+            }
+        });
+}
+
+/// Integers without decimals, anything else with four — dose values are
+/// typically fractions of a Gy.
+fn fmt_value(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e12 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.4}")
+    }
+}
+
 fn decode_pixel_frame_from_obj(
     obj: &DefaultDicomObject,
     frame: u32,
     ctx: &egui::Context,
-) -> Result<(egui::TextureHandle, u32, (f64, f64)), String> {
+) -> Result<(PixelPreview, u32), String> {
     use dicom_pixeldata::PixelDecoder as _;
 
-    let slope = obj
-        .element_opt(Tag(0x0028, 0x1053))
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_float64().ok())
-        .unwrap_or(1.0);
-    let intercept = obj
-        .element_opt(Tag(0x0028, 0x1052))
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_float64().ok())
-        .unwrap_or(0.0);
+    let dataset: &InMemDicomObject = obj;
+    let nframes = float_at(dataset, TAG_NUMBER_OF_FRAMES)
+        .map(|n| n.max(1.0) as u32)
+        .unwrap_or(1);
+    let frame_idx = frame.min(nframes - 1);
 
+    // RT Dose carries its stored→dose factor as DoseGridScaling rather than
+    // a RescaleSlope; treat it as the slope so window and values are in dose.
+    let (slope, unit) = match (
+        float_at(dataset, TAG_RESCALE_SLOPE),
+        float_at(dataset, TAG_DOSE_GRID_SCALING),
+    ) {
+        (Some(slope), _) => (slope, str_at(dataset, TAG_RESCALE_TYPE)),
+        (None, Some(scaling)) => (scaling, str_at(dataset, TAG_DOSE_UNITS)),
+        (None, None) => (1.0, None),
+    };
+    let unit = unit.or_else(|| {
+        (str_at(dataset, TAG_MODALITY).as_deref() == Some("CT")).then(|| "HU".to_owned())
+    });
+    let intercept = float_at(dataset, TAG_RESCALE_INTERCEPT).unwrap_or(0.0);
+
+    // Decode just the requested frame — stepping through a large
+    // (compressed) multi-frame object must not decode all of it each time.
     let decoded = obj
-        .decode_pixel_data()
+        .decode_pixel_data_frame(frame_idx)
         .map_err(|e| format!("Could not decode pixel data: {e}"))?;
 
-    let nframes = decoded.number_of_frames();
     let rows = decoded.rows();
     let cols = decoded.columns();
     let bits = decoded.bits_allocated();
@@ -271,9 +455,8 @@ fn decode_pixel_frame_from_obj(
     let photometric = decoded.photometric_interpretation().to_string();
     let invert = photometric.contains("MONOCHROME1");
 
-    let frame_idx = frame.min(nframes.saturating_sub(1));
     let raw = decoded
-        .frame_data(frame_idx)
+        .frame_data(0)
         .map_err(|e| format!("Frame {frame_idx} decode error: {e}"))?
         .to_vec();
 
@@ -317,25 +500,117 @@ fn decode_pixel_frame_from_obj(
         }
     };
 
-    let window = obj
-        .element_opt(Tag(0x0028, 0x1050))
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_float64().ok())
-        .zip(
-            obj.element_opt(Tag(0x0028, 0x1051))
-                .ok()
-                .flatten()
-                .and_then(|e| e.to_float64().ok()),
-        )
+    let window = float_at(dataset, TAG_WINDOW_CENTER)
+        .zip(float_at(dataset, TAG_WINDOW_WIDTH))
         .filter(|&(_, ww)| ww > 0.0)
         .unwrap_or_else(|| compute_auto_window(&raw_frame));
 
     let color_image = frame_to_color_image(&raw_frame, window.0, window.1);
-    let tex = ctx.load_texture(
+    // Nearest when magnified, so individual pixels stay distinguishable.
+    let texture = ctx.load_texture(
         format!("pixel_detail_{frame_idx}"),
         color_image,
-        egui::TextureOptions::LINEAR,
+        egui::TextureOptions {
+            magnification: egui::TextureFilter::Nearest,
+            ..egui::TextureOptions::LINEAR
+        },
     );
-    Ok((tex, nframes, window))
+    Ok((
+        PixelPreview {
+            texture,
+            window,
+            frame: raw_frame,
+            unit,
+            position: frame_position(dataset, frame_idx),
+        },
+        nframes,
+    ))
+}
+
+fn float_at(obj: &InMemDicomObject, tag: Tag) -> Option<f64> {
+    obj.element_opt(tag)
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_float64().ok())
+}
+
+fn floats_at(obj: &InMemDicomObject, tag: Tag) -> Option<Vec<f64>> {
+    obj.element_opt(tag)
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_multi_float64().ok())
+}
+
+fn str_at(obj: &InMemDicomObject, tag: Tag) -> Option<String> {
+    obj.element_opt(tag)
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_str().ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn sequence_items(obj: &InMemDicomObject, tag: Tag) -> &[InMemDicomObject] {
+    obj.element_opt(tag)
+        .ok()
+        .flatten()
+        .and_then(|e| e.items())
+        .unwrap_or(&[])
+}
+
+/// `tag` inside the first item of functional-group macro `macro_seq`, looked
+/// up in this frame's per-frame group first, then in the shared group.
+fn functional_group_floats(
+    obj: &InMemDicomObject,
+    frame: u32,
+    macro_seq: Tag,
+    tag: Tag,
+) -> Option<Vec<f64>> {
+    let per_frame = sequence_items(obj, TAG_PER_FRAME_FG).get(frame as usize);
+    let shared = sequence_items(obj, TAG_SHARED_FG).first();
+    [per_frame, shared]
+        .into_iter()
+        .flatten()
+        .find_map(|group| floats_at(sequence_items(group, macro_seq).first()?, tag))
+}
+
+/// Patient-space placement of `frame`: the enhanced multi-frame functional
+/// groups, or the top-level attributes with the RT Dose GridFrameOffsetVector
+/// applied along the plane normal.
+fn frame_position(obj: &InMemDicomObject, frame: u32) -> Option<FramePosition> {
+    let iop = floats_at(obj, TAG_IOP)
+        .or_else(|| functional_group_floats(obj, frame, TAG_PLANE_ORIENTATION_SEQ, TAG_IOP))?;
+    let spacing = floats_at(obj, TAG_PIXEL_SPACING).or_else(|| {
+        functional_group_floats(obj, frame, TAG_PIXEL_MEASURES_SEQ, TAG_PIXEL_SPACING)
+    })?;
+    let iop: [f64; 6] = iop.get(..6)?.try_into().ok()?;
+    let spacing = (*spacing.first()?, *spacing.get(1)?);
+
+    let ipp = match functional_group_floats(obj, frame, TAG_PLANE_POSITION_SEQ, TAG_IPP) {
+        Some(ipp) => ipp,
+        None => {
+            let mut ipp = floats_at(obj, TAG_IPP)?;
+            // Relative vectors start at 0, absolute ones (axial only) at the
+            // IPP z — the difference to the first entry covers both.
+            if let Some(gfov) = floats_at(obj, TAG_GRID_FRAME_OFFSET_VECTOR)
+                && let (Some(first), Some(offset)) = (gfov.first(), gfov.get(frame as usize))
+            {
+                let d = offset - first;
+                let normal = [
+                    iop[1] * iop[5] - iop[2] * iop[4],
+                    iop[2] * iop[3] - iop[0] * iop[5],
+                    iop[0] * iop[4] - iop[1] * iop[3],
+                ];
+                for (p, n) in ipp.iter_mut().zip(normal) {
+                    *p += d * n;
+                }
+            }
+            ipp
+        }
+    };
+    Some(FramePosition {
+        ipp: ipp.get(..3)?.try_into().ok()?,
+        iop,
+        spacing,
+    })
 }

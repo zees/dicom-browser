@@ -3,7 +3,9 @@ use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, RichText, Stroke, Te
 use super::super::MprViewer;
 use super::super::geometry;
 use super::super::orientation_figure::{self, FigureBody, ViewBasis};
-use super::super::slice_extraction::{fit_scale_phys, in_plane_cursor_mm, plane_phys_size};
+use super::super::slice_extraction::{
+    fit_scale_phys, in_plane_cursor_mm, plane_phys_size, slice_image_rect_mm,
+};
 use super::super::structure_cache::{OverlayHover, draw_structure_overlays};
 use super::super::types::{
     AnglePhase, ContourViewSettings, DistancePhase, GeometryItem, GeometryTool, MarkerKind,
@@ -47,14 +49,18 @@ pub(super) fn draw_viewport_image(
                 pv_mm_raw
             };
             let origin = rect.center() - Vec2::new(pu_mm * scale, pv_mm * scale);
+            let image_mm = slice_image_rect_mm(plane, spacing, phys_w, phys_h, v_flip);
             plane_transform = Some(ViewportTransform {
-                phys_w,
                 phys_h,
                 scale,
                 v_flip,
                 origin,
+                image_mm,
             });
-            let img_rect = Rect::from_min_size(origin, Vec2::new(phys_w * scale, phys_h * scale));
+            let img_rect = Rect::from_min_max(
+                origin + image_mm.min.to_vec2() * scale,
+                origin + image_mm.max.to_vec2() * scale,
+            );
             let uv_rect = if v_flip {
                 Rect::from_min_max(Pos2::new(0.0, 1.0), Pos2::new(1.0, 0.0))
             } else {
@@ -281,14 +287,18 @@ pub(super) fn draw_value_tooltip(
     } else {
         "Value"
     };
+    // Position and dose are the pointer's own, not the image voxel's centre:
+    // the dose grid may be much finer than the image, and the wash under the
+    // pointer is sampled there too. The image value is that of the voxel the
+    // point lies in.
     let mut lines = vec![
         format!(
-            "{:.1}/{:.1}/{:.1}",
-            probe.patient_mm[0], probe.patient_mm[1], probe.patient_mm[2]
+            "{:.2}/{:.2}/{:.2}",
+            probe.point_mm[0], probe.point_mm[1], probe.point_mm[2]
         ),
         format!("{value_label}: {:.0}", probe.value),
     ];
-    if let Some(dose) = probe.dose_gy {
+    if let Some(dose) = probe.point_dose_gy {
         lines.push(format!("Dose: {dose:.3} Gy"));
     }
 
@@ -327,6 +337,57 @@ pub(super) fn draw_value_tooltip(
         painter.galley(Pos2::new(tl.x + PAD, y), g, FG);
         y += h + LINE_GAP;
     }
+}
+
+/// How long the window readout stays up after a right-drag ends.
+const WINDOW_READOUT_LINGER_S: f64 = 3.0;
+
+/// Window width/center readout in the bottom-left corner of the viewport a
+/// right-drag windowing started in. Shown while dragging and for
+/// [`WINDOW_READOUT_LINGER_S`] afterwards; the state is cleared once expired.
+/// With a registration overlay, it names the window the drag drives.
+pub(super) fn draw_window_readout(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: Rect,
+    vp_idx: usize,
+    viewer: &mut MprViewer,
+) {
+    let Some((readout_vp, last_active)) = viewer.window_readout else {
+        return;
+    };
+    let remaining = WINDOW_READOUT_LINGER_S - (ctx.input(|i| i.time) - last_active);
+    if remaining <= 0.0 {
+        viewer.window_readout = None;
+        return;
+    }
+    if readout_vp != vp_idx {
+        return;
+    }
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+
+    let (ww, wc, prefix, color) = if viewer.reg_drag_secondary && viewer.reg_secondary.is_some() {
+        (
+            viewer.reg_secondary_ww,
+            viewer.reg_secondary_wc,
+            "Secondary  ",
+            Color32::from_rgb(255, 180, 60),
+        )
+    } else {
+        (
+            viewer.window_width,
+            viewer.window_center,
+            "",
+            Color32::from_rgb(255, 220, 0),
+        )
+    };
+    painter.text(
+        Pos2::new(rect.min.x + 5.0, rect.max.y - 4.0),
+        Align2::LEFT_BOTTOM,
+        format!("{prefix}W: {ww:.0}  L: {wc:.0}"),
+        FontId::proportional(12.0),
+        color,
+    );
 }
 
 /// Viewport border stroke.

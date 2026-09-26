@@ -100,6 +100,20 @@ pub fn compute_auto_window(frame: &RawFrame) -> (f64, f64) {
                     }
                 }
             }
+            (32, 1) => {
+                for b in bytes.chunks_exact(4) {
+                    let v = i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64 * slope + intercept;
+                    min = min.min(v);
+                    max = max.max(v);
+                }
+            }
+            (32, _) => {
+                for b in bytes.chunks_exact(4) {
+                    let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64 * slope + intercept;
+                    min = min.min(v);
+                    max = max.max(v);
+                }
+            }
             _ => {
                 for &b in bytes.iter() {
                     let v = b as f64 * slope + intercept;
@@ -141,7 +155,9 @@ fn apply_windowing_gray(
     use rayon::prelude::*;
 
     let lower = wc - ww / 2.0;
-    let range = ww.max(1.0);
+    // Only guard against a degenerate width: rescaled data (dose in Gy) can
+    // legitimately need a window narrower than 1.
+    let range = if ww > 0.0 { ww } else { 1.0 };
     let total = (rows * cols) as usize;
 
     let pixels: Vec<Color32> = match (bits_allocated, pixel_repr) {
@@ -162,6 +178,26 @@ fn apply_windowing_gray(
             .par_iter()
             .map(|b| {
                 let raw = u16::from_le_bytes([b[0], b[1]]) as f64;
+                gray_pixel(raw * slope + intercept, lower, range, invert)
+            })
+            .collect(),
+        (32, 1) => bytes
+            .chunks_exact(4)
+            .take(total)
+            .collect::<Vec<_>>()
+            .par_iter()
+            .map(|b| {
+                let raw = i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64;
+                gray_pixel(raw * slope + intercept, lower, range, invert)
+            })
+            .collect(),
+        (32, _) => bytes
+            .chunks_exact(4)
+            .take(total)
+            .collect::<Vec<_>>()
+            .par_iter()
+            .map(|b| {
+                let raw = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64;
                 gray_pixel(raw * slope + intercept, lower, range, invert)
             })
             .collect(),

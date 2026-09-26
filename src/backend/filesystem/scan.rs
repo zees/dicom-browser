@@ -9,12 +9,12 @@ use dicom_object::DefaultDicomObject;
 
 use log::{debug, info, trace, warn};
 
-use super::db::{file_paths_for_patient_in_root, records_for_scope};
 use super::db::{
     ROOT_MAX_AGE_SECS, close_db_connection, evict_stale_roots, insert_instance, load_all_for_root,
     load_file_mtimes_for_root, migrate_db_schema, open_db, recover_db_after_unclean_shutdown,
     stamp_root, store_references,
 };
+use super::db::{file_paths_for_patient_in_root, records_for_scope};
 use super::parser::{
     InstanceRecord, ParsedInstance, file_mtime, group_into_patients, now_unix, parse_dicom_file,
 };

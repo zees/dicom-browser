@@ -24,8 +24,7 @@ use super::pdu::{
     split_command_data,
 };
 use crate::backend::{
-    CMovePushCapable, CMovePushProgress, CMovePushScope, DicomBackend, RetrieveOutcome,
-    RetrieveRef,
+    CMovePushCapable, CMovePushProgress, CMovePushScope, DicomBackend, RetrieveOutcome, RetrieveRef,
 };
 use crate::config::RetrieveMode;
 use dicom_core::{DataElement, Tag, VR};
@@ -184,9 +183,15 @@ impl DimseBackend {
         let image_level_tried = !self.skips_image_level_move();
         if image_level_tried {
             let mut result: Option<DefaultDicomObject> = None;
-            let end = self.do_cmove(study_uid, series_uid, Some(sop_uid), &mut |_| {}, &mut |obj| {
-                result.get_or_insert(obj);
-            })?;
+            let end = self.do_cmove(
+                study_uid,
+                series_uid,
+                Some(sop_uid),
+                &mut |_| {},
+                &mut |obj| {
+                    result.get_or_insert(obj);
+                },
+            )?;
             if let Some(obj) = result {
                 return Ok(obj);
             }
@@ -292,7 +297,8 @@ impl DimseBackend {
         let mut received = 0usize;
         let mut failed = 0usize;
         let next = AtomicUsize::new(0);
-        let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<DefaultDicomObject, BackendError>)>();
+        let (tx, rx) =
+            std::sync::mpsc::channel::<(usize, Result<DefaultDicomObject, BackendError>)>();
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 let tx = tx.clone();
@@ -376,8 +382,12 @@ impl DimseBackend {
                 .push(index);
         }
         let mut extra = 0usize;
-        let end = self.do_cmove(&first.study_uid, &first.series_uid, None, &mut |_| {}, &mut |obj| {
-            match wanted.remove(received_sop_uid(&obj)) {
+        let end = self.do_cmove(
+            &first.study_uid,
+            &first.series_uid,
+            None,
+            &mut |_| {},
+            &mut |obj| match wanted.remove(received_sop_uid(&obj)) {
                 Some(indices) => {
                     let (last, rest) = indices.split_last().expect("non-empty");
                     for &index in rest {
@@ -386,8 +396,8 @@ impl DimseBackend {
                     on_result(*last, Ok(obj));
                 }
                 None => extra += 1,
-            }
-        });
+            },
+        );
         if extra > 0 {
             debug!(
                 "C-MOVE series {}: dropped {extra} instance(s) the batch did not ask for",
@@ -548,9 +558,7 @@ impl DimseBackend {
                     let (_, status, _) = parse_command_field_status(&cmd_bytes)?;
                     match status {
                         0xFF00 | 0xFF01 => {
-                            if !total_reported
-                                && let Some(total) = pending_total(&cmd_bytes)
-                            {
+                            if !total_reported && let Some(total) = pending_total(&cmd_bytes) {
                                 total_reported = true;
                                 on_total(total);
                             }
@@ -968,8 +976,7 @@ fn handle_cmove_scp_connection(
 #[cfg(test)]
 mod tests {
     use super::super::pdu::{
-        CF_C_FIND_RQ, CF_C_MOVE_RQ, CF_C_STORE_RSP, STUDY_ROOT_FIND, build_command,
-        decode_dataset,
+        CF_C_FIND_RQ, CF_C_MOVE_RQ, CF_C_STORE_RSP, STUDY_ROOT_FIND, build_command, decode_dataset,
     };
     use super::super::pdu::{encode_ae, encode_u16, encode_ui};
     use super::*;
@@ -1085,7 +1092,11 @@ mod tests {
 
                 let rsp = |status: u16, remaining: Option<u16>| {
                     let mut elements = vec![
-                        (tags::AFFECTED_SOP_CLASS_UID, VR::UI, encode_ui(STUDY_ROOT_MOVE)),
+                        (
+                            tags::AFFECTED_SOP_CLASS_UID,
+                            VR::UI,
+                            encode_ui(STUDY_ROOT_MOVE),
+                        ),
                         (tags::COMMAND_FIELD, VR::US, encode_u16(CF_C_MOVE_RSP)),
                         (
                             tags::MESSAGE_ID_BEING_RESPONDED_TO,
@@ -1102,7 +1113,11 @@ mod tests {
                                 VR::US,
                                 encode_u16(remaining),
                             ),
-                            (tags::NUMBER_OF_COMPLETED_SUBOPERATIONS, VR::US, encode_u16(0)),
+                            (
+                                tags::NUMBER_OF_COMPLETED_SUBOPERATIONS,
+                                VR::US,
+                                encode_u16(0),
+                            ),
                             (tags::NUMBER_OF_FAILED_SUBOPERATIONS, VR::US, encode_u16(0)),
                             (tags::NUMBER_OF_WARNING_SUBOPERATIONS, VR::US, encode_u16(0)),
                         ]);
@@ -1118,14 +1133,16 @@ mod tests {
                 };
 
                 if !push.is_empty() {
-                    assoc
-                        .send(&rsp(0xFF00, Some(push.len() as u16)))
-                        .unwrap();
-                    push_instances(move_port, &rq.move_destination, move_msg_id, &push, &mut saw);
+                    assoc.send(&rsp(0xFF00, Some(push.len() as u16))).unwrap();
+                    push_instances(
+                        move_port,
+                        &rq.move_destination,
+                        move_msg_id,
+                        &push,
+                        &mut saw,
+                    );
                     if let Some(delivered) = &delivered {
-                        saw.streamed = delivered
-                            .recv_timeout(Duration::from_secs(5))
-                            .is_ok();
+                        saw.streamed = delivered.recv_timeout(Duration::from_secs(5)).is_ok();
                     }
                 }
                 assoc.send(&rsp(status, None)).unwrap();
@@ -1157,7 +1174,11 @@ mod tests {
         ));
         let rsp = |status: u16, has_dataset: bool| {
             build_command(&[
-                (tags::AFFECTED_SOP_CLASS_UID, VR::UI, encode_ui(STUDY_ROOT_FIND)),
+                (
+                    tags::AFFECTED_SOP_CLASS_UID,
+                    VR::UI,
+                    encode_ui(STUDY_ROOT_FIND),
+                ),
                 (tags::COMMAND_FIELD, VR::US, encode_u16(CF_C_FIND_RSP)),
                 (tags::MESSAGE_ID_BEING_RESPONDED_TO, VR::US, encode_u16(1)),
                 (
@@ -1364,7 +1385,10 @@ mod tests {
 
         assert_eq!(saw.requests.len(), 1, "{saw:?}");
         assert_eq!(saw.requests[0].level, "SERIES", "{saw:?}");
-        assert!(saw.streamed, "no instance was handed on before the final response");
+        assert!(
+            saw.streamed,
+            "no instance was handed on before the final response"
+        );
         assert_eq!(total, Some(2));
         got.sort();
         assert_eq!(got, ["1.2.3.4", "1.2.3.5"]);
@@ -1444,12 +1468,13 @@ mod tests {
             .iter()
             .map(|r| (r.command_field, r.level.as_str()))
             .collect();
-        assert_eq!(seen, [(CF_C_FIND_RQ, ""), (CF_C_MOVE_RQ, "SERIES")], "{saw:?}");
-        got.sort();
         assert_eq!(
-            got,
-            [(0, "1.2.3.4".to_owned()), (1, "1.2.3.5".to_owned())]
+            seen,
+            [(CF_C_FIND_RQ, ""), (CF_C_MOVE_RQ, "SERIES")],
+            "{saw:?}"
         );
+        got.sort();
+        assert_eq!(got, [(0, "1.2.3.4".to_owned()), (1, "1.2.3.5".to_owned())]);
     }
 
     fn refs(specs: &[(&str, &str)]) -> Vec<RetrieveRef> {

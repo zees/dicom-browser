@@ -17,7 +17,7 @@ use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Ui, Vec2};
 use crate::dicomhelper::datetime::format_dicom_datetime;
 use crate::model::{
     OverviewViewMode, PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo,
-    ThumbImage, classify_plan_doses,
+    RtFetchStage, ThumbImage, classify_plan_doses,
 };
 use crate::ui::overview_common::{
     ACCENT, CARD_GAP, CARD_H, CARD_W, CardColors, TextCursor, card_box_rect, card_colors,
@@ -133,28 +133,35 @@ pub fn show_rt_bundles(
             );
             ui.add_space(2.0);
         }
-        RtBundlePhase::Phase1InProgress if state.bundles.is_empty() => {
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(16.0));
-                ui.label(
-                    RichText::new("Querying RT plans and structures…")
-                        .small()
-                        .color(GRAY),
-                );
-            });
-            ui.ctx().request_repaint();
-            return;
-        }
-        // Cached bundles are on screen while the live sweep runs. Say so
-        // rather than letting them pass for confirmed.
-        _ if state.from_cache => {
+        // Say how far along the sweep is, above the list so it is visible
+        // without scrolling: the bundles fill in as objects arrive.
+        _ if busy => {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(12.0));
-                ui.label(
-                    RichText::new("Cached — checking the archive for new RT data…")
-                        .small()
-                        .color(GRAY),
-                );
+                let text = match state.progress {
+                    // Bundles painted from the cache, not yet confirmed by the
+                    // live query. Say so rather than let them pass for fresh.
+                    None if state.from_cache => {
+                        "Cached — checking the archive for new RT data…".to_owned()
+                    }
+                    None => "Querying the archive for RT data…".to_owned(),
+                    Some(p) => {
+                        let what = match p.stage {
+                            RtFetchStage::Plans => "RT plans",
+                            RtFetchStage::Structures => "RT structure sets",
+                            RtFetchStage::Doses => "RT doses",
+                        };
+                        format!("Retrieving {what}… {} / {}", p.done, p.total)
+                    }
+                };
+                ui.label(RichText::new(text).small().color(GRAY));
+                if let Some(p) = state.progress {
+                    ui.add(
+                        egui::ProgressBar::new(p.done as f32 / p.total.max(1) as f32)
+                            .desired_width(120.0)
+                            .desired_height(6.0),
+                    );
+                }
             });
             ui.ctx().request_repaint();
             ui.add_space(2.0);
@@ -184,9 +191,15 @@ pub fn show_rt_bundles(
     }
 
     // ── Bundle list ──────────────────────────────────────────────────────────
-    let phase2_pending = busy;
+    let pending = Pending {
+        structures: state.phase == RtBundlePhase::Phase1InProgress,
+        doses: busy,
+    };
 
     if state.bundles.is_empty() {
+        if busy {
+            return; // the banner above says the sweep is still looking
+        }
         ui.centered_and_justified(|ui| {
             ui.label(
                 RichText::new("No RT bundles found in this scope.")
@@ -225,7 +238,7 @@ pub fn show_rt_bundles(
                                     ui,
                                     &state.bundles[idx],
                                     idx,
-                                    phase2_pending,
+                                    pending,
                                     pi,
                                     &mut Previews {
                                         images: &state.previews,
@@ -240,24 +253,10 @@ pub fn show_rt_bundles(
                 }
                 OverviewViewMode::List => {
                     for &idx in &shown {
-                        show_bundle_row(ui, &state.bundles[idx], idx, phase2_pending, pi, actions);
+                        show_bundle_row(ui, &state.bundles[idx], idx, pending, pi, actions);
                         ui.add_space(4.0);
                     }
                 }
-            }
-
-            // Footer spinner while Phase 2 is still running.
-            if phase2_pending {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(14.0));
-                    ui.label(
-                        RichText::new("Querying RTDOSE instances…")
-                            .small()
-                            .color(GRAY),
-                    );
-                });
-                ui.ctx().request_repaint();
             }
         });
 }
@@ -438,14 +437,14 @@ fn bundle_menu(
     ui: &mut Ui,
     bundle: &RtBundle,
     pi: Option<usize>,
-    phase2_pending: bool,
+    pending: Pending,
     actions: &mut Vec<TreeAction>,
 ) {
     if let Some(pi) = pi
         && let Some(action) = view_action(bundle, pi)
     {
         if ui
-            .add_enabled(!phase2_pending, egui::Button::new("View"))
+            .add_enabled(!pending.any(), egui::Button::new("View"))
             .on_disabled_hover_text("Wait for the RTDOSE query to finish")
             .clicked()
         {
@@ -672,11 +671,27 @@ impl Previews<'_> {
     }
 }
 
+/// What the running sweep may still add to a bundle, so an incomplete bundle
+/// reads as "still loading" rather than "missing" until the sweep is over.
+#[derive(Clone, Copy)]
+struct Pending {
+    /// Plans or structure sets are still being retrieved.
+    structures: bool,
+    /// Anything, doses included, is still being retrieved.
+    doses: bool,
+}
+
+impl Pending {
+    fn any(self) -> bool {
+        self.structures || self.doses
+    }
+}
+
 fn show_bundle_card(
     ui: &mut Ui,
     bundle: &RtBundle,
     idx: usize,
-    phase2_pending: bool,
+    pending: Pending,
     pi: Option<usize>,
     previews: &mut Previews<'_>,
     actions: &mut Vec<TreeAction>,
@@ -699,6 +714,13 @@ fn show_bundle_card(
         // a plan with neither dose nor structure set, or a preview evicted from
         // the cache. The status box says what the bundle is made of instead.
         None => paint_status_box(ui, box_rect, bundle, &c),
+    }
+    // The sweep may still add to this bundle: mark it as filling in.
+    if pending.any() && !bundle.is_complete() {
+        ui.put(
+            Rect::from_min_size(box_rect.min + Vec2::splat(5.0), Vec2::splat(14.0)),
+            egui::Spinner::new().size(14.0),
+        );
     }
 
     let mut text = TextCursor::new(rect.left() + 8.0, box_rect.bottom() + 5.0, CARD_W - 16.0);
@@ -734,7 +756,7 @@ fn show_bundle_card(
         text.line(ui, counts, FontId::proportional(11.0), c.weak);
     }
 
-    finish_bundle_entry(ui, rect, resp, bundle, idx, phase2_pending, pi, actions, &c);
+    finish_bundle_entry(ui, rect, resp, bundle, idx, pending, pi, actions, &c);
 }
 
 /// The ⋮ menu, the double-click and the hover card of a grid card. The detailed
@@ -747,7 +769,7 @@ fn finish_bundle_entry(
     resp: egui::Response,
     bundle: &RtBundle,
     idx: usize,
-    phase2_pending: bool,
+    pending: Pending,
     pi: Option<usize>,
     actions: &mut Vec<TreeAction>,
     c: &CardColors,
@@ -761,11 +783,11 @@ fn finish_bundle_entry(
     paint_card_menu(ui, menu_rect, resp.hovered(), &menu_resp, c);
     let menu_resp = menu_resp.on_hover_text("More actions (or right-click the card)");
     wire_row_menu(&resp, &menu_resp, |ui: &mut Ui| {
-        bundle_menu(ui, bundle, pi, phase2_pending, actions);
+        bundle_menu(ui, bundle, pi, pending, actions);
     });
 
     if resp.double_clicked()
-        && !phase2_pending
+        && !pending.any()
         && let Some(pi) = pi
         && let Some(action) = view_action(bundle, pi)
     {
@@ -803,7 +825,7 @@ fn show_bundle_row(
     ui: &mut Ui,
     bundle: &RtBundle,
     idx: usize,
-    phase2_pending: bool,
+    pending: Pending,
     pi: Option<usize>,
     actions: &mut Vec<TreeAction>,
 ) {
@@ -829,7 +851,7 @@ fn show_bundle_row(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(action) = action
                     && ui
-                        .add_enabled(!phase2_pending, egui::Button::new("View").small())
+                        .add_enabled(!pending.any(), egui::Button::new("View").small())
                         .clicked()
                 {
                     actions.push(action);
@@ -920,21 +942,32 @@ fn show_bundle_row(
                 .and_then(|p| p.referenced_rtstruct_uid.as_ref())
                 .is_some()
             {
-                // Plan references a RTSTRUCT that wasn't found.
-                ui.label(
-                    RichText::new("(referenced structure set not available)")
-                        .small()
-                        .italics()
-                        .color(GRAY),
-                );
+                if pending.structures {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(12.0));
+                        ui.label(
+                            RichText::new("Retrieving structure set…")
+                                .small()
+                                .color(GRAY),
+                        );
+                    });
+                } else {
+                    // Plan references a RTSTRUCT that wasn't found.
+                    ui.label(
+                        RichText::new("(referenced structure set not available)")
+                            .small()
+                            .italics()
+                            .color(GRAY),
+                    );
+                }
             }
 
             // ── RT Doses ─────────────────────────────────────────────────
             if bundle.doses.is_empty() {
-                if phase2_pending {
+                if pending.doses {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(12.0));
-                        ui.label(RichText::new("Querying doses…").small().color(GRAY));
+                        ui.label(RichText::new("Retrieving doses…").small().color(GRAY));
                     });
                 } else {
                     ui.label(RichText::new("No RT Dose").small().italics().color(GRAY));

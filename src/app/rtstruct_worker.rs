@@ -264,6 +264,9 @@ struct ParsedContour {
 pub(super) struct ParsedStructure {
     name: String,
     interpreted_type: String,
+    /// Referenced ROI Number (3006,0084) of the ROI Contour item; `None` when
+    /// absent or unparsable.
+    roi_number: Option<i32>,
     color: Color32,
     sampling_geometry: Option<SamplingGeometry>,
     contours: Vec<ParsedContour>,
@@ -879,6 +882,7 @@ pub(crate) fn structures_from_rtstruct_standalone(obj: &DefaultDicomObject) -> V
         out.push(Structure3D {
             name: st.name,
             interpreted_type: st.interpreted_type,
+            roi_number: st.roi_number,
             color: st.color,
             visible: true,
             geometry: StructureGeometry::Contours(ContourGeometry {
@@ -1220,6 +1224,7 @@ fn parse_structures(
             out.push(ParsedStructure {
                 name,
                 interpreted_type,
+                roi_number: (roi_number >= 0).then_some(roi_number),
                 color,
                 sampling_geometry: roi_sampling_geometry,
                 contours,
@@ -1452,6 +1457,7 @@ pub(super) fn materialize_structures(
             out.push(Structure3D {
                 name: structure.name,
                 interpreted_type: structure.interpreted_type,
+                roi_number: structure.roi_number,
                 color: structure.color,
                 visible: true,
                 geometry: StructureGeometry::Contours(ContourGeometry {

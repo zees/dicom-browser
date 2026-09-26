@@ -123,7 +123,7 @@ impl AttributeEditorDialog {
     }
 
     /// Renders the ROI Overview table. Returns the ROI **name** of a row that was
-    /// double-clicked this frame, if any (used to open the 3D preview dialog).
+    /// double-clicked (or whose 👁 button was clicked) this frame, if any (used to open the 3D preview dialog).
     fn show_rtstruct_table(ui: &mut egui::Ui, rows: &[RoiRow]) -> Option<String> {
         if rows.is_empty() {
             ui.label(
@@ -146,7 +146,7 @@ impl AttributeEditorDialog {
                     .sense(egui::Sense::click())
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                     .column(Column::initial(35.0).at_least(30.0))
-                    .column(Column::initial(120.0).at_least(60.0))
+                    .column(Column::initial(150.0).at_least(80.0))
                     .column(Column::initial(70.0).at_least(40.0))
                     .column(Column::initial(100.0).at_least(60.0))
                     .column(Column::initial(80.0).at_least(50.0))
@@ -207,6 +207,13 @@ impl AttributeEditorDialog {
                                 });
                                 r.col(|ui| {
                                     ui.label(RichText::new(&row.name).small());
+                                    if ui
+                                        .small_button("👁")
+                                        .on_hover_text("Show ROI in 3D (or double-click the row)")
+                                        .clicked()
+                                    {
+                                        double_clicked = Some(row.name.clone());
+                                    }
                                 });
                                 r.col(|ui| {
                                     ui.label(RichText::new(&row.volume).small());
@@ -273,7 +280,7 @@ impl AttributeEditorDialog {
     }
 
     /// Renders the Beam Overview table. Returns the **beam number** of a row
-    /// that was double-clicked this frame, if any (used to open the MLC viewer
+    /// that was double-clicked (or whose 👁 button was clicked) this frame, if any (used to open the MLC viewer
     /// on that beam).
     fn show_rtplan_table(ui: &mut egui::Ui, beams: &[BeamRow]) -> Option<String> {
         if beams.is_empty() {
@@ -297,7 +304,7 @@ impl AttributeEditorDialog {
                     .sense(egui::Sense::click())
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                     .column(Column::initial(40.0).at_least(30.0))
-                    .column(Column::initial(120.0).at_least(60.0))
+                    .column(Column::initial(150.0).at_least(80.0))
                     .column(Column::initial(150.0).at_least(80.0))
                     .column(Column::initial(130.0).at_least(80.0))
                     .column(Column::initial(80.0).at_least(50.0))
@@ -342,6 +349,15 @@ impl AttributeEditorDialog {
                                 });
                                 r.col(|ui| {
                                     ui.label(RichText::new(&b.beam_name).small());
+                                    if ui
+                                        .small_button("👁")
+                                        .on_hover_text(
+                                            "Open beam in MLC viewer (or double-click the row)",
+                                        )
+                                        .clicked()
+                                    {
+                                        double_clicked = Some(b.beam_number.clone());
+                                    }
                                 });
                                 r.col(|ui| {
                                     ui.label(RichText::new(&b.treatment_delivery_type).small());

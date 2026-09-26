@@ -413,6 +413,34 @@ pub enum RtBundlePhase {
     Error(String),
 }
 
+/// Which kind of RT object the sweep is retrieving. Retrieved in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtFetchStage {
+    Plans,
+    Structures,
+    Doses,
+}
+
+impl RtFetchStage {
+    /// The phase a sweep in this stage is in: plans and structure sets are
+    /// Phase 1, doses Phase 2.
+    pub fn phase(self) -> RtBundlePhase {
+        match self {
+            Self::Plans | Self::Structures => RtBundlePhase::Phase1InProgress,
+            Self::Doses => RtBundlePhase::Phase2InProgress,
+        }
+    }
+}
+
+/// How far the sweep has got through one stage's retrievals. Failed
+/// retrievals count as done: they are finished, just without a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtFetchProgress {
+    pub stage: RtFetchStage,
+    pub done: usize,
+    pub total: usize,
+}
+
 /// State of the RT Bundles half of one patient's combined overview tab.
 ///
 /// The patient's own name/ID are not here: the combined tab prints them once
@@ -442,6 +470,9 @@ pub struct RtBundleState {
     /// otherwise the RTSTRUCT. Already decoded to RGBA; the panel only uploads
     /// a texture. A bundle with no entry falls back to its status box.
     pub previews: HashMap<String, Arc<crate::model::ThumbImage>>,
+    /// Retrieval progress of the stage under way; `None` before the first
+    /// retrieval starts and once the sweep is over.
+    pub progress: Option<RtFetchProgress>,
     /// Filter / sort / grid-or-list, shared with the Series Overview.
     /// Display only: `bundles` is never reordered or filtered in place — the
     /// collapsing rows' persistent ids are keyed by position in it.
@@ -459,6 +490,7 @@ impl RtBundleState {
             from_cache: false,
             failed_scans: Vec::new(),
             previews: HashMap::new(),
+            progress: None,
             view: OverviewViewOptions::default(),
         }
     }

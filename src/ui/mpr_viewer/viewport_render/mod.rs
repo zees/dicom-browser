@@ -167,8 +167,8 @@ impl MprViewer {
 
 /// Screen-space transform for the slice image currently rendered in a single
 /// viewport: physical (mm) plane size, fit-to-viewport scale, whether the
-/// image is vertically flipped, and the screen-space origin of its top-left
-/// corner.
+/// image is vertically flipped, and the screen position of display mm (0, 0)
+/// — the voxel-grid origin, i.e. the *centre* of the first pixel.
 ///
 /// Computed once per viewport per frame by [`cells::draw_viewport_image`] and
 /// threaded through the rest of the per-viewport pipeline (structure overlay
@@ -176,11 +176,13 @@ impl MprViewer {
 /// of a loose tuple.
 #[derive(Clone, Copy)]
 pub(super) struct ViewportTransform {
-    pub(super) phys_w: f32,
     pub(super) phys_h: f32,
     pub(super) scale: f32,
     pub(super) v_flip: bool,
     pub(super) origin: Pos2,
+    /// The slice image's extent in display mm, half a voxel off the origin on
+    /// each axis (see [`super::slice_extraction::slice_image_rect_mm`]).
+    pub(super) image_mm: Rect,
 }
 
 // ---------------------------------------------------------------------------
@@ -361,7 +363,8 @@ pub(super) fn render_viewport_cells(
         }
 
         // ── Right-drag: windowing ──────────────────────────────────────────────
-        input::handle_right_drag(&response, viewer, &mut dirty);
+        input::handle_right_drag(&response, viewer, vp_idx, &mut dirty);
+        cells::draw_window_readout(ui.ctx(), &painter, rect, vp_idx, viewer);
 
         // ── Right double-click: toggle the cursor value readout ────────────────
         input::handle_value_tooltip_toggle(&response, viewer);

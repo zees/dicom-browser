@@ -13,21 +13,25 @@
 // Instead each dose voxel inside the structure's bounding box is subdivided
 // into `fx × fy × fz` sub-samples, with the factors chosen per structure from
 // its analytic mesh volume so a small ROI is sampled finely and a large one
-// stays at one sample per voxel. Dose is read trilinearly at each sub-sample,
-// which removes the dose-axis quantization and matches what the dose-wash and
-// hover readouts already show. Restricting the loop to the mesh's index box
-// (it used to walk the entire dose grid for every structure) more than pays
-// for the extra samples.
+// stays at one sample per voxel. Dose is read at each sub-sample with the
+// user's Dose interpolation setting, as the dose wash and the hover readouts
+// read it: trilinear (default) treats the grid as samples of a smooth dose and
+// removes the dose-axis quantization; nearest treats every voxel as a box of
+// constant dose — what a synthetic or voxelised dose means, where trilinear
+// would erode each isodose by half a voxel. Restricting the loop to the mesh's
+// index box (it used to walk the entire dose grid for every structure) more
+// than pays for the extra samples.
 //
 // The plot pane renders one curve per structure.
 // ---------------------------------------------------------------------------
 
 use rayon::prelude::*;
 
+use crate::config::DoseInterpolation;
 use crate::model::ImageVolume;
 
 use super::geometry::{cross3, dot3, normalize3};
-use super::slice_extraction::dose_sample_trilinear;
+use super::slice_extraction::dose_sample;
 use super::structure_mesh::{StructureMesh, point_in_mesh};
 
 /// One cumulative DVH curve.
@@ -57,9 +61,10 @@ pub(super) struct Dvh {
 pub(super) struct DvhParams {
     /// Interior sample count aimed for when picking the subdivision factors.
     pub(super) target_samples: u64,
-    /// Never subdivide finer than this. The mesh itself is reconstructed from
-    /// a ~1 mm SDF grid, so sampling below this only resolves reconstruction
-    /// error, not anatomy.
+    /// Never subdivide finer than this. A large ROI's mesh is reconstructed
+    /// from a ~1 mm SDF grid, so sampling below this only resolves
+    /// reconstruction error, not anatomy. (Small ROIs get a finer mesh; at
+    /// this floor a 3 mm sphere still gets ~1000 samples, within ~2 %.)
     pub(super) min_sub_spacing_mm: f32,
     /// Per-axis subdivision cap.
     pub(super) max_factor: u32,
@@ -88,21 +93,25 @@ impl Default for DvhParams {
 
 /// The dose grid's orthonormal basis with its origin already shifted into the
 /// mesh frame, so `index_to_world` lands directly in mesh coordinates.
-struct DoseFrame {
+pub(super) struct DoseFrame {
     origin_rel: [f32; 3],
     /// `iop[0..3]` — direction of increasing column index `i`, step `dx`.
-    col_dir: [f32; 3],
+    pub(super) col_dir: [f32; 3],
     /// `iop[3..6]` — direction of increasing row index `j`, step `dy`.
     row_dir: [f32; 3],
     /// Slice normal — direction of increasing slice index `k`, step `dz`.
     normal: [f32; 3],
-    dx: f32,
+    pub(super) dx: f32,
     dy: f32,
     dz: f32,
 }
 
 impl DoseFrame {
-    fn new(dose: &ImageVolume, dose_iop: [f32; 6], mesh_frame_origin: [f32; 3]) -> Option<Self> {
+    pub(super) fn new(
+        dose: &ImageVolume,
+        dose_iop: [f32; 6],
+        mesh_frame_origin: [f32; 3],
+    ) -> Option<Self> {
         let (dz, dy, dx) = dose.spacing;
         if dx.abs() < 1e-6 || dy.abs() < 1e-6 || dz.abs() < 1e-6 {
             return None;
@@ -132,7 +141,7 @@ impl DoseFrame {
     }
 
     #[inline]
-    fn index_to_world(&self, cf: f32, rf: f32, zf: f32) -> [f32; 3] {
+    pub(super) fn index_to_world(&self, cf: f32, rf: f32, zf: f32) -> [f32; 3] {
         let a = cf * self.dx;
         let b = rf * self.dy;
         let c = zf * self.dz;
@@ -159,17 +168,17 @@ impl DoseFrame {
 }
 
 /// Inclusive dose-voxel index range covering the mesh, clamped to the grid.
-struct IndexBox {
-    i0: usize,
-    i1: usize,
-    j0: usize,
-    j1: usize,
-    k0: usize,
-    k1: usize,
+pub(super) struct IndexBox {
+    pub(super) i0: usize,
+    pub(super) i1: usize,
+    pub(super) j0: usize,
+    pub(super) j1: usize,
+    pub(super) k0: usize,
+    pub(super) k1: usize,
 }
 
 impl IndexBox {
-    fn voxels(&self) -> u64 {
+    pub(super) fn voxels(&self) -> u64 {
         (self.i1 - self.i0 + 1) as u64
             * (self.j1 - self.j0 + 1) as u64
             * (self.k1 - self.k0 + 1) as u64
@@ -195,7 +204,11 @@ impl IndexBox {
 ///
 /// The AABB is already in the mesh frame and `frame.origin_rel` is already
 /// shifted into it — neither may be shifted again.
-fn mesh_index_box(mesh: &StructureMesh, dose: &ImageVolume, frame: &DoseFrame) -> Option<IndexBox> {
+pub(super) fn mesh_index_box(
+    mesh: &StructureMesh,
+    dose: &ImageVolume,
+    frame: &DoseFrame,
+) -> Option<IndexBox> {
     let (lo, hi) = mesh.aabb();
     if !lo.iter().chain(hi.iter()).all(|v| v.is_finite()) {
         return None;
@@ -246,7 +259,7 @@ fn mesh_index_box(mesh: &StructureMesh, dose: &ImageVolume, frame: &DoseFrame) -
 /// axes, chosen so the structure receives roughly `target_samples` interior
 /// samples. Never returns a factor below 1, so the lattice is never coarser
 /// than one sample per dose voxel — a large ROI cannot regress.
-fn choose_subdivision(
+pub(super) fn choose_subdivision(
     mesh_volume_mm3: f32,
     spacing: (f32, f32, f32),
     box_voxels: u64,
@@ -288,12 +301,14 @@ pub(super) fn compute_dvh(
     dose: &ImageVolume,
     dose_iop: [f32; 6],
     mesh_frame_origin: [f32; 3],
+    mode: DoseInterpolation,
 ) -> Dvh {
     compute_dvh_with_params(
         mesh,
         dose,
         dose_iop,
         mesh_frame_origin,
+        mode,
         &DvhParams::default(),
     )
 }
@@ -312,6 +327,7 @@ pub(super) fn compute_dvh_with_params(
     dose: &ImageVolume,
     dose_iop: [f32; 6],
     mesh_frame_origin: [f32; 3],
+    mode: DoseInterpolation,
     p: &DvhParams,
 ) -> Dvh {
     let nz = dose.n_slices();
@@ -383,7 +399,7 @@ pub(super) fn compute_dvh_with_params(
                             // Clamp into the voxel-centre hull: the sampler
                             // returns 0 outside by design, which would bias the
                             // half-voxel skirt at the ROI boundary low.
-                            let d = dose_sample_trilinear(dose, zc, rc, cf.clamp(0.0, max_c));
+                            let d = dose_sample(dose, mode, zc, rc, cf.clamp(0.0, max_c));
                             let d = if d.is_finite() { d.max(0.0) } else { 0.0 };
                             let idx = ((d * bin_scale) as usize).min(bins - 1);
                             acc.0[idx] += 1;
@@ -556,7 +572,14 @@ mod tests {
         let dose = dose_for_sphere(center, radius, (2.5, 2.5, 2.5), 3, x_grad(gradient), 0.0);
 
         for params in [test_params(), DvhParams::default()] {
-            let d = compute_dvh_with_params(&mesh, &dose, IDENTITY_IOP, [0.0; 3], &params);
+            let d = compute_dvh_with_params(
+                &mesh,
+                &dose,
+                IDENTITY_IOP,
+                [0.0; 3],
+                DoseInterpolation::Linear,
+                &params,
+            );
             assert_monotone(&d);
             assert!(
                 d.points.len() > 200,
@@ -592,7 +615,14 @@ mod tests {
         let mesh = synthetic_sphere_mesh(center, radius, (1.0, 0.5, 0.5), 21, 64);
         let dose = dose_for_sphere(center, radius, (3.0, 3.0, 3.0), 3, [0.05, 0.03, 0.02], 0.0);
 
-        let d = compute_dvh_with_params(&mesh, &dose, IDENTITY_IOP, [0.0; 3], &test_params());
+        let d = compute_dvh_with_params(
+            &mesh,
+            &dose,
+            IDENTITY_IOP,
+            [0.0; 3],
+            DoseInterpolation::Linear,
+            &test_params(),
+        );
         assert_monotone(&d);
         assert!(
             d.points.len() > 100,
@@ -626,7 +656,14 @@ mod tests {
         let mesh = synthetic_sphere_mesh(center, radius, (2.0, 1.0, 1.0), 41, 96);
         let dose = dose_for_sphere(center, radius, (2.5, 2.5, 2.5), 3, x_grad(0.05), 0.0);
 
-        let d = compute_dvh_with_params(&mesh, &dose, IDENTITY_IOP, [0.0; 3], &test_params());
+        let d = compute_dvh_with_params(
+            &mesh,
+            &dose,
+            IDENTITY_IOP,
+            [0.0; 3],
+            DoseInterpolation::Linear,
+            &test_params(),
+        );
 
         assert!(
             (d.total_volume_mm3 - mesh.voxel_mm3).abs() < 1e-3,
@@ -661,8 +698,22 @@ mod tests {
         let tight = dose_for_sphere(center, radius, spacing, 2, x_grad(0.05), 0.0);
         let padded = dose_for_sphere(center, radius, spacing, 32, x_grad(0.05), 0.0);
 
-        let a = compute_dvh_with_params(&mesh, &tight, IDENTITY_IOP, [0.0; 3], &params);
-        let b = compute_dvh_with_params(&mesh, &padded, IDENTITY_IOP, [0.0; 3], &params);
+        let a = compute_dvh_with_params(
+            &mesh,
+            &tight,
+            IDENTITY_IOP,
+            [0.0; 3],
+            DoseInterpolation::Linear,
+            &params,
+        );
+        let b = compute_dvh_with_params(
+            &mesh,
+            &padded,
+            IDENTITY_IOP,
+            [0.0; 3],
+            DoseInterpolation::Linear,
+            &params,
+        );
 
         assert!(
             (a.max_dose_gy - b.max_dose_gy).abs() < 1e-3,
@@ -689,7 +740,14 @@ mod tests {
         let params = test_params();
 
         let base = dose_for_sphere(center, radius, (2.5, 2.5, 2.5), 3, x_grad(0.05), 0.0);
-        let a = compute_dvh_with_params(&mesh, &base, IDENTITY_IOP, [0.0; 3], &params);
+        let a = compute_dvh_with_params(
+            &mesh,
+            &base,
+            IDENTITY_IOP,
+            [0.0; 3],
+            DoseInterpolation::Linear,
+            &params,
+        );
 
         let shift = [137.0_f32, -44.0, 9.0];
         let mut moved = dose_for_sphere(center, radius, (2.5, 2.5, 2.5), 3, x_grad(0.05), 0.0);
@@ -698,7 +756,14 @@ mod tests {
             base.origin[1] + shift[1],
             base.origin[2] + shift[2],
         ];
-        let b = compute_dvh_with_params(&mesh, &moved, IDENTITY_IOP, shift, &params);
+        let b = compute_dvh_with_params(
+            &mesh,
+            &moved,
+            IDENTITY_IOP,
+            shift,
+            DoseInterpolation::Linear,
+            &params,
+        );
 
         assert_eq!(a.points.len(), b.points.len(), "point counts differ");
         for (pa, pb) in a.points.iter().zip(b.points.iter()) {
@@ -718,7 +783,14 @@ mod tests {
         let mesh = synthetic_sphere_mesh(center, radius, (2.0, 1.0, 1.0), 33, 96);
         let dose = dose_for_sphere(center, radius, (2.5, 2.5, 2.5), 1, [0.0; 3], 10.0);
 
-        let d = compute_dvh_with_params(&mesh, &dose, IDENTITY_IOP, [0.0; 3], &test_params());
+        let d = compute_dvh_with_params(
+            &mesh,
+            &dose,
+            IDENTITY_IOP,
+            [0.0; 3],
+            DoseInterpolation::Linear,
+            &test_params(),
+        );
         assert_monotone(&d);
         assert!(
             (d.max_dose_gy - 10.0).abs() < 1e-3,
@@ -751,7 +823,14 @@ mod tests {
             0.0,
         );
 
-        let d = compute_dvh_with_params(&mesh, &dose, IDENTITY_IOP, [0.0; 3], &test_params());
+        let d = compute_dvh_with_params(
+            &mesh,
+            &dose,
+            IDENTITY_IOP,
+            [0.0; 3],
+            DoseInterpolation::Linear,
+            &test_params(),
+        );
         assert!(d.points.is_empty(), "off-grid ROI must produce no curve");
         assert_eq!(d.total_volume_mm3, 0.0);
         assert_eq!(d.sampled_volume_mm3, 0.0);

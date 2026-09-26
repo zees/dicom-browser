@@ -7,8 +7,8 @@ use crate::model::extract_data::ExtractionRequest;
 use crate::ui::mpr_viewer::LoadedInstanceRef;
 use crate::ui::tab_strip::{
     CLOSE_SIZE, MENU_SIZE, Orientation, PAD_LEFT, PAD_RIGHT, TAB_HEIGHT, TAB_MAX_WIDTH,
-    TAB_MIN_WIDTH, TEXT_CLOSE_GAP, TabPalette, draw_baseline, paint_kebab, paint_tab_shape,
-    strip_frame, tab_palette,
+    TEXT_CLOSE_GAP, TabPalette, draw_baseline, paint_kebab, paint_tab_shape, strip_frame,
+    tab_palette,
 };
 
 use super::tab_content_view::show_active_tab_content;
@@ -330,10 +330,10 @@ fn draw_one_tab(
     let loading = tab_is_loading(tab);
 
     // ---- size + allocate ----
-    // Size the tab to its label (plus padding / spinner / close button) with a
-    // maximum cap, so tabs are only as wide as they need to be rather than all
-    // sharing one fixed width. Vertical tabs additionally never exceed the
-    // sidebar width.
+    // Top tabs are sized to their label (plus padding / spinner / close
+    // button) with a maximum cap, so they are only as wide as they need to be.
+    // Sidebar tabs all fill the column instead — label-sized tabs of ragged
+    // widths look broken when stacked.
     let natural = ui
         .painter()
         .layout_no_wrap(tab.label.clone(), font.clone(), pal.text_active)
@@ -346,11 +346,11 @@ fn draw_one_tab(
     // pointer sweeps across the strip.
     let w = PAD_LEFT + leading + natural + TEXT_CLOSE_GAP + MENU_SIZE + CLOSE_SIZE + PAD_RIGHT;
     let (min, max) = match orientation {
-        // Sidebar tabs share a floor so the stacked column reads as a tidy list;
-        // they still cap at the panel width so long labels elide.
+        // Sidebar tabs span the whole panel width, so every tab in the column
+        // is the same width; long labels elide.
         Orientation::Vertical => {
-            let max = TAB_MAX_WIDTH.min(ui.available_width());
-            (TAB_MIN_WIDTH.min(max), max)
+            let full = ui.available_width();
+            (full, full)
         }
         // Top tabs hug their label — no floor, so a short "CT" tab stays narrow
         // instead of padding out to a fixed minimum; only the maximum is capped.
@@ -596,9 +596,7 @@ fn tab_menu_body(
             // A directly opened local file has no browser tree to point at.
             if ui
                 .add_enabled(!tab_is_local_file(tab), egui::Button::new("Find in Tree"))
-                .on_disabled_hover_text(
-                    "Opened from a local file — it is not in a browser tree.",
-                )
+                .on_disabled_hover_text("Opened from a local file — it is not in a browser tree.")
                 .clicked()
             {
                 actions.push(TabAction::FindInTree(i));

@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    Connection, ContourCapture, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing,
-    OrientationMarker,
+    Connection, ContourCapture, ContourDisplay, DoseInterpolation, ImageInterpolation,
+    IsoSurfaceSmoothing, OrientationMarker,
 };
 
 /// Current on-disk workspace schema version. Bumped only on a breaking change;
@@ -230,6 +230,8 @@ pub struct MprState {
     // Display toggles (share the config enum types directly).
     #[serde(default)]
     pub image_interpolation: ImageInterpolation,
+    #[serde(default)]
+    pub dose_interpolation: DoseInterpolation,
     #[serde(default)]
     pub orientation_marker: OrientationMarker,
     #[serde(default)]

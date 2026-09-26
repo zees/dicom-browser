@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::config::DoseInterpolation;
 use crate::model::overlay::Colormap;
 use crate::model::{DoseColorStop, ImageVolume};
 
@@ -18,6 +19,8 @@ pub(in crate::ui::mpr_viewer) struct DoseOverlayParams {
     /// When non-empty, the renderer interpolates between stops instead of
     /// using `colormap.map()`.
     pub(in crate::ui::mpr_viewer) dose_stops: Arc<Vec<DoseColorStop>>,
+    /// Trilinear or nearest-neighbour sampling of the dose grid.
+    pub(in crate::ui::mpr_viewer) interpolation: DoseInterpolation,
 }
 
 // ── Registration overlay parameters ─────────────────────────────────────────

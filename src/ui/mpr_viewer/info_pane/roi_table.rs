@@ -4,7 +4,7 @@ use super::super::MprViewer;
 use super::super::geometry::patient_to_voxel_unclamped;
 use super::super::types::PaneDirtyFlags;
 use super::{TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
-use crate::model::{Structure3D, StructureGeometry};
+use crate::model::{RoiKind, Structure3D, StructureGeometry};
 
 /// Structures bucketed by their source of origin, in first-seen order.
 /// `indices` are the *stored* indices into `viewer.structures` and all
@@ -34,28 +34,17 @@ fn group_by_source(structures: &[Structure3D]) -> Vec<SourceGroup> {
     groups
 }
 
-/// Display rank of an ROI: PTVs first, then GTVs, then everything else.
-/// `RTROIInterpretedType` is the DICOM answer; the name's first word catches
-/// the structure sets that leave it empty, which is most of them — but a set
-/// that *did* fill the type in is believed over its own naming.
+/// Display rank of an ROI: PTVs, GTVs, CTVs, then everything else, then
+/// EXTERNAL and finally SUPPORT. See [`RoiKind::classify`].
 fn type_rank(name: &str, interpreted_type: &str) -> u8 {
-    const RANKED: [&str; 2] = ["PTV", "GTV"];
-    const REST: u8 = RANKED.len() as u8;
-    let ty = interpreted_type.trim();
-    if let Some(r) = RANKED.iter().position(|k| ty.eq_ignore_ascii_case(k)) {
-        return r as u8;
+    match RoiKind::classify(name, interpreted_type) {
+        Some(RoiKind::Ptv) => 0,
+        Some(RoiKind::Gtv) => 1,
+        Some(RoiKind::Ctv) => 2,
+        None => 3,
+        Some(RoiKind::External) => 4,
+        Some(RoiKind::Support) => 5,
     }
-    if !ty.is_empty() {
-        return REST;
-    }
-    let first = name
-        .split(|c: char| !c.is_alphabetic())
-        .find(|t| !t.is_empty())
-        .unwrap_or_default();
-    RANKED
-        .iter()
-        .position(|k| first.eq_ignore_ascii_case(k))
-        .map_or(REST, |r| r as u8)
 }
 
 /// A name folded for case-insensitive ordering. Full Unicode uppercasing, not
@@ -64,8 +53,8 @@ fn sort_key(name: &str) -> String {
     name.chars().flat_map(char::to_uppercase).collect()
 }
 
-/// Order a set of *stored* structure indices for display: PTVs, then GTVs,
-/// then the rest, each alphabetically. Purely a display order — the values
+/// Order a set of *stored* structure indices for display by [`type_rank`],
+/// each rank alphabetically. Purely a display order — the values
 /// stay the stored indices, so every index-parallel side-array is still
 /// addressed correctly.
 fn sort_for_display(indices: &mut [usize], snapshots: &[RowSnapshot]) {
@@ -610,26 +599,36 @@ mod tests {
     fn interpreted_type_beats_the_name() {
         assert_eq!(type_rank("Boost", "PTV"), 0);
         assert_eq!(type_rank("Boost", "gtv"), 1);
-        assert_eq!(type_rank("Parotid_L", "ORGAN"), 2);
+        assert_eq!(type_rank("Boost", "CTV"), 2);
+        assert_eq!(type_rank("Parotid_L", "ORGAN"), 3);
+        assert_eq!(type_rank("Body", "EXTERNAL"), 4);
+        assert_eq!(type_rank("CouchSurface", "SUPPORT"), 5);
         // A filled-in type wins over a misleading name.
-        assert_eq!(type_rank("PTV_ring", "ORGAN"), 2);
+        assert_eq!(type_rank("PTV_ring", "ORGAN"), 3);
+        assert_eq!(type_rank("Support_mask", "ORGAN"), 3);
     }
 
     #[test]
     fn empty_type_falls_back_to_the_first_name_word() {
         assert_eq!(type_rank("PTV_60", ""), 0);
         assert_eq!(type_rank("gtv 2", "  "), 1);
-        assert_eq!(type_rank("Bladder", ""), 2);
+        assert_eq!(type_rank("CTV-high", ""), 2);
+        assert_eq!(type_rank("Bladder", ""), 3);
+        assert_eq!(type_rank("External", ""), 4);
+        assert_eq!(type_rank("support_1", ""), 5);
         // Only the *first* word counts — this is a margin around a PTV.
-        assert_eq!(type_rank("Ring_PTV", ""), 2);
+        assert_eq!(type_rank("Ring_PTV", ""), 3);
     }
 
     #[test]
-    fn display_order_is_ptv_then_gtv_then_rest_alphabetical() {
+    fn display_order_is_targets_then_rest_then_external_then_support() {
         let snapshots = [
+            snap("Couch", "SUPPORT"),
             snap("bladder", ""),
             snap("PTV_60", ""),
+            snap("External", ""),
             snap("GTV_node", ""),
+            snap("CTV_60", ""),
             snap("Aorta", "ORGAN"),
             snap("PTV_54", ""),
             snap("Boost", "GTV"),
@@ -642,7 +641,10 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["PTV_54", "PTV_60", "Boost", "GTV_node", "Aorta", "bladder"]
+            [
+                "PTV_54", "PTV_60", "Boost", "GTV_node", "CTV_60", "Aorta", "bladder", "External",
+                "Couch"
+            ]
         );
     }
 }

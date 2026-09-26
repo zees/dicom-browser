@@ -254,7 +254,9 @@ fn query_instances(
             ctx.request_repaint();
             let refs = instances
                 .into_iter()
-                .map(|i| RetrieveRef::new(study_uid, series_uid, i.sop_instance_uid, i.sop_class_uid))
+                .map(|i| {
+                    RetrieveRef::new(study_uid, series_uid, i.sop_instance_uid, i.sop_class_uid)
+                })
                 .collect();
             queue_series(ret_tx, per_series, refs);
         }

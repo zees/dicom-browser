@@ -280,6 +280,10 @@ pub struct StructureSource {
 pub struct Structure3D {
     pub name: String,
     pub interpreted_type: String,
+    /// ROI Number (3006,0022) in the source RTSTRUCT — what an RT Plan's
+    /// Referenced ROI Number (3006,0084) points at, together with
+    /// `source.key`. `None` for SEG segments and unnumbered ROIs.
+    pub roi_number: Option<i32>,
     pub color: Color32,
     pub visible: bool,
     pub geometry: StructureGeometry,
@@ -299,6 +303,52 @@ impl Structure3D {
             StructureGeometry::VoxelMask(m) => Some(m),
             _ => None,
         }
+    }
+
+    pub fn roi_kind(&self) -> Option<RoiKind> {
+        RoiKind::classify(&self.name, &self.interpreted_type)
+    }
+}
+
+/// The ROI categories the viewer treats specially (display order, default
+/// visibility). Everything else — organs, markers, rings — is `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoiKind {
+    Ptv,
+    Gtv,
+    Ctv,
+    External,
+    Support,
+}
+
+impl RoiKind {
+    const KEYWORDS: [(&str, RoiKind); 5] = [
+        ("PTV", RoiKind::Ptv),
+        ("GTV", RoiKind::Gtv),
+        ("CTV", RoiKind::Ctv),
+        ("EXTERNAL", RoiKind::External),
+        ("SUPPORT", RoiKind::Support),
+    ];
+
+    /// `RTROIInterpretedType` is the DICOM answer; the name's first word
+    /// catches the structure sets that leave it empty, which is most of them —
+    /// but a set that *did* fill the type in is believed over its own naming.
+    pub fn classify(name: &str, interpreted_type: &str) -> Option<RoiKind> {
+        let lookup = |word: &str| {
+            Self::KEYWORDS
+                .iter()
+                .find(|(k, _)| word.eq_ignore_ascii_case(k))
+                .map(|&(_, kind)| kind)
+        };
+        let ty = interpreted_type.trim();
+        if !ty.is_empty() {
+            return lookup(ty);
+        }
+        let first = name
+            .split(|c: char| !c.is_alphabetic())
+            .find(|t| !t.is_empty())
+            .unwrap_or_default();
+        lookup(first)
     }
 }
 

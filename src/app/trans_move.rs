@@ -7,6 +7,7 @@ use crate::backend::trans_move::{
 };
 use crate::backend::{DicomBackend, resolve_address};
 use crate::config::{AppSettings, Connection, FileSystemConfig, StoreLayout};
+use crate::ui::address_bar::should_persist_in_server_history;
 use dicom_object::open_file as dicom_open_file;
 
 use super::DicomBrowserApp;
@@ -250,6 +251,22 @@ impl DicomBrowserApp {
         ))
     }
 
+    /// Save a typed Direct-mode target that matches no saved connection as a
+    /// send-only one (#163), so the Send dialog offers it again next time. It
+    /// stays out of the address bar; the settings dialog can edit or delete it.
+    fn remember_send_target(&mut self, target: &Connection) {
+        let history = &mut self.address_bar.history;
+        if !should_persist_in_server_history(target.address())
+            || history.iter().any(|c| c.address() == target.address())
+        {
+            return;
+        }
+        let mut target = target.clone();
+        target.set_send_only(true);
+        history.push(target);
+        self.persist_address_history();
+    }
+
     /// Called when the user presses Send in the dialog.
     pub(super) fn start_trans_move(&mut self, req: TransMoveRequest, ctx: &egui::Context) {
         // For Direct mode, resolve and build a target backend.
@@ -257,6 +274,7 @@ impl DicomBrowserApp {
         let target: Option<Arc<dyn DicomBackend>> = match &req.transport {
             TransMoveTransport::Direct => {
                 let resolved = resolve_address(&req.target_address, &self.address_bar.history);
+                self.remember_send_target(&resolved.connection);
                 Some(crate::backend::build_backend(resolved.connection).backend)
             }
             TransMoveTransport::CMovePush { .. } | TransMoveTransport::SendRsPush { .. } => None,

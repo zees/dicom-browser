@@ -3,6 +3,7 @@ use std::sync::Arc;
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::super::MprViewer;
+use super::super::conformity::{Conformity, MetricIssue};
 use super::super::dvh;
 use super::super::types::PaneDirtyFlags;
 use super::{TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
@@ -29,7 +30,8 @@ pub(super) fn render_dvh(
 
     // Lazily compute DVH for visible structures that have a mesh ready. One
     // curve per frame, so a dozen ticked ROIs stream in instead of freezing.
-    if viewer.ensure_dvh_cache(dose_idx) {
+    // The conformity metrics follow once the curves are done.
+    if viewer.ensure_dvh_cache(dose_idx) || viewer.ensure_conformity_cache(dose_idx) {
         ui.ctx().request_repaint();
     }
 
@@ -85,10 +87,33 @@ pub(super) fn render_dvh(
         .small(),
     );
 
+    // Prescription targets among the DVH selection: a D_Rx marker on the plot
+    // and a row in the metrics table below it.
+    let targets: Vec<(usize, f32)> = viewer
+        .prescription_targets()
+        .into_iter()
+        .filter(|(si, _)| entries.iter().any(|(e, _)| e == si))
+        .map(|(si, t)| (si, t.prescription_dose_gy))
+        .collect();
+    let rx_markers: Vec<(f32, Color32)> = targets
+        .iter()
+        .map(|&(si, rx)| (rx, viewer.structures[si].color))
+        .collect();
+
     let avail = ui.available_size();
-    let plot_height = (avail.y - 8.0).max(160.0);
+    let table_height = if targets.is_empty() {
+        0.0
+    } else {
+        // Header, one row per target, and the footnote line.
+        CONFORMITY_ROW_H * (targets.len() + 2) as f32 + 10.0
+    };
+    let plot_height = (avail.y - 8.0 - table_height).max(160.0);
     let (rect, _resp) = ui.allocate_exact_size(Vec2::new(avail.x, plot_height), Sense::hover());
-    let toggle_dose_axis = draw_dvh_plot(ui, rect, &entries, global_max_dose, viewer);
+    let toggle_dose_axis = draw_dvh_plot(ui, rect, &entries, global_max_dose, &rx_markers, viewer);
+    if !targets.is_empty() {
+        ui.add_space(4.0);
+        draw_conformity_table(ui, &targets, viewer);
+    }
 
     // `entries` borrows the viewer, so the axis-unit switch is applied here,
     // once the last reader is done with it.
@@ -153,6 +178,7 @@ pub(super) fn draw_dvh_plot(
     rect: Rect,
     entries: &[(usize, &dvh::Dvh)],
     global_max_dose: f32,
+    rx_markers: &[(f32, Color32)],
     viewer: &MprViewer,
 ) -> bool {
     let painter = ui.painter_at(rect);
@@ -282,6 +308,22 @@ pub(super) fn draw_dvh_plot(
         TEXT_SECONDARY,
     );
 
+    // Prescription doses: a dashed vertical line per target, in its colour,
+    // under the curves. The curve crosses it at the target's coverage.
+    for &(rx, color) in rx_markers {
+        let frac = rx / global_max_dose;
+        if !(0.0..=1.0).contains(&frac) {
+            continue;
+        }
+        let x = plot.left() + frac * plot.width();
+        painter.add(egui::Shape::dashed_line(
+            &[Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+            Stroke::new(1.0, color.gamma_multiply(0.8)),
+            4.0,
+            3.0,
+        ));
+    }
+
     // Curves. Draw the hovered structure's curve last (and thicker) so it
     // sits on top of its neighbours — mirrors the same highlight behaviour
     // the MPR viewports apply to contour outlines.
@@ -373,6 +415,234 @@ pub(super) fn draw_dvh_plot(
     }
 
     axis_clicked
+}
+
+/// Row height of the conformity table, used to reserve its space below the plot.
+const CONFORMITY_ROW_H: f32 = 18.0;
+
+/// Shown when no External mesh restricted the isodose volumes. The External
+/// ROI is usually auto-deferred as large, so it has no mesh until shown.
+const BODY_NOTE: &str = "Isodose volumes include everything in the dose grid (couch, air): \
+                         no External structure is loaded. Show it to restrict them to the body.";
+
+/// `mm³` as `cm³`, with enough decimals for SRS-sized targets.
+fn fmt_cm3(mm3: f32) -> String {
+    let cm3 = mm3 / 1000.0;
+    if cm3 < 1.0 {
+        format!("{cm3:.3}")
+    } else if cm3 < 10.0 {
+        format!("{cm3:.2}")
+    } else {
+        format!("{cm3:.1}")
+    }
+}
+
+/// Why a metric shows "—", in words.
+fn issue_text(issue: &MetricIssue, m: &Conformity, viewer: &MprViewer) -> String {
+    match issue {
+        MetricIssue::TargetOutsideGrid => format!(
+            "Only {:.0} % of the target lies inside the dose grid.",
+            m.tv_in_grid * 100.0
+        ),
+        MetricIssue::NoCoverage => format!(
+            "No part of the target reaches the prescription dose ({:.2} Gy).",
+            m.rx_gy
+        ),
+        MetricIssue::ReachesGridEdge { level_gy } => format!(
+            "The {level_gy:.2} Gy isodose reaches the edge of the dose grid, \
+             so its volume beyond the grid is unknown."
+        ),
+        MetricIssue::MergedWith { level_gy, targets } => {
+            let names: Vec<&str> = targets
+                .iter()
+                .filter_map(|&si| viewer.structures.get(si).map(|s| s.name.as_str()))
+                .collect();
+            format!(
+                "The {level_gy:.2} Gy isodose merges with that of {}, \
+                 so it cannot be attributed to this target alone.",
+                names.join(", ")
+            )
+        }
+    }
+}
+
+/// Footnotes shared by every metric hover of one target.
+fn isodose_notes(m: &Conformity) -> String {
+    let mut notes = Vec::new();
+    for iso in [&m.piv, &m.piv50] {
+        if iso.local_mm3 > 0.0 && iso.total_mm3 > iso.local_mm3 * 1.001 {
+            notes.push(format!(
+                "Counts only the {:.2} Gy isodose connected to this target \
+                 ({} of {} cm³ in the grid).",
+                iso.level_gy,
+                fmt_cm3(iso.local_mm3),
+                fmt_cm3(iso.total_mm3)
+            ));
+        }
+    }
+    notes.push(if m.body_restricted {
+        "Isodose volumes are restricted to the External structure.".to_owned()
+    } else {
+        BODY_NOTE.to_owned()
+    });
+    notes.join("\n")
+}
+
+/// One metric cell: the value, or "—" with the reason on hover.
+fn metric_cell(
+    ui: &mut Ui,
+    value: Result<f32, MetricIssue>,
+    formula: String,
+    m: &Conformity,
+    viewer: &MprViewer,
+) {
+    let (text, hover) = match value {
+        Ok(v) => (
+            format!("{v:.2}"),
+            format!("{formula}\n\n{}", isodose_notes(m)),
+        ),
+        Err(issue) => ("—".to_owned(), issue_text(&issue, m, viewer)),
+    };
+    ui.label(RichText::new(text).small().monospace().color(TEXT_PRIMARY))
+        .on_hover_text(hover);
+}
+
+fn value_label(ui: &mut Ui, text: String) -> egui::Response {
+    ui.label(RichText::new(text).small().monospace().color(TEXT_PRIMARY))
+}
+
+/// Conformity metrics of the DVH-selected prescription targets: one row per
+/// `(structure index, D_Rx)`.
+fn draw_conformity_table(ui: &mut Ui, targets: &[(usize, f32)], viewer: &MprViewer) {
+    let header = |ui: &mut Ui, text: &str, hover: &str| {
+        ui.label(RichText::new(text).small().color(TEXT_SECONDARY))
+            .on_hover_text(hover);
+    };
+    egui::Grid::new(ui.id().with("dvh_conformity_grid"))
+        .striped(true)
+        .min_row_height(CONFORMITY_ROW_H - 4.0)
+        .spacing(Vec2::new(12.0, 4.0))
+        .show(ui, |ui| {
+            header(
+                ui,
+                "Target",
+                "Prescription targets of the plan among the DVH selection",
+            );
+            header(
+                ui,
+                "D_Rx (Gy)",
+                "Target Prescription Dose (300A,0026) of the plan's dose reference",
+            );
+            header(ui, "TV (cm³)", "Target volume inside the dose grid");
+            header(
+                ui,
+                "Coverage",
+                "TV_PIV / TV: share of the target receiving at least D_Rx",
+            );
+            header(
+                ui,
+                "CI RTOG",
+                "PIV / TV (Shaw 1993). Ideal 1; blind to where the isodose lies.",
+            );
+            header(
+                ui,
+                "Paddick",
+                "TV_PIV² / (TV × PIV) (Paddick 2000, ICRU 91). 0…1, ideal 1.",
+            );
+            header(
+                ui,
+                "GI",
+                "PIV₅₀ / PIV (Paddick & Lippitz 2006). Lower means a steeper fall-off.",
+            );
+            ui.end_row();
+
+            for &(si, rx) in targets {
+                let s = &viewer.structures[si];
+                ui.horizontal(|ui| {
+                    let (swatch, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+                    ui.painter().rect_filled(swatch, 1.0, s.color);
+                    ui.label(RichText::new(&s.name).small().color(TEXT_PRIMARY));
+                });
+                value_label(ui, format!("{rx:.2}"));
+
+                let m = match viewer.conformity(si) {
+                    None => {
+                        ui.label(
+                            RichText::new("computing…")
+                                .small()
+                                .italics()
+                                .color(TEXT_MUTED),
+                        );
+                        ui.end_row();
+                        continue;
+                    }
+                    Some(None) => {
+                        ui.label(
+                            RichText::new("outside the dose grid")
+                                .small()
+                                .italics()
+                                .color(TEXT_MUTED),
+                        );
+                        ui.end_row();
+                        continue;
+                    }
+                    Some(Some(m)) => m,
+                };
+
+                let (tv, piv) = (fmt_cm3(m.tv_mm3), fmt_cm3(m.piv.local_mm3));
+                let coverage = m.coverage().unwrap_or(0.0);
+                value_label(ui, tv.clone());
+                value_label(ui, format!("{:.1} %", coverage * 100.0)).on_hover_text(format!(
+                    "TV_PIV / TV = {} / {tv} cm³",
+                    fmt_cm3(m.tv_piv_mm3)
+                ));
+                metric_cell(
+                    ui,
+                    m.ci_rtog(),
+                    format!("PIV / TV = {piv} / {tv} cm³"),
+                    m,
+                    viewer,
+                );
+                metric_cell(
+                    ui,
+                    m.ci_paddick(),
+                    format!(
+                        "TV_PIV² / (TV × PIV)\nTV_PIV {} · TV {tv} · PIV {piv} cm³\n\
+                         = coverage {:.1} % × selectivity {:.1} %",
+                        fmt_cm3(m.tv_piv_mm3),
+                        coverage * 100.0,
+                        m.selectivity().unwrap_or(0.0) * 100.0
+                    ),
+                    m,
+                    viewer,
+                );
+                metric_cell(
+                    ui,
+                    m.gi(),
+                    format!(
+                        "PIV₅₀ / PIV = {} / {piv} cm³ (PIV₅₀ at {:.2} Gy)",
+                        fmt_cm3(m.piv50.local_mm3),
+                        m.piv50.level_gy
+                    ),
+                    m,
+                    viewer,
+                );
+                ui.end_row();
+            }
+        });
+
+    let unrestricted = targets
+        .iter()
+        .any(|&(si, _)| matches!(viewer.conformity(si), Some(Some(m)) if !m.body_restricted));
+    if unrestricted {
+        ui.label(
+            RichText::new("Not restricted to the body (no External structure loaded).")
+                .small()
+                .italics()
+                .color(TEXT_MUTED),
+        )
+        .on_hover_text(BODY_NOTE);
+    }
 }
 
 /// Linearly interpolate the cumulative-volume fraction at `dose_gy` from the

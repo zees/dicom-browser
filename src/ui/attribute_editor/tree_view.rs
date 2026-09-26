@@ -149,8 +149,8 @@ impl AttributeEditorDialog {
                                 } else {
                                     format!("({:04X},{:04X})", tag.group(), tag.element())
                                 };
-                                let val_for_search: Option<String> = match &node.value {
-                                    NodeValue::Primitive { display, .. } => Some(display.clone()),
+                                let val_for_search: Option<&str> = match &node.value {
+                                    NodeValue::Primitive { display, .. } => Some(display.as_str()),
                                     _ => None,
                                 };
                                 let vm_str = match &node.value {
@@ -244,7 +244,7 @@ impl AttributeEditorDialog {
                                             &vm_str,
                                             &vr_str,
                                             &val_str,
-                                            val_for_search.as_deref(),
+                                            val_for_search,
                                             instance_sop_class_uid.as_deref(),
                                             &rows,
                                             row_idx,
@@ -304,7 +304,7 @@ impl AttributeEditorDialog {
                                             &vm_str,
                                             &vr_str,
                                             &val_str,
-                                            val_for_search.as_deref(),
+                                            val_for_search,
                                             instance_sop_class_uid.as_deref(),
                                             &rows,
                                             row_idx,
@@ -352,7 +352,7 @@ impl AttributeEditorDialog {
                                             &vm_str,
                                             &vr_str,
                                             &val_str,
-                                            val_for_search.as_deref(),
+                                            val_for_search,
                                             instance_sop_class_uid.as_deref(),
                                             &rows,
                                             row_idx,
@@ -400,7 +400,7 @@ impl AttributeEditorDialog {
                                             &vm_str,
                                             &vr_str,
                                             &val_str,
-                                            val_for_search.as_deref(),
+                                            val_for_search,
                                             instance_sop_class_uid.as_deref(),
                                             &rows,
                                             row_idx,
@@ -448,7 +448,7 @@ impl AttributeEditorDialog {
                                             &vm_str,
                                             &vr_str,
                                             &val_str,
-                                            val_for_search.as_deref(),
+                                            val_for_search,
                                             instance_sop_class_uid.as_deref(),
                                             &rows,
                                             row_idx,
@@ -556,10 +556,11 @@ impl AttributeEditorDialog {
                     } else {
                         ViewMode::Raw
                     },
-                    pixel_texture: None,
+                    pixel_preview: None,
                     pixel_frame_count: 0,
                     pixel_frame: 0,
-                    pixel_window: (0.0, 0.0),
+                    pixel_zoom: 1.0,
+                    pixel_pan: egui::Vec2::ZERO,
                     pixel_error: None,
                     pixel_decode_attempted: false,
                 });

@@ -10,7 +10,7 @@ mod scope_open;
 mod series_overview;
 mod viewer_open;
 
-pub(in crate::app) use patient_overview_open::OVERVIEW_LABEL_STALE;
+pub(in crate::app) use patient_overview_open::{OVERVIEW_LABEL_STALE, overview_rt_bundles};
 pub(in crate::app) use viewer_open::patient_info_from_tag;
 mod zip_actions;
 

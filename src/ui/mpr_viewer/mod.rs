@@ -3,12 +3,14 @@ use egui::{Color32, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions
 use std::sync::{Arc, mpsc};
 
 use crate::config::{
-    ContourCapture, ContourDisplay, ImageInterpolation, IsoSurfaceSmoothing, OrientationMarker,
+    ContourCapture, ContourDisplay, DoseInterpolation, ImageInterpolation, IsoSurfaceSmoothing,
+    OrientationMarker,
 };
 use crate::model::{Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, Structure3D};
 
 mod bev;
 mod body_region;
+mod conformity;
 mod dose_layer;
 mod dvh;
 mod geometry;
@@ -182,8 +184,8 @@ pub struct MprViewer {
     /// INVARIANT: `structures[i]` is identity — every side-array below
     /// (`structure_visibility_touched`, `structure_deferred_large`,
     /// `structure_volume_mm3`, `structure_auto_activate_pending`,
-    /// `structure_dvh_selected`, plus the DVH cache and the structure mask
-    /// cache) is keyed by the same index `i` and must be resized/reordered
+    /// `structure_dvh_selected`, plus the DVH and conformity caches and the
+    /// structure mask cache) is keyed by the same index `i` and must be resized/reordered
     /// in lockstep with `structures`. The lockstep-construction logic lives
     /// in `viewer_structures.rs::set_structures`; `structure_masks.rs::
     /// ensure_structure_masks` is a second site that resizes these same
@@ -209,6 +211,11 @@ pub struct MprViewer {
     structure_dvh_selection_initialized: bool,
     /// Cumulative DVH per structure (filled lazily when the DVH pane is shown).
     dvh_cache: Vec<Option<dvh::Dvh>>,
+    /// Conformity metrics per structure, filled lazily for the DVH-selected
+    /// prescription targets. Outer `None`: not computed yet; inner `None`:
+    /// computed, but the target misses the dose grid. Keyed and cleared like
+    /// `dvh_cache`.
+    conformity_cache: Vec<Option<Option<conformity::Conformity>>>,
     /// Set when the DVH cache should be discarded (structures or dose changed).
     dvh_dirty: bool,
     /// When `true`, the DVH tooltip sorts entries alphabetically by name.
@@ -314,6 +321,10 @@ pub struct MprViewer {
     /// Texture filter for displayed slice imagery. Controlled via File→Settings.
     pub image_interpolation: ImageInterpolation,
 
+    /// Dose-grid sampling for the dose wash and the point-dose readouts.
+    /// Controlled via File→Settings→Dose.
+    pub dose_interpolation: DoseInterpolation,
+
     /// Whether the corner patient-orientation figure is drawn in the viewports
     /// and the 3D pane. Controlled via File→Settings; the anatomical edge
     /// letters are drawn regardless.
@@ -324,6 +335,11 @@ pub struct MprViewer {
     /// there when a dose overlay is shown. Seeded from File→Settings and
     /// toggled per viewer by a right-button double-click inside a viewport.
     pub show_value_tooltip: bool,
+
+    /// Window/level readout shown while right-drag windowing: the viewport
+    /// index the drag started in and the `egui` time the drag was last
+    /// active. Kept for a few seconds after the drag ends, then cleared.
+    window_readout: Option<(usize, f64)>,
 
     /// How RT structure contours are drawn. Controlled via File→Settings.
     /// DVH always uses the smoothed mesh regardless of this setting.
@@ -448,6 +464,7 @@ impl MprViewer {
             structure_dvh_selected: Vec::new(),
             structure_dvh_selection_initialized: false,
             dvh_cache: Vec::new(),
+            conformity_cache: Vec::new(),
             dvh_dirty: true,
             dvh_sort_alphabetical: false,
             dvh_dose_axis_gy: false,
@@ -493,8 +510,10 @@ impl MprViewer {
             selected_base: 0,
             native_wl: None,
             image_interpolation: crate::config::AppSettings::load_or_default().image_interpolation,
+            dose_interpolation: crate::config::AppSettings::load_or_default().dose_interpolation,
             orientation_marker: crate::config::AppSettings::load_or_default().orientation_marker,
             show_value_tooltip: crate::config::AppSettings::load_or_default().show_value_tooltip,
+            window_readout: None,
             contour_display: crate::config::AppSettings::load_or_default().contour_display,
             show_contour_vertices: crate::config::AppSettings::load_or_default()
                 .show_contour_vertices,

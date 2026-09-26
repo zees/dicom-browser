@@ -194,6 +194,56 @@ pub(in crate::ui::mpr_viewer) fn point_in_mesh(mesh: &StructureMesh, point: [f32
     hits & 1 == 1
 }
 
+/// Every `t > 0` at which the ray `origin + t·dir` meets a mesh triangle,
+/// sorted ascending. Hits closer than `merge_eps` (in `t`) are merged into one:
+/// a ray through a shared edge or vertex meets every triangle there, and
+/// counting each would flip the inside/outside parity.
+///
+/// For a scanline test (inside = odd number of crossings before a point) the
+/// origin must lie outside the mesh. Unlike [`point_in_mesh`] the direction is
+/// the caller's, so a caller on a grid-aligned lattice should offset its rays
+/// off that lattice and treat an odd total as a failed ray.
+pub(in crate::ui::mpr_viewer) fn ray_mesh_crossings(
+    mesh: &StructureMesh,
+    origin: [f32; 3],
+    dir: [f32; 3],
+    merge_eps: f32,
+) -> Vec<f32> {
+    let mut hits: Vec<f32> = Vec::new();
+    if mesh.triangles.is_empty() || mesh.bvh.nodes.is_empty() {
+        return hits;
+    }
+    let mut stack: Vec<usize> = Vec::with_capacity(64);
+    stack.push(0);
+    while let Some(idx) = stack.pop() {
+        let node = mesh.bvh.nodes[idx];
+        if !ray_aabb_hit_forward(origin, dir, node.aabb_min, node.aabb_max) {
+            continue;
+        }
+        if node.left < 0 {
+            let start = (!node.left) as usize;
+            let end = (!node.right) as usize;
+            for &tri_idx in &mesh.bvh.tri_indices[start..end] {
+                let tri = mesh.triangles[tri_idx as usize];
+                let a = mesh.vertices[tri[0] as usize];
+                let b = mesh.vertices[tri[1] as usize];
+                let c = mesh.vertices[tri[2] as usize];
+                if let Some(t) = moller_trumbore(origin, dir, a, b, c)
+                    && t > 0.0
+                {
+                    hits.push(t);
+                }
+            }
+        } else {
+            stack.push(node.left as usize);
+            stack.push(node.right as usize);
+        }
+    }
+    hits.sort_by(f32::total_cmp);
+    hits.dedup_by(|b, a| *b - *a < merge_eps);
+    hits
+}
+
 fn ray_aabb_hit_forward(o: [f32; 3], d: [f32; 3], min: [f32; 3], max: [f32; 3]) -> bool {
     let mut tmin: f32 = f32::NEG_INFINITY;
     let mut tmax: f32 = f32::INFINITY;

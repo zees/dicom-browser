@@ -202,6 +202,7 @@ impl eframe::App for DicomBrowserApp {
             let mut s = AppSettings::load_or_default();
             s.log_level = self.settings_dialog.applied_log_level();
             s.image_interpolation = self.settings_dialog.applied_image_interpolation();
+            s.dose_interpolation = self.settings_dialog.applied_dose_interpolation();
             s.orientation_marker = self.settings_dialog.applied_orientation_marker();
             s.figure_hand_colors = self.settings_dialog.applied_figure_hand_colors();
             s.show_value_tooltip = self.settings_dialog.applied_show_value_tooltip();
@@ -267,6 +268,14 @@ impl eframe::App for DicomBrowserApp {
                     }
                 }
                 log::info!("Image interpolation set to {:?}", s.image_interpolation);
+            }
+            if self.settings_dialog.dose_interpolation_changed() {
+                for tab in &mut self.instance_tabs {
+                    if let crate::app::types::TabContent::Mpr { viewer, .. } = &mut tab.content {
+                        viewer.set_dose_interpolation(s.dose_interpolation);
+                    }
+                }
+                log::info!("Dose interpolation set to {:?}", s.dose_interpolation);
             }
             if self.settings_dialog.orientation_marker_changed() {
                 for tab in &mut self.instance_tabs {
@@ -414,21 +423,24 @@ impl eframe::App for DicomBrowserApp {
             // View is NOT a top-level panel: it is a pane *inside* the Tree
             // View (see `show_tree_view_area`).
             //
-            // Either main view may take at most two-thirds of the window, so
-            // the Viewer is bounded to `[w/3, 2·w/3]`; `MAIN_VIEW_MIN` is a
-            // small absolute floor so neither can be dragged unusably thin on
+            // The Tree View may take at most two-thirds of the window, the
+            // Viewer at most four-fifths — on wide screens the tree is mostly
+            // empty space, so the Viewer may push well into it. The Viewer is
+            // thus bounded to `[w/3, 4·w/5]`; `VIEWER_MIN` / `TREE_MIN` are
+            // small absolute floors so neither can be dragged unusably thin on
             // a narrow window. These bounds depend only on the window width —
             // never on a measured panel size — so there is no cross-panel
             // feedback loop.
             // ----------------------------------------------------------------
-            const MAIN_VIEW_MIN: f32 = 400.0;
+            const VIEWER_MIN: f32 = 400.0;
+            const TREE_MIN: f32 = 250.0;
 
             if self.show_viewer && self.show_browser {
                 let w = ui.available_width();
-                let viewer_min = (w / 3.0).max(MAIN_VIEW_MIN);
+                let viewer_min = (w / 3.0).max(VIEWER_MIN);
                 // `.max(viewer_min)` guards the degenerate case of a window too
                 // narrow to honour both floors, keeping the range non-inverted.
-                let viewer_max = (w * 2.0 / 3.0).min(w - MAIN_VIEW_MIN).max(viewer_min);
+                let viewer_max = (w * 4.0 / 5.0).min(w - TREE_MIN).max(viewer_min);
                 let viewer_default = (w * 2.0 / 3.0).clamp(viewer_min, viewer_max);
                 egui::Panel::right("viewer_panel")
                     .resizable(true)

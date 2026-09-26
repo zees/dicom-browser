@@ -4,8 +4,8 @@
 // The wash is not baked into the slice image: that would tie it to the image
 // grid and blur it with the image's texture filter. Instead each viewport
 // renders it as its own transparent texture at screen resolution — sampling the
-// dose trilinearly per physical pixel — and draws it over the slice, below the
-// contours.
+// dose per physical pixel (trilinear, or nearest-neighbour per the Dose setting)
+// — and draws it over the slice, below the contours.
 //
 // Re-rendering is kept to what actually changed:
 // - The texture is placed by its plane-mm rectangle, so panning moves it for
@@ -76,7 +76,16 @@ impl MprViewer {
                 display_range: o.display_range,
                 colormap: o.colormap,
                 dose_stops: Arc::new(o.dose_stops.clone()),
+                interpolation: self.dose_interpolation,
             })
+    }
+
+    /// Dose (Gy) of the visible dose overlay at the patient point `p`, exactly
+    /// as the wash shows it there; `None` without a visible overlay or outside
+    /// its grid. The single source for every point-dose readout.
+    pub(super) fn dose_at_patient(&self, p: [f32; 3]) -> Option<f32> {
+        let ov = self.overlays.iter().find(|o| o.visible)?;
+        DoseGridMap::from_grid(&ov.volume, ov.iop).dose_at(&ov.volume, self.dose_interpolation, p)
     }
 }
 
@@ -241,10 +250,9 @@ pub(super) fn update_and_draw_dose_layer(
     // ── What must be covered ─────────────────────────────────────────────────
     // Screen ↔ display-mm: screen = origin + mm · scale.
     let to_mm = |p: Pos2| ((p - t.origin) / t.scale).to_pos2();
-    let image_mm = Rect::from_min_size(Pos2::ZERO, Vec2::new(t.phys_w, t.phys_h));
     let limit = frame
         .dose_footprint(&DoseGridMap::new(dose))
-        .map(|f| f.intersect(image_mm))
+        .map(|f| f.intersect(t.image_mm))
         .filter(|r| r.is_positive());
     let view_mm = Rect::from_min_max(to_mm(rect.min), to_mm(rect.max));
     let needed = limit
@@ -382,8 +390,8 @@ fn content_key(
 
 impl DoseOverlayParams {
     /// Everything that changes how the wash looks: the dose grid (identity and
-    /// orientation), opacity, display range, colormap and every colour stop's
-    /// dose and colour. Views that cache a rendered wash re-render when it
+    /// orientation), opacity, display range, colormap, every colour stop's
+    /// dose and colour, and the sampling mode. Views that cache a rendered wash re-render when it
     /// changes.
     pub(super) fn signature(&self) -> u64 {
         let mut h = DefaultHasher::new();
@@ -399,6 +407,7 @@ impl DoseOverlayParams {
         }
         (Arc::as_ptr(&self.volume) as usize).hash(&mut h);
         (self.colormap as u8).hash(&mut h);
+        self.interpolation.hash(&mut h);
         for s in self.dose_stops.iter() {
             s.color.to_array().hash(&mut h);
         }

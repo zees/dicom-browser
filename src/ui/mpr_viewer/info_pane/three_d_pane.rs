@@ -9,7 +9,7 @@ use super::super::types::PaneDirtyFlags;
 use super::{TAB_STROKE, TEXT_SECONDARY};
 
 pub(super) fn show_threed_meta_controls(viewer: &mut MprViewer, ui: &mut Ui) {
-    if viewer.rt_plan.is_some() {
+    if viewer.has_beams() {
         ui.checkbox(&mut viewer.show_treatment_beams, "Display treatment beams");
         ui.checkbox(&mut viewer.show_setup_beams, "Display setup beams");
     }

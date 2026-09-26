@@ -12,7 +12,7 @@ use crate::dicomhelper::datetime::format_dicom_datetime;
 use crate::model::{
     BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview, DosimeterUnit, MlcEncoding,
     PatientPosition, PlanPatient, PlanSite, PlanSiteCode, RtControlPoint, RtDoseRefPoint,
-    RtMlcDefinition, RtMlcLayer, RtPlan, RtPlanBeam,
+    RtMlcDefinition, RtMlcLayer, RtPlan, RtPlanBeam, RtPrescriptionTarget,
 };
 
 use super::types::TaskResult;
@@ -115,6 +115,8 @@ const TAG_TARGET_MAXIMUM_DOSE: Tag = Tag(0x300A, 0x0027);
 const TAG_DOSE_VALUE_PURPOSE: Tag = Tag(0x300A, 0x061D);
 const TAG_DOSE_VALUE_INTERPRETATION: Tag = Tag(0x300A, 0x068B);
 const TAG_REFERENCED_ROI_NUMBER: Tag = Tag(0x3006, 0x0084);
+const TAG_REFERENCED_STRUCTURE_SET_SEQ: Tag = Tag(0x300C, 0x0060);
+const TAG_REFERENCED_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
 const TAG_PATIENT_SETUP_SEQ: Tag = Tag(0x300A, 0x0180);
 const TAG_PATIENT_SETUP_NUMBER: Tag = Tag(0x300A, 0x0182);
 const TAG_PATIENT_POSITION: Tag = Tag(0x0018, 0x5100);
@@ -186,7 +188,8 @@ pub(super) fn load_rtplan_for_mlc_tab(
     let plan = backend
         .get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid)
         .ok()
-        .and_then(|obj| parse_rtplan(&obj));
+        .and_then(|obj| parse_rtplan(&obj))
+        .filter(|plan| !plan.beams.is_empty());
 
     let _ = tx.send(TaskResult::RtPlanForMlcTab { tab_idx, plan });
     ctx.request_repaint();
@@ -202,7 +205,10 @@ pub(super) fn load_rtplan_for_mlc_tab_from_path(
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
-    let plan = open_file(&path).ok().and_then(|obj| parse_rtplan(&obj));
+    let plan = open_file(&path)
+        .ok()
+        .and_then(|obj| parse_rtplan(&obj))
+        .filter(|plan| !plan.beams.is_empty());
 
     let _ = tx.send(TaskResult::RtPlanForMlcTab { tab_idx, plan });
     ctx.request_repaint();
@@ -507,7 +513,12 @@ fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
         "RT Plan".to_owned()
     };
 
-    let beam_items = first_sequence(obj, &BEAM_SEQS)?;
+    // A plan without beams is still a plan: its dose references prescribe to
+    // targets (the DVH pane's conformity metrics), whatever delivers the dose.
+    let beam_items = first_sequence(obj, &BEAM_SEQS).unwrap_or_default();
+    if beam_items.is_empty() {
+        debug!("[rtplan] no (Ion) Beam Sequence: plan carries dose references only");
+    }
     let mut beams: Vec<RtPlanBeam> = beam_items.iter().filter_map(parse_beam).collect();
     attach_fraction_group_data(obj, &mut beams);
     attach_patient_positions(obj, &mut beams);
@@ -529,6 +540,10 @@ fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
             sex: prim_str(obj, TAG_PATIENT_SEX),
         },
         dose_ref_points: parse_dose_ref_points(obj),
+        prescription_targets: parse_prescription_targets(obj),
+        referenced_structure_set_uid: first_sequence_item(obj, TAG_REFERENCED_STRUCTURE_SET_SEQ)
+            .map(|item| item_str(&item, TAG_REFERENCED_SOP_INSTANCE_UID))
+            .filter(|uid| !uid.is_empty()),
     })
 }
 
@@ -622,6 +637,51 @@ fn parse_dose_ref_points(obj: &DefaultDicomObject) -> Vec<RtDoseRefPoint> {
         });
     }
     points
+}
+
+/// Dose references that prescribe a dose to a target volume: Dose Reference
+/// Type TARGET, Structure Type VOLUME, with both a Referenced ROI Number and a
+/// Target Prescription Dose. Anything short of that cannot feed a conformity
+/// index and is skipped with a debug line saying why.
+fn parse_prescription_targets(obj: &DefaultDicomObject) -> Vec<RtPrescriptionTarget> {
+    let Some(overview) = parse_dose_reference_overview(obj) else {
+        return Vec::new();
+    };
+
+    let mut targets = Vec::new();
+    for entry in &overview.references {
+        if entry.ref_type != "TARGET" || entry.structure_type != "VOLUME" {
+            continue;
+        }
+        let (Some(roi_number), Some(dose)) =
+            (entry.referenced_roi_number, entry.target_prescription_dose)
+        else {
+            debug!(
+                "dose reference {} is a TARGET VOLUME without {}; no conformity metrics",
+                entry.number,
+                if entry.referenced_roi_number.is_none() {
+                    "a Referenced ROI Number (3006,0084)"
+                } else {
+                    "a Target Prescription Dose (300A,0026)"
+                }
+            );
+            continue;
+        };
+        if !dose.is_finite() || dose <= 0.0 {
+            debug!(
+                "dose reference {}: Target Prescription Dose {dose} is not a positive dose",
+                entry.number
+            );
+            continue;
+        }
+        targets.push(RtPrescriptionTarget {
+            number: entry.number,
+            description: entry.description.clone(),
+            roi_number,
+            prescription_dose_gy: dose,
+        });
+    }
+    targets
 }
 
 /// What one entry of an enhanced device definition drives.
@@ -1637,6 +1697,59 @@ mod tests {
         assert_eq!(points.len(), 1);
         let dose = points[0].calculated_dose_gy.expect("calculated dose");
         assert!((dose - 50.0).abs() < 1e-3, "expected 50 Gy, got {dose}");
+    }
+
+    /// Only TARGET · VOLUME references with both an ROI and a prescription dose
+    /// become prescription targets; everything else stays out.
+    #[test]
+    fn prescription_targets_need_a_target_volume_roi_and_a_dose() {
+        let target =
+            |number: &str, structure: &str, ty: &str, roi: Option<&str>, rx: Option<&str>| {
+                let mut item = dose_ref(number, structure, "", None);
+                item.put(DataElement::new(TAG_DOSE_REFERENCE_TYPE, VR::CS, ty));
+                if let Some(roi) = roi {
+                    item.put(DataElement::new(TAG_REFERENCED_ROI_NUMBER, VR::IS, roi));
+                }
+                if let Some(rx) = rx {
+                    item.put(ds(TAG_TARGET_PRESCRIPTION_DOSE, &[rx]));
+                }
+                item
+            };
+        let obj = as_plan(vec![
+            target("1", "VOLUME", "TARGET", Some("3"), Some("60")),
+            // Skipped: organ at risk.
+            target("2", "VOLUME", "ORGAN_AT_RISK", Some("4"), Some("20")),
+            // Skipped: a point, not a volume.
+            target("3", "POINT", "TARGET", Some("5"), Some("60")),
+            // Skipped: no ROI to evaluate.
+            target("4", "VOLUME", "TARGET", None, Some("60")),
+            // Skipped: no prescription dose.
+            target("5", "VOLUME", "TARGET", Some("6"), None),
+            // Skipped: zero is not a prescription.
+            target("6", "VOLUME", "TARGET", Some("7"), Some("0")),
+            target("7", "VOLUME", "TARGET", Some("8"), Some("48.5")),
+        ]);
+
+        let got: Vec<(i32, i32, f32)> = parse_prescription_targets(&obj)
+            .iter()
+            .map(|t| (t.number, t.roi_number, t.prescription_dose_gy))
+            .collect();
+        assert_eq!(got, vec![(1, 3, 60.0), (7, 8, 48.5)]);
+    }
+
+    /// A plan with dose references but no Beam Sequence (a phantom or QA plan)
+    /// still parses: its prescription targets must reach the DVH pane.
+    #[test]
+    fn a_plan_without_beams_keeps_its_prescription_targets() {
+        let mut item = dose_ref("1", "VOLUME", "Sphere", None);
+        item.put(DataElement::new(TAG_DOSE_REFERENCE_TYPE, VR::CS, "TARGET"));
+        item.put(DataElement::new(TAG_REFERENCED_ROI_NUMBER, VR::IS, "2"));
+        item.put(ds(TAG_TARGET_PRESCRIPTION_DOSE, &["1"]));
+
+        let plan = parse_rtplan(&as_plan(vec![item])).expect("a beamless plan is still a plan");
+        assert!(plan.beams.is_empty());
+        assert_eq!(plan.prescription_targets.len(), 1);
+        assert_eq!(plan.prescription_targets[0].roi_number, 2);
     }
 
     // ── MLC parsing (plan 28) ────────────────────────────────────────────────

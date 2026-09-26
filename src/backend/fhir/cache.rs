@@ -173,6 +173,8 @@ impl FhirBackend {
             tls_client_cert: self.auth.client_cert.clone(),
             tls_client_key: self.auth.client_key.clone(),
             query_on_connect: true,
+            default_query: None,
+            send_only: false,
             // Retrieval-only backend for WADO fetches through an
             // ImagingStudy.endpoint; nothing polls it for changes and nothing
             // browses it, so it has no tree to remember either.

@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::enums::{
-    CFindCharacterSet, ContourCapture, ContourDisplay, FigureHandColors, ImageInterpolation,
-    IsoSurfaceSmoothing, LogLevel, OrientationMarker, StoreLayout, TabBarPosition,
+    CFindCharacterSet, ContourCapture, ContourDisplay, DoseInterpolation, FigureHandColors,
+    ImageInterpolation, IsoSurfaceSmoothing, LogLevel, OrientationMarker, StoreLayout,
+    TabBarPosition,
 };
 use super::settings_path;
 
@@ -16,6 +17,10 @@ pub struct AppSettings {
     pub log_level: LogLevel,
     #[serde(default)]
     pub image_interpolation: ImageInterpolation,
+    /// Sampling of the dose grid for the dose wash and point-dose readouts.
+    /// Nearest shows each voxel's stored value for exact evaluation.
+    #[serde(default)]
+    pub dose_interpolation: DoseInterpolation,
     /// Whether the MPR viewports and the 3D pane draw the patient-orientation
     /// figure alongside the anatomical edge letters. The letters are always
     /// drawn; this only controls the mannequin badge.
@@ -305,6 +310,7 @@ impl Default for AppSettings {
         Self {
             log_level: LogLevel::default(),
             image_interpolation: ImageInterpolation::default(),
+            dose_interpolation: DoseInterpolation::default(),
             orientation_marker: OrientationMarker::default(),
             figure_hand_colors: FigureHandColors::default(),
             show_value_tooltip: false,

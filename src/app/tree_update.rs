@@ -1390,11 +1390,7 @@ mod tests {
         let mut fresh = patient("P1", "Alpha", &["S1", "S9"]);
         fresh.studies[0].study_description = "re-read".to_owned();
 
-        let outcome = reconcile_scopes(
-            &mut tree.cursor(),
-            &[study_scope("P1", "S1")],
-            vec![fresh],
-        );
+        let outcome = reconcile_scopes(&mut tree.cursor(), &[study_scope("P1", "S1")], vec![fresh]);
 
         assert!(outcome.added.is_empty(), "S9 is outside the scope");
         assert!(outcome.removed.is_empty(), "S2 was not re-asked");
@@ -1407,8 +1403,7 @@ mod tests {
     fn a_study_scope_removes_the_study_the_answer_no_longer_has() {
         let mut tree = Tree::new(vec![patient("P1", "Alpha", &["S1", "S2"])]);
 
-        let outcome =
-            reconcile_scopes(&mut tree.cursor(), &[study_scope("P1", "S1")], Vec::new());
+        let outcome = reconcile_scopes(&mut tree.cursor(), &[study_scope("P1", "S1")], Vec::new());
 
         assert_eq!(outcome.removed, vec![("P1".to_owned(), "S1".to_owned())]);
         assert_eq!(

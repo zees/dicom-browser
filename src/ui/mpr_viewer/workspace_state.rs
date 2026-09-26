@@ -130,6 +130,7 @@ impl MprViewer {
                 .map(|q| quadrant_to_str(q).to_owned()),
             active_info_pane: Some(info_pane_to_str(self.active_info_pane).to_owned()),
             image_interpolation: self.image_interpolation,
+            dose_interpolation: self.dose_interpolation,
             orientation_marker: self.orientation_marker,
             contour_display: self.contour_display,
             show_contour_vertices: self.show_contour_vertices,
@@ -196,6 +197,7 @@ impl MprViewer {
         }
 
         self.image_interpolation = st.image_interpolation;
+        self.dose_interpolation = st.dose_interpolation;
         self.orientation_marker = st.orientation_marker;
         self.contour_display = st.contour_display;
         self.show_contour_vertices = st.show_contour_vertices;

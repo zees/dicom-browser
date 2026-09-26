@@ -39,7 +39,12 @@ pub fn handle_cell(
 ) {
     let ctx = ui.ctx();
     let pointer = ctx.pointer_latest_pos();
-    let is_over = pointer.map(|p| resp.rect.contains(p)).unwrap_or(false);
+    // `interact_rect` is the cell clipped to its scroll area: rows scrolled out
+    // of view still have a `rect`, lying under whatever is drawn there (e.g. the
+    // attribute viewer's ROI/beam panel), and must not react to the pointer.
+    let is_over = pointer
+        .map(|p| resp.interact_rect.contains(p))
+        .unwrap_or(false);
 
     // Ignore the pointer when another layer (e.g. a dialog window opened on top
     // of this table) covers the cell at the pointer position. Without this the
@@ -58,7 +63,11 @@ pub fn handle_cell(
 
     // Button just pressed over this cell → start a new selection (or extend
     // with Shift).
-    if ctx.input(|i| i.pointer.primary_pressed()) {
+    //
+    // Unless the press started dragging some other widget: a panel or column
+    // resize handle whose grab area overlaps this cell owns the gesture.
+    let foreign_drag = ctx.dragged_id().is_some_and(|id| id != resp.id);
+    if !foreign_drag && ctx.input(|i| i.pointer.primary_pressed()) {
         if ctx.input(|i| i.modifiers.shift) && prev_anchor.is_some() {
             *new_cursor = cell;
         } else {

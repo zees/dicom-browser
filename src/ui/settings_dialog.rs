@@ -5,18 +5,23 @@ use egui::{Color32, ComboBox, Grid, TextEdit};
 use egui_extras::{Column, TableBuilder};
 
 use crate::config::{
-    AppSettings, CFindCharacterSet, ContourCapture, ContourDisplay, FigureHandColors,
-    ImageInterpolation, IsoSurfaceSmoothing, LogLevel, OrientationMarker, StoreLayout,
-    TabBarPosition, TextColors, VrColorRule,
+    AppSettings, CFindCharacterSet, ContourCapture, ContourDisplay, DoseInterpolation,
+    FigureHandColors, ImageInterpolation, IsoSurfaceSmoothing, LogLevel, OrientationMarker,
+    StoreLayout, TabBarPosition, TextColors, VrColorRule,
+};
+use crate::ui::tab_strip::{
+    Orientation, PAD_LEFT, PAD_RIGHT, TAB_HEIGHT, paint_tab_shape, tab_palette,
 };
 
 #[derive(PartialEq)]
 enum Tab {
     General,
+    Downloads,
     Query,
     Image,
     Preview,
     Contour,
+    Dose,
     ThreeD,
     TextColors,
 }
@@ -90,6 +95,7 @@ pub struct SettingsDialog {
     active_tab: Tab,
     log_level: LogLevel,
     image_interpolation: ImageInterpolation,
+    dose_interpolation: DoseInterpolation,
     orientation_marker: OrientationMarker,
     figure_hand_colors: FigureHandColors,
     show_value_tooltip: bool,
@@ -104,6 +110,7 @@ pub struct SettingsDialog {
     log_dir: std::path::PathBuf,
     dirty: bool,
     image_interpolation_changed: bool,
+    dose_interpolation_changed: bool,
     orientation_marker_changed: bool,
     show_value_tooltip_changed: bool,
     contour_display_changed: bool,
@@ -166,6 +173,7 @@ impl Default for SettingsDialog {
             active_tab: Tab::General,
             log_level: LogLevel::Info,
             image_interpolation: ImageInterpolation::Linear,
+            dose_interpolation: DoseInterpolation::Linear,
             orientation_marker: OrientationMarker::default(),
             figure_hand_colors: FigureHandColors::default(),
             show_value_tooltip: false,
@@ -180,6 +188,7 @@ impl Default for SettingsDialog {
             log_dir: crate::config::log_dir(),
             dirty: false,
             image_interpolation_changed: false,
+            dose_interpolation_changed: false,
             orientation_marker_changed: false,
             show_value_tooltip_changed: false,
             contour_display_changed: false,
@@ -221,6 +230,7 @@ impl SettingsDialog {
         self.download_store_layout = s.download_store_layout;
         self.log_level = s.log_level;
         self.image_interpolation = s.image_interpolation;
+        self.dose_interpolation = s.dose_interpolation;
         self.orientation_marker = s.orientation_marker;
         self.figure_hand_colors = s.figure_hand_colors;
         self.show_value_tooltip = s.show_value_tooltip;
@@ -254,6 +264,7 @@ impl SettingsDialog {
         self.dirty = false;
         self.log_level_changed = false;
         self.image_interpolation_changed = false;
+        self.dose_interpolation_changed = false;
         self.orientation_marker_changed = false;
         self.show_value_tooltip_changed = false;
         self.contour_display_changed = false;
@@ -281,26 +292,41 @@ impl SettingsDialog {
             .resizable(true)
             .default_size([560.0, 420.0])
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.active_tab, Tab::General, "General");
-                    ui.selectable_value(&mut self.active_tab, Tab::Query, "Query");
-                    ui.selectable_value(&mut self.active_tab, Tab::Image, "Image");
-                    ui.selectable_value(&mut self.active_tab, Tab::Preview, "Preview");
-                    ui.selectable_value(&mut self.active_tab, Tab::Contour, "Contour");
-                    ui.selectable_value(&mut self.active_tab, Tab::ThreeD, "3D");
-                    ui.selectable_value(&mut self.active_tab, Tab::TextColors, "Text Colors");
+                let row = ui.horizontal_top(|ui| {
+                    let tabs = self.show_tab_column(ui);
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(4.0);
+                        match self.active_tab {
+                            Tab::General => self.show_general_tab(ui),
+                            Tab::Downloads => self.show_downloads_tab(ui),
+                            Tab::Preview => self.show_preview_tab(ui),
+                            Tab::Query => self.show_query_tab(ui),
+                            Tab::Image => self.show_image_tab(ui),
+                            Tab::Contour => self.show_contour_tab(ui),
+                            Tab::Dose => self.show_dose_tab(ui),
+                            Tab::ThreeD => self.show_3d_tab(ui),
+                            Tab::TextColors => self.show_text_colors_tab(ui),
+                        }
+                    });
+                    tabs
                 });
-                ui.separator();
-                ui.add_space(4.0);
-
-                match self.active_tab {
-                    Tab::General => self.show_general_tab(ui),
-                    Tab::Preview => self.show_preview_tab(ui),
-                    Tab::Query => self.show_query_tab(ui),
-                    Tab::Image => self.show_image_tab(ui),
-                    Tab::Contour => self.show_contour_tab(ui),
-                    Tab::ThreeD => self.show_3d_tab(ui),
-                    Tab::TextColors => self.show_text_colors_tab(ui),
+                // Line along the page edge, broken where the active tab joins the
+                // page; it spans the whole row so it runs alongside tall pages.
+                let (column, active, border) = row.inner;
+                let (x, top, bottom) = (column.right(), column.top(), row.response.rect.bottom());
+                let stroke = egui::Stroke::new(1.0, border);
+                match active {
+                    Some(a) => {
+                        ui.painter()
+                            .vline(x, egui::Rangef::new(top, a.top()), stroke);
+                        ui.painter()
+                            .vline(x, egui::Rangef::new(a.bottom(), bottom), stroke);
+                    }
+                    None => {
+                        ui.painter()
+                            .vline(x, egui::Rangef::new(top, bottom), stroke);
+                    }
                 }
 
                 ui.add_space(4.0);
@@ -336,6 +362,77 @@ impl SettingsDialog {
         // combine rather than overwrite.
         self.open = open && self.open;
         applied
+    }
+
+    /// Page selector: a column of left-hand tabs drawn like the viewer's sidebar
+    /// tabs, with the active one merging into the page to its right. Returns the
+    /// column rect, the active tab's rect and the border colour, so the caller
+    /// can draw the page edge once the page height is known.
+    fn show_tab_column(&mut self, ui: &mut egui::Ui) -> (egui::Rect, Option<egui::Rect>, Color32) {
+        const TABS: [(Tab, &str); 9] = [
+            (Tab::General, "General"),
+            (Tab::Downloads, "Downloads"),
+            (Tab::Query, "Query"),
+            (Tab::Image, "Image"),
+            (Tab::Preview, "Preview"),
+            (Tab::Contour, "Contour"),
+            (Tab::Dose, "Dose"),
+            (Tab::ThreeD, "3D"),
+            (Tab::TextColors, "Text Colors"),
+        ];
+        let mut pal = tab_palette(ui);
+        // The page sits on the window background, not the panel background.
+        pal.active_fill = ui.visuals().window_fill;
+        let font = egui::FontId::proportional(13.0);
+        let label_w = TABS
+            .iter()
+            .map(|(_, label)| {
+                ui.painter()
+                    .layout_no_wrap(label.to_string(), font.clone(), pal.text_active)
+                    .size()
+                    .x
+            })
+            .fold(0.0f32, f32::max);
+        let tab_w = PAD_LEFT + label_w + PAD_RIGHT + 12.0;
+
+        let column = ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            let mut active_rect = None;
+            for (tab, label) in TABS {
+                let is_active = self.active_tab == tab;
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(tab_w, TAB_HEIGHT), egui::Sense::click());
+                paint_tab_shape(
+                    ui,
+                    rect,
+                    Orientation::Vertical,
+                    is_active,
+                    resp.hovered(),
+                    &pal,
+                );
+                let color = if is_active {
+                    pal.text_active
+                } else {
+                    pal.text_inactive
+                };
+                ui.painter().text(
+                    egui::pos2(rect.left() + PAD_LEFT, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    font.clone(),
+                    color,
+                );
+                if resp.clicked() {
+                    self.active_tab = tab;
+                }
+                if is_active {
+                    active_rect = Some(rect);
+                }
+            }
+            active_rect
+        });
+
+        (column.response.rect, column.inner, pal.border)
     }
 
     fn show_general_tab(&mut self, ui: &mut egui::Ui) {
@@ -385,41 +482,6 @@ impl SettingsDialog {
             });
 
         ui.add_space(8.0);
-        ui.label(egui::RichText::new("Downloads").strong());
-        Grid::new("settings_downloads_grid")
-            .num_columns(2)
-            .spacing([8.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Store layout:");
-                let before = self.download_store_layout;
-                ComboBox::from_id_salt("download_store_layout_combo")
-                    .selected_text(self.download_store_layout.label())
-                    .width(280.0)
-                    .show_ui(ui, |ui| {
-                        for layout in StoreLayout::ALL {
-                            ui.selectable_value(
-                                &mut self.download_store_layout,
-                                layout,
-                                layout.label(),
-                            );
-                        }
-                    })
-                    .response
-                    .on_hover_text(
-                        "Folder structure used by the tree's \"Download…\" action:\n\
-                         <patient>/<study>/<series>/<sop-uid>.dcm\n\n\
-                         Applies to downloads only. A file system *connection* has \
-                         its own store layout in the connection settings; this \
-                         setting is used even when the folder you download into is \
-                         also a saved connection.",
-                    );
-                if self.download_store_layout != before {
-                    self.dirty = true;
-                }
-                ui.end_row();
-            });
-
-        ui.add_space(8.0);
         Grid::new("settings_logging_grid")
             .num_columns(2)
             .spacing([8.0, 6.0])
@@ -459,6 +521,41 @@ impl SettingsDialog {
             let _ = std::fs::create_dir_all(&self.log_dir);
             let _ = crate::reveal::open_folder(&self.log_dir);
         }
+    }
+
+    fn show_downloads_tab(&mut self, ui: &mut egui::Ui) {
+        Grid::new("settings_downloads_grid")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Store layout:");
+                let before = self.download_store_layout;
+                ComboBox::from_id_salt("download_store_layout_combo")
+                    .selected_text(self.download_store_layout.label())
+                    .width(280.0)
+                    .show_ui(ui, |ui| {
+                        for layout in StoreLayout::ALL {
+                            ui.selectable_value(
+                                &mut self.download_store_layout,
+                                layout,
+                                layout.label(),
+                            );
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Folder structure used by the tree's \"Download…\" action:\n\
+                         <patient>/<study>/<series>/<sop-uid>.dcm\n\n\
+                         Applies to downloads only. A file system *connection* has \
+                         its own store layout in the connection settings; this \
+                         setting is used even when the folder you download into is \
+                         also a saved connection.",
+                    );
+                if self.download_store_layout != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
+            });
     }
 
     fn show_query_tab(&mut self, ui: &mut egui::Ui) {
@@ -834,6 +931,39 @@ The next connect to each archive queries it in full.",
                 }
                 ui.end_row();
             });
+    }
+
+    fn show_dose_tab(&mut self, ui: &mut egui::Ui) {
+        Grid::new("settings_dose_grid")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Dose interpolation:");
+                let before = self.dose_interpolation;
+                ComboBox::from_id_salt("dose_interpolation_combo")
+                    .selected_text(self.dose_interpolation.label())
+                    .show_ui(ui, |ui| {
+                        for v in [DoseInterpolation::Linear, DoseInterpolation::Nearest] {
+                            ui.selectable_value(&mut self.dose_interpolation, v, v.label());
+                        }
+                    });
+                if self.dose_interpolation != before {
+                    self.dirty = true;
+                    self.dose_interpolation_changed = true;
+                }
+                ui.end_row();
+            });
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(
+                "Applies to the dose wash, point-dose readouts (cursor tooltip, \
+                 plan markers, newly placed markers), the DVH and the conformity \
+                 metrics. Nearest treats each dose voxel as a box of its stored \
+                 value. The 3D isodose surfaces are unaffected.",
+            )
+            .small()
+            .italics(),
+        );
     }
 
     fn show_contour_tab(&mut self, ui: &mut egui::Ui) {
@@ -1246,6 +1376,15 @@ The next connect to each archive queries it in full.",
     /// the caller to decide whether to propagate the change to active viewers.
     pub fn image_interpolation_changed(&self) -> bool {
         self.image_interpolation_changed
+    }
+
+    pub fn applied_dose_interpolation(&self) -> DoseInterpolation {
+        self.dose_interpolation
+    }
+
+    /// `true` if dose interpolation changed since the dialog was opened.
+    pub fn dose_interpolation_changed(&self) -> bool {
+        self.dose_interpolation_changed
     }
 
     pub fn applied_contour_display(&self) -> ContourDisplay {

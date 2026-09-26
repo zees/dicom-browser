@@ -134,6 +134,10 @@ struct EntryEditBuffer {
     address: String,
     // Query the archive immediately on connect (all kinds).
     query_on_connect: bool,
+    // Search term pre-filled on connect (all kinds); blank = none.
+    default_query: String,
+    // A Send target, not an archive to browse (#163). Never set for FHIR.
+    send_only: bool,
     // DICOMweb — seconds between change-feed polls; "0" disables. Kept as text
     // so a half-typed value does not collapse to a default mid-edit.
     change_poll_secs: String,
@@ -180,6 +184,8 @@ impl Default for EntryEditBuffer {
             name: String::new(),
             address: String::new(),
             query_on_connect: defaults.query_on_connect,
+            default_query: String::new(),
+            send_only: false,
             store_layout: StoreLayout::default(),
             watch: WatchMode::default(),
             watch_poll_secs: WatchMode::DEFAULT_POLL_SECS.to_string(),
@@ -245,6 +251,8 @@ impl EntryEditBuffer {
         buf.name = c.name().unwrap_or("").to_owned();
         buf.address = c.address().to_owned();
         buf.query_on_connect = c.query_on_connect();
+        buf.default_query = c.default_query().unwrap_or("").to_owned();
+        buf.send_only = c.send_only();
         buf.archive_cache = c.archive_cache();
         if let Connection::DicomWeb(d) = c {
             buf.change_poll_secs = d.change_poll_secs.to_string();
@@ -306,6 +314,10 @@ impl EntryEditBuffer {
             let t = self.jwt_token.trim().to_owned();
             if t.is_empty() { None } else { Some(t) }
         };
+        let default_query = {
+            let q = self.default_query.trim().to_owned();
+            if q.is_empty() { None } else { Some(q) }
+        };
         match self.kind {
             ConnectionKind::DicomWeb => Connection::DicomWeb(DicomWebConfig {
                 name,
@@ -314,6 +326,8 @@ impl EntryEditBuffer {
                 tls_client_cert: self.client_cert(),
                 tls_client_key: self.client_key(),
                 query_on_connect: self.query_on_connect,
+                default_query: default_query.clone(),
+                send_only: self.send_only,
                 change_poll_secs: self.change_poll_secs(),
                 archive_cache: self.archive_cache,
             }),
@@ -324,6 +338,7 @@ impl EntryEditBuffer {
                 tls_client_cert: self.client_cert(),
                 tls_client_key: self.client_key(),
                 query_on_connect: self.query_on_connect,
+                default_query: default_query.clone(),
                 webhook_callback_url: {
                     let u = self.webhook_callback_url.trim().to_owned();
                     if u.is_empty() { None } else { Some(u) }
@@ -334,6 +349,8 @@ impl EntryEditBuffer {
                 name,
                 address,
                 query_on_connect: self.query_on_connect,
+                default_query: default_query.clone(),
+                send_only: self.send_only,
                 store_layout: self.store_layout,
                 watch: self.watch_mode(),
             }),
@@ -342,6 +359,8 @@ impl EntryEditBuffer {
                 address,
                 jwt_token,
                 query_on_connect: self.query_on_connect,
+                default_query: default_query.clone(),
+                send_only: self.send_only,
                 archive_cache: self.archive_cache,
                 retrieve_method: self.retrieve_method.clone(),
                 retrieve_mode: self.retrieve_mode.clone(),
@@ -383,8 +402,16 @@ impl EntryEditBuffer {
         aet.starts_with("RET") && aet[3..].parse::<u32>().is_ok()
     }
 
+    /// A send-only target (#163) is never queried or retrieved from, so every
+    /// browse/retrieve setting is hidden and exempt from validation. FHIR
+    /// cannot be one.
+    fn is_send_only(&self) -> bool {
+        self.send_only && self.kind != ConnectionKind::Fhir
+    }
+
     fn move_port_error(&self) -> bool {
-        self.retrieve_method == RetrieveMethod::CMove
+        !self.is_send_only()
+            && self.retrieve_method == RetrieveMethod::CMove
             && !self.move_port.trim().is_empty()
             && self.move_port.trim().parse::<u16>().is_err()
     }
@@ -397,7 +424,10 @@ impl EntryEditBuffer {
         if self.name.trim().is_empty() || self.address.trim().is_empty() {
             return false;
         }
-        if self.kind == ConnectionKind::Dimse && self.retrieve_method == RetrieveMethod::CMove {
+        if self.kind == ConnectionKind::Dimse
+            && self.retrieve_method == RetrieveMethod::CMove
+            && !self.is_send_only()
+        {
             let port = self.move_port.trim();
             if port.is_empty() {
                 return self.aet_is_ret_format();
@@ -553,7 +583,9 @@ impl ConnectionSettingsDialog {
                         .show(ui, |ui| {
                             for (i, conn) in entries.iter().enumerate() {
                                 ui.label(conn.display_label());
-                                ui.label(match conn {
+                                let kind = match conn {
+                                    // Retrieval is irrelevant for a target.
+                                    Connection::Dimse(_) if conn.send_only() => "DIMSE",
                                     Connection::Dimse(d) => match d.retrieve_method {
                                         RetrieveMethod::CGet => "DIMSE C-GET",
                                         RetrieveMethod::CMove => "DIMSE C-MOVE",
@@ -561,7 +593,12 @@ impl ConnectionSettingsDialog {
                                     Connection::DicomWeb(_) => "DICOMWeb",
                                     Connection::Fhir(_) => "FHIR",
                                     Connection::FileSystem(_) => "File System",
-                                });
+                                };
+                                if conn.send_only() {
+                                    ui.label(format!("{kind} · send only"));
+                                } else {
+                                    ui.label(kind);
+                                }
 
                                 // Echo result indicator + optional capabilities badge
                                 ui.horizontal(|ui| {
@@ -751,21 +788,51 @@ impl ConnectionSettingsDialog {
                     );
                     ui.end_row();
 
-                    ui.label("Query on connect:");
-                    ui.checkbox(
-                        &mut self.buffer.query_on_connect,
-                        "Query immediately after connecting",
-                    )
-                    .on_hover_text(
-                        "When off, connecting only checks that the archive is reachable and \
+                    // FHIR is query-only: nothing can be sent to it.
+                    if self.buffer.kind != ConnectionKind::Fhir {
+                        ui.label("Send target only:");
+                        ui.checkbox(&mut self.buffer.send_only, "Only receives data")
+                            .on_hover_text(
+                                "For a destination that can only receive data. It is \
+                                 offered as a target in the Send dialog, but not in the \
+                                 address bar or the connection pickers.",
+                            );
+                        ui.end_row();
+                    }
+                    let send_only = self.buffer.is_send_only();
+
+                    // Nothing below is queried for a send-only target.
+                    if !send_only {
+                        ui.label("Query on connect:");
+                        ui.checkbox(
+                            &mut self.buffer.query_on_connect,
+                            "Query immediately after connecting",
+                        )
+                        .on_hover_text(
+                            "When off, connecting only checks that the archive is reachable and \
                          prompts you to search for a patient name or ID.",
-                    );
-                    ui.end_row();
+                        );
+                        ui.end_row();
+
+                        ui.label("Default query:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.buffer.default_query)
+                                .hint_text("Patient Name or ID (optional)")
+                                .desired_width(280.0),
+                        )
+                        .on_hover_text(
+                            "Filled into the search field when a tab connects to this \
+                         archive, and queried right away — even with \"Query on \
+                         connect\" off. Clear the search field and press Search to \
+                         list everything.",
+                        );
+                        ui.end_row();
+                    }
 
                     // Directly after "Query on connect", and only for the
                     // remote kinds: a filesystem connection's own index already
                     // is the snapshot (plan-46 §3).
-                    if self.buffer.kind != ConnectionKind::FileSystem {
+                    if self.buffer.kind != ConnectionKind::FileSystem && !send_only {
                         ui.label("Remember this\narchive:");
                         egui::ComboBox::from_id_salt("archive_cache_mode")
                             .selected_text(self.buffer.archive_cache.label())
@@ -785,7 +852,7 @@ impl ConnectionSettingsDialog {
                         ui.end_row();
                     }
 
-                    if self.buffer.kind == ConnectionKind::DicomWeb {
+                    if self.buffer.kind == ConnectionKind::DicomWeb && !send_only {
                         ui.label("Change polling:");
                         ui.horizontal(|ui| {
                             ui.add(
@@ -827,43 +894,49 @@ impl ConnectionSettingsDialog {
                             );
                         ui.end_row();
 
-                        ui.label("Watch folder:");
-                        ui.horizontal(|ui| {
-                            egui::ComboBox::from_id_salt("fs_watch_mode")
-                                .selected_text(self.buffer.watch.label())
-                                .width(if matches!(self.buffer.watch, WatchMode::Poll { .. }) {
-                                    190.0
-                                } else {
-                                    280.0
-                                })
-                                .show_ui(ui, |ui| {
-                                    for mode in WatchMode::all() {
-                                        let selected = self.buffer.watch.same_kind(mode);
-                                        if ui.selectable_label(selected, mode.label()).clicked() {
-                                            self.buffer.watch = mode;
+                        // Only a folder open in a tab is watched.
+                        if !send_only {
+                            ui.label("Watch folder:");
+                            ui.horizontal(|ui| {
+                                egui::ComboBox::from_id_salt("fs_watch_mode")
+                                    .selected_text(self.buffer.watch.label())
+                                    .width(if matches!(self.buffer.watch, WatchMode::Poll { .. }) {
+                                        190.0
+                                    } else {
+                                        280.0
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        for mode in WatchMode::all() {
+                                            let selected = self.buffer.watch.same_kind(mode);
+                                            if ui.selectable_label(selected, mode.label()).clicked()
+                                            {
+                                                self.buffer.watch = mode;
+                                            }
                                         }
-                                    }
-                                })
-                                .response
-                                .on_hover_text(
-                                    "While this folder is open in a tab, notice files added, \
+                                    })
+                                    .response
+                                    .on_hover_text(
+                                        "While this folder is open in a tab, notice files added, \
                                      changed or removed by other programs and update the index.\n\n\
                                      Network shares often cannot report changes made by another \
                                      computer — use Poll for those.",
-                                );
-                            if matches!(self.buffer.watch, WatchMode::Poll { .. }) {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.buffer.watch_poll_secs)
+                                    );
+                                if matches!(self.buffer.watch, WatchMode::Poll { .. }) {
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.buffer.watch_poll_secs,
+                                        )
                                         .desired_width(40.0),
-                                )
-                                .on_hover_text(
-                                    "Seconds between checks. Each check re-reads the whole \
+                                    )
+                                    .on_hover_text(
+                                        "Seconds between checks. Each check re-reads the whole \
                                      folder tree, so keep it high on a large archive.",
-                                );
-                                ui.label("s");
-                            }
-                        });
-                        ui.end_row();
+                                    );
+                                    ui.label("s");
+                                }
+                            });
+                            ui.end_row();
+                        }
                     }
 
                     if self.buffer.kind != ConnectionKind::FileSystem {
@@ -910,88 +983,92 @@ impl ConnectionSettingsDialog {
                     .num_columns(2)
                     .spacing([8.0, 6.0])
                     .show(ui, |ui| {
-                        ui.label("Retrieve method:");
-                        ComboBox::from_id_salt("retrieve_method_combo")
-                            .selected_text(match self.buffer.retrieve_method {
-                                RetrieveMethod::CGet => "C-GET (default)",
-                                RetrieveMethod::CMove => "C-MOVE",
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.buffer.retrieve_method,
-                                    RetrieveMethod::CGet, "C-GET (default)",
-                                );
-                                ui.selectable_value(
-                                    &mut self.buffer.retrieve_method,
-                                    RetrieveMethod::CMove, "C-MOVE",
-                                );
-                            });
-                        ui.end_row();
-
-                        if self.buffer.retrieve_method == RetrieveMethod::CMove {
-                            ui.label("Local Move AET:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.buffer.move_aet)
-                                    .hint_text("e.g. MY_SCU"),
-                            );
-                            ui.end_row();
-
-                            ui.label("Local Move port\n(optional):");
-                            ui.vertical(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.buffer.move_port)
-                                        .hint_text("e.g. 11112"),
-                                );
-                                if self.buffer.aet_is_ret_format() {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "AET is RET<n> format — port derived automatically if blank.",
-                                        )
-                                        .small()
-                                        .weak(),
+                        // Retrieval settings; nothing is retrieved from a
+                        // send-only target.
+                        if !self.buffer.is_send_only() {
+                            ui.label("Retrieve method:");
+                            ComboBox::from_id_salt("retrieve_method_combo")
+                                .selected_text(match self.buffer.retrieve_method {
+                                    RetrieveMethod::CGet => "C-GET (default)",
+                                    RetrieveMethod::CMove => "C-MOVE",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.buffer.retrieve_method,
+                                        RetrieveMethod::CGet, "C-GET (default)",
                                     );
-                                }
-                            });
+                                    ui.selectable_value(
+                                        &mut self.buffer.retrieve_method,
+                                        RetrieveMethod::CMove, "C-MOVE",
+                                    );
+                                });
                             ui.end_row();
 
-                            if self.buffer.move_port_error() {
-                                ui.label("");
-                                ui.label(
-                                    egui::RichText::new("⚠ Invalid port number (1–65535)")
-                                        .color(egui::Color32::RED)
-                                        .small(),
+                            if self.buffer.retrieve_method == RetrieveMethod::CMove {
+                                ui.label("Local Move AET:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.buffer.move_aet)
+                                        .hint_text("e.g. MY_SCU"),
                                 );
                                 ui.end_row();
-                            }
-                        }
 
-                        // One setting for both methods; only the operation
-                        // named in the labels differs.
-                        let (series_label, parallel_label) = match self.buffer.retrieve_method {
-                            RetrieveMethod::CGet => {
-                                ("Series C-GET (default)", "Parallel instance C-GET")
+                                ui.label("Local Move port\n(optional):");
+                                ui.vertical(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.buffer.move_port)
+                                            .hint_text("e.g. 11112"),
+                                    );
+                                    if self.buffer.aet_is_ret_format() {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "AET is RET<n> format — port derived automatically if blank.",
+                                            )
+                                            .small()
+                                            .weak(),
+                                        );
+                                    }
+                                });
+                                ui.end_row();
+
+                                if self.buffer.move_port_error() {
+                                    ui.label("");
+                                    ui.label(
+                                        egui::RichText::new("⚠ Invalid port number (1–65535)")
+                                            .color(egui::Color32::RED)
+                                            .small(),
+                                    );
+                                    ui.end_row();
+                                }
                             }
-                            RetrieveMethod::CMove => {
-                                ("Series C-MOVE (default)", "Parallel instance C-MOVE")
-                            }
-                        };
-                        ui.label("Retrieve mode:");
-                        ComboBox::from_id_salt("retrieve_mode_combo")
-                            .selected_text(match self.buffer.retrieve_mode {
-                                RetrieveMode::SeriesGet => series_label,
-                                RetrieveMode::ParallelInstanceGet => parallel_label,
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.buffer.retrieve_mode,
-                                    RetrieveMode::SeriesGet, series_label,
-                                );
-                                ui.selectable_value(
-                                    &mut self.buffer.retrieve_mode,
-                                    RetrieveMode::ParallelInstanceGet, parallel_label,
-                                );
-                            });
-                        ui.end_row();
+
+                            // One setting for both methods; only the operation
+                            // named in the labels differs.
+                            let (series_label, parallel_label) = match self.buffer.retrieve_method {
+                                RetrieveMethod::CGet => {
+                                    ("Series C-GET (default)", "Parallel instance C-GET")
+                                }
+                                RetrieveMethod::CMove => {
+                                    ("Series C-MOVE (default)", "Parallel instance C-MOVE")
+                                }
+                            };
+                            ui.label("Retrieve mode:");
+                            ComboBox::from_id_salt("retrieve_mode_combo")
+                                .selected_text(match self.buffer.retrieve_mode {
+                                    RetrieveMode::SeriesGet => series_label,
+                                    RetrieveMode::ParallelInstanceGet => parallel_label,
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.buffer.retrieve_mode,
+                                        RetrieveMode::SeriesGet, series_label,
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.buffer.retrieve_mode,
+                                        RetrieveMode::ParallelInstanceGet, parallel_label,
+                                    );
+                                });
+                            ui.end_row();
+                        }
 
                         ui.label("Use TLS:");
                         ui.checkbox(&mut self.buffer.use_tls, "DIMSE over TLS");
@@ -1113,6 +1190,8 @@ impl ConnectionSettingsDialog {
                 tls_client_cert: self.buffer.client_cert(),
                 tls_client_key: self.buffer.client_key(),
                 query_on_connect: self.buffer.query_on_connect,
+                default_query: None,
+                send_only: false,
                 change_poll_secs: self.buffer.change_poll_secs(),
                 archive_cache: self.buffer.archive_cache,
             };
@@ -1152,10 +1231,10 @@ impl ConnectionSettingsDialog {
             }
         });
 
-        // ── Send Destinations ─────────────────────────────────────────────
+        // ── Server Push Destinations ─────────────────────────────────────────────
         ui.add_space(8.0);
         ui.separator();
-        CollapsingHeader::new("Send Destinations")
+        CollapsingHeader::new("Server Push Destinations")
             .default_open(false)
             .show(ui, |ui| {
                 changed |= show_send_destinations(ui, send_destinations);
@@ -1480,7 +1559,9 @@ fn show_send_destinations(
 
     ui.label(
         egui::RichText::new(
-            "Named destinations for Send push modes (DIMSE AETs and DICOMweb URLs).",
+            "AE titles / URLs the source archive delivers to in the Send dialog's \
+             Server Push mode. The archive must know them; for Direct-mode \
+             targets, add a connection marked \"Send target only\".",
         )
         .small()
         .color(egui::Color32::from_gray(160)),
