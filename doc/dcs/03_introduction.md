@@ -4,7 +4,8 @@
 
 | Version | Date | Author | Changes |
 |---------|------|--------|---------|
-| 1.0 | 2026-05-09 | IHE-RO Tooling Group | Initial release |
+| 1.0 | 2026-05-09 | IHE-RO Tooling Group | Initial release (product 0.9.0) |
+| 1.1 | 2026-09-27 | IHE-RO Tooling Group | Product 0.9.9. Adds DICOM JSON instance encoding, SEND-RS, de-identification, non-standard DELETE and change feed, FHIR backend, mutual TLS, and C-MOVE level selection. Corrects the negotiated transfer syntaxes, Implementation Class UID, retry behaviour, and sub-operation status codes. |
 
 ## 3.2 Audience
 
@@ -12,11 +13,12 @@ This Conformance Statement is intended for PACS administrators, system integrato
 
 ## 3.3 Remarks
 
-The DICOM Browser is a desktop GUI application for browsing, retrieving, and transferring DICOM data. It supports three types of backends that can be selected independently for each connection:
+The DICOM Browser is a desktop GUI application for browsing, retrieving, and transferring DICOM data. It supports four types of backends that can be selected independently for each connection:
 
 - **DIMSE backend** (`AET@host:port` or `dimses://AET@host:port`): communicates with a remote DICOM node via DIMSE over TCP. Retrieval can use C-GET (default) or C-MOVE.
-- **DICOMWeb backend** (`http://...` or `https://...`): communicates with a DICOMWeb server via QIDO-RS, WADO-RS, and STOW-RS.
-- **File System backend** (local path): reads DICOM files directly from a local directory tree indexed by a SQLite database.
+- **DICOMweb backend** (`http://...` or `https://...`): communicates with a DICOMweb server via QIDO-RS, WADO-RS, and STOW-RS.
+- **FHIR backend** (`http://...` or `https://...` FHIR base URL): queries Patient and ImagingStudy resources on a FHIR R4/R5 server. Retrieval is delegated to the DICOMweb endpoint named in `ImagingStudy.endpoint`. FHIR itself is not a DICOM service and is covered here only where it affects DICOM behaviour.
+- **File System backend** (local path): reads DICOM Part 10 files directly from a local directory tree indexed by a SQLite database, and writes received instances into it.
 
 Any backend can be the source or destination of a Trans-Move operation (copying data from one backend to another).
 
@@ -31,7 +33,9 @@ Any backend can be the source or destination of a Trans-Move operation (copying 
 | **Transfer Syntax** | Encoding rules for a DICOM dataset (PS3.5) |
 | **Presentation Context** | A negotiated (Abstract Syntax, Transfer Syntax) pair within an association |
 | **Trans-Move** | Application feature for copying DICOM data between two backends |
-| **User Agent** | DICOMWeb client role (PS3.18): sends HTTP requests |
+| **User Agent** | DICOMweb client role (PS3.18): sends HTTP requests |
+| **Instance encoding** | Per-connection DICOMweb setting: instances travel as Part 10 (`application/dicom`) or as DICOM JSON metadata plus bulk data |
+| **Anonymizer** | Application feature that writes de-identified copies of instances (PS3.15 Annex E) |
 
 ## 3.5 Abbreviations
 
@@ -43,6 +47,8 @@ Any backend can be the source or destination of a Trans-Move operation (copying 
 | DA | Date (DICOM VR) |
 | DIMSE | DICOM Message Service Element |
 | DS | Decimal String (DICOM VR) |
+| FHIR | Fast Healthcare Interoperability Resources (HL7) |
+| JWT | JSON Web Token |
 | HTTP | HyperText Transfer Protocol |
 | HTTPS | HTTP over TLS |
 | IOD | Information Object Definition |
@@ -55,6 +61,7 @@ Any backend can be the source or destination of a Trans-Move operation (copying 
 | QIDO-RS | Query based on ID for DICOM Objects by RESTful Services (PS3.18) |
 | SH | Short String (DICOM VR) |
 | SNI | Server Name Indication (TLS extension) |
+| SEND-RS | Send transaction of the Studies Service (DICOMweb) |
 | SOP | Service-Object Pair |
 | STOW-RS | STore Over the Web by RESTful Services (PS3.18) |
 | TLS | Transport Layer Security |
@@ -78,5 +85,7 @@ Any backend can be the source or destination of a Trans-Move operation (copying 
 | DICOM PS3.7 | Message Exchange |
 | DICOM PS3.8 | Network Communication Support for Message Exchange |
 | DICOM PS3.15 | Security and System Management Profiles |
+| DICOM PS3.16 | Content Mapping Resource (CID 7050) |
 | DICOM PS3.18 | Web Services |
+| HL7 FHIR R4 / R5 | ImagingStudy, Patient, Endpoint, Subscription resources |
 | RFC 8446 | The Transport Layer Security (TLS) Protocol Version 1.3 |
