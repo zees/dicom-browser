@@ -50,7 +50,12 @@ impl DicomwebBackend {
             )));
         }
 
-        let results = resp.json::<Vec<Value>>().map_err(|e| {
+        let status = resp.status();
+        let body = resp.bytes().map_err(|e| {
+            error!("QIDO-RS reading body from {request_url} failed: {e}");
+            BackendError(format!("DICOMweb request failed for {url}: {e}"))
+        })?;
+        let results = parse_qido_body(status, &body).map_err(|e| {
             error!("QIDO-RS invalid JSON from {request_url}: {e}");
             BackendError(format!("Invalid DICOMweb JSON response for {url}: {e}"))
         })?;
@@ -143,6 +148,21 @@ impl DicomwebBackend {
 
 /// Group STUDY-level QIDO-RS results into patients — by Patient ID, or by name
 /// when the ID is empty.
+/// Decode a successful QIDO-RS response body.
+///
+/// PS3.18 lets an origin server answer "no matches" with
+/// `204 No Content`, and some answer `200` with an empty body; both mean an
+/// empty result, not malformed JSON.
+fn parse_qido_body(
+    status: reqwest::StatusCode,
+    body: &[u8],
+) -> Result<Vec<Value>, serde_json::Error> {
+    if status == reqwest::StatusCode::NO_CONTENT || body.trim_ascii().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_slice(body)
+}
+
 fn group_study_datasets(datasets: &[Value]) -> Vec<Patient> {
     let mut grouped: BTreeMap<String, Patient> = BTreeMap::new();
 
@@ -187,4 +207,39 @@ fn group_study_datasets(datasets: &[Value]) -> Vec<Patient> {
     }
 
     grouped.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_qido_body;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn no_content_is_an_empty_result() {
+        assert!(
+            parse_qido_body(StatusCode::NO_CONTENT, b"")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_empty_ok_body_is_an_empty_result() {
+        assert!(
+            parse_qido_body(StatusCode::OK, b" \r\n")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_json_array_is_parsed() {
+        let got = parse_qido_body(StatusCode::OK, br#"[{"0020000D":{"vr":"UI"}}]"#).unwrap();
+        assert_eq!(got.len(), 1);
+    }
+
+    #[test]
+    fn malformed_json_is_still_an_error() {
+        assert!(parse_qido_body(StatusCode::OK, b"<html>").is_err());
+    }
 }

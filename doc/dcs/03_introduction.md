@@ -5,7 +5,7 @@
 | Version | Date | Author | Changes |
 |---------|------|--------|---------|
 | 1.0 | 2026-05-09 | IHE-RO Tooling Group | Initial release (product 0.9.0) |
-| 1.1 | 2026-09-27 | IHE-RO Tooling Group | Product 0.9.9. Adds DICOM JSON instance encoding, SEND-RS, de-identification, non-standard DELETE and change feed, FHIR backend, mutual TLS, and C-MOVE level selection. Corrects the negotiated transfer syntaxes, Implementation Class UID, retry behaviour, and sub-operation status codes. |
+| 1.1 | 2026-09-27 | IHE-RO Tooling Group | Product 0.9.9. Adds DICOM JSON instance encoding, SEND-RS, de-identification, non-standard DELETE and change feed, FHIR backend, mutual TLS, and C-MOVE level selection. Corrects the negotiated transfer syntaxes, Implementation Class UID, retry behaviour, and sub-operation status codes. C-GET now proposes RT Ion Plan Storage and SCP/SCU Role Selection; QIDO-RS 204 is read as no matches. |
 
 ## 3.2 Audience
 

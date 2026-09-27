@@ -13,6 +13,7 @@ use super::pdu::{
 use dicom_core::{DataElement, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
+use dicom_ul::ClientAssociationOptions;
 use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
 use log::{debug, error, info, warn};
 use std::time::Duration;
@@ -47,18 +48,10 @@ impl DimseBackend {
         );
 
         for &sc in STORAGE_CLASSES {
-            opts = if RT_IMPLICIT_ONLY.contains(&sc) {
-                opts.with_presentation_context(sc, vec![IMPLICIT_VR_LE])
-            } else {
-                opts.with_abstract_syntax(sc)
-            };
+            opts = with_store_sub_op_context(opts, sc);
         }
         if !STORAGE_CLASSES.contains(&sop_class_uid) {
-            opts = if RT_IMPLICIT_ONLY.contains(&sop_class_uid) {
-                opts.with_presentation_context(sop_class_uid, vec![IMPLICIT_VR_LE])
-            } else {
-                opts.with_abstract_syntax(sop_class_uid)
-            };
+            opts = with_store_sub_op_context(opts, sop_class_uid);
         }
 
         let mut assoc = establish_dimse_assoc_retrying(opts, &self.config, "C-GET")?;
@@ -343,11 +336,7 @@ impl DimseBackend {
         );
 
         for &sc in STORAGE_CLASSES {
-            opts = if RT_IMPLICIT_ONLY.contains(&sc) {
-                opts.with_presentation_context(sc, vec![IMPLICIT_VR_LE])
-            } else {
-                opts.with_abstract_syntax(sc)
-            };
+            opts = with_store_sub_op_context(opts, sc);
         }
 
         let mut assoc = establish_dimse_assoc_retrying(opts, &self.config, "C-GET series")?;
@@ -519,6 +508,25 @@ impl DimseBackend {
     }
 }
 
+/// Propose `sop_class` for the C-STORE sub-operations of a C-GET, with an
+/// SCP/SCU Role Selection item claiming the SCP role (PS3.7 D.3.3.4).
+///
+/// On a C-GET association the requestor receives the instances, so it acts as
+/// Storage SCP. Without the role item the default applies — requestor is SCU
+/// only — and a strict archive (e.g. dcmqrscp) refuses the sub-operations.
+/// The SCU role is not claimed: nothing is ever stored *to* the peer here.
+fn with_store_sub_op_context<'a>(
+    opts: ClientAssociationOptions<'a>,
+    sop_class: &'a str,
+) -> ClientAssociationOptions<'a> {
+    let opts = if RT_IMPLICIT_ONLY.contains(&sop_class) {
+        opts.with_presentation_context(sop_class, vec![IMPLICIT_VR_LE])
+    } else {
+        opts.with_abstract_syntax(sop_class)
+    };
+    opts.with_role_selection(sop_class, false, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::pdu::{
@@ -526,7 +534,9 @@ mod tests {
     };
     use super::*;
     use crate::config::DimseConfig;
-    use dicom_ul::association::server::ServerAssociationOptions;
+    use dicom_ul::association::Association;
+    use dicom_ul::association::server::{Negotiation, ServerAssociationOptions};
+    use dicom_ul::pdu::RequestorRoles;
     use std::net::TcpListener;
 
     const CT_IMAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
@@ -547,6 +557,19 @@ mod tests {
         store_rsp_status: Option<u16>,
         /// The viewer released the association after the C-GET completed.
         released: bool,
+        /// Roles the viewer asked for on CT Image Storage (the archive
+        /// grants whatever is proposed, so this is the request).
+        ct_roles: Option<RequestorRoles>,
+    }
+
+    /// Grants every proposed role, so the negotiated roles show what the
+    /// requestor asked for.
+    struct GrantRoles;
+
+    impl Negotiation for GrantRoles {
+        fn negotiate_roles(&self, _: &str, scu: bool, scp: bool) -> Option<RequestorRoles> {
+            Some(RequestorRoles { scu, scp })
+        }
     }
 
     /// A one-shot C-GET archive on a local port: answers the first C-GET-RQ
@@ -568,7 +591,8 @@ mod tests {
             for &sc in STORAGE_CLASSES {
                 opts = opts.with_abstract_syntax(sc);
             }
-            let mut assoc = opts.establish(stream).unwrap();
+            let mut assoc = opts.with_negotiation(GrantRoles).establish(stream).unwrap();
+            saw.ct_roles = Some(assoc.requestor_roles_for(CT_IMAGE));
             let pcs = assoc.presentation_contexts().to_vec();
             let get_pc = pcs
                 .iter()
@@ -706,5 +730,25 @@ mod tests {
         assert!(got.is_err());
         assert_eq!(saw.store_rsp_status, Some(0x0000), "{saw:?}");
         assert!(saw.released, "{saw:?}");
+    }
+
+    /// The requestor receives the sub-operations, so it must claim the Storage
+    /// SCP role for them (PS3.7 D.3.3.4) — and only that role.
+    #[test]
+    fn storage_contexts_claim_the_scp_role() {
+        let (addr, archive) = fake_archive(Payload::Dataset(ct_dataset("1.2.3.6")), "1.2.3.6");
+        backend_for(addr)
+            .do_cget("1.2.3", "1.2.3.1", "1.2.3.6", CT_IMAGE)
+            .expect("the instance");
+        let saw = archive.join().expect("fake archive");
+
+        assert_eq!(
+            saw.ct_roles,
+            Some(RequestorRoles {
+                scu: false,
+                scp: true
+            }),
+            "{saw:?}"
+        );
     }
 }

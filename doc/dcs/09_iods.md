@@ -88,10 +88,11 @@ RT-specific classes (marked †) are proposed with **Implicit VR Little Endian o
 | RT Dose Storage † | 1.2.840.10008.5.1.4.1.1.481.2 | Yes |
 | RT Structure Set Storage † | 1.2.840.10008.5.1.4.1.1.481.3 | Yes |
 | RT Plan Storage † | 1.2.840.10008.5.1.4.1.1.481.5 | Yes |
+| RT Ion Plan Storage † | 1.2.840.10008.5.1.4.1.1.481.8 | Yes |
 
-**Dynamically proposed classes.** For an IMAGE-level C-GET of an instance whose SOP Class is not listed above, one additional presentation context for that class is proposed. RT Ion Plan Storage (1.2.840.10008.5.1.4.1.1.481.8) is proposed this way with Implicit VR Little Endian only. All other classes get Explicit and Implicit VR Little Endian.
+**Dynamically proposed classes.** For an IMAGE-level C-GET of an instance whose SOP Class is not listed above, one additional presentation context for that class is proposed, with Explicit and Implicit VR Little Endian.
 
-Examples are Segmentation, Key Object Selection, Spatial Registration, Deformable Spatial Registration, RT Ion Plan, and Ultrasound. Such classes cannot be received by a SERIES-level C-GET, so for series of these classes use `retrieve_mode = "parallel_instance_get"` or C-MOVE.
+Examples are Segmentation, Key Object Selection, Spatial Registration, Deformable Spatial Registration, and Ultrasound. Such classes cannot be received by a SERIES-level C-GET, so for series of these classes use `retrieve_mode = "parallel_instance_get"` or C-MOVE.
 
 ## 9.3 C-FIND Query and Return Key Attributes
 
