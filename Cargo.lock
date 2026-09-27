@@ -1097,6 +1097,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "dicom-json"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17a0468bd66f606d21d05773b86166302e192ab74dd2347b6895985f4b5d84e"
+dependencies = [
+ "base64 0.22.1",
+ "dicom-core",
+ "dicom-dictionary-std",
+ "dicom-object",
+ "num-traits",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "dicom-object"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1188,10 +1204,12 @@ name = "dicom_browser"
 version = "0.9.9"
 dependencies = [
  "bytemuck",
+ "bytes",
  "chrono",
  "dicom-core",
  "dicom-dictionary-std",
  "dicom-encoding",
+ "dicom-json",
  "dicom-object",
  "dicom-parser",
  "dicom-pixeldata",

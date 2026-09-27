@@ -187,21 +187,31 @@ fn decode_reg_series(
     drop(result_tx);
 
     // Retrieval thread.
-    {
+    let retrieval = {
         let backend_r = Arc::clone(&backend);
         let study = study_uid.to_owned();
         let series = series_uid.to_owned();
         std::thread::spawn(move || {
-            if let Err(e) = backend_r.get_series_objects(&study, &series, &mut |obj| {
+            let result = backend_r.get_series_objects(&study, &series, &mut |obj| {
                 let _ = obj_tx.send(obj);
-            }) {
+            });
+            if let Err(e) = &result {
                 error!("REG series retrieval error: {e}");
             }
-        });
-    }
+            result
+        })
+    };
 
     let instances: Vec<RegInstanceResult> =
         result_rx.into_iter().collect::<Result<Vec<_>, String>>()?;
+
+    // Nothing arrived: report why instead of an unexplained empty series.
+    if instances.is_empty() {
+        return Err(match retrieval.join() {
+            Ok(Err(e)) => format!("Could not retrieve series {series_uid}: {e}"),
+            _ => format!("Series {series_uid} returned no instances."),
+        });
+    }
 
     Ok(instances)
 }

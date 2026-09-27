@@ -2,68 +2,111 @@
 
 ## 6.1 General Configuration Parameters
 
-The browser stores connection history in `connections.toml` and application settings in `settings.toml` in the platform configuration directory (`~/.config/dicom_browser/` on Linux, `%APPDATA%\dicom_browser\` on Windows). Configuration is managed through the graphical user interface.
+The browser stores connections in `connections.toml` and application settings in `settings.toml`, both in the platform configuration directory (`~/.config/dicom_browser/` on Linux, `%APPDATA%\dicom_browser\` on Windows). Configuration is managed through the graphical user interface.
+
+Global settings (in `settings.toml`) that affect DICOM behaviour:
 
 | Parameter | Config Key | Type | Default | Description |
 |-----------|------------|------|---------|-------------|
-| Log level | `log_level` | string | `"info"` | `"error"`, `"warn"`, `"info"`, `"debug"`, `"trace"` (in `settings.toml`) |
+| Log level | `log_level` | string | `"info"` | `"error"`, `"warn"`, `"info"`, `"debug"`, `"trace"` |
+| C-FIND character set | `cfind_charset` | string | ISO_IR 192 | Specific Character Set declared in C-FIND identifiers: ISO_IR 192, 100, 101, 144, or none (see 1.7) |
+| Query check-in | `query_checkin_secs` | integer | `10` | How long a query may run before the UI asks whether to keep waiting. A query is never cancelled without the user's consent. `0` never asks |
+| Archive tree cache | `archive_tree_cache` | bool | `true` | Site-wide switch for remembering remote archive trees (8.7.3). Turning it off deletes what is stored |
+| Archive tree cache size / age | `archive_tree_cache_mb`, `archive_tree_max_age_hours` | integer | `256`, `24` | Size cap, and the time after which a remembered tree is fully re-queried |
+| FHIR webhook port | `webhook_bind_port` | integer | `9090` | Local port of the FHIR rest-hook listener (8.3) |
+| Download layout | `download_store_layout` | string | `patient_study_series` | Folder layout for the tree's "Download…" action |
+
+Connection settings common to DIMSE, DICOMweb, FHIR and file system connections:
+
+| Parameter | Config Key | Type | Default | Description |
+|-----------|------------|------|---------|-------------|
+| Connection name | `name` | string | — | Optional human-readable label |
+| Query on connect | `query_on_connect` | bool | `true` | Run a study query as soon as a tab connects |
+| Default query | `default_query` | string | — | Patient name/ID pre-filled into the first query |
+| Send-only | `send_only` | bool | `false` | A Trans-Move destination only; not offered for browsing (DIMSE, DICOMweb, file system) |
+| Archive cache | `archive_cache` | string | `remember_and_update` | `remember_and_update`, `probe_state_only` (no patient data on disk), or `off` (DIMSE, DICOMweb, FHIR; see 8.7.3) |
 
 ## 6.2 Configuration of DIMSE Services
 
-DIMSE connections are stored as entries in the `connections` array in `connections.toml` with `type = "dimse"`.
+DIMSE connections are stored as entries in the `connections` array in `connections.toml` with `type = "dimse"`. All DIMSE services share the association parameters below; there are no service-specific settings.
 
 ### 6.2.1 Verification Service Configuration
 
-Uses the same association parameters as all DIMSE services (see 6.2.7).
+Uses the common DIMSE parameters (6.2.7).
+
+### 6.2.2 Modality Worklist Service Configuration
+
+Not applicable.
+
+### 6.2.3 Modality Performed Procedure Step Service Configuration
+
+Not applicable.
+
+### 6.2.4 Unified Procedure Step Service Configuration
+
+Not applicable.
 
 ### 6.2.5 Storage Service Configuration
 
-Uses the same association parameters as all DIMSE services (see 6.2.7). No separate storage-specific settings.
+Uses the common DIMSE parameters (6.2.7). `cstore_chunk_size` and `max_associations` control Trans-Move batching (5.2.5.1).
+
+### 6.2.6 Storage Commitment Service Configuration
+
+Not applicable.
 
 ### 6.2.7 Query/Retrieve Service Configuration
 
 | Parameter | Config Key | Type | Default | Description |
 |-----------|------------|------|---------|-------------|
 | Remote address | `address` | string | — | `AET@host:port` or `dimses://AET@host:port` |
-| Connection name | `name` | string | — | Optional human-readable label |
 | Calling AE title | `calling_ae_title` | string | `"DICOM_BROWSER"` | AE title used for outbound associations |
 | Retrieve method | `retrieve_method` | string | `"c_get"` | `"c_get"` or `"c_move"` |
 | Retrieve mode | `retrieve_mode` | string | `"series_get"` | `"series_get"` (series level where a whole series is needed) or `"parallel_instance_get"` (instance level, in parallel). Applies to C-GET and C-MOVE despite the names; see 5.2.7.3 and 5.2.7.5 |
-| C-MOVE AE title | `move_aet` | string | (calling AET) | Local AE title advertised to SCP as C-MOVE destination |
-| C-MOVE port | `move_port` | integer | (derived from AET) | Local TCP port for the transient C-MOVE SCP listener |
-| Connection timeout | `connection_timeout_secs` | integer | `10` | TCP connect and association establishment timeout |
+| C-MOVE AE title | `move_aet` | string | (calling AET) | Local AE title sent as Move Destination and used by the transient SCP |
+| C-MOVE port | `move_port` | integer | (derived) | Local TCP port of the transient C-MOVE SCP. If unset, `<port>` from a C-MOVE AE title of the form `RET<port>`, else `11112` |
+| Connection timeout | `connection_timeout_secs` | integer | `10` | TCP connect, association establishment, and write timeout |
 | Response timeout | `response_timeout_secs` | integer | `0` | Read timeout for DIMSE responses (0 = no timeout) |
-| Max PDU length | `max_pdu_length` | integer | `65536` | Maximum PDU receive size in bytes |
-| Transfer PDU length | `transfer_pdu_length` | integer | `0` | Max PDU size for retrieval associations (0 = use `max_pdu_length`) |
-| Max associations | `max_associations` | integer | `10` | Max concurrent outbound associations (default 100 per UI display, stored as 10) |
-| C-STORE batch size | `cstore_chunk_size` | integer | `25` | Max C-STORE operations sent per association in Trans-Move direct sends |
-| JWT token | `jwt_token` | string | — | Bearer token for User Identity Negotiation |
-| Use TLS | `use_tls` | bool | `false` | Enable DICOM-TLS on outbound associations |
+| Max PDU length | `max_pdu_length` | integer | `262144` | Maximum PDU receive size in bytes |
+| Transfer PDU length | `transfer_pdu_length` | integer | `0` | Max PDU receive size for C-GET/C-MOVE associations and the transient SCP (0 = use `max_pdu_length`) |
+| Max associations | `max_associations` | integer | `10` | Max concurrent outbound associations per connection |
+| C-STORE batch size | `cstore_chunk_size` | integer | `25` | Max C-STORE operations per association in Trans-Move direct sends |
+| JWT token | `jwt_token` | string | — | Token for User Identity Negotiation |
+| Use TLS | `use_tls` | bool | `false` | Enable DICOM-TLS on outbound associations (also implied by a `dimses://` address) |
 | TLS server name | `tls_server_name` | string | — | SNI hostname for DICOM-TLS (derived from address host when absent) |
 | Client certificate | `tls_client_cert` | string | — | Path to a PEM certificate chain (leaf first) presented for mutual TLS |
 | Client key | `tls_client_key` | string | — | Path to the PEM private key for `tls_client_cert` (absent = key is in the certificate file) |
 
 Client certificates are stored as file paths; no key material is written to `connections.toml`. Only unencrypted PKCS#8, PKCS#1 and SEC1 keys are accepted. Convert a PKCS#12 archive with `openssl pkcs12 -in id.pfx -nodes -out id.pem` and an encrypted key with `openssl pkcs8 -topk8 -nocrypt -in key.pem -out key-nocrypt.pem`.
 
+The destination AE title of a C-MOVE Push (5.2.7.5.1) is entered for each transfer, not stored.
+
 ## 6.3 Configuration of DICOM Web Services
 
-DICOMWeb connections are stored as entries in the `connections` array in `connections.toml` with `type = "dicom_web"`.
+DICOMweb connections are stored as entries in the `connections` array in `connections.toml` with `type = "dicom_web"`.
 
 | Parameter | Config Key | Type | Default | Description |
 |-----------|------------|------|---------|-------------|
-| Base URL | `address` | string | — | Base URL of the DICOMWeb server (e.g. `https://pacs.example.org/wado`) |
-| Connection name | `name` | string | — | Optional human-readable label |
+| Base URL | `address` | string | — | Base URL of the DICOMweb server (e.g. `https://pacs.example.org/wado`) |
 | JWT token | `jwt_token` | string | — | Bearer token for `Authorization: Bearer` header |
 | Client certificate | `tls_client_cert` | string | — | Path to a PEM certificate chain (leaf first) presented for mutual TLS |
 | Client key | `tls_client_key` | string | — | Path to the PEM private key for `tls_client_cert` (absent = key is in the certificate file) |
+| Instance encoding | `instance_encoding` | `part10` \| `json` | `part10` | How instances travel on WADO-RS retrieve and STOW-RS store: Part-10 (`application/dicom`) or DICOM JSON metadata + bulk data. `part10` is not written to the file. |
+| Change poll interval | `change_poll_secs` | integer | `30` | Seconds between change-feed polls (5.3.4.2). `0` disables polling. Has no effect unless the server advertises a feed |
 
-The same two client-certificate keys are accepted for FHIR connections, and follow the same rules as for DIMSE (see 6.2): paths only, unencrypted PEM keys only. A client certificate is presented only when the server requests one, so configuring it is harmless against servers that do not.
+FHIR connections (`type = "fhir"`) accept `address`, `jwt_token`, `tls_client_cert` and `tls_client_key` with the same meaning. They also accept `webhook_callback_url`, the URL the FHIR server should call for rest-hook notifications (default `http://localhost:{webhook_bind_port}`). The credentials are reused for the DICOMweb endpoint the FHIR server names (8.6).
 
-TLS configuration (certificate trust) is managed globally via the in-application certificate trust workflow, which stores trusted PEM certificates in `~/.config/dicom_browser/trusted_certs.pem`.
+The client-certificate keys follow the same rules as for DIMSE (6.2): paths only, and unencrypted PEM keys only. A client certificate is presented only when the server requests one, so configuring it is harmless against servers that do not.
+
+Certificate trust is managed globally through the in-application certificate trust workflow, which stores trusted PEM certificates in `trusted_certs.pem` in the configuration directory.
+
+The destination URL of a SEND-RS Push (5.3.2.5) is entered for each transfer, not stored.
 
 ## 6.4 Configuration of Media Storage Service
 
-Not implemented.
+Not applicable (no Media Storage Application Profile, see 1.4). File system connections (`type = "file_system"`) have two settings:
+
+- `store_layout`: `flat`, `patient`, or `patient_study_series` (default). The folder layout in which received instances are written.
+- `watch`: `off`, `native` (default), or polling. Whether to track changes made to the folder by other programs.
 
 ## 6.5 Configuration of Real-Time Video Service
 
@@ -71,4 +114,4 @@ Not implemented.
 
 ## 6.6 Configuration of Audit Trail – Syslog
 
-Not implemented. Logging is performed to a file in `~/.config/dicom_browser/logs/` and to stdout via the `simplelog` / `log` framework. Log entries include timestamps, log level, operation name, peer address, and relevant UIDs.
+Not implemented. Logging is performed to a file in the `logs/` folder of the configuration directory and to stdout via the `simplelog` / `log` framework. Log entries include timestamps, log level, operation name, peer address, and relevant UIDs. They are not in the PS3.15 Audit Message format and are not sent to a syslog server.

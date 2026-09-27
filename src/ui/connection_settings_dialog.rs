@@ -5,7 +5,7 @@ use egui::{Button, CollapsingHeader, ComboBox, Grid, ScrollArea, Ui};
 
 use crate::config::{
     ArchiveCacheMode, Connection, DicomWebConfig, DimseConfig, FhirConfig, FileSystemConfig,
-    RetrieveMethod, RetrieveMode, StoreLayout, WatchMode,
+    InstanceEncoding, RetrieveMethod, RetrieveMode, StoreLayout, WatchMode,
 };
 use crate::sqlite_cache::archive_key;
 
@@ -42,6 +42,9 @@ struct Capabilities {
     stow_mime_types: Vec<String>,
     send_mime_types: Vec<String>,
     query_parameters: Vec<String>,
+    /// The connection's configured instance encoding, to flag when the server
+    /// does not list its media type (plan-49). Advisory only.
+    instance_encoding: InstanceEncoding,
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +127,29 @@ fn archive_cache_hint(mode: ArchiveCacheMode) -> &'static str {
     }
 }
 
+/// Whether a service's advertised media types leave `media_type` out.
+///
+/// An empty list means "not advertised", not "unsupported", so it never flags.
+/// Entries may carry parameters (`multipart/related; type="application/dicom"`);
+/// the `type=` parameter counts as well as the bare type, so
+/// `application/dicom+json` does not pass for `application/dicom` or vice versa.
+fn media_type_unlisted(listed: &[String], media_type: &str) -> bool {
+    if listed.is_empty() {
+        return false;
+    }
+    !listed.iter().any(|entry| {
+        let mut parts = entry.split(';').map(str::trim);
+        let bare = parts.next().unwrap_or_default();
+        bare.eq_ignore_ascii_case(media_type)
+            || parts.any(|p| {
+                p.split_once('=').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("type")
+                        && v.trim().trim_matches('"').eq_ignore_ascii_case(media_type)
+                })
+            })
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Edit buffer
 // ---------------------------------------------------------------------------
@@ -144,6 +170,8 @@ struct EntryEditBuffer {
     // Remote kinds — what this connection may remember about its archive
     // between sessions (plan-46 §6.1).
     archive_cache: ArchiveCacheMode,
+    // DICOMweb — how instances travel on retrieve and store (plan-49).
+    instance_encoding: InstanceEncoding,
     // FileSystem — folder layout used when storing into this connection.
     store_layout: StoreLayout,
     // FileSystem — watch the folder for outside changes while a tab has it open.
@@ -191,6 +219,7 @@ impl Default for EntryEditBuffer {
             watch_poll_secs: WatchMode::DEFAULT_POLL_SECS.to_string(),
             change_poll_secs: DicomWebConfig::DEFAULT_CHANGE_POLL_SECS.to_string(),
             archive_cache: ArchiveCacheMode::default(),
+            instance_encoding: InstanceEncoding::default(),
             jwt_token: String::new(),
             webhook_callback_url: String::new(),
             retrieve_method: RetrieveMethod::default(),
@@ -256,6 +285,7 @@ impl EntryEditBuffer {
         buf.archive_cache = c.archive_cache();
         if let Connection::DicomWeb(d) = c {
             buf.change_poll_secs = d.change_poll_secs.to_string();
+            buf.instance_encoding = d.instance_encoding;
         }
         if let Connection::FileSystem(d) = c {
             buf.store_layout = d.store_layout;
@@ -330,6 +360,7 @@ impl EntryEditBuffer {
                 send_only: self.send_only,
                 change_poll_secs: self.change_poll_secs(),
                 archive_cache: self.archive_cache,
+                instance_encoding: self.instance_encoding,
             }),
             ConnectionKind::Fhir => Connection::Fhir(FhirConfig {
                 name,
@@ -870,6 +901,47 @@ impl ConnectionSettingsDialog {
                         ui.end_row();
                     }
 
+                    // Shown for send-only targets too: STOW-RS uses it.
+                    if self.buffer.kind == ConnectionKind::DicomWeb {
+                        ui.label("Instance encoding:");
+                        ui.vertical(|ui| {
+                            egui::ComboBox::from_id_salt("dicomweb_instance_encoding")
+                                .selected_text(self.buffer.instance_encoding.label())
+                                .width(280.0)
+                                .show_ui(ui, |ui| {
+                                    for enc in InstanceEncoding::ALL {
+                                        ui.selectable_value(
+                                            &mut self.buffer.instance_encoding,
+                                            enc,
+                                            enc.label(),
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "How instances are transferred on retrieve (WADO-RS) and \
+                                     store (STOW-RS). Queries always use JSON.\n\n\
+                                     JSON + bulk data suits servers or gateways that do not \
+                                     serve or accept application/dicom. Retrieved objects are \
+                                     rebuilt from JSON, so they are equivalent to the stored \
+                                     ones but not byte-identical.",
+                                );
+                            ui.label(
+                                egui::RichText::new(match self.buffer.instance_encoding {
+                                    InstanceEncoding::Part10 => {
+                                        "Part-10 files, as stored. Works with most servers."
+                                    }
+                                    InstanceEncoding::Json => {
+                                        "Metadata as JSON, pixel data fetched separately."
+                                    }
+                                })
+                                .weak()
+                                .small(),
+                            );
+                        });
+                        ui.end_row();
+                    }
+
                     if self.buffer.kind == ConnectionKind::FileSystem {
                         ui.label("Store layout:");
                         egui::ComboBox::from_id_salt("fs_store_layout")
@@ -1194,6 +1266,7 @@ impl ConnectionSettingsDialog {
                 send_only: false,
                 change_poll_secs: self.buffer.change_poll_secs(),
                 archive_cache: self.buffer.archive_cache,
+                instance_encoding: self.buffer.instance_encoding,
             };
             self.spawn_capabilities(i, cfg);
             self.capabilities_dialog_idx = Some(i);
@@ -1382,6 +1455,7 @@ impl ConnectionSettingsDialog {
                         query_parameters: qido
                             .map(|s| s.query_parameters.clone())
                             .unwrap_or_default(),
+                        instance_encoding: config.instance_encoding,
                     })
                 }
             };
@@ -1467,6 +1541,24 @@ impl ConnectionSettingsDialog {
                                 ui.end_row();
                             }
                         });
+                    // Advisory only (plan-49): nothing is blocked and the
+                    // setting is never changed on the user's behalf.
+                    let enc = caps.instance_encoding;
+                    for (service, listed) in [
+                        ("WADO-RS", &caps.wado_mime_types),
+                        ("STOW-RS", &caps.stow_mime_types),
+                    ] {
+                        if media_type_unlisted(listed, enc.media_type()) {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(220, 160, 0),
+                                format!(
+                                    "⚠ {service} does not list {} — the connection's \
+                                     Instance encoding may be refused.",
+                                    enc.media_type()
+                                ),
+                            );
+                        }
+                    }
                     if !caps.query_parameters.is_empty() {
                         CollapsingHeader::new(format!(
                             "QIDO-RS query parameters ({})",
@@ -1671,4 +1763,32 @@ fn show_send_destinations(
     });
 
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::media_type_unlisted;
+
+    fn list(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn an_empty_list_is_not_advertised_rather_than_unsupported() {
+        assert!(!media_type_unlisted(&[], "application/dicom+json"));
+    }
+
+    #[test]
+    fn listed_types_match_bare_or_as_the_multipart_type_parameter() {
+        let wado = list(&[
+            "multipart/related; type=\"application/dicom\"",
+            "application/octet-stream",
+        ]);
+        assert!(!media_type_unlisted(&wado, "application/dicom"));
+        assert!(media_type_unlisted(&wado, "application/dicom+json"));
+
+        let json = list(&["application/dicom+json"]);
+        assert!(!media_type_unlisted(&json, "application/dicom+json"));
+        assert!(media_type_unlisted(&json, "application/dicom"));
+    }
 }

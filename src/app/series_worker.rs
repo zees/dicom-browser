@@ -287,7 +287,11 @@ pub(super) fn decode_series_frames(
     // the first object arrives. 0 means "not known", which keeps the
     // indeterminate spinner (plan-32 §3.6).
     let retrieve_total = Arc::new(AtomicUsize::new(0));
-    {
+    // The retrieval result is read once the decode side has drained: a
+    // series where nothing arrived must end the tab with the backend's error
+    // (e.g. a DICOMweb server refusing the configured encoding), not with an
+    // empty `SeriesViewerDone` that leaves it "building" forever.
+    let retrieval = {
         let backend_r = Arc::clone(&backend);
         let retrieve_total = Arc::clone(&retrieve_total);
         std::thread::spawn(move || {
@@ -299,11 +303,12 @@ pub(super) fn decode_series_frames(
                     let _ = obj_tx.send(obj);
                 },
             );
-            if let Err(e) = result {
+            if let Err(e) = &result {
                 error!("Series retrieval error: {e}");
             }
-        });
-    }
+            result
+        })
+    };
 
     // ── Collect decoded results and forward to the UI ────────────────────────
     let mut wl_sent = false;
@@ -421,6 +426,31 @@ pub(super) fn decode_series_frames(
                 return;
             }
         }
+    }
+
+    // `result_rx` only closes once the retrieval thread has dropped `obj_tx`,
+    // so this join does not wait on the network.
+    let retrieval_error = match retrieval.join() {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(_) => Some("Series retrieval thread panicked.".to_owned()),
+    };
+    if retrieved == 0 {
+        let error = retrieval_error
+            .unwrap_or_else(|| "No instances could be retrieved for this series.".to_owned());
+        let _ = tx.send(TaskResult::SeriesViewerError {
+            tab_idx,
+            error: format!("Could not retrieve series: {error}"),
+        });
+        ctx.request_repaint();
+        return;
+    }
+    if let Some(error) = retrieval_error {
+        // Some instances made it: build what we have and say what is missing.
+        let _ = tx.send(TaskResult::SeriesViewerWarning {
+            tab_idx,
+            message: format!("Series retrieval was incomplete: {error}"),
+        });
     }
 
     // Now the actual frame count is known.

@@ -295,6 +295,7 @@ Opened with the ⚙ button in the address bar. Manages the list of saved connect
 | **Remember this archive** | DIMSE / DICOMWeb / FHIR | What this connection may keep between sessions: *Show last view, then update* (default), *Update faster, but store nothing*, or *Always query in full*. See below. |
 | **Store layout** | File System | Folder structure used when data is *stored into* this folder: *Patient / Study / Series folders* (default), *Patient folder*, or *Flat (all files in root)*. See below. |
 | **Watch folder** | File System | Notice changes made to the folder by other programs while it is open in a tab: *Watch for changes* (default), *Poll* with an interval, or *Off*. See below. |
+| **Instance encoding** | DICOMWeb | How images and other objects are transferred when retrieving and sending: *Binary (application/dicom)* (default) or *JSON + bulk data (application/dicom+json)*. Shown for send-only targets too. See below. |
 | **JWT token (optional)** | DIMSE / DICOMWeb / FHIR | Bearer token sent as `Authorization: Bearer …` (and via DIMSE User Identity for DIMSE) |
 | **Retrieve method** | DIMSE | *C-GET (default)* or *C-MOVE*. C-MOVE reveals **Local Move AET** and an optional **Local Move port** for the local receiver. |
 | **Retrieve mode** | DIMSE | *Series C-GET (default)* or *Parallel instance C-GET*; with C-MOVE, *Series C-MOVE (default)* or *Parallel instance C-MOVE*. With *Series C-MOVE*, a whole series (opened, exported, or all referenced by a structure set) is one series-level request, while a single object such as an RT Dose is fetched on its own, never with its series. *Parallel instance* fetches everything image by image, up to **max associations** at once. |
@@ -330,6 +331,29 @@ directly in the root.
 - *Always query in full* — remember nothing; every connect queries the archive completely, as before this feature existed.
 
 Switching a connection away from *Show last view, then update* **deletes** that archive's stored list immediately. A file system connection has no such setting: its own folder index already serves the same purpose.
+
+**Instance encoding (DICOMWeb).** Searching always uses JSON; this setting only
+governs how whole objects travel. *Binary* transfers each object as the DICOM file
+the archive stores, and works with most servers. *JSON + bulk data* transfers an
+object's attributes as JSON and its pixel data (and other large binary values)
+separately — for servers or gateways that do not serve or accept
+`application/dicom`. It also makes loading just an object's header cheap: an RT
+Dose's grid description arrives without its pixel data.
+
+The browser never switches encoding by itself. If the server refuses the selected
+one, the transfer fails with an error that says so; change the setting and try
+again. The **Capabilities** dialog warns when the server lists media types for
+retrieve or store and the selected one is not among them.
+
+Objects retrieved as JSON are rebuilt, so they are equivalent to what the archive
+stores but not byte-identical:
+
+- Decimal and integer strings may be re-formatted (`1.50` becomes `1.5`) — same
+  value, different text. The DICOM diff view shows these.
+- Private attributes the server only knows as `UN` arrive as raw bytes.
+- The file meta information (implementation class UID, transfer syntax) is the
+  browser's, not the archive's; files saved with *Download to folder* are valid
+  but not byte-identical to the stored ones.
 
 **Watch folder (File System).** While a folder connection is open in a tab, the
 browser can notice files that other programs add, change or remove and bring both

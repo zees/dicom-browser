@@ -180,6 +180,7 @@ impl FhirBackend {
             // browses it, so it has no tree to remember either.
             change_poll_secs: 0,
             archive_cache: crate::config::ArchiveCacheMode::Off,
+            instance_encoding: crate::config::InstanceEncoding::default(),
         }));
         cache.insert(url, Arc::clone(&backend));
         Ok(backend)
