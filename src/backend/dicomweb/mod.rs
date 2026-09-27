@@ -7,7 +7,8 @@ mod json_instance;
 mod store_gate;
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use dicom_object::{DefaultDicomObject, OpenFileOptions, file::ReadPreamble};
@@ -871,19 +872,38 @@ impl DicomBackend for DicomwebBackend {
 
         let mut received = 0usize;
         let mut failed = 0usize;
+        // A server that refuses the configured encoding before a single
+        // instance got through will refuse the rest too: stop requesting and
+        // fail the whole batch with that reason, rather than firing (and
+        // logging) one doomed request per instance while the UI spins.
+        // After a success a refusal is per-instance (e.g. one that cannot be
+        // transcoded), so the batch carries on.
+        let any_ok = AtomicBool::new(false);
+        let refused: OnceLock<BackendError> = OnceLock::new();
         crate::backend::run_batch(
             items,
             workers,
             |item| {
+                if let Some(e) = refused.get() {
+                    return Err(e.clone());
+                }
                 // Bulk fetches of one instance run sequentially in here: the
                 // batch engine already bounds the fan-out, and nesting another
                 // pool would multiply it.
-                self.fetch_instance_object(
+                let result = self.fetch_instance_object(
                     &item.study_uid,
                     &item.series_uid,
                     &item.sop_uid,
                     stop_tag,
-                )
+                );
+                match &result {
+                    Ok(_) => any_ok.store(true, Ordering::Relaxed),
+                    Err(e) if is_encoding_refusal(e) && !any_ok.load(Ordering::Relaxed) => {
+                        let _ = refused.set(e.clone());
+                    }
+                    Err(_) => {}
+                }
+                result
             },
             &mut |out| {
                 match &out.object {
@@ -902,7 +922,10 @@ impl DicomBackend for DicomwebBackend {
             items.len(),
             t_total.elapsed().as_secs_f64() * 1000.0,
         );
-        Ok(())
+        match refused.into_inner() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
@@ -954,6 +977,14 @@ impl DicomBackend for DicomwebBackend {
 /// neither oversubscribes the machine with threads nor buries the server under
 /// one request per slice; the previous code had no ceiling at all.
 pub(crate) const WADO_RETRIEVE_PARALLELISM: usize = 8;
+
+/// Opens the hint `DicomwebBackend::encoding_hint` appends to a 406/415.
+const ENCODING_REFUSED: &str = " — the server refused";
+
+/// Whether `e` is the server refusing the connection's instance encoding.
+fn is_encoding_refusal(e: &BackendError) -> bool {
+    e.0.contains(ENCODING_REFUSED)
+}
 
 const STOW_RETRY_DELAYS_MS: &[u64] = &[500, 2_000];
 
@@ -1331,9 +1362,10 @@ impl DicomwebBackend {
 
     /// Appended to a 406/415: which encoding was asked for, and where it is
     /// set. The setting is never changed on the user's behalf.
+    /// [`is_encoding_refusal`] recognises an error by it.
     fn encoding_hint(&self) -> String {
         format!(
-            " — the server refused {} (this connection's \"Instance encoding\" setting is \
+            "{ENCODING_REFUSED} {} (this connection's \"Instance encoding\" setting is \
              \"{}\"; change it in the connection settings if the server does not support it)",
             self.encoding.media_type(),
             self.encoding.label()
@@ -1514,8 +1546,10 @@ impl SendRsCapable for DicomwebBackend {
 mod tests {
     use super::{
         CapabilitiesBody, ChangesResponse, DicomwebBackend, FeedLevel, MAX_TIMEOUT_ATTEMPTS,
-        STOW_DRAIN_BACKOFF, STOW_RETRY_DELAYS_MS, STOW_TIMEOUT, feed_level, feed_state, non_empty,
+        STOW_DRAIN_BACKOFF, STOW_RETRY_DELAYS_MS, STOW_TIMEOUT, feed_level, feed_state,
+        is_encoding_refusal, non_empty,
     };
+    use crate::backend::BackendError;
     use crate::backend::delta::{DeltaOutcome, DeltaProbe, ProbeState};
     use crate::config::DicomWebConfig;
     use std::sync::atomic::Ordering;
@@ -1812,5 +1846,20 @@ mod tests {
         assert_eq!(full.patients, vec!["P1", "P2"]);
         assert!(!full.done);
         assert!(full.truncated);
+    }
+
+    /// The batch's fail-fast recognises a refusal by the hint text, so the two
+    /// must not drift apart.
+    #[test]
+    fn encoding_hint_is_recognised_as_a_refusal() {
+        let backend = unreachable_backend();
+        let refused = BackendError(format!(
+            "HTTP 406 Not Acceptable{}",
+            backend.encoding_hint()
+        ));
+        assert!(is_encoding_refusal(&refused));
+        assert!(!is_encoding_refusal(&BackendError(
+            "WADO-RS request failed: HTTP 404 Not Found".to_owned()
+        )));
     }
 }
