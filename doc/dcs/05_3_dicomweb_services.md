@@ -134,10 +134,12 @@ Trans-Move can run as a *SEND-RS Push* from a DICOMweb source. The browser asks 
 
 | Scope | HTTP Method | URL Pattern |
 |-------|-------------|-------------|
-| Study selection | POST | `{base_url}/studies/send-requests/{txUID}?destination={url}` |
-| Series selection | POST | `{base_url}/studies/{study}/series/send-requests/{txUID}?destination={url}` |
-| Single instance | POST | `{base_url}/studies/{study}/series/{series}/instances/send-requests/{txUID}?destination={url}` |
-| Progress | GET | same URL as the POST, without `destination` |
+| Study | POST | `{base_url}/studies/send-requests/{txUID}?destination={url}&StudyInstanceUID={study}` |
+| Series | POST | `{base_url}/studies/{study}/series/send-requests/{txUID}?destination={url}&SeriesInstanceUID={series}` |
+| Instance | POST | `{base_url}/studies/{study}/series/{series}/instances/send-requests/{txUID}?destination={url}&SOPInstanceUID={sop}` |
+| Progress | GET | same path as the POST, without query parameters |
+
+The target resource names a collection, and the origin server sends every instance in it that matches the request's QIDO-RS filter. The browser therefore always adds the UID matching key of the selection. One transaction is issued per selected study; a study with a single series is sent as that series, and a series with a single instance as that instance.
 
 Both requests carry `Accept: application/dicom+json`, and the POST has an empty body. The response is read as a DICOM JSON data set containing Status (0000,0900), the sub-operation counters (0000,1020–1023), and Failed SOP Instance UID List (0008,0058).
 
