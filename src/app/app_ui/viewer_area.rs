@@ -100,6 +100,12 @@ impl DicomBrowserApp {
         // After the strip, which is where a tab click lands.
         self.remember_active_group_tab(&groups);
         self.handle_tab_actions(actions, ui);
+
+        // Closing the last patient tab (or its last instance tab) closes the
+        // whole Viewer area rather than leaving an empty one behind.
+        if self.instance_tabs.is_empty() {
+            self.show_viewer = false;
+        }
     }
 
     /// Which patient tab is showing: the one holding the active viewer tab.
