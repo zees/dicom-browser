@@ -457,6 +457,25 @@ pub struct RtTransferProgress {
     pub indeterminate: bool,
 }
 
+/// The background pass that fetches structure sets and anchor doses in full
+/// to render the card previews, after a sweep that read them header-only
+/// (`DicomBackend::stop_tag_bounds_transfer`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RtPreviewPass {
+    /// Objects finished (rendered, unrenderable or failed) of `total`.
+    pub done: usize,
+    pub total: usize,
+    /// Waiting while a viewer loads from the same archive.
+    pub paused: bool,
+    /// The object being fetched: its received share (0 while its size is
+    /// unknown), bytes so far and average rate.
+    pub fraction: f32,
+    pub bytes: u64,
+    pub bytes_per_sec: f64,
+    /// Bytes are flowing but the server did not announce the object's size.
+    pub indeterminate: bool,
+}
+
 /// State of the RT Bundles half of one patient's combined overview tab.
 ///
 /// The patient's own name/ID are not here: the combined tab prints them once
@@ -492,6 +511,9 @@ pub struct RtBundleState {
     /// Bytes arriving for the stage `progress` names; `None` when the backend
     /// does not report them, and dropped whenever the stage changes.
     pub transfer: Option<RtTransferProgress>,
+    /// The background dose-preview pass, while it runs; `None` otherwise.
+    /// Runs after the sweep, so `phase` is already `Complete`.
+    pub preview_pass: Option<RtPreviewPass>,
     /// Filter / sort / grid-or-list, shared with the Series Overview.
     /// Display only: `bundles` is never reordered or filtered in place — the
     /// collapsing rows' persistent ids are keyed by position in it.
@@ -511,6 +533,7 @@ impl RtBundleState {
             previews: HashMap::new(),
             progress: None,
             transfer: None,
+            preview_pass: None,
             view: OverviewViewOptions::default(),
         }
     }

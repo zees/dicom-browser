@@ -598,6 +598,11 @@ impl DicomBackend for FhirBackend {
         self.retrieve_by_study(items, stop_tag, Some(meter), on_instance)
     }
 
+    /// Retrieval is the per-study DICOMweb backend's.
+    fn stop_tag_bounds_transfer(&self) -> bool {
+        true
+    }
+
     fn retrieve_parallelism(&self) -> usize {
         // Mirrors the DICOMweb bound; the concrete per-study backend applies it.
         crate::backend::dicomweb::WADO_RETRIEVE_PARALLELISM

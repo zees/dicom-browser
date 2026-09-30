@@ -19,6 +19,7 @@ mod instance_title;
 mod kos_worker;
 mod local_files;
 mod navigation;
+mod object_download;
 mod recent_dialog;
 mod recent_items;
 mod reg_worker;

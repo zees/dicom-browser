@@ -7,7 +7,7 @@ use log::{debug, error};
 use serde_json::Value;
 
 use super::DicomwebBackend;
-use super::http::{error_chain, read_body_streaming, reqwest_error_chain};
+use super::http::{MeteredBody, error_chain, read_body_streaming, reqwest_error_chain};
 use super::json::{self, first_multipart_body, multipart_parts};
 use super::json_instance::{self, BulkPart, BulkRef, BulkValue};
 use crate::backend::{BackendError, InstanceTransfer};
@@ -39,23 +39,27 @@ impl DicomwebBackend {
         transfer: Option<&InstanceTransfer>,
     ) -> Result<DefaultDicomObject, BackendError> {
         match self.encoding {
-            InstanceEncoding::Part10 => {
-                // The whole instance comes over the wire; bounding the *parse*
-                // at `stop_tag` still avoids decoding and allocating the heavy
-                // trailing payload (e.g. RT Dose pixel data).
-                let bytes = self.fetch_instance_bytes(
+            InstanceEncoding::Part10 => match stop_tag {
+                Some(tag) => self.fetch_instance_until(
                     study_instance_uid,
                     series_instance_uid,
                     sop_instance_uid,
+                    tag,
                     transfer,
-                )?;
-                let mut opts = OpenFileOptions::new().read_preamble(ReadPreamble::Auto);
-                if let Some(tag) = stop_tag {
-                    opts = opts.read_until(tag);
+                ),
+                None => {
+                    let bytes = self.fetch_instance_bytes(
+                        study_instance_uid,
+                        series_instance_uid,
+                        sop_instance_uid,
+                        transfer,
+                    )?;
+                    OpenFileOptions::new()
+                        .read_preamble(ReadPreamble::Auto)
+                        .from_reader(std::io::Cursor::new(bytes))
+                        .map_err(|e| BackendError(format!("Failed to parse DICOM: {e}")))
                 }
-                opts.from_reader(std::io::Cursor::new(bytes))
-                    .map_err(|e| BackendError(format!("Failed to parse DICOM: {e}")))
-            }
+            },
             InstanceEncoding::Json => self.fetch_instance_json(
                 study_instance_uid,
                 series_instance_uid,
@@ -229,6 +233,160 @@ impl DicomwebBackend {
         )
     }
 
+    /// Send the Part-10 GET for one instance and check its status; the body
+    /// is left unread.
+    fn request_instance(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+    ) -> Result<(String, reqwest::blocking::Response), BackendError> {
+        let suffix = format!(
+            "studies/{study_instance_uid}/series/{series_instance_uid}/instances/{sop_instance_uid}"
+        );
+        let url = self.endpoint(&suffix);
+        debug!("WADO-RS GET {url}");
+        let resp = self
+            .client
+            .get(url.clone())
+            .header("Accept", "application/dicom")
+            .send()
+            .map_err(|e| {
+                let detail = reqwest_error_chain(&e);
+                error!("WADO-RS request failed for {url}: {detail}");
+                BackendError(format!("WADO-RS request failed for {url}: {detail}"))
+            })?;
+        let resp = self.wado_check_status(&url, resp)?;
+        Ok((url, resp))
+    }
+
+    /// Retrieve one instance as Part-10, reading the response no further than
+    /// `stop_tag`.
+    ///
+    /// The parser pulls from the socket as it goes and stops at the stop
+    /// tag's element header, so the rest of the body is never transferred:
+    /// the response, and with it the connection, is dropped unread. For an
+    /// RT Dose read up to Pixel Data that is a few KB instead of the whole
+    /// grid. The object is exactly what parsing the full body up to
+    /// `stop_tag` would give.
+    ///
+    /// A multipart-wrapped body (a server answering `application/dicom` with
+    /// `multipart/related` anyway, as some gateways do) is streamed the same
+    /// way when its part declares a `Content-Length`: the stream is cut there,
+    /// so the trailing boundary never reaches the parser. Without one it is
+    /// read in full, since the boundary would reach the parser whenever
+    /// `stop_tag` lies past the object's last element.
+    fn fetch_instance_until(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        stop_tag: dicom_core::Tag,
+        transfer: Option<&InstanceTransfer>,
+    ) -> Result<DefaultDicomObject, BackendError> {
+        use std::io::Read;
+
+        let started = Instant::now();
+        let (url, resp) =
+            self.request_instance(study_instance_uid, series_instance_uid, sop_instance_uid)?;
+        let multipart = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| json::bare_media_type(ct) == "multipart/related");
+        let label = format!("WADO-RS sop={sop_instance_uid}");
+        let read_err = |e: &dyn std::error::Error| {
+            BackendError(format!(
+                "Could not read WADO-RS response body from {url} after {:.0} s: {}",
+                started.elapsed().as_secs_f64(),
+                error_chain(e)
+            ))
+        };
+        let parse = |opts: OpenFileOptions, src: &mut dyn Read| {
+            opts.read_until(stop_tag)
+                .from_reader(src)
+                .map_err(|e| read_err(&e))
+        };
+
+        let mut body = MeteredBody::new(resp, &label, transfer);
+        let mut head = Vec::with_capacity(512);
+        // Grow `head` to at least `n` bytes, or to the end of the body.
+        let fill = |body: &mut MeteredBody, head: &mut Vec<u8>, n: usize| {
+            let want = n.saturating_sub(head.len()) as u64;
+            body.take(want).read_to_end(head).map(|_| ())
+        };
+        fill(&mut body, &mut head, 132).map_err(|e| read_err(&e))?;
+
+        // Where the Part-10 bytes start in `head`, and how many there are.
+        let mut start = 0;
+        let mut part_len = None;
+        if multipart || head.starts_with(b"--") {
+            let found = loop {
+                if let Some(found) = json::first_part_start(&head) {
+                    break Some(found);
+                }
+                let before = head.len();
+                if before > 64 * 1024 {
+                    break None;
+                }
+                fill(&mut body, &mut head, before + 4096).map_err(|e| read_err(&e))?;
+                if head.len() == before {
+                    break None;
+                }
+            };
+            match found {
+                Some((body_start, Some(len))) => {
+                    start = body_start;
+                    part_len = Some(len as u64);
+                    body.announce(len as u64);
+                }
+                _ => {
+                    body.read_to_end(&mut head).map_err(|e| read_err(&e))?;
+                    let part = first_multipart_body(&head)
+                        .map(|range| &head[range])
+                        .ok_or_else(|| {
+                            BackendError(format!("Malformed multipart body from {url}"))
+                        })?;
+                    return parse(
+                        OpenFileOptions::new().read_preamble(ReadPreamble::Auto),
+                        &mut std::io::Cursor::new(part),
+                    );
+                }
+            }
+            fill(&mut body, &mut head, start + 132).map_err(|e| read_err(&e))?;
+        }
+
+        // The preamble is stripped here rather than left to the parser's
+        // auto-detection, which decides from a single buffer fill — and a
+        // socket read can return fewer than the 132 bytes it needs to see.
+        let skip = if head.get(start + 128..start + 132) == Some(b"DICM") {
+            128
+        } else {
+            0
+        };
+        let prefix = &head[start + skip..];
+        let src = std::io::Cursor::new(prefix).chain(&mut body);
+        let mut src: Box<dyn Read> = match part_len {
+            Some(len) => Box::new(src.take(len.saturating_sub(skip as u64))),
+            None => Box::new(src),
+        };
+        let obj = parse(
+            OpenFileOptions::new().read_preamble(ReadPreamble::Never),
+            &mut src,
+        )?;
+        drop(src);
+        debug!(
+            "WADO-RS sop={sop_instance_uid}: read {} of {} up to {stop_tag} in {:.0} ms",
+            body.received(),
+            body.announced().map_or_else(
+                || "an unannounced size".to_owned(),
+                |n| format!("{n} bytes")
+            ),
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(obj)
+    }
+
     /// Fetch raw Part-10 bytes for a single instance, stripping multipart wrapper if present.
     ///
     /// The bytes stay in the response's own buffer — a multipart part is a
@@ -240,25 +398,9 @@ impl DicomwebBackend {
         sop_instance_uid: &str,
         transfer: Option<&InstanceTransfer>,
     ) -> Result<impl AsRef<[u8]> + use<>, BackendError> {
-        let suffix = format!(
-            "studies/{study_instance_uid}/series/{series_instance_uid}/instances/{sop_instance_uid}"
-        );
-        let url = self.endpoint(&suffix);
-        debug!("WADO-RS GET {url}");
-
         let started = Instant::now();
-        let resp = self
-            .client
-            .get(url.clone())
-            .header("Accept", "application/dicom")
-            .send()
-            .map_err(|e| {
-                let detail = reqwest_error_chain(&e);
-                error!("WADO-RS request failed for {url}: {detail}");
-                BackendError(format!("WADO-RS request failed for {url}: {detail}"))
-            })?;
-
-        let resp = self.wado_check_status(&url, resp)?;
+        let (_, resp) =
+            self.request_instance(study_instance_uid, series_instance_uid, sop_instance_uid)?;
         let label = format!("WADO-RS sop={sop_instance_uid}");
         let body = read_body_streaming(resp, &label, transfer).map_err(|e| {
             BackendError(format!(
@@ -302,5 +444,232 @@ mod tests {
         assert!(!is_encoding_refusal(&BackendError(
             "WADO-RS request failed: HTTP 404 Not Found".to_owned()
         )));
+    }
+
+    // -- Part-10 read up to a stop tag ------------------------------------
+
+    use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+    use dicom_object::{DefaultDicomObject, FileMetaTableBuilder, InMemDicomObject};
+
+    use super::DicomwebBackend;
+    use crate::backend::{DicomBackend, RetrieveRef, TransferMeter};
+    use crate::config::DicomWebConfig;
+
+    const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
+    const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
+    const GRID_BYTES: usize = 8 * 1024 * 1024;
+
+    /// A Part-10 RT Dose: a few header attributes, then a large grid.
+    fn dose_part10(preamble: bool) -> Vec<u8> {
+        let obj = InMemDicomObject::from_element_iter([
+            DataElement::new(
+                Tag(0x0008, 0x0016),
+                VR::UI,
+                PrimitiveValue::from("1.2.840.10008.5.1.4.1.1.481.2"),
+            ),
+            DataElement::new(
+                TAG_SOP_INSTANCE_UID,
+                VR::UI,
+                PrimitiveValue::from("1.2.3.4"),
+            ),
+            DataElement::new(
+                Tag(0x3004, 0x0004),
+                VR::CS,
+                PrimitiveValue::from("PHYSICAL"),
+            ),
+            DataElement::new(
+                TAG_PIXEL_DATA,
+                VR::OB,
+                PrimitiveValue::from(vec![7u8; GRID_BYTES]),
+            ),
+        ]);
+        let meta = FileMetaTableBuilder::new()
+            .media_storage_sop_class_uid("1.2.840.10008.5.1.4.1.1.481.2")
+            .media_storage_sop_instance_uid("1.2.3.4")
+            .transfer_syntax("1.2.840.10008.1.2.1")
+            .build()
+            .unwrap();
+        let mut out = Vec::new();
+        obj.with_exact_meta(meta).write_all(&mut out).unwrap();
+        if !preamble {
+            out.drain(..128);
+        }
+        out
+    }
+
+    /// Serve one response carrying `body` on a local port and return the
+    /// backend URL. The server gives up quietly when the client hangs up.
+    fn serve_once(body: Vec<u8>, content_type: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = [0u8; 4096];
+            let _ = sock.read(&mut req);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            if sock.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            for chunk in body.chunks(64 * 1024) {
+                if sock.write_all(chunk).is_err() {
+                    return;
+                }
+            }
+        });
+        format!("http://{addr}/dicom-web")
+    }
+
+    /// Retrieve one instance through the batch path, metered; returns the
+    /// object and the bytes the client read off the socket.
+    fn retrieve(url: String, stop_tag: Tag) -> (DefaultDicomObject, u64) {
+        let backend = DicomwebBackend::new(DicomWebConfig::new(url));
+        let meter = TransferMeter::new(1, |_| {});
+        let mut got = None;
+        backend
+            .get_instance_objects_metered(
+                &[RetrieveRef::new("1.2", "1.2.3", "1.2.3.4", "")],
+                Some(stop_tag),
+                &meter,
+                &mut |out| got = Some(out.object),
+            )
+            .unwrap();
+        let obj = got.expect("one outcome").expect("retrieved");
+        (obj, meter.snapshot().bytes)
+    }
+
+    /// The point of the exercise: a header-only read of a dose transfers its
+    /// header, not its grid, and still yields every attribute before it.
+    #[test]
+    fn header_only_read_stops_the_transfer_at_the_stop_tag() {
+        let (obj, read) = retrieve(
+            serve_once(dose_part10(true), "application/dicom"),
+            TAG_PIXEL_DATA,
+        );
+        assert_eq!(
+            obj.element(TAG_SOP_INSTANCE_UID).unwrap().to_str().unwrap(),
+            "1.2.3.4"
+        );
+        assert!(obj.element_opt(TAG_PIXEL_DATA).unwrap().is_none());
+        assert!(
+            read < 256 * 1024,
+            "read {read} bytes of a {GRID_BYTES}-byte grid"
+        );
+    }
+
+    #[test]
+    fn stop_tag_past_the_end_reads_the_whole_object() {
+        let (obj, read) = retrieve(
+            serve_once(dose_part10(true), "application/dicom"),
+            Tag(0x7FE0, 0x0011),
+        );
+        let grid = obj.element(TAG_PIXEL_DATA).unwrap().to_bytes().unwrap();
+        assert_eq!(grid.len(), GRID_BYTES);
+        assert!(read as usize > GRID_BYTES);
+    }
+
+    /// No preamble: the body starts at "DICM".
+    #[test]
+    fn preambleless_body_is_read_too() {
+        let (obj, _) = retrieve(
+            serve_once(dose_part10(false), "application/dicom"),
+            TAG_PIXEL_DATA,
+        );
+        assert_eq!(
+            obj.element(TAG_SOP_INSTANCE_UID).unwrap().to_str().unwrap(),
+            "1.2.3.4"
+        );
+    }
+
+    /// A server that wraps the instance in multipart anyway: read in full,
+    /// so the trailing boundary never reaches the parser — even when the stop
+    /// tag lies past the object's last element.
+    #[test]
+    fn multipart_body_falls_back_to_a_full_read() {
+        let mut body = b"--XYZ\r\nContent-Type: application/dicom\r\n\r\n".to_vec();
+        body.extend(dose_part10(true));
+        body.extend(b"\r\n--XYZ--\r\n");
+        let (obj, _) = retrieve(
+            serve_once(
+                body,
+                "multipart/related; type=\"application/dicom\"; boundary=XYZ",
+            ),
+            Tag(0x7FE0, 0x0011),
+        );
+        let grid = obj.element(TAG_PIXEL_DATA).unwrap().to_bytes().unwrap();
+        assert_eq!(grid.len(), GRID_BYTES);
+    }
+
+    /// A part as a DICOMweb gateway sends it for `application/dicom`: its
+    /// headers declare the part's length.
+    fn gateway_multipart(part: Vec<u8>) -> Vec<u8> {
+        let mut body = format!(
+            "--GW\r\nContent-Type: application/dicom\r\nContent-Length: {}\r\n\r\n",
+            part.len()
+        )
+        .into_bytes();
+        body.extend(part);
+        body.extend(b"\r\n--GW--\r\n");
+        body
+    }
+
+    const GATEWAY_TYPE: &str = "multipart/related; type=\"application/dicom\"; boundary=GW";
+
+    /// Multipart with a part length streams like a plain body: a header-only
+    /// read stops at the stop tag instead of taking the grid.
+    #[test]
+    fn multipart_with_a_part_length_is_streamed_and_cut() {
+        let (obj, read) = retrieve(
+            serve_once(gateway_multipart(dose_part10(true)), GATEWAY_TYPE),
+            TAG_PIXEL_DATA,
+        );
+        assert_eq!(
+            obj.element(TAG_SOP_INSTANCE_UID).unwrap().to_str().unwrap(),
+            "1.2.3.4"
+        );
+        assert!(obj.element_opt(TAG_PIXEL_DATA).unwrap().is_none());
+        assert!(
+            read < 256 * 1024,
+            "read {read} bytes of a {GRID_BYTES}-byte grid"
+        );
+    }
+
+    /// Read past the end of the part: the part length keeps the trailing
+    /// boundary away from the parser.
+    #[test]
+    fn multipart_with_a_part_length_reads_whole_objects_cleanly() {
+        let (obj, _) = retrieve(
+            serve_once(gateway_multipart(dose_part10(false)), GATEWAY_TYPE),
+            Tag(0x7FE0, 0x0011),
+        );
+        let grid = obj.element(TAG_PIXEL_DATA).unwrap().to_bytes().unwrap();
+        assert_eq!(grid.len(), GRID_BYTES);
+    }
+
+    /// A caller's abort stops the transfer and fails the instance.
+    #[test]
+    fn aborted_transfer_fails_the_instance() {
+        let backend = DicomwebBackend::new(DicomWebConfig::new(serve_once(
+            dose_part10(true),
+            "application/dicom",
+        )));
+        let meter = TransferMeter::new(1, |_| {}).with_abort(|| true);
+        let mut got = None;
+        backend
+            .get_instance_objects_metered(
+                &[RetrieveRef::new("1.2", "1.2.3", "1.2.3.4", "")],
+                Some(Tag(0x7FE0, 0x0011)),
+                &meter,
+                &mut |out| got = Some(out.object),
+            )
+            .unwrap();
+        let err = got.expect("one outcome").expect_err("aborted");
+        assert!(
+            err.0.contains(crate::backend::TRANSFER_ABORTED),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -458,6 +458,22 @@ pub(super) enum TaskResult {
         generation: u64,
         transfer: crate::model::RtTransferProgress,
     },
+    /// An RT object (dose, structure set) a viewer tab is downloading:
+    /// `download` is its progress, `None` once it has arrived or failed.
+    ObjectDownload {
+        tab_idx: usize,
+        sop_uid: String,
+        download: Option<crate::model::ObjectDownload>,
+    },
+    /// The background dose-preview pass after the sweep: `pass` is its status
+    /// (`None` once it is over) and `previews` the cards rendered since the
+    /// last message. Dropped unless `generation` is the tab's current run.
+    RtBundlePreviewPass {
+        tab_idx: usize,
+        generation: u64,
+        pass: Option<crate::model::RtPreviewPass>,
+        previews: Vec<(String, std::sync::Arc<crate::model::ThumbImage>)>,
+    },
     /// Phase 2 complete: RT Dose instances sorted into bundles; final state.
     RtBundlesPhase2 {
         tab_idx: usize,
@@ -878,6 +894,10 @@ pub(super) enum TabContent {
         /// because Resume replaces `series_cancel`: a fresh run must still be
         /// able to stop a scan started before that.
         series_reg_cancel: Option<crate::backend::QueryCancel>,
+        /// The RT Bundles run in flight, if any. Replacing it (the next run)
+        /// or dropping it (the tab closing) cancels the run — above all its
+        /// background dose-preview pass.
+        rt_run: Option<super::rt_bundle_worker::RtRunHandle>,
     },
 }
 

@@ -1,4 +1,4 @@
-use crate::backend::{InstanceTransfer, tls};
+use crate::backend::{InstanceTransfer, TRANSFER_ABORTED, tls};
 use crate::config::{DicomWebConfig, FhirConfig};
 use log::{debug, error, warn};
 use reqwest::blocking::Client;
@@ -164,8 +164,8 @@ pub(crate) fn error_chain(e: &dyn std::error::Error) -> String {
     msg
 }
 
-/// Read a response body with the client timeout acting as a *stall* limit
-/// rather than a limit on the whole transfer.
+/// A response body read in chunks, with the client timeout acting as a
+/// *stall* limit rather than a limit on the whole transfer.
 ///
 /// The blocking client gives every wait its own fresh deadline: `bytes()` is
 /// one wait, so the entire body must arrive within the timeout, which a
@@ -175,46 +175,104 @@ pub(crate) fn error_chain(e: &dyn std::error::Error) -> String {
 /// Only valid for requests without a per-request `.timeout()`: that one is a
 /// total deadline enforced underneath, on the whole body.
 ///
-/// `transfer`, when given, is fed the announced size and every chunk. A body
-/// still arriving after [`SLOW_BODY_LOG_INTERVAL`] is logged at that interval,
-/// named by `label`, so a long download is visible in the log too.
+/// `transfer`, when given, is fed the announced size and every chunk, and a
+/// transfer it wants aborted fails the next read. A body still arriving after
+/// [`SLOW_BODY_LOG_INTERVAL`] is logged at that interval, named by `label`, so
+/// a long download is visible in the log too.
+pub(crate) struct MeteredBody<'a> {
+    resp: reqwest::blocking::Response,
+    label: &'a str,
+    transfer: Option<&'a InstanceTransfer<'a>>,
+    announced: Option<u64>,
+    received: u64,
+    started: Instant,
+    next_log: Duration,
+}
+
+impl<'a> MeteredBody<'a> {
+    pub(crate) fn new(
+        resp: reqwest::blocking::Response,
+        label: &'a str,
+        transfer: Option<&'a InstanceTransfer<'a>>,
+    ) -> Self {
+        let announced = resp.content_length();
+        if let (Some(t), Some(n)) = (transfer, announced) {
+            t.expect(n);
+        }
+        Self {
+            resp,
+            label,
+            transfer,
+            announced,
+            received: 0,
+            started: Instant::now(),
+            next_log: SLOW_BODY_LOG_INTERVAL,
+        }
+    }
+
+    /// Content-Length, when the server sent one.
+    pub(crate) fn announced(&self) -> Option<u64> {
+        self.announced
+    }
+
+    /// A size learnt from the body itself (a multipart part's own
+    /// Content-Length inside a chunked response), used when the response
+    /// announced none.
+    pub(crate) fn announce(&mut self, n: u64) {
+        if self.announced.is_none() {
+            self.announced = Some(n);
+            if let Some(t) = self.transfer {
+                t.expect(n);
+            }
+        }
+    }
+
+    /// Bytes read so far.
+    pub(crate) fn received(&self) -> u64 {
+        self.received
+    }
+}
+
+impl std::io::Read for MeteredBody<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.transfer.is_some_and(InstanceTransfer::should_abort) {
+            return Err(std::io::Error::other(TRANSFER_ABORTED));
+        }
+        let n = self.resp.read(buf)?;
+        self.received += n as u64;
+        if let Some(t) = self.transfer {
+            t.received(n as u64);
+        }
+        if n > 0 && self.started.elapsed() >= self.next_log {
+            self.next_log += SLOW_BODY_LOG_INTERVAL;
+            let total = self
+                .announced
+                .map_or_else(String::new, |n| format!(" of {}", mb(n)));
+            debug!(
+                "{}: {}{total} received after {:.0} s",
+                self.label,
+                mb(self.received),
+                self.started.elapsed().as_secs_f64()
+            );
+        }
+        Ok(n)
+    }
+}
+
+/// Read a whole response body through a [`MeteredBody`].
 pub(crate) fn read_body_streaming(
-    mut resp: reqwest::blocking::Response,
+    resp: reqwest::blocking::Response,
     label: &str,
     transfer: Option<&InstanceTransfer>,
 ) -> std::io::Result<bytes::Bytes> {
-    use std::io::{ErrorKind, Read};
-    let announced = resp.content_length();
-    if let (Some(t), Some(n)) = (transfer, announced) {
-        t.expect(n);
-    }
+    use std::io::Read;
+    let mut body = MeteredBody::new(resp, label, transfer);
     // Capped so a bogus Content-Length cannot reserve gigabytes up front.
-    let hint = announced.map_or(0, |n| n.min(256 * 1024 * 1024) as usize);
+    let hint = body
+        .announced()
+        .map_or(0, |n| n.min(256 * 1024 * 1024) as usize);
     let mut buf = Vec::with_capacity(hint);
-    let mut chunk = vec![0u8; 64 * 1024];
-    let started = Instant::now();
-    let mut next_log = SLOW_BODY_LOG_INTERVAL;
-    loop {
-        let n = match resp.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(t) = transfer {
-            t.received(n as u64);
-        }
-        if started.elapsed() >= next_log {
-            next_log += SLOW_BODY_LOG_INTERVAL;
-            let total = announced.map_or_else(String::new, |n| format!(" of {}", mb(n)));
-            debug!(
-                "{label}: {}{total} received after {:.0} s",
-                mb(buf.len() as u64),
-                started.elapsed().as_secs_f64()
-            );
-        }
-    }
+    body.read_to_end(&mut buf)?;
     Ok(bytes::Bytes::from(buf))
 }
 

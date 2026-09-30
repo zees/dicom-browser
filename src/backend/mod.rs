@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod delete;
 pub mod delta;
 pub mod dicomweb;
@@ -407,6 +408,18 @@ pub trait DicomBackend: Send + Sync {
     /// batch instead of instance by instance — true when the backend can move
     /// a whole series in a single request (DIMSE C-MOVE in series mode).
     fn prefers_series_batches(&self) -> bool {
+        false
+    }
+
+    /// Whether a `stop_tag` given to a retrieve bounds the **transfer**, not
+    /// only the parse: the object is read no further than the stop tag, so
+    /// asking for an RT Dose up to Pixel Data costs its header, not its grid.
+    ///
+    /// Callers that would otherwise read a heavy payload just to use it once
+    /// (the RT bundle sweep's dose previews) ask for the header first and
+    /// fetch the rest later only where this holds; elsewhere the whole object
+    /// crosses the wire regardless, so they may as well use it at once.
+    fn stop_tag_bounds_transfer(&self) -> bool {
         false
     }
 

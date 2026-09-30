@@ -350,6 +350,25 @@ impl DicomBrowserApp {
         state.transfer = Some(transfer);
     }
 
+    /// Progress of the background dose-preview pass, and the previews it
+    /// rendered since the last message.
+    pub(super) fn on_rt_bundle_preview_pass(
+        &mut self,
+        tab_idx: usize,
+        generation: u64,
+        pass: Option<crate::model::RtPreviewPass>,
+        previews: Vec<(String, std::sync::Arc<crate::model::ThumbImage>)>,
+    ) {
+        let Some(state) = self.rt_bundle_state_for(tab_idx) else {
+            return; // tab closed
+        };
+        if state.generation != generation {
+            return; // a superseded run
+        }
+        state.previews.extend(previews);
+        state.preview_pass = pass;
+    }
+
     pub(super) fn on_rt_bundles_error(&mut self, tab_idx: usize, generation: u64, message: String) {
         let Some(state) = self.rt_bundle_state_for(tab_idx) else {
             return; // tab closed

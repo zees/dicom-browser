@@ -13,6 +13,10 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// Message of the error a transfer stopped by [`TransferMeter::with_abort`]
+/// fails with.
+pub const TRANSFER_ABORTED: &str = "transfer aborted";
+
 /// Minimum gap between two snapshots pushed to the callback.
 const EMIT_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -25,6 +29,9 @@ pub struct TransferSnapshot {
     pub fraction: f32,
     /// Bytes received so far across the batch.
     pub bytes: u64,
+    /// Announced size of the instances still in flight; 0 when none was
+    /// announced.
+    pub expected: u64,
     /// Average throughput since the meter was created, bytes per second.
     pub bytes_per_sec: f64,
     /// Data is arriving for an instance whose size the server did not
@@ -33,6 +40,7 @@ pub struct TransferSnapshot {
 }
 
 type OnSnapshot = Box<dyn Fn(TransferSnapshot) + Send + Sync>;
+type AbortIf = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// Shared byte counter for one batch of `total` instances. See the module
 /// comment.
@@ -40,6 +48,7 @@ pub struct TransferMeter {
     total: usize,
     started: Instant,
     on_snapshot: OnSnapshot,
+    abort_if: Option<AbortIf>,
     state: Mutex<MeterState>,
 }
 
@@ -63,8 +72,18 @@ impl TransferMeter {
             total,
             started: Instant::now(),
             on_snapshot: Box::new(on_snapshot),
+            abort_if: None,
             state: Mutex::new(MeterState::default()),
         }
+    }
+
+    /// Abort transfers metered here as soon as `abort_if` holds: backends
+    /// that feed the meter check it between chunks and fail the instance with
+    /// a [`TRANSFER_ABORTED`] error. Backends that cannot stop mid-object
+    /// (or do not meter) finish it.
+    pub fn with_abort(mut self, abort_if: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.abort_if = Some(Box::new(abort_if));
+        self
     }
 
     /// Start metering one instance. It counts as finished when the returned
@@ -93,6 +112,7 @@ impl TransferMeter {
         TransferSnapshot {
             fraction: ((st.finished as f64 + partial) / self.total.max(1) as f64).min(1.0) as f32,
             bytes: st.bytes,
+            expected: st.in_flight.values().map(|&(expected, _)| expected).sum(),
             bytes_per_sec: if secs > 0.0 {
                 st.bytes as f64 / secs
             } else {
@@ -136,6 +156,12 @@ pub struct InstanceTransfer<'a> {
 }
 
 impl InstanceTransfer<'_> {
+    /// The meter's owner wants this transfer stopped; see
+    /// [`TransferMeter::with_abort`].
+    pub fn should_abort(&self) -> bool {
+        self.meter.abort_if.as_ref().is_some_and(|f| f())
+    }
+
     /// A body of `n` bytes is about to arrive for this instance.
     pub fn expect(&self, n: u64) {
         self.meter.update(self.id, |st, id| {
@@ -204,6 +230,19 @@ mod tests {
         assert!((meter.snapshot().fraction - 0.5).abs() < 1e-6);
         t.received(10_000); // more than announced
         assert!((meter.snapshot().fraction - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn abort_predicate_reaches_every_instance() {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let meter = TransferMeter::new(1, |_| {})
+            .with_abort(move || flag.load(std::sync::atomic::Ordering::Relaxed));
+        let t = meter.start();
+        assert!(!t.should_abort());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(t.should_abort());
+        assert!(!TransferMeter::new(1, |_| {}).start().should_abort());
     }
 
     #[test]

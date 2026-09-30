@@ -16,6 +16,7 @@ mod dvh;
 mod geometry;
 mod info_pane;
 pub(crate) mod linac_room;
+mod object_downloads;
 mod orientation_figure;
 mod slice_extraction;
 mod structure_cache;
@@ -418,6 +419,12 @@ pub struct MprViewer {
     /// other panels and the OS title bar. Toggled by the button in the
     /// lower-right corner of the viewer.
     pub app_fullscreen: bool,
+
+    /// RT objects (dose, structure set) still downloading for this tab, keyed
+    /// by SOP Instance UID. Shown as their own progress lines, which outlive
+    /// the image series' progress: over a slow link a dose lands minutes after
+    /// the last image, and the tab must not look finished meanwhile.
+    pub object_downloads: std::collections::BTreeMap<String, crate::model::ObjectDownload>,
 }
 
 impl MprViewer {
@@ -531,6 +538,7 @@ impl MprViewer {
             hovered_vertex: None,
             maximized_quadrant: None,
             app_fullscreen: false,
+            object_downloads: std::collections::BTreeMap::new(),
         }
     }
 

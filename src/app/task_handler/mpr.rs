@@ -15,6 +15,27 @@ impl DicomBrowserApp {
         }
     }
 
+    /// Progress of an RT object the tab is downloading; `None` drops its line.
+    pub(super) fn on_object_download(
+        &mut self,
+        tab_idx: usize,
+        sop_uid: String,
+        download: Option<crate::model::ObjectDownload>,
+    ) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            match download {
+                Some(d) => {
+                    viewer.object_downloads.insert(sop_uid, d);
+                }
+                None => {
+                    viewer.object_downloads.remove(&sop_uid);
+                }
+            }
+        }
+    }
+
     pub(super) fn on_series_viewer_total(&mut self, tab_idx: usize, total: usize) {
         if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
             && let TabContent::Mpr { total_frames, .. } = &mut tab.content

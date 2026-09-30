@@ -6,10 +6,11 @@ use super::assoc::{base_assoc_opts, establish_dimse_assoc_retrying, with_read_ti
 use super::attr::{find_pc_ts, get_str, get_u16, log_dataset_elements_until_error};
 use super::pdu::decode_implicit_le;
 use super::pdu::{
-    CF_C_STORE_RQ, IMPLICIT_VR_LE, RT_IMPLICIT_ONLY, STORAGE_CLASSES, STUDY_ROOT_GET,
+    CF_C_STORE_RQ, IMPLICIT_VR_LE, PdvReader, RT_IMPLICIT_ONLY, STORAGE_CLASSES, STUDY_ROOT_GET,
     build_cget_rq, build_cstore_rsp, collect_data_pdus, encode_dataset, parse_as_dcm_object,
-    parse_command_field_status, split_command_data,
+    parse_command_field_status, parse_dataset_until, split_command_data,
 };
+use crate::backend::InstanceTransfer;
 use dicom_core::{DataElement, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
@@ -18,14 +19,30 @@ use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
 use log::{debug, error, info, warn};
 use std::time::Duration;
 
+/// Elements that open the bulk of an object — megabytes a header-only read
+/// would rather abort the association than receive: Pixel Data (an RT Dose
+/// grid) and ROI Contour Sequence (a structure set's contours).
+const BULK_PAYLOAD_STARTS: [dicom_core::Tag; 2] = [tags::PIXEL_DATA, tags::ROI_CONTOUR_SEQUENCE];
+
 impl DimseBackend {
     /// Perform a C-GET to retrieve one SOP instance. Returns an in-memory DICOM object.
+    ///
+    /// With a `stop_tag` the sub-operation's dataset is parsed as it arrives,
+    /// up to that tag, and the rest is not parsed. When the stop tag opens one
+    /// of the [`BULK_PAYLOAD_STARTS`] and that payload is still on the wire,
+    /// the association is aborted instead of letting it arrive: a C-STORE
+    /// cannot be stopped any other way, and only a payload that large is worth
+    /// the archive logging an aborted retrieval. Any other stop reads the
+    /// remainder to the end and completes normally. `transfer` is
+    /// fed the bytes of a stop-tag read, and aborts it when asked.
     pub(super) fn do_cget(
         &self,
         study_uid: &str,
         series_uid: &str,
         sop_uid: &str,
         sop_class_uid: &str,
+        stop_tag: Option<dicom_core::Tag>,
+        transfer: Option<&InstanceTransfer>,
     ) -> Result<DefaultDicomObject, BackendError> {
         // Phase timers (plan-32 §6): separate the round-trip costs (establish,
         // final RSP) from the bytes-on-the-wire cost (transfer) and the CPU
@@ -109,6 +126,8 @@ impl DimseBackend {
         // The first instance received, as (dataset bytes, transfer syntax, SOP
         // class, SOP instance). Parsed only once the association is released.
         let mut received: Option<(Vec<u8>, String, String, String)> = None;
+        // The first instance, when a stop-tag read already parsed it.
+        let mut parsed_early: Option<Result<DefaultDicomObject, BackendError>> = None;
 
         'recv: loop {
             // Time blocked on the socket = archive think time + one round trip.
@@ -139,6 +158,80 @@ impl DimseBackend {
                                     "C-GET sub-op C-STORE-RQ: sop_class={store_sop_class} \
                                      sop_instance={store_sop_instance} pc_id={cmd_pc_id}"
                                 );
+
+                                // Streamed when bounded by a stop tag, or when a
+                                // meter wants the bytes as they arrive.
+                                if (stop_tag.is_some() || transfer.is_some())
+                                    && received.is_none()
+                                    && parsed_early.is_none()
+                                    && (data_pdv.is_some() || has_dataset)
+                                {
+                                    let store_ts =
+                                        find_pc_ts(assoc.presentation_contexts(), cmd_pc_id)
+                                            .unwrap_or_else(|| IMPLICIT_VR_LE.to_owned());
+                                    let (initial, last) = data_pdv
+                                        .map_or((Vec::new(), false), |(_, d, last)| (d, last));
+                                    let (parsed, cut, drained) = {
+                                        let mut reader =
+                                            PdvReader::new(&mut assoc, initial, last, transfer);
+                                        let parsed = parse_dataset_until(
+                                            &mut reader,
+                                            &store_ts,
+                                            &store_sop_class,
+                                            &store_sop_instance,
+                                            stop_tag,
+                                        );
+                                        // Only a bulk payload still on the wire is worth an abort.
+                                        let cut = parsed.is_ok()
+                                            && stop_tag.is_some_and(|stop| {
+                                                BULK_PAYLOAD_STARTS.contains(&stop)
+                                            })
+                                            && !reader.all_received();
+                                        // A transfer stopped by its meter is not read on.
+                                        let stopped = parsed.is_err()
+                                            && transfer.is_some_and(InstanceTransfer::should_abort);
+                                        let drained = if cut || stopped {
+                                            Ok(())
+                                        } else {
+                                            reader.drain()
+                                        };
+                                        (parsed, cut || stopped || drained.is_err(), drained)
+                                    };
+                                    ms_transfer += t_sub.elapsed().as_secs_f64() * 1000.0;
+                                    if cut {
+                                        // The rest goes with the association.
+                                        let _ = assoc.abort();
+                                        std::thread::yield_now();
+                                        drop(permit);
+                                        if let Err(e) = drained {
+                                            return Err(BackendError(format!("C-GET: {e}")));
+                                        }
+                                        if parsed.is_ok() {
+                                            debug!(
+                                                "C-GET: sop_instance={store_sop_instance} read up to {stop_tag:?} \
+                                                 in {:.0}ms; association aborted to skip the rest",
+                                                t_total.elapsed().as_secs_f64() * 1000.0
+                                            );
+                                        }
+                                        return parsed;
+                                    }
+                                    let rsp = build_cstore_rsp(
+                                        &store_sop_class,
+                                        &store_sop_instance,
+                                        msg_id,
+                                        2,
+                                    );
+                                    let _ = assoc.send(&Pdu::PData {
+                                        data: vec![PDataValue {
+                                            presentation_context_id: cmd_pc_id,
+                                            value_type: PDataValueType::Command,
+                                            is_last: true,
+                                            data: rsp,
+                                        }],
+                                    });
+                                    parsed_early = Some(parsed);
+                                    continue 'recv;
+                                }
 
                                 let store_data = match data_pdv {
                                     Some((_, d, true)) => d,
@@ -262,7 +355,12 @@ impl DimseBackend {
         // is released and its slot is free for the next retrieval — for a 7.5 MB
         // structure set the parse is ~170 ms none of them has to wait for.
         let mut result: Option<DefaultDicomObject> = None;
-        if let Some((store_data, store_ts, store_sop_class, store_sop_instance)) = received {
+        if let Some(parsed) = parsed_early {
+            match parsed {
+                Ok(obj) => result = Some(obj),
+                Err(e) => warn!("C-GET parse error (read up to the stop tag): {e}"),
+            }
+        } else if let Some((store_data, store_ts, store_sop_class, store_sop_instance)) = received {
             let t_parse = std::time::Instant::now();
             let parsed = parse_as_dcm_object(
                 &store_data,
@@ -540,6 +638,9 @@ mod tests {
     use std::net::TcpListener;
 
     const CT_IMAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
+    /// Data bytes per P-DATA the fake archive sends.
+    const FRAGMENT: usize = 16 * 1024;
+    const GRID_BYTES: usize = 2 * 1024 * 1024;
     const CF_C_GET_RSP: u16 = 0x8010;
 
     /// What the fake archive sends as the sub-operation's data.
@@ -560,6 +661,8 @@ mod tests {
         /// Roles the viewer asked for on CT Image Storage (the archive
         /// grants whatever is proposed, so this is the request).
         ct_roles: Option<RequestorRoles>,
+        /// The viewer aborted the association (or hung up) mid-exchange.
+        aborted: bool,
     }
 
     /// Grants every proposed role, so the negotiated roles show what the
@@ -619,32 +722,46 @@ mod tests {
                 Payload::Dataset(obj) => encode_dataset(&obj, &ct_pc.transfer_syntax).unwrap(),
                 Payload::Raw(bytes) => bytes,
             };
-            assoc
-                .send(&Pdu::PData {
-                    data: vec![
-                        PDataValue {
-                            presentation_context_id: ct_pc.id,
-                            value_type: PDataValueType::Command,
-                            is_last: true,
-                            data: build_cstore_rq(CT_IMAGE, sop_uid, 7),
-                        },
-                        PDataValue {
-                            presentation_context_id: ct_pc.id,
-                            value_type: PDataValueType::Data,
-                            is_last: true,
-                            data: dataset,
-                        },
-                    ],
-                })
-                .unwrap();
-
-            if let Pdu::PData { data } = assoc.receive().unwrap()
-                && let (Some((_, bytes)), _) = split_command_data(data)
-            {
-                let (field, status, _) = parse_command_field_status(&bytes).unwrap();
-                if field == CF_C_STORE_RSP {
-                    saw.store_rsp_status = Some(status);
+            // The data goes out in fragments, as a real archive's large
+            // dataset would, so a reader can stop part-way through.
+            let fragments: Vec<&[u8]> = dataset.chunks(FRAGMENT).collect();
+            let count = fragments.len().max(1);
+            for i in 0..count {
+                let mut data = Vec::new();
+                if i == 0 {
+                    data.push(PDataValue {
+                        presentation_context_id: ct_pc.id,
+                        value_type: PDataValueType::Command,
+                        is_last: true,
+                        data: build_cstore_rq(CT_IMAGE, sop_uid, 7),
+                    });
                 }
+                data.push(PDataValue {
+                    presentation_context_id: ct_pc.id,
+                    value_type: PDataValueType::Data,
+                    is_last: i + 1 == count,
+                    data: fragments.get(i).map_or_else(Vec::new, |f| f.to_vec()),
+                });
+                if assoc.send(&Pdu::PData { data }).is_err() {
+                    saw.aborted = true;
+                    return saw;
+                }
+            }
+
+            match assoc.receive() {
+                Ok(Pdu::PData { data }) => {
+                    if let (Some((_, bytes)), _) = split_command_data(data) {
+                        let (field, status, _) = parse_command_field_status(&bytes).unwrap();
+                        if field == CF_C_STORE_RSP {
+                            saw.store_rsp_status = Some(status);
+                        }
+                    }
+                }
+                Ok(Pdu::AbortRQ { .. }) | Err(_) => {
+                    saw.aborted = true;
+                    return saw;
+                }
+                Ok(other) => panic!("unexpected PDU after the sub-operation: {other:?}"),
             }
 
             let get_rsp = build_command(&[
@@ -704,7 +821,7 @@ mod tests {
     fn a_retrieved_instance_is_acknowledged_released_and_parsed() {
         let (addr, archive) = fake_archive(Payload::Dataset(ct_dataset("1.2.3.4")), "1.2.3.4");
         let obj = backend_for(addr)
-            .do_cget("1.2.3", "1.2.3.1", "1.2.3.4", CT_IMAGE)
+            .do_cget("1.2.3", "1.2.3.1", "1.2.3.4", CT_IMAGE, None, None)
             .expect("the instance");
         let saw = archive.join().expect("fake archive");
 
@@ -724,7 +841,7 @@ mod tests {
     #[test]
     fn an_unparseable_instance_is_still_acknowledged_and_released() {
         let (addr, archive) = fake_archive(Payload::Raw(vec![0xFF; 64]), "1.2.3.5");
-        let got = backend_for(addr).do_cget("1.2.3", "1.2.3.1", "1.2.3.5", CT_IMAGE);
+        let got = backend_for(addr).do_cget("1.2.3", "1.2.3.1", "1.2.3.5", CT_IMAGE, None, None);
         let saw = archive.join().expect("fake archive");
 
         assert!(got.is_err());
@@ -738,7 +855,7 @@ mod tests {
     fn storage_contexts_claim_the_scp_role() {
         let (addr, archive) = fake_archive(Payload::Dataset(ct_dataset("1.2.3.6")), "1.2.3.6");
         backend_for(addr)
-            .do_cget("1.2.3", "1.2.3.1", "1.2.3.6", CT_IMAGE)
+            .do_cget("1.2.3", "1.2.3.1", "1.2.3.6", CT_IMAGE, None, None)
             .expect("the instance");
         let saw = archive.join().expect("fake archive");
 
@@ -750,5 +867,195 @@ mod tests {
             }),
             "{saw:?}"
         );
+    }
+
+    /// A CT dataset with a large grid behind its header.
+    fn with_grid(sop_uid: &str) -> InMemDicomObject {
+        let mut obj = ct_dataset(sop_uid);
+        obj.put(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OB,
+            dicom_core::PrimitiveValue::from(vec![3u8; GRID_BYTES]),
+        ));
+        obj
+    }
+
+    fn sop_of(obj: &DefaultDicomObject) -> String {
+        let sop = obj
+            .element(tags::SOP_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        sop.trim_end_matches(['\0', ' ']).to_owned()
+    }
+
+    /// Read up to Pixel Data: the header comes back and the grid is skipped by
+    /// aborting the association — the viewer pulls a few fragments, not 2 MB.
+    #[test]
+    fn a_read_up_to_pixel_data_aborts_instead_of_taking_the_grid() {
+        let (addr, archive) = fake_archive(Payload::Dataset(with_grid("1.2.3.7")), "1.2.3.7");
+        let meter = crate::backend::TransferMeter::new(1, |_| {});
+        let transfer = meter.start();
+        let obj = backend_for(addr)
+            .do_cget(
+                "1.2.3",
+                "1.2.3.1",
+                "1.2.3.7",
+                CT_IMAGE,
+                Some(tags::PIXEL_DATA),
+                Some(&transfer),
+            )
+            .expect("the header");
+        let saw = archive.join().expect("fake archive");
+
+        assert_eq!(sop_of(&obj), "1.2.3.7");
+        assert!(obj.element_opt(tags::PIXEL_DATA).unwrap().is_none());
+        assert!(saw.aborted, "{saw:?}");
+        assert_eq!(saw.store_rsp_status, None, "{saw:?}");
+        drop(transfer);
+        let read = meter.snapshot().bytes;
+        assert!(
+            read < 256 * 1024,
+            "read {read} bytes of a {GRID_BYTES}-byte grid"
+        );
+    }
+
+    /// A structure set read up to its contours: the ROI Contour Sequence is
+    /// skipped the same way as a dose grid.
+    #[test]
+    fn a_read_up_to_the_contours_aborts_instead_of_taking_them() {
+        let mut obj = ct_dataset("1.2.3.11");
+        let item = InMemDicomObject::from_element_iter([DataElement::new(
+            tags::CONTOUR_DATA,
+            VR::OB,
+            dicom_core::PrimitiveValue::from(vec![1u8; GRID_BYTES]),
+        )]);
+        obj.put(DataElement::new(
+            tags::ROI_CONTOUR_SEQUENCE,
+            VR::SQ,
+            dicom_core::value::DataSetSequence::from(vec![item]),
+        ));
+        let (addr, archive) = fake_archive(Payload::Dataset(obj), "1.2.3.11");
+        let meter = crate::backend::TransferMeter::new(1, |_| {});
+        let transfer = meter.start();
+        let got = backend_for(addr)
+            .do_cget(
+                "1.2.3",
+                "1.2.3.1",
+                "1.2.3.11",
+                CT_IMAGE,
+                Some(tags::ROI_CONTOUR_SEQUENCE),
+                Some(&transfer),
+            )
+            .expect("the header");
+        let saw = archive.join().expect("fake archive");
+
+        assert_eq!(sop_of(&got), "1.2.3.11");
+        assert!(
+            got.element_opt(tags::ROI_CONTOUR_SEQUENCE)
+                .unwrap()
+                .is_none()
+        );
+        assert!(saw.aborted, "{saw:?}");
+        drop(transfer);
+        let read = meter.snapshot().bytes;
+        assert!(
+            read < 256 * 1024,
+            "read {read} bytes of {GRID_BYTES} bytes of contours"
+        );
+    }
+
+    /// A stop anywhere but a bulk payload leaves little behind: the rest is read,
+    /// the sub-operation acknowledged and the association released — no abort.
+    #[test]
+    fn an_early_stop_elsewhere_completes_normally() {
+        let (addr, archive) = fake_archive(Payload::Dataset(with_grid("1.2.3.8")), "1.2.3.8");
+        let obj = backend_for(addr)
+            .do_cget(
+                "1.2.3",
+                "1.2.3.1",
+                "1.2.3.8",
+                CT_IMAGE,
+                Some(tags::MODALITY),
+                None,
+            )
+            .expect("the instance");
+        let saw = archive.join().expect("fake archive");
+
+        assert_eq!(sop_of(&obj), "1.2.3.8");
+        assert!(obj.element_opt(tags::MODALITY).unwrap().is_none());
+        assert!(!saw.aborted, "{saw:?}");
+        assert_eq!(saw.store_rsp_status, Some(0x0000), "{saw:?}");
+        assert!(saw.released, "{saw:?}");
+    }
+
+    /// A stop tag past the end parses the whole object off the wire.
+    #[test]
+    fn a_stop_past_the_end_reads_everything() {
+        let (addr, archive) = fake_archive(Payload::Dataset(with_grid("1.2.3.9")), "1.2.3.9");
+        let obj = backend_for(addr)
+            .do_cget(
+                "1.2.3",
+                "1.2.3.1",
+                "1.2.3.9",
+                CT_IMAGE,
+                Some(dicom_core::Tag(0x7FE0, 0x0011)),
+                None,
+            )
+            .expect("the instance");
+        let saw = archive.join().expect("fake archive");
+
+        let grid = obj.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap();
+        assert_eq!(grid.len(), GRID_BYTES);
+        assert!(!saw.aborted, "{saw:?}");
+        assert!(saw.released, "{saw:?}");
+    }
+
+    /// A metered read without a stop tag (a viewer loading an RT object) is
+    /// parsed whole as it arrives, reports every byte, and completes normally.
+    #[test]
+    fn a_metered_full_read_reports_its_bytes() {
+        let (addr, archive) = fake_archive(Payload::Dataset(with_grid("1.2.3.12")), "1.2.3.12");
+        let meter = crate::backend::TransferMeter::new(1, |_| {});
+        let transfer = meter.start();
+        let obj = backend_for(addr)
+            .do_cget(
+                "1.2.3",
+                "1.2.3.1",
+                "1.2.3.12",
+                CT_IMAGE,
+                None,
+                Some(&transfer),
+            )
+            .expect("the instance");
+        let saw = archive.join().expect("fake archive");
+
+        let grid = obj.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap();
+        assert_eq!(grid.len(), GRID_BYTES);
+        assert!(meter.snapshot().bytes as usize > GRID_BYTES);
+        assert!(!saw.aborted, "{saw:?}");
+        assert!(saw.released, "{saw:?}");
+    }
+
+    /// A background transfer stopped by its meter aborts the association and
+    /// fails the retrieval.
+    #[test]
+    fn a_metered_abort_stops_the_transfer() {
+        let (addr, archive) = fake_archive(Payload::Dataset(with_grid("1.2.3.10")), "1.2.3.10");
+        let meter = crate::backend::TransferMeter::new(1, |_| {}).with_abort(|| true);
+        let transfer = meter.start();
+        let got = backend_for(addr).do_cget(
+            "1.2.3",
+            "1.2.3.1",
+            "1.2.3.10",
+            CT_IMAGE,
+            Some(dicom_core::Tag(0x7FE0, 0x0011)),
+            Some(&transfer),
+        );
+        let saw = archive.join().expect("fake archive");
+
+        let err = got.expect_err("aborted");
+        assert!(err.0.contains(crate::backend::TRANSFER_ABORTED), "{err}");
+        assert!(saw.aborted, "{saw:?}");
     }
 }

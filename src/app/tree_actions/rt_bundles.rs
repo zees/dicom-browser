@@ -9,7 +9,7 @@ use crate::model::{RtBundlePhase, RtBundleState};
 use crate::rt_bundle_cache::RtBundleCache;
 
 use super::super::DicomBrowserApp;
-use super::super::rt_bundle_worker::{RtBundleRequest, run_rt_bundle_worker};
+use super::super::rt_bundle_worker::{RtBundleRequest, RtRunHandle, run_rt_bundle_worker};
 use super::super::types::TabContent;
 
 impl DicomBrowserApp {
@@ -81,6 +81,7 @@ impl DicomBrowserApp {
             viewer,
             backend,
             archive_key,
+            rt_run,
             ..
         } = &mut tab.content
         else {
@@ -100,6 +101,7 @@ impl DicomBrowserApp {
             state.generation = generation;
             state.phase = RtBundlePhase::Phase1InProgress;
             state.failed_scans.clear();
+            state.preview_pass = None;
         } else {
             let view = viewer
                 .rt_bundles
@@ -113,6 +115,10 @@ impl DicomBrowserApp {
 
         let backend = Arc::clone(backend);
         let archive_key = archive_key.clone();
+        // Replacing the handle cancels the previous run, whose preview pass
+        // may still be fetching doses in the background.
+        let (handle, cancel) = RtRunHandle::new();
+        *rt_run = Some(handle);
 
         info!(
             "[rt_bundle_worker] starting over {} study(ies){}",
@@ -129,6 +135,7 @@ impl DicomBrowserApp {
             ignore_cache,
             tx: self.task_tx.clone(),
             ctx: ctx.clone(),
+            cancel,
         });
         self.status = if ignore_cache {
             "Rescanning RT data…".to_owned()

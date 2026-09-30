@@ -95,6 +95,29 @@ pub(super) fn first_multipart_body(bytes: &[u8]) -> Option<std::ops::Range<usize
         .map(|p| p.body)
 }
 
+/// For the start of a multipart/related body (its first delimiter line, the
+/// part's headers and maybe some of its body): where the first part's body
+/// starts, and the `Content-Length` its headers declare. `None` until the
+/// blank line ending the headers is in `bytes`.
+///
+/// This is what reading a part as a stream needs — [`multipart_parts`] wants
+/// the whole response.
+pub(super) fn first_part_start(bytes: &[u8]) -> Option<(usize, Option<usize>)> {
+    if !bytes.starts_with(b"--") {
+        return None;
+    }
+    let line_end = find(bytes, b"\r\n")?;
+    // A part without headers: the delimiter line is followed by the blank line.
+    if bytes[line_end..].starts_with(b"\r\n\r\n") {
+        return Some((line_end + 4, None));
+    }
+    let headers_end = line_end + 2 + find(&bytes[line_end + 2..], b"\r\n\r\n")?;
+    Some((
+        headers_end + 4,
+        content_length(&bytes[line_end + 2..headers_end]),
+    ))
+}
+
 /// One part of a multipart/related body, as ranges into the response buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PartRange {
@@ -322,6 +345,20 @@ mod tests {
         );
         assert_eq!(media_type_param(ct, "boundary"), None);
         assert_eq!(bare_media_type(" Image/JLS ; x=y"), "image/jls");
+    }
+
+    #[test]
+    fn the_first_part_start_is_found_in_a_prefix() {
+        let head = b"--B\r\nContent-Type: application/dicom\r\nContent-Length: 1578\r\n\r\nDICM";
+        assert_eq!(first_part_start(head), Some((head.len() - 4, Some(1578))));
+        // Headers not complete yet: ask for more.
+        assert_eq!(first_part_start(&head[..30]), None);
+        // No headers at all.
+        assert_eq!(first_part_start(b"--B\r\n\r\nDICM"), Some((7, None)));
+        // No length declared.
+        let head = b"--B\r\nContent-Type: application/dicom\r\n\r\nDICM";
+        assert_eq!(first_part_start(head), Some((head.len() - 4, None)));
+        assert_eq!(first_part_start(b"DICM"), None);
     }
 
     #[test]

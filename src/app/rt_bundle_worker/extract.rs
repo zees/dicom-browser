@@ -60,14 +60,21 @@ const TAG_GRID_FRAME_OFFSET_VEC: Tag = Tag(0x3004, 0x000C);
 /// RTSTRUCT: read through ROI Contour Sequence (3006,0039), stopping before RT ROI
 /// Observations Sequence (3006,0080).
 ///
-/// The contour data is included deliberately. On DIMSE and DICOMweb it has already
-/// crossed the wire by the time this runs — `get_instance_object_until` bounds
-/// *parsing*, not transfer — so parsing it costs no retrieval and buys the ROI
-/// outlines drawn on the bundle preview (`super::preview`). The filesystem backend
-/// is the one that genuinely pays: it can stop early on a local file, and now reads
-/// the contours instead. That is a local disk read, and it is what makes previews
-/// work on every backend rather than only the remote ones.
+/// The contour data is included deliberately: it buys the ROI outlines drawn on
+/// the bundle preview (`super::preview`). Over C-MOVE it has crossed the wire by
+/// the time this runs anyway — only parsing is bounded there — so the sweep uses
+/// this directly. Where the stop tag bounds the transfer, the sweep reads up to
+/// [`TAG_STOP_RTSTRUCT_HEADER`] instead and the preview pass uses this one, for
+/// only the structure sets a card draws.
 pub(super) const TAG_STOP_RTSTRUCT: Tag = Tag(0x3006, 0x0080);
+
+/// RTSTRUCT header only: up to, not including, ROI Contour Sequence
+/// (3006,0039) — the contour payload, megabytes for a clinical structure set.
+/// Every attribute `rtstruct_info` reads comes before it. Used where the backend
+/// stops the transfer at the stop tag, like [`TAG_STOP_RTDOSE_HEADER`]; the
+/// contours are fetched later, in the background, only for the cards that draw
+/// them.
+pub(super) const TAG_STOP_RTSTRUCT_HEADER: Tag = Tag(0x3006, 0x0039);
 
 /// RTPLAN: read through Referenced Structure Set Sequence (300C,0060). This also
 /// covers Beam Sequence (300A,00B0) and an RT Ion Plan's Ion Beam Sequence
@@ -82,6 +89,13 @@ pub(super) const TAG_STOP_RTPLAN: Tag = Tag(0x300C, 0x0061);
 /// and parsing it is what lets the sweep render the dose slice on the bundle card
 /// without a second retrieval.
 pub(super) const TAG_STOP_RTDOSE: Tag = Tag(0x7FE0, 0x0011);
+
+/// RTDOSE header only: up to, not including, Pixel Data (7FE0,0010). Every
+/// attribute `dose_info` reads comes before it. Used where the backend stops
+/// the transfer at the stop tag (`DicomBackend::stop_tag_bounds_transfer`):
+/// the grid is then fetched later, in the background, only for the doses a
+/// card shows.
+pub(super) const TAG_STOP_RTDOSE_HEADER: Tag = Tag(0x7FE0, 0x0010);
 
 // ---------------------------------------------------------------------------
 // DICOM primitive helpers

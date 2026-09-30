@@ -109,6 +109,27 @@ pub struct PreviewBlob {
     pub h: u32,
 }
 
+impl PreviewBlob {
+    /// A row recording that this object arrived but cannot be drawn (e.g. a
+    /// compressed dose grid), so it is not fetched again just to fail again.
+    /// Dropped with the other previews on Rescan or a renderer generation bump.
+    pub fn unrenderable(sop_uid: &str, study_uid: &str) -> Self {
+        Self {
+            sop_uid: sop_uid.to_owned(),
+            study_uid: study_uid.to_owned(),
+            png: Vec::new(),
+            w: 0,
+            h: 0,
+        }
+    }
+
+    /// Whether this row is an [`unrenderable`](Self::unrenderable) marker
+    /// rather than an image.
+    pub fn is_unrenderable_marker(&self) -> bool {
+        self.png.is_empty()
+    }
+}
+
 /// A retrieval that failed, remembered so it is not paid for again.
 ///
 /// The series UID is kept because the diff needs it: a cached row is only

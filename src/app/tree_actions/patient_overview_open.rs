@@ -122,6 +122,7 @@ impl DicomBrowserApp {
                 series_cancel: None,
                 series_pool_id: 0,
                 series_reg_cancel: None,
+                rt_run: None,
             },
         });
         self.active_tab = tab_idx;

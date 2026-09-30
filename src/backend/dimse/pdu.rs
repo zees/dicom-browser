@@ -2,9 +2,11 @@
 
 use super::BackendError;
 use super::assoc::DimseClientAssociation;
+use crate::backend::{InstanceTransfer, TRANSFER_ABORTED};
 use dicom_core::{Tag, VR};
 use dicom_dictionary_std::{tags, uids};
 use dicom_encoding::TransferSyntaxIndex;
+use dicom_object::file::{OpenFileOptions, ReadPreamble};
 use dicom_object::{DefaultDicomObject, FileMetaTableBuilder, InMemDicomObject};
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
@@ -328,6 +330,125 @@ pub(super) fn collect_data_pdus(
             }
         }
     }
+}
+
+// ── Reading a dataset off the wire ──────────────────────────────────────────
+
+/// The data fragments of one DIMSE message as a byte stream, pulled off the
+/// association only as the reader asks for them — so a parser can stop before
+/// the whole dataset has arrived, and the rest need never be transferred.
+///
+/// `transfer`, when given, is fed every fragment, and a transfer it wants
+/// aborted fails the next read with [`TRANSFER_ABORTED`].
+pub(super) struct PdvReader<'a> {
+    assoc: &'a mut DimseClientAssociation,
+    buf: Vec<u8>,
+    pos: usize,
+    /// The fragment marked last has arrived: nothing more is on the wire.
+    last: bool,
+    transfer: Option<&'a InstanceTransfer<'a>>,
+}
+
+impl<'a> PdvReader<'a> {
+    /// `initial` is the data that rode in with the command, `last` whether it
+    /// was the final fragment.
+    pub(super) fn new(
+        assoc: &'a mut DimseClientAssociation,
+        initial: Vec<u8>,
+        last: bool,
+        transfer: Option<&'a InstanceTransfer<'a>>,
+    ) -> Self {
+        if let Some(t) = transfer {
+            t.received(initial.len() as u64);
+        }
+        Self {
+            assoc,
+            buf: initial,
+            pos: 0,
+            last,
+            transfer,
+        }
+    }
+
+    /// Every fragment has arrived, whether or not it has been read.
+    pub(super) fn all_received(&self) -> bool {
+        self.last
+    }
+
+    /// Read and discard the rest of the dataset, leaving the association
+    /// ready for the next message.
+    pub(super) fn drain(&mut self) -> std::io::Result<()> {
+        std::io::copy(self, &mut std::io::sink()).map(|_| ())
+    }
+}
+
+impl std::io::Read for PdvReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos == self.buf.len() {
+            if self.last {
+                return Ok(0);
+            }
+            if self.transfer.is_some_and(InstanceTransfer::should_abort) {
+                return Err(std::io::Error::other(TRANSFER_ABORTED));
+            }
+            match self.assoc.receive() {
+                Ok(Pdu::PData { data }) => {
+                    self.buf.clear();
+                    self.pos = 0;
+                    for pdv in data {
+                        if pdv.value_type == PDataValueType::Data {
+                            self.buf.extend_from_slice(&pdv.data);
+                            self.last |= pdv.is_last;
+                        }
+                    }
+                    if let Some(t) = self.transfer {
+                        t.received(self.buf.len() as u64);
+                    }
+                }
+                Ok(_) => {
+                    return Err(std::io::Error::other(
+                        "expected P-DATA for dataset fragment",
+                    ));
+                }
+                Err(e) => return Err(std::io::Error::other(format!("receive data PDU: {e}"))),
+            }
+        }
+        let n = out.len().min(self.buf.len() - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// Parse a dataset off the wire up to (not including) `stop_tag`, reading no
+/// more of it than the parser needs; see [`PdvReader`]. Without a stop tag
+/// the whole dataset is parsed as it arrives.
+///
+/// The dataset arrives without file meta, so a minimal one naming its
+/// transfer syntax is put in front and the stream parsed as a Part-10 body —
+/// the one parser in dicom-rs that stops at a tag while reading.
+pub(super) fn parse_dataset_until(
+    reader: &mut PdvReader,
+    ts_uid: &str,
+    sop_class_uid: &str,
+    sop_instance_uid: &str,
+    stop_tag: Option<Tag>,
+) -> Result<DefaultDicomObject, BackendError> {
+    let meta = FileMetaTableBuilder::new()
+        .media_storage_sop_class_uid(sop_class_uid)
+        .media_storage_sop_instance_uid(sop_instance_uid)
+        .transfer_syntax(ts_uid)
+        .build()
+        .map_err(|e| BackendError(format!("build file meta: {e}")))?;
+    let mut head = b"DICM".to_vec();
+    meta.write(&mut head)
+        .map_err(|e| BackendError(format!("encode file meta: {e}")))?;
+    let mut opts = OpenFileOptions::new().read_preamble(ReadPreamble::Never);
+    if let Some(stop) = stop_tag {
+        opts = opts.read_until(stop);
+    }
+    opts.from_reader(std::io::Read::chain(Cursor::new(head), reader))
+        .map_err(|e| BackendError(format!("Decode dataset: {}", error_chain(&e))))
 }
 
 // ── Object construction from raw bytes ──────────────────────────────────────

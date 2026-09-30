@@ -22,8 +22,8 @@ use serde::Deserialize;
 
 use super::{
     BackendError, DicomBackend, Instance, LoadState, Patient, QueryCancel, RetrieveOutcome,
-    RetrieveRef, SendRsCapable, Series, StudyQuery, StudyQueryObserver, TransferMeter,
-    is_image_modality, is_rtdose, is_rtplan, is_rtstruct,
+    RetrieveRef, SendRsCapable, Series, StudyQuery, StudyQueryObserver, TRANSFER_ABORTED,
+    TransferMeter, is_image_modality, is_rtdose, is_rtplan, is_rtstruct,
 };
 use crate::config::{DicomWebConfig, InstanceEncoding};
 use changes::{FeedLevel, feed_state};
@@ -185,6 +185,15 @@ impl DicomwebBackend {
             &mut |out| {
                 match &out.object {
                     Ok(_) => received += 1,
+                    // Stopped on purpose by the caller's meter (background
+                    // work yielding to the user): not a failure worth an error.
+                    Err(e) if e.0.contains(TRANSFER_ABORTED) => {
+                        failed += 1;
+                        info!(
+                            "WADO-RS instance {} transfer aborted by the caller",
+                            out.item.sop_uid
+                        );
+                    }
                     Err(e) => {
                         failed += 1;
                         error!("WADO-RS instance {} fetch failed: {e}", out.item.sop_uid);
@@ -439,6 +448,13 @@ impl DicomBackend for DicomwebBackend {
     /// (plan-32 §3.3).
     fn retrieve_parallelism(&self) -> usize {
         WADO_RETRIEVE_PARALLELISM
+    }
+
+    /// Part-10 is parsed off the socket and the response dropped at the stop
+    /// tag (`fetch_instance_until`); DICOM JSON never requests bulk data past
+    /// it.
+    fn stop_tag_bounds_transfer(&self) -> bool {
+        true
     }
 
     fn get_instance_objects(

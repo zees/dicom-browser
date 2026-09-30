@@ -12,6 +12,7 @@ use crate::model::{
     SamplingGeometry, SamplingGeometrySource, Structure3D, StructureGeometry, StructureSource,
 };
 
+use super::object_download::{DownloadReport, retrieve_reporting};
 use super::series_worker::decode_instance;
 use super::types::TaskResult;
 
@@ -366,11 +367,11 @@ fn retrieve_rtstruct(
     ctx: &egui::Context,
 ) -> Option<ParsedRtStruct> {
     let t_start = std::time::Instant::now();
-    let rt_obj = match backend.get_instance_object(
-        rt.study_uid,
-        rt.series_uid,
-        rt.sop_uid,
-        rt.sop_class_uid,
+    let rt_obj = match retrieve_reporting(
+        &**backend,
+        &RetrieveRef::new(rt.study_uid, rt.series_uid, rt.sop_uid, rt.sop_class_uid),
+        "RT Structure Set",
+        &DownloadReport { tab_idx, tx, ctx },
     ) {
         Ok(o) => o,
         Err(e) => {

@@ -5,11 +5,12 @@ use dicom_core::Tag;
 use log::{info, warn};
 use ndarray::{Array3, Axis, Zip};
 
-use crate::backend::DicomBackend;
+use crate::backend::{DicomBackend, RetrieveRef};
 use crate::model::{
     Colormap, DecodedDose, ImageVolume, OverlayLayer, RtDoseInfo, default_dose_stops,
 };
 
+use super::object_download::{DownloadReport, retrieve_reporting};
 use super::types::TaskResult;
 
 // ── DICOM tags ────────────────────────────────────────────────────────────────
@@ -51,6 +52,11 @@ pub(super) fn load_dose_overlay(
         &sop_uid,
         &sop_class_uid,
         &mut FirstImageGate::open(),
+        &DownloadReport {
+            tab_idx,
+            tx: &tx,
+            ctx: &ctx,
+        },
     ) {
         Ok((decoded, dose_comment)) => {
             let label = if dose_comment.is_empty() {
@@ -97,6 +103,11 @@ pub(super) fn load_dose_as_primary(
         &sop_uid,
         &sop_class_uid,
         &mut FirstImageGate::open(),
+        &DownloadReport {
+            tab_idx,
+            tx: &tx,
+            ctx: &ctx,
+        },
     ) {
         Ok((decoded, dose_comment)) => {
             send_dose_as_primary(&tx, tab_idx, &decoded);
@@ -221,6 +232,11 @@ pub(super) fn load_dose_selection(
                 &info.sop_uid,
                 &info.sop_class_uid,
                 &mut gate,
+                &DownloadReport {
+                    tab_idx,
+                    tx: &tx,
+                    ctx: &ctx,
+                },
             ) {
                 Ok((decoded, _comment)) => {
                     newly_decoded.push((info.sop_uid.clone(), decoded.clone()));
@@ -597,11 +613,18 @@ fn decode_dose(
     sop_uid: &str,
     sop_class_uid: &str,
     gate: &mut FirstImageGate,
+    report: &DownloadReport,
 ) -> Result<(DecodedDose, String), String> {
     let t_start = std::time::Instant::now();
-    let obj = backend
-        .get_instance_object(study_uid, series_uid, sop_uid, sop_class_uid)
-        .map_err(|e| format!("Could not retrieve RT Dose: {e}"))?;
+    // Shown on the tab while it arrives: a dose can take minutes after the
+    // last image over a slow link.
+    let obj = retrieve_reporting(
+        &**backend,
+        &RetrieveRef::new(study_uid, series_uid, sop_uid, sop_class_uid),
+        "RT Dose",
+        report,
+    )
+    .map_err(|e| format!("Could not retrieve RT Dose: {e}"))?;
     let retrieve_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
     let held = gate.wait();

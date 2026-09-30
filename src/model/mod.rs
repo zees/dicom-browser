@@ -4,6 +4,7 @@ pub mod fluence;
 pub mod image_volume;
 pub mod mlc_dynamics;
 pub mod mr_acquisition;
+pub mod object_download;
 pub mod overlay;
 pub mod overview_view;
 pub mod patient_position;
@@ -27,6 +28,7 @@ pub use fluence::{
 pub use image_volume::{ImageVolume, SliceOrigin};
 pub use mlc_dynamics::{BeamDynamics, LeafSpeed, SegmentDynamics, beam_dynamics};
 pub use mr_acquisition::{AnatomicRegion, MrAcquisition, SequenceWeighting};
+pub use object_download::ObjectDownload;
 pub use overlay::{
     Colormap, DOSE_EXT_MAGENTA, DOSE_EXT_WHITE, DecodedDose, DoseColorStop, OverlayLayer,
     default_dose_stops, extend_dose_stops,
@@ -44,8 +46,8 @@ pub use registration_graph::{
 pub use rigid_transform::{RigidAdjustment, RigidComponents, decompose_rigid};
 pub use rt_bundle::{
     PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtFetchProgress,
-    RtFetchStage, RtImageRef, RtPlanInfo, RtStructInfo, RtTransferProgress, assemble_bundles,
-    classify_plan_doses, extents_identical, extents_overlap,
+    RtFetchStage, RtImageRef, RtPlanInfo, RtPreviewPass, RtStructInfo, RtTransferProgress,
+    assemble_bundles, classify_plan_doses, extents_identical, extents_overlap,
 };
 pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview};
 pub use rt_plan::{

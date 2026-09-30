@@ -13,6 +13,11 @@
 //! with no worker changes. `src/app/workspace_export.rs` turns that set into the
 //! `data/` half of a `.dwz` bundle.
 //!
+//! Sitting in front of every tab's retrievals also makes it the place that
+//! counts them as foreground activity on the archive
+//! ([`ArchiveActivity`](super::activity::ArchiveActivity)), which background
+//! work yields to.
+//!
 //! Each record also carries the instance's patient demographics, so a
 //! patient-scoped export can filter the set with the same `(id, name)` identity
 //! the Viewer's patient tabs group by.
@@ -24,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use dicom_core::Tag;
 use dicom_object::DefaultDicomObject;
 
+use super::activity::{ArchiveActivity, ForegroundGuard, is_background_thread};
 use super::delete::DeleteCapable;
 use super::references::ReferenceQueryable;
 use super::{
@@ -145,18 +151,42 @@ impl InstanceRecord {
 pub struct RecordingBackend {
     inner: Arc<dyn DicomBackend>,
     record: Arc<InstanceRecord>,
+    /// The archive's foreground counter: every retrieve through here counts,
+    /// unless its thread runs background work. `None` counts nothing.
+    activity: Option<Arc<ArchiveActivity>>,
 }
 
 impl RecordingBackend {
     pub fn new(inner: Arc<dyn DicomBackend>, record: Arc<InstanceRecord>) -> Self {
-        Self { inner, record }
+        Self {
+            inner,
+            record,
+            activity: None,
+        }
+    }
+
+    /// Count this retrieve as foreground activity on the archive, unless the
+    /// calling thread runs background work.
+    fn foreground(&self) -> Option<ForegroundGuard> {
+        self.activity
+            .as_ref()
+            .filter(|_| !is_background_thread())
+            .map(ArchiveActivity::begin)
     }
 
     /// Wrap `inner` unless it is already a recording backend, returning the
     /// backend to install and the record set to read the manifest from.
-    pub fn wrap(inner: Arc<dyn DicomBackend>) -> (Arc<dyn DicomBackend>, Arc<InstanceRecord>) {
+    /// `activity` is the archive's foreground counter
+    /// ([`ArchiveActivity::for_archive`]).
+    pub fn wrap(
+        inner: Arc<dyn DicomBackend>,
+        activity: Option<Arc<ArchiveActivity>>,
+    ) -> (Arc<dyn DicomBackend>, Arc<InstanceRecord>) {
         let record = Arc::new(InstanceRecord::default());
-        let wrapped = Arc::new(Self::new(inner, Arc::clone(&record))) as Arc<dyn DicomBackend>;
+        let wrapped = Arc::new(Self {
+            activity,
+            ..Self::new(inner, Arc::clone(&record))
+        }) as Arc<dyn DicomBackend>;
         (wrapped, record)
     }
 
@@ -292,6 +322,7 @@ impl DicomBackend for RecordingBackend {
         sop_instance_uid: &str,
         sop_class_uid: &str,
     ) -> Result<PathBuf, BackendError> {
+        let _foreground = self.foreground();
         let path = self.inner.get_instance(
             study_instance_uid,
             series_instance_uid,
@@ -315,6 +346,7 @@ impl DicomBackend for RecordingBackend {
         sop_instance_uid: &str,
         sop_class_uid: &str,
     ) -> Result<DefaultDicomObject, BackendError> {
+        let _foreground = self.foreground();
         let obj = self.inner.get_instance_object(
             study_instance_uid,
             series_instance_uid,
@@ -339,6 +371,7 @@ impl DicomBackend for RecordingBackend {
         sop_class_uid: &str,
         stop_tag: Tag,
     ) -> Result<DefaultDicomObject, BackendError> {
+        let _foreground = self.foreground();
         let obj = self.inner.get_instance_object_until(
             study_instance_uid,
             series_instance_uid,
@@ -365,6 +398,7 @@ impl DicomBackend for RecordingBackend {
         on_total: &mut dyn FnMut(usize),
         on_instance: &mut dyn FnMut(DefaultDicomObject),
     ) -> Result<(), BackendError> {
+        let _foreground = self.foreground();
         self.inner.get_series_objects_with_total(
             study_instance_uid,
             series_instance_uid,
@@ -388,6 +422,7 @@ impl DicomBackend for RecordingBackend {
         stop_tag: Option<Tag>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
     ) -> Result<(), BackendError> {
+        let _foreground = self.foreground();
         self.inner
             .get_instance_objects(items, stop_tag, &mut |out| {
                 self.record_outcome(&out);
@@ -402,6 +437,7 @@ impl DicomBackend for RecordingBackend {
         meter: &crate::backend::TransferMeter,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
     ) -> Result<(), BackendError> {
+        let _foreground = self.foreground();
         self.inner
             .get_instance_objects_metered(items, stop_tag, meter, &mut |out| {
                 self.record_outcome(&out);
@@ -414,6 +450,7 @@ impl DicomBackend for RecordingBackend {
         items: &[RetrieveRef],
         on_file: &mut crate::backend::OnBatchResult<'_, PathBuf>,
     ) {
+        let _foreground = self.foreground();
         self.inner
             .get_instance_files(items, &mut |index, item, result| {
                 if let Ok(path) = &result {
@@ -435,6 +472,10 @@ impl DicomBackend for RecordingBackend {
 
     fn retrieve_parallelism(&self) -> usize {
         self.inner.retrieve_parallelism()
+    }
+
+    fn stop_tag_bounds_transfer(&self) -> bool {
+        self.inner.stop_tag_bounds_transfer()
     }
 
     fn local_series_paths(
@@ -500,8 +541,9 @@ pub struct RecordedBackend {
 
 /// Build a connection's backend and wrap it in a [`RecordingBackend`].
 pub fn build_recording_backend(connection: crate::config::Connection) -> RecordedBackend {
+    let activity = ArchiveActivity::for_archive(&crate::sqlite_cache::archive_key(&connection));
     let built = super::build_backend(connection);
-    let (backend, record) = RecordingBackend::wrap(built.backend);
+    let (backend, record) = RecordingBackend::wrap(built.backend, Some(activity));
     RecordedBackend {
         backend,
         reference: built.reference,
