@@ -160,6 +160,19 @@ impl RecordingBackend {
         (wrapped, record)
     }
 
+    /// Record a batch outcome's object, if it has one.
+    fn record_outcome(&self, out: &RetrieveOutcome) {
+        if let Ok(obj) = &out.object {
+            self.record_object(
+                &out.item.study_uid,
+                &out.item.series_uid,
+                &out.item.sop_uid,
+                &out.item.sop_class_uid,
+                obj,
+            );
+        }
+    }
+
     /// Record an instance we hold the parsed object for: every field comes off
     /// the object, with the call's UIDs as a fallback for a lenient parse.
     fn record_object(
@@ -377,15 +390,21 @@ impl DicomBackend for RecordingBackend {
     ) -> Result<(), BackendError> {
         self.inner
             .get_instance_objects(items, stop_tag, &mut |out| {
-                if let Ok(obj) = &out.object {
-                    self.record_object(
-                        &out.item.study_uid,
-                        &out.item.series_uid,
-                        &out.item.sop_uid,
-                        &out.item.sop_class_uid,
-                        obj,
-                    );
-                }
+                self.record_outcome(&out);
+                on_instance(out);
+            })
+    }
+
+    fn get_instance_objects_metered(
+        &self,
+        items: &[RetrieveRef],
+        stop_tag: Option<Tag>,
+        meter: &crate::backend::TransferMeter,
+        on_instance: &mut dyn FnMut(RetrieveOutcome),
+    ) -> Result<(), BackendError> {
+        self.inner
+            .get_instance_objects_metered(items, stop_tag, meter, &mut |out| {
+                self.record_outcome(&out);
                 on_instance(out);
             })
     }

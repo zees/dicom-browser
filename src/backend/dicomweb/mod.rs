@@ -22,8 +22,8 @@ use serde::Deserialize;
 
 use super::{
     BackendError, DicomBackend, Instance, LoadState, Patient, QueryCancel, RetrieveOutcome,
-    RetrieveRef, SendRsCapable, Series, StudyQuery, StudyQueryObserver, is_image_modality,
-    is_rtdose, is_rtplan, is_rtstruct,
+    RetrieveRef, SendRsCapable, Series, StudyQuery, StudyQueryObserver, TransferMeter,
+    is_image_modality, is_rtdose, is_rtplan, is_rtstruct,
 };
 use crate::config::{DicomWebConfig, InstanceEncoding};
 use changes::{FeedLevel, feed_state};
@@ -125,6 +125,83 @@ impl DicomwebBackend {
             self.base_url.clone()
         } else {
             format!("{}/{}", self.base_url, suffix.trim_start_matches('/'))
+        }
+    }
+
+    /// Bounded parallel WADO-RS retrieve behind both batch entry points;
+    /// `meter`, when given, is fed every body as it arrives.
+    fn retrieve_batch(
+        &self,
+        items: &[RetrieveRef],
+        stop_tag: Option<dicom_core::Tag>,
+        meter: Option<&TransferMeter>,
+        on_instance: &mut dyn FnMut(RetrieveOutcome),
+    ) -> Result<(), BackendError> {
+        let t_total = std::time::Instant::now();
+        let workers = self.retrieve_parallelism();
+        debug!(
+            "WADO-RS batch: {} instance(s), {workers} parallel request(s)",
+            items.len()
+        );
+
+        let mut received = 0usize;
+        let mut failed = 0usize;
+        // A server that refuses the configured encoding before a single
+        // instance got through will refuse the rest too: stop requesting and
+        // fail the whole batch with that reason, rather than firing (and
+        // logging) one doomed request per instance while the UI spins.
+        // After a success a refusal is per-instance (e.g. one that cannot be
+        // transcoded), so the batch carries on.
+        let any_ok = AtomicBool::new(false);
+        let refused: OnceLock<BackendError> = OnceLock::new();
+        crate::backend::run_batch(
+            items,
+            workers,
+            |item| {
+                if let Some(e) = refused.get() {
+                    return Err(e.clone());
+                }
+                // Counts as finished when it drops, at the end of this call.
+                let transfer = meter.map(TransferMeter::start);
+                // Bulk fetches of one instance run sequentially in here: the
+                // batch engine already bounds the fan-out, and nesting another
+                // pool would multiply it.
+                let result = self.fetch_instance_object(
+                    &item.study_uid,
+                    &item.series_uid,
+                    &item.sop_uid,
+                    stop_tag,
+                    transfer.as_ref(),
+                );
+                match &result {
+                    Ok(_) => any_ok.store(true, Ordering::Relaxed),
+                    Err(e) if is_encoding_refusal(e) && !any_ok.load(Ordering::Relaxed) => {
+                        let _ = refused.set(e.clone());
+                    }
+                    Err(_) => {}
+                }
+                result
+            },
+            &mut |out| {
+                match &out.object {
+                    Ok(_) => received += 1,
+                    Err(e) => {
+                        failed += 1;
+                        error!("WADO-RS instance {} fetch failed: {e}", out.item.sop_uid);
+                    }
+                }
+                on_instance(out);
+            },
+        );
+
+        info!(
+            "WADO-RS batch DONE: {received}/{} instances ({failed} failed), {workers} parallel, total={:.0}ms",
+            items.len(),
+            t_total.elapsed().as_secs_f64() * 1000.0,
+        );
+        match refused.into_inner() {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 }
@@ -334,6 +411,7 @@ impl DicomBackend for DicomwebBackend {
             series_instance_uid,
             sop_instance_uid,
             None,
+            None,
         )
     }
 
@@ -351,6 +429,7 @@ impl DicomBackend for DicomwebBackend {
             series_instance_uid,
             sop_instance_uid,
             Some(stop_tag),
+            None,
         )
     }
 
@@ -368,71 +447,18 @@ impl DicomBackend for DicomwebBackend {
         stop_tag: Option<dicom_core::Tag>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
     ) -> Result<(), BackendError> {
-        let t_total = std::time::Instant::now();
-        let workers = self.retrieve_parallelism();
-        debug!(
-            "WADO-RS batch: {} instance(s), {workers} parallel request(s)",
-            items.len()
-        );
-
-        let mut received = 0usize;
-        let mut failed = 0usize;
-        // A server that refuses the configured encoding before a single
-        // instance got through will refuse the rest too: stop requesting and
-        // fail the whole batch with that reason, rather than firing (and
-        // logging) one doomed request per instance while the UI spins.
-        // After a success a refusal is per-instance (e.g. one that cannot be
-        // transcoded), so the batch carries on.
-        let any_ok = AtomicBool::new(false);
-        let refused: OnceLock<BackendError> = OnceLock::new();
-        crate::backend::run_batch(
-            items,
-            workers,
-            |item| {
-                if let Some(e) = refused.get() {
-                    return Err(e.clone());
-                }
-                // Bulk fetches of one instance run sequentially in here: the
-                // batch engine already bounds the fan-out, and nesting another
-                // pool would multiply it.
-                let result = self.fetch_instance_object(
-                    &item.study_uid,
-                    &item.series_uid,
-                    &item.sop_uid,
-                    stop_tag,
-                );
-                match &result {
-                    Ok(_) => any_ok.store(true, Ordering::Relaxed),
-                    Err(e) if is_encoding_refusal(e) && !any_ok.load(Ordering::Relaxed) => {
-                        let _ = refused.set(e.clone());
-                    }
-                    Err(_) => {}
-                }
-                result
-            },
-            &mut |out| {
-                match &out.object {
-                    Ok(_) => received += 1,
-                    Err(e) => {
-                        failed += 1;
-                        error!("WADO-RS instance {} fetch failed: {e}", out.item.sop_uid);
-                    }
-                }
-                on_instance(out);
-            },
-        );
-
-        info!(
-            "WADO-RS batch DONE: {received}/{} instances ({failed} failed), {workers} parallel, total={:.0}ms",
-            items.len(),
-            t_total.elapsed().as_secs_f64() * 1000.0,
-        );
-        match refused.into_inner() {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        self.retrieve_batch(items, stop_tag, None, on_instance)
     }
 
+    fn get_instance_objects_metered(
+        &self,
+        items: &[RetrieveRef],
+        stop_tag: Option<dicom_core::Tag>,
+        meter: &TransferMeter,
+        on_instance: &mut dyn FnMut(RetrieveOutcome),
+    ) -> Result<(), BackendError> {
+        self.retrieve_batch(items, stop_tag, Some(meter), on_instance)
+    }
     fn store_instance(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
         info!("STOW-RS store_instance: {}", file_path.display());
         let payload = match self.encoding {

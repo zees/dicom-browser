@@ -19,6 +19,7 @@ mod modality;
 mod model;
 mod retrieve;
 mod store;
+mod transfer;
 
 pub use address::*;
 pub use cancel::*;
@@ -29,6 +30,7 @@ pub use send_rs::{
     SendRsResult, SendRsScope, SendRsStatus, new_transaction_uid, parse_send_result,
 };
 pub use store::*;
+pub use transfer::*;
 
 use dicom_object::DefaultDicomObject;
 use std::path::PathBuf;
@@ -355,6 +357,21 @@ pub trait DicomBackend: Send + Sync {
             });
         }
         Ok(())
+    }
+
+    /// [`get_instance_objects`](Self::get_instance_objects), also feeding
+    /// `meter` bytes as they arrive so a caller blocked on a few large objects
+    /// can show movement. Backends that cannot observe their transfer (or
+    /// whose objects are local) keep this default, which ignores the meter;
+    /// wrappers must forward it.
+    fn get_instance_objects_metered(
+        &self,
+        items: &[RetrieveRef],
+        stop_tag: Option<dicom_core::Tag>,
+        _meter: &TransferMeter,
+        on_instance: &mut dyn FnMut(RetrieveOutcome),
+    ) -> Result<(), BackendError> {
+        self.get_instance_objects(items, stop_tag, on_instance)
     }
 
     /// Retrieve a set of instances as Part-10 files, delivering each path as

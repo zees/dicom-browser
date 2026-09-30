@@ -441,6 +441,22 @@ pub struct RtFetchProgress {
     pub total: usize,
 }
 
+/// Bytes arriving for one stage's retrievals, between the per-object
+/// [`RtFetchProgress`] steps — which, for a few large doses over a slow link,
+/// can be minutes apart.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RtTransferProgress {
+    pub stage: RtFetchStage,
+    /// How far the stage has got, 0..=1, counting the received share of
+    /// objects still arriving.
+    pub fraction: f32,
+    pub bytes: u64,
+    pub bytes_per_sec: f64,
+    /// Something is arriving whose size the server did not announce, so
+    /// `fraction` stands still while bytes flow; the bar animates instead.
+    pub indeterminate: bool,
+}
+
 /// State of the RT Bundles half of one patient's combined overview tab.
 ///
 /// The patient's own name/ID are not here: the combined tab prints them once
@@ -473,6 +489,9 @@ pub struct RtBundleState {
     /// Retrieval progress of the stage under way; `None` before the first
     /// retrieval starts and once the sweep is over.
     pub progress: Option<RtFetchProgress>,
+    /// Bytes arriving for the stage `progress` names; `None` when the backend
+    /// does not report them, and dropped whenever the stage changes.
+    pub transfer: Option<RtTransferProgress>,
     /// Filter / sort / grid-or-list, shared with the Series Overview.
     /// Display only: `bundles` is never reordered or filtered in place — the
     /// collapsing rows' persistent ids are keyed by position in it.
@@ -491,6 +510,7 @@ impl RtBundleState {
             failed_scans: Vec::new(),
             previews: HashMap::new(),
             progress: None,
+            transfer: None,
             view: OverviewViewOptions::default(),
         }
     }

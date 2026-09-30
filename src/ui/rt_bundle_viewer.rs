@@ -151,16 +151,33 @@ pub fn show_rt_bundles(
                             RtFetchStage::Structures => "RT structure sets",
                             RtFetchStage::Doses => "RT doses",
                         };
-                        format!("Retrieving {what}… {} / {}", p.done, p.total)
+                        let mut text = format!("Retrieving {what}… {} / {}", p.done, p.total);
+                        if let Some(t) = state.transfer.filter(|t| t.bytes > 0) {
+                            text.push_str(&format!(
+                                " · {:.1} MB at {:.2} MB/s",
+                                t.bytes as f64 / 1e6,
+                                t.bytes_per_sec / 1e6
+                            ));
+                        }
+                        text
                     }
                 };
                 ui.label(RichText::new(text).small().color(GRAY));
                 if let Some(p) = state.progress {
-                    ui.add(
-                        egui::ProgressBar::new(p.done as f32 / p.total.max(1) as f32)
-                            .desired_width(120.0)
-                            .desired_height(6.0),
-                    );
+                    // Whole objects done, or — mid-object — the received share
+                    // of what is still arriving, whichever is further along.
+                    let by_objects = p.done as f32 / p.total.max(1) as f32;
+                    let by_bytes = state.transfer.map_or(0.0, |t| t.fraction);
+                    let fill = by_objects.max(by_bytes);
+                    if state.transfer.is_some_and(|t| t.indeterminate) {
+                        indeterminate_bar(ui, fill);
+                    } else {
+                        ui.add(
+                            egui::ProgressBar::new(fill)
+                                .desired_width(PROGRESS_BAR_SIZE.x)
+                                .desired_height(PROGRESS_BAR_SIZE.y),
+                        );
+                    }
                 }
             });
             ui.ctx().request_repaint();
@@ -266,6 +283,42 @@ pub fn show_rt_bundles(
 /// Display-only: the model keeps its assembly order, which is what the rows'
 /// persistent ids are keyed on. Ties break on the label and then the index, so
 /// two identically named bundles keep a stable order.
+const PROGRESS_BAR_SIZE: Vec2 = Vec2::new(120.0, 6.0);
+
+/// A progress bar for bytes of unknown total (a chunked response): filled up
+/// to `fill`, with a stripe sweeping the rest so a long download still shows
+/// movement. The caller keeps repainting while the sweep runs.
+fn indeterminate_bar(ui: &mut Ui, fill: f32) {
+    let (rect, _) = ui.allocate_exact_size(PROGRESS_BAR_SIZE, Sense::hover());
+    let radius = rect.height() / 2.0;
+    let visuals = ui.visuals();
+    let bar = visuals.selection.bg_fill;
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, visuals.extreme_bg_color);
+
+    let split = rect.left() + rect.width() * fill.clamp(0.0, 1.0);
+    if split > rect.left() {
+        let done = Rect::from_min_max(rect.min, egui::pos2(split, rect.bottom()));
+        painter.rect_filled(done, radius, bar);
+    }
+
+    let rest = rect.right() - split;
+    if rest > 0.0 {
+        let stripe = (rest * 0.3).max(radius * 2.0).min(rest);
+        let phase = (ui.input(|i| i.time) * 0.6).fract() as f32;
+        // Sweeps in from beyond the left edge and out beyond the right, clipped
+        // to the unfilled part so it never covers finished work.
+        let x = split - stripe + (rest + stripe) * phase;
+        let sweep = Rect::from_min_max(
+            egui::pos2(x.max(split), rect.top()),
+            egui::pos2((x + stripe).min(rect.right()), rect.bottom()),
+        );
+        if sweep.width() > 0.0 {
+            painter.rect_filled(sweep, radius, bar.gamma_multiply(0.6));
+        }
+    }
+}
+
 fn visible_bundles(state: &RtBundleState) -> Vec<usize> {
     let needle = state.view.needle();
     let mut shown: Vec<usize> = (0..state.bundles.len())

@@ -332,6 +332,24 @@ impl DicomBrowserApp {
         }
     }
 
+    /// Bytes arriving within the stage on screen. A tick from a superseded
+    /// run, or one that lands after its stage has moved on, is dropped.
+    pub(super) fn on_rt_bundles_transfer(
+        &mut self,
+        tab_idx: usize,
+        generation: u64,
+        transfer: crate::model::RtTransferProgress,
+    ) {
+        let Some(state) = self.rt_bundle_state_for(tab_idx) else {
+            return; // tab closed
+        };
+        if state.generation != generation || state.progress.map(|p| p.stage) != Some(transfer.stage)
+        {
+            return;
+        }
+        state.transfer = Some(transfer);
+    }
+
     pub(super) fn on_rt_bundles_error(&mut self, tab_idx: usize, generation: u64, message: String) {
         let Some(state) = self.rt_bundle_state_for(tab_idx) else {
             return; // tab closed
@@ -379,6 +397,10 @@ impl DicomBrowserApp {
         // must survive a later update that did not re-send it.
         state.previews.extend(update.previews);
         state.progress = update.progress;
+        // Byte counts belong to one stage; a new stage starts from nothing.
+        if state.transfer.map(|t| t.stage) != state.progress.map(|p| p.stage) {
+            state.transfer = None;
+        }
         set_phase(state);
         true
     }

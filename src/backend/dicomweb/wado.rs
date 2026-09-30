@@ -7,9 +7,10 @@ use log::{debug, error};
 use serde_json::Value;
 
 use super::DicomwebBackend;
+use super::http::{error_chain, read_body_streaming, reqwest_error_chain};
 use super::json::{self, first_multipart_body, multipart_parts};
 use super::json_instance::{self, BulkPart, BulkRef, BulkValue};
-use crate::backend::BackendError;
+use crate::backend::{BackendError, InstanceTransfer};
 use crate::config::InstanceEncoding;
 
 /// Concurrent WADO-RS instance requests per batch. Bounded so a large series
@@ -35,6 +36,7 @@ impl DicomwebBackend {
         series_instance_uid: &str,
         sop_instance_uid: &str,
         stop_tag: Option<dicom_core::Tag>,
+        transfer: Option<&InstanceTransfer>,
     ) -> Result<DefaultDicomObject, BackendError> {
         match self.encoding {
             InstanceEncoding::Part10 => {
@@ -45,6 +47,7 @@ impl DicomwebBackend {
                     study_instance_uid,
                     series_instance_uid,
                     sop_instance_uid,
+                    transfer,
                 )?;
                 let mut opts = OpenFileOptions::new().read_preamble(ReadPreamble::Auto);
                 if let Some(tag) = stop_tag {
@@ -58,6 +61,7 @@ impl DicomwebBackend {
                 series_instance_uid,
                 sop_instance_uid,
                 stop_tag,
+                transfer,
             ),
         }
     }
@@ -72,6 +76,7 @@ impl DicomwebBackend {
         series_instance_uid: &str,
         sop_instance_uid: &str,
         stop_tag: Option<dicom_core::Tag>,
+        transfer: Option<&InstanceTransfer>,
     ) -> Result<DefaultDicomObject, BackendError> {
         let url = self.endpoint(&format!(
             "studies/{study_instance_uid}/series/{series_instance_uid}/instances/{sop_instance_uid}/metadata"
@@ -84,12 +89,21 @@ impl DicomwebBackend {
             .header("Accept", "application/dicom+json")
             .send()
             .map_err(|e| {
-                error!("WADO-RS request failed for {url}: {e}");
-                BackendError(format!("WADO-RS request failed for {url}: {e}"))
+                let detail = reqwest_error_chain(&e);
+                error!("WADO-RS request failed for {url}: {detail}");
+                BackendError(format!("WADO-RS request failed for {url}: {detail}"))
             })?;
         let resp = self.wado_check_status(&url, resp)?;
-        let datasets = resp
-            .json::<Vec<Value>>()
+        // Streamed like any body: an RTSTRUCT's contours travel inline in the
+        // metadata, which can take longer than one client timeout to arrive.
+        let label = format!("WADO-RS metadata sop={sop_instance_uid}");
+        let body = read_body_streaming(resp, &label, transfer).map_err(|e| {
+            BackendError(format!(
+                "Could not read DICOM JSON metadata from {url}: {}",
+                error_chain(&e)
+            ))
+        })?;
+        let datasets = serde_json::from_slice::<Vec<Value>>(&body)
             .map_err(|e| BackendError(format!("Invalid DICOM JSON metadata from {url}: {e}")))?;
         let Some(dataset) = datasets.into_iter().next() else {
             return Err(BackendError(format!(
@@ -107,7 +121,7 @@ impl DicomwebBackend {
         let base = reqwest::Url::parse(&url)
             .map_err(|e| BackendError(format!("Invalid DICOMweb URL {url}: {e}")))?;
         let obj = json_instance::assemble(prepared, stop_tag, |bref| {
-            self.fetch_bulk(&base, bref).map_err(|e| e.0)
+            self.fetch_bulk(&base, bref, transfer).map_err(|e| e.0)
         })
         .map_err(|e| BackendError(format!("WADO-RS sop={sop_instance_uid}: {e}")))?;
         debug!(
@@ -119,7 +133,12 @@ impl DicomwebBackend {
 
     /// Fetch one bulk data value named by a metadata `BulkDataURI`. A relative
     /// URI resolves against the metadata request URL.
-    fn fetch_bulk(&self, base: &reqwest::Url, bref: &BulkRef) -> Result<BulkValue, BackendError> {
+    fn fetch_bulk(
+        &self,
+        base: &reqwest::Url,
+        bref: &BulkRef,
+        transfer: Option<&InstanceTransfer>,
+    ) -> Result<BulkValue, BackendError> {
         let url = base
             .join(&bref.uri)
             .map_err(|e| BackendError(format!("Invalid BulkDataURI {}: {e}", bref.uri)))?;
@@ -136,16 +155,25 @@ impl DicomwebBackend {
             .get(url.clone())
             .header("Accept", accept)
             .send()
-            .map_err(|e| BackendError(format!("WADO-RS bulk request failed for {url}: {e}")))?;
+            .map_err(|e| {
+                BackendError(format!(
+                    "WADO-RS bulk request failed for {url}: {}",
+                    reqwest_error_chain(&e)
+                ))
+            })?;
         let resp = self.wado_check_status(url.as_str(), resp)?;
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let body = resp
-            .bytes()
-            .map_err(|e| BackendError(format!("Could not read bulk data from {url}: {e}")))?;
+        let label = format!("WADO-RS bulk data {url}");
+        let body = read_body_streaming(resp, &label, transfer).map_err(|e| {
+            BackendError(format!(
+                "Could not read bulk data from {url}: {}",
+                error_chain(&e)
+            ))
+        })?;
 
         let is_multipart = content_type
             .as_deref()
@@ -210,6 +238,7 @@ impl DicomwebBackend {
         study_instance_uid: &str,
         series_instance_uid: &str,
         sop_instance_uid: &str,
+        transfer: Option<&InstanceTransfer>,
     ) -> Result<impl AsRef<[u8]> + use<>, BackendError> {
         let suffix = format!(
             "studies/{study_instance_uid}/series/{series_instance_uid}/instances/{sop_instance_uid}"
@@ -224,14 +253,20 @@ impl DicomwebBackend {
             .header("Accept", "application/dicom")
             .send()
             .map_err(|e| {
-                error!("WADO-RS request failed for {url}: {e}");
-                BackendError(format!("WADO-RS request failed for {url}: {e}"))
+                let detail = reqwest_error_chain(&e);
+                error!("WADO-RS request failed for {url}: {detail}");
+                BackendError(format!("WADO-RS request failed for {url}: {detail}"))
             })?;
 
         let resp = self.wado_check_status(&url, resp)?;
-        let body = resp
-            .bytes()
-            .map_err(|e| BackendError(format!("Could not read WADO-RS response body: {e}")))?;
+        let label = format!("WADO-RS sop={sop_instance_uid}");
+        let body = read_body_streaming(resp, &label, transfer).map_err(|e| {
+            BackendError(format!(
+                "Could not read WADO-RS response body after {:.0} s: {}",
+                started.elapsed().as_secs_f64(),
+                error_chain(&e)
+            ))
+        })?;
 
         // Request sent → whole body in hand: server time plus transfer.
         debug!(

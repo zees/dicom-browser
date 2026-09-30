@@ -1,9 +1,9 @@
-use crate::backend::tls;
+use crate::backend::{InstanceTransfer, tls};
 use crate::config::{DicomWebConfig, FhirConfig};
-use log::{error, warn};
+use log::{debug, error, warn};
 use reqwest::blocking::Client;
 use reqwest::redirect;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Per-connection HTTP credentials.
 ///
@@ -148,14 +148,81 @@ fn redirect_stays_on_host(previous: Option<&reqwest::Url>, next: &reqwest::Url) 
 }
 
 pub(crate) fn reqwest_error_chain(e: &reqwest::Error) -> String {
-    use std::error::Error as StdError;
+    error_chain(e)
+}
+
+/// `e` followed by each of its sources, `" -> "`-separated. reqwest's own
+/// message is often only the category ("error decoding response body") with
+/// the cause ("operation timed out") one level down.
+pub(crate) fn error_chain(e: &dyn std::error::Error) -> String {
     let mut msg = format!("{e}");
-    let mut source: Option<&dyn StdError> = e.source();
+    let mut source = e.source();
     while let Some(s) = source {
         msg.push_str(&format!(" -> {s}"));
         source = s.source();
     }
     msg
+}
+
+/// Read a response body with the client timeout acting as a *stall* limit
+/// rather than a limit on the whole transfer.
+///
+/// The blocking client gives every wait its own fresh deadline: `bytes()` is
+/// one wait, so the entire body must arrive within the timeout, which a
+/// ~100 MB dose over an intercontinental link cannot. Each `Read::read` is its
+/// own wait too, so reading in chunks lets a transfer run as long as data keeps
+/// flowing and still fails when the server goes quiet for a full timeout.
+/// Only valid for requests without a per-request `.timeout()`: that one is a
+/// total deadline enforced underneath, on the whole body.
+///
+/// `transfer`, when given, is fed the announced size and every chunk. A body
+/// still arriving after [`SLOW_BODY_LOG_INTERVAL`] is logged at that interval,
+/// named by `label`, so a long download is visible in the log too.
+pub(crate) fn read_body_streaming(
+    mut resp: reqwest::blocking::Response,
+    label: &str,
+    transfer: Option<&InstanceTransfer>,
+) -> std::io::Result<bytes::Bytes> {
+    use std::io::{ErrorKind, Read};
+    let announced = resp.content_length();
+    if let (Some(t), Some(n)) = (transfer, announced) {
+        t.expect(n);
+    }
+    // Capped so a bogus Content-Length cannot reserve gigabytes up front.
+    let hint = announced.map_or(0, |n| n.min(256 * 1024 * 1024) as usize);
+    let mut buf = Vec::with_capacity(hint);
+    let mut chunk = vec![0u8; 64 * 1024];
+    let started = Instant::now();
+    let mut next_log = SLOW_BODY_LOG_INTERVAL;
+    loop {
+        let n = match resp.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(t) = transfer {
+            t.received(n as u64);
+        }
+        if started.elapsed() >= next_log {
+            next_log += SLOW_BODY_LOG_INTERVAL;
+            let total = announced.map_or_else(String::new, |n| format!(" of {}", mb(n)));
+            debug!(
+                "{label}: {}{total} received after {:.0} s",
+                mb(buf.len() as u64),
+                started.elapsed().as_secs_f64()
+            );
+        }
+    }
+    Ok(bytes::Bytes::from(buf))
+}
+
+/// How often [`read_body_streaming`] logs a body that is still arriving.
+const SLOW_BODY_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+fn mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_000_000.0)
 }
 
 /// True when a request failed before any response was received: a connect
@@ -230,6 +297,69 @@ mod tests {
         let fhir_auth = HttpAuth::from(&fhir);
         assert_eq!(fhir_auth.client_cert.as_deref(), Some("/pki/client.pem"));
         assert_eq!(fhir_auth.token(), None);
+    }
+
+    /// Serve one HTTP response on a local port: headers at once, then `chunks`
+    /// body pieces of 1 KB each `gap` apart, then `stall` of silence before
+    /// closing. With a non-zero `stall`, Content-Length claims one chunk more
+    /// than is sent, so the stall falls mid-body.
+    fn trickle_server(chunks: usize, gap: Duration, stall: Duration) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = [0u8; 4096];
+            let _ = sock.read(&mut req);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/dicom\r\nContent-Length: {}\r\n\r\n",
+                (chunks + usize::from(!stall.is_zero())) * 1024
+            );
+            sock.write_all(head.as_bytes()).unwrap();
+            for _ in 0..chunks {
+                std::thread::sleep(gap);
+                if sock.write_all(&[7u8; 1024]).is_err() {
+                    return;
+                }
+            }
+            std::thread::sleep(stall);
+        });
+        format!("http://{addr}/")
+    }
+
+    /// A body that takes several timeouts in total to arrive, but never goes
+    /// quiet for one, must be read in full.
+    #[test]
+    fn slow_body_outlasting_timeout_is_read_in_full() {
+        let url = trickle_server(8, Duration::from_millis(100), Duration::ZERO);
+        let client = build_http_client(Duration::from_millis(300), &HttpAuth::default());
+        let resp = client.get(url).send().unwrap();
+        let meter = crate::backend::TransferMeter::new(1, |_| {});
+        let transfer = meter.start();
+        let body = read_body_streaming(resp, "test", Some(&transfer))
+            .expect("trickled body must not time out");
+        assert_eq!(body.len(), 8 * 1024);
+        let s = meter.snapshot();
+        assert_eq!(s.bytes, 8 * 1024, "every chunk must reach the meter");
+        assert!(
+            (s.fraction - 1.0).abs() < 1e-6,
+            "announced size fully received"
+        );
+    }
+
+    /// A server that stops sending mid-body still fails, and the error chain
+    /// names the timeout rather than stopping at "error decoding response body".
+    #[test]
+    fn stalled_body_times_out_with_cause_in_chain() {
+        let url = trickle_server(1, Duration::ZERO, Duration::from_secs(3));
+        let client = build_http_client(Duration::from_millis(300), &HttpAuth::default());
+        let resp = client.get(url).send().unwrap();
+        let err = read_body_streaming(resp, "test", None).expect_err("stalled body must time out");
+        let chain = error_chain(&err);
+        assert!(
+            chain.contains("timed out"),
+            "chain lacks the cause: {chain}"
+        );
     }
 
     /// A client carrying a certificate must not offer it to a host the original

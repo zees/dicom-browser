@@ -450,6 +450,14 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         update: RtBundleUpdate,
     },
+    /// Bytes arriving within the current stage, between two
+    /// `RtBundlesProgress` steps. Throttled by the backend's transfer meter;
+    /// dropped by the UI unless it matches the run and the stage on screen.
+    RtBundlesTransfer {
+        tab_idx: usize,
+        generation: u64,
+        transfer: crate::model::RtTransferProgress,
+    },
     /// Phase 2 complete: RT Dose instances sorted into bundles; final state.
     RtBundlesPhase2 {
         tab_idx: usize,

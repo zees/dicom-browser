@@ -44,8 +44,8 @@ pub use registration_graph::{
 pub use rigid_transform::{RigidAdjustment, RigidComponents, decompose_rigid};
 pub use rt_bundle::{
     PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtFetchProgress,
-    RtFetchStage, RtImageRef, RtPlanInfo, RtStructInfo, assemble_bundles, classify_plan_doses,
-    extents_identical, extents_overlap,
+    RtFetchStage, RtImageRef, RtPlanInfo, RtStructInfo, RtTransferProgress, assemble_bundles,
+    classify_plan_doses, extents_identical, extents_overlap,
 };
 pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview};
 pub use rt_plan::{

@@ -42,10 +42,12 @@ use std::time::{Duration, Instant};
 
 use log::{debug, error, info, warn};
 
-use crate::backend::{DicomBackend, RetrieveRef, Series, is_rtdose, is_rtplan, is_rtstruct};
+use crate::backend::{
+    DicomBackend, RetrieveRef, Series, TransferMeter, is_rtdose, is_rtplan, is_rtstruct,
+};
 use crate::model::{
-    RtBundle, RtDoseInfo, RtFetchProgress, RtFetchStage, RtPlanInfo, RtStructInfo, ThumbImage,
-    assemble_bundles,
+    RtBundle, RtDoseInfo, RtFetchProgress, RtFetchStage, RtPlanInfo, RtStructInfo,
+    RtTransferProgress, ThumbImage, assemble_bundles,
 };
 use crate::rt_bundle_cache::{CachedRtScope, PreviewBlob, RtBundleCache, RtKind};
 
@@ -466,6 +468,29 @@ fn run(req: RtBundleRequest) {
         }
         let at = |done| RtFetchProgress { stage, done, total };
         send_progress(work, at(0));
+        // Bytes as they arrive, pushed from the download threads while this
+        // one is blocked in the batch: a few large doses over a slow link
+        // otherwise show no movement for minutes. Throttled by the meter.
+        let meter = {
+            let (tx, ctx) = (tx.clone(), ctx.clone());
+            TransferMeter::new(total, move |s| {
+                let transfer = RtTransferProgress {
+                    stage,
+                    fraction: s.fraction,
+                    bytes: s.bytes,
+                    bytes_per_sec: s.bytes_per_sec,
+                    indeterminate: s.indeterminate,
+                };
+                let msg = TaskResult::RtBundlesTransfer {
+                    tab_idx,
+                    generation,
+                    transfer,
+                };
+                if tx.send(msg).is_ok() {
+                    ctx.request_repaint();
+                }
+            })
+        };
         retrieve(
             &*backend,
             &cache,
@@ -474,6 +499,7 @@ fn run(req: RtBundleRequest) {
             sop_uids,
             &live,
             stop_tag,
+            &meter,
             work,
             &mut |work, done| {
                 if done < total && last_sent.get().elapsed() >= PROGRESS_INTERVAL {
@@ -562,6 +588,7 @@ fn retrieve(
     sop_uids: &[String],
     live: &RtInstanceLookup,
     stop_tag: dicom_core::Tag,
+    meter: &TransferMeter,
     work: &mut WorkingSet,
     on_progress: &mut dyn FnMut(&WorkingSet, usize),
 ) {
@@ -587,7 +614,7 @@ fn retrieve(
     let mut previews: Vec<PreviewBlob> = Vec::new();
     let mut done = 0;
 
-    let batch = backend.get_instance_objects(&items, Some(stop_tag), &mut |out| {
+    let batch = backend.get_instance_objects_metered(&items, Some(stop_tag), meter, &mut |out| {
         let sop_uid = out.item.sop_uid.clone();
         match out.object {
             Ok(obj) => match kind {

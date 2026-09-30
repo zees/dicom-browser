@@ -370,6 +370,11 @@ impl DicomBrowserApp {
                 TaskResult::RtBundlesPhase2 { tab_idx, update } => {
                     self.on_rt_bundles_phase2(tab_idx, update)
                 }
+                TaskResult::RtBundlesTransfer {
+                    tab_idx,
+                    generation,
+                    transfer,
+                } => self.on_rt_bundles_transfer(tab_idx, generation, transfer),
                 TaskResult::RtBundlesError {
                     tab_idx,
                     generation,
