@@ -187,6 +187,38 @@ pub fn config_dir() -> PathBuf {
     }
 }
 
+/// Where bulky, disposable data lives (the instance cache, plan-50), kept out
+/// of [`config_dir`]: on Windows that is the *roaming* profile, and a
+/// multi-GB cache there gets synced by roaming-profile setups.
+///
+/// `%LOCALAPPDATA%\dicom_browser\cache` on Windows,
+/// `$XDG_CACHE_HOME/dicom_browser` or `~/.cache/dicom_browser` elsewhere.
+pub fn cache_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        std::env::var("XDG_CACHE_HOME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::var("HOME")
+                    .map(|h| PathBuf::from(h).join(".cache"))
+                    .unwrap_or_else(|_| PathBuf::from("."))
+            })
+            .join("dicom_browser")
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("LOCALAPPDATA")
+            .map(|a| PathBuf::from(a).join("dicom_browser").join("cache"))
+            .unwrap_or_else(|_| config_dir().join("cache"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        PathBuf::from(".")
+    }
+}
+
 fn connections_path() -> PathBuf {
     config_dir().join("connections.toml")
 }

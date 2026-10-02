@@ -77,6 +77,10 @@ pub struct DicomWebConfig {
     /// before plan-46 gain the feature without being edited.
     #[serde(default)]
     pub archive_cache: ArchiveCacheMode,
+    /// Keep retrieved instances of this archive in the local instance cache
+    /// (plan-50). Opt-in; effective only while the global switch is on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub instance_cache: bool,
     /// How instances travel on retrieve and store (plan-49). Missing means
     /// Part-10, and Part-10 is not written back, so files predating the
     /// setting stay byte-for-byte unchanged.
@@ -105,6 +109,7 @@ impl DicomWebConfig {
             send_only: false,
             change_poll_secs: default_change_poll_secs(),
             archive_cache: ArchiveCacheMode::default(),
+            instance_cache: false,
             instance_encoding: InstanceEncoding::default(),
         }
     }
@@ -168,6 +173,10 @@ pub struct FhirConfig {
     /// before plan-46 gain the feature without being edited.
     #[serde(default)]
     pub archive_cache: ArchiveCacheMode,
+    /// Keep retrieved instances of this archive in the local instance cache
+    /// (plan-50). Opt-in; effective only while the global switch is on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub instance_cache: bool,
 }
 
 impl FhirConfig {
@@ -182,6 +191,7 @@ impl FhirConfig {
             default_query: None,
             webhook_callback_url: None,
             archive_cache: ArchiveCacheMode::default(),
+            instance_cache: false,
         }
     }
 }
@@ -312,6 +322,10 @@ pub struct DimseConfig {
     /// before plan-46 gain the feature without being edited.
     #[serde(default)]
     pub archive_cache: ArchiveCacheMode,
+    /// Keep retrieved instances of this archive in the local instance cache
+    /// (plan-50). Opt-in; effective only while the global switch is on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub instance_cache: bool,
 
     // --- Expert settings ---
     pub calling_ae_title: String,
@@ -371,6 +385,7 @@ impl Default for DimseConfig {
             default_query: None,
             send_only: false,
             archive_cache: ArchiveCacheMode::default(),
+            instance_cache: false,
             calling_ae_title: "DICOM_BROWSER".to_owned(),
             connection_timeout_secs: 10,
             response_timeout_secs: 0,
@@ -477,6 +492,18 @@ impl Connection {
             Connection::DicomWeb(c) => c.archive_cache,
             Connection::Fhir(c) => c.archive_cache,
             Connection::FileSystem(_) => ArchiveCacheMode::Off,
+        }
+    }
+
+    /// Whether this connection opted in to the local instance cache
+    /// (plan-50 §5.2). Always `false` for a filesystem connection: its data is
+    /// already local.
+    pub fn instance_cache(&self) -> bool {
+        match self {
+            Connection::Dimse(c) => c.instance_cache,
+            Connection::DicomWeb(c) => c.instance_cache,
+            Connection::Fhir(c) => c.instance_cache,
+            Connection::FileSystem(_) => false,
         }
     }
 

@@ -256,6 +256,16 @@ impl DicomBrowserApp {
             "{prefix}{}",
             reload_report(&label, &outcome, filtered, index_only)
         );
+        // Cached instances of a study the archive changed or dropped are no
+        // longer evidence of what it holds (plan-50 §4.5). Under a filter a
+        // removal only means "no longer matches", so it is not one.
+        let stale: Vec<String> = outcome
+            .updated
+            .iter()
+            .chain(outcome.removed.iter().filter(|_| !filtered))
+            .map(|(_, study)| study.clone())
+            .collect();
+        self.forget_cached_studies(bi, stale);
 
         // Only now is the surviving set known: re-querying the series of a
         // study the reconcile just removed would be wasted work (§4.3, step 5).

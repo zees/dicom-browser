@@ -539,11 +539,38 @@ pub struct RecordedBackend {
     pub record: Arc<InstanceRecord>,
 }
 
-/// Build a connection's backend and wrap it in a [`RecordingBackend`].
+/// The instance cache a connection's retrievals go through, if any: only
+/// while caching is on globally (`global` is `Some`) **and** the connection
+/// opted in itself (plan-50 §5.3). Both are opt-in, so the default is `None`
+/// and no decorator is installed.
+fn instance_cache_for(
+    connection: &crate::config::Connection,
+    global: Option<crate::instance_cache::InstanceCache>,
+) -> Option<crate::instance_cache::InstanceCache> {
+    global.filter(|_| connection.instance_cache())
+}
+
+/// Build a connection's backend and wrap it in a [`RecordingBackend`] —
+/// around a [`CachingBackend`](super::caching_backend::CachingBackend) when
+/// the connection's instances are cached, so cached instances are still
+/// recorded.
 pub fn build_recording_backend(connection: crate::config::Connection) -> RecordedBackend {
-    let activity = ArchiveActivity::for_archive(&crate::sqlite_cache::archive_key(&connection));
+    let archive_key = crate::sqlite_cache::archive_key(&connection);
+    let activity = ArchiveActivity::for_archive(&archive_key);
+    let cache = instance_cache_for(&connection, crate::instance_cache::global());
     let built = super::build_backend(connection);
-    let (backend, record) = RecordingBackend::wrap(built.backend, Some(activity));
+    let inner = match cache {
+        Some(cache) => {
+            cache.set_archive_enabled(&archive_key, true);
+            Arc::new(super::caching_backend::CachingBackend::new(
+                built.backend,
+                cache,
+                archive_key,
+            )) as Arc<dyn DicomBackend>
+        }
+        None => built.backend,
+    };
+    let (backend, record) = RecordingBackend::wrap(inner, Some(activity));
     RecordedBackend {
         backend,
         reference: built.reference,
@@ -614,6 +641,35 @@ mod tests {
         let snap = rec.snapshot();
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].patient.as_ref().unwrap().key(), ("P1", "DOE^JANE"));
+    }
+
+    /// Both switches are opt-in: with either off, no cache decorator is
+    /// installed and the backend behaves exactly as without plan-50.
+    #[test]
+    fn instance_cache_needs_both_switches() {
+        use crate::config::{Connection, DicomWebConfig, FileSystemConfig};
+        use crate::instance_cache::{InstanceCache, Limits};
+
+        let dir =
+            std::env::temp_dir().join(format!("dicom_browser_ic_switch_{}", std::process::id()));
+        let cache = || Some(InstanceCache::at(&dir, Limits::default()));
+        let mut web = DicomWebConfig::new("https://pacs.example/dicomweb");
+
+        let off = Connection::DicomWeb(web.clone());
+        assert!(
+            instance_cache_for(&off, cache()).is_none(),
+            "connection off"
+        );
+        web.instance_cache = true;
+        let on = Connection::DicomWeb(web);
+        assert!(instance_cache_for(&on, None).is_none(), "global off");
+        assert!(instance_cache_for(&on, cache()).is_some(), "both on");
+
+        let fs = Connection::FileSystem(FileSystemConfig::new("/data"));
+        assert!(
+            instance_cache_for(&fs, cache()).is_none(),
+            "filesystem never"
+        );
     }
 
     /// Patient-scoped export: filtering one connection's set by patient key

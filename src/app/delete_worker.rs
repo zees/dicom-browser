@@ -38,8 +38,12 @@ fn distinct_reasons(failed: &[(String, String)]) -> Vec<String> {
     reasons
 }
 
+/// `instance_cache` is the store and archive key this archive's retrievals are
+/// cached under, if they are: what was deleted on the archive is dropped from
+/// it too (plan-50 §4.5).
 pub fn run_delete_worker(
     delete_backend: Arc<dyn DeleteCapable>,
+    instance_cache: Option<(crate::instance_cache::InstanceCache, String)>,
     browser_id: u64,
     request: ConfirmedDelete,
     tab_tx: Sender<DeleteMsg>,
@@ -58,6 +62,9 @@ pub fn run_delete_worker(
         &mut on_progress,
     ) {
         Ok(report) => {
+            if let Some((cache, key)) = &instance_cache {
+                cache.forget_instances(key, &report.deleted);
+            }
             let deleted = report.deleted.len();
             let failed = report.failed.len();
             let _ = tab_tx.send(DeleteMsg::Done {

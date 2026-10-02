@@ -189,6 +189,12 @@ impl AddressBar {
         std::mem::take(&mut self.settings_dialog.cache_mode_changed)
     }
 
+    /// Connections whose "Cache retrieved images" switch changed since this
+    /// was last called (plan-50 §5.3).
+    pub fn take_instance_cache_changes(&mut self) -> Vec<Connection> {
+        std::mem::take(&mut self.settings_dialog.instance_cache_changed)
+    }
+
     fn current_jwt_state(&self) -> bool {
         self.history
             .iter()

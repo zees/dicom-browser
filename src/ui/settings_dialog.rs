@@ -160,6 +160,18 @@ pub struct SettingsDialog {
     /// stored trees are wiped on Save rather than merely orphaned.
     archive_tree_cache_turned_off: bool,
     archive_tree_stats: Option<crate::archive_tree_cache::TreeCacheStats>,
+    // ── Instance cache (plan-50) ────────────────────────────────────────────
+    /// Global switch; a connection must opt in as well.
+    instance_cache: bool,
+    instance_cache_gb: u32,
+    instance_cache_retention_days: u32,
+    /// Location override; `None` is `config::cache_dir()`.
+    instance_cache_dir: Option<String>,
+    /// The switch and the location as saved, so the dialog can say what
+    /// Apply will delete.
+    instance_cache_saved: bool,
+    instance_cache_dir_saved: Option<String>,
+    instance_cache_stats: Option<crate::instance_cache::InstanceCacheStats>,
 }
 
 fn vr_row_texts_from(rules: &[VrColorRule]) -> Vec<String> {
@@ -219,6 +231,13 @@ impl Default for SettingsDialog {
             archive_tree_max_age_hours: 24,
             archive_tree_cache_turned_off: false,
             archive_tree_stats: None,
+            instance_cache: false,
+            instance_cache_gb: crate::instance_cache::DEFAULT_GB,
+            instance_cache_retention_days: crate::instance_cache::DEFAULT_RETENTION_DAYS,
+            instance_cache_dir: None,
+            instance_cache_saved: false,
+            instance_cache_dir_saved: None,
+            instance_cache_stats: None,
         }
     }
 }
@@ -260,6 +279,13 @@ impl SettingsDialog {
         self.archive_tree_max_age_hours = s.archive_tree_max_age_hours;
         self.archive_tree_cache_turned_off = false;
         self.archive_tree_stats = None;
+        self.instance_cache = s.instance_cache;
+        self.instance_cache_gb = s.instance_cache_gb;
+        self.instance_cache_retention_days = s.instance_cache_retention_days;
+        self.instance_cache_dir = s.instance_cache_dir.clone();
+        self.instance_cache_saved = s.instance_cache;
+        self.instance_cache_dir_saved = s.instance_cache_dir.clone();
+        self.instance_cache_stats = None;
         self.log_dir = crate::config::log_dir();
         self.dirty = false;
         self.log_level_changed = false;
@@ -735,6 +761,151 @@ The next \"Patient Overview\" re-reads every RT object.",
         });
 
         self.show_archive_tree_cache_block(ui);
+        self.show_instance_cache_block(ui);
+    }
+
+    /// The local instance cache (plan-50): complete images of remote patients,
+    /// kept on this computer. Off by default, and a connection must opt in as
+    /// well, in Connection settings.
+    fn show_instance_cache_block(&mut self, ui: &mut egui::Ui) {
+        use crate::instance_cache::{InstanceCache, Limits, MAX_RETENTION_DAYS, cache_root};
+
+        let saved_root = cache_root(self.instance_cache_dir_saved.as_deref());
+        let root = cache_root(self.instance_cache_dir.as_deref());
+        // Stats describe what is stored now, at the saved location.
+        let stored = InstanceCache::at(&saved_root, Limits::default());
+        if self.instance_cache_stats.is_none() {
+            self.instance_cache_stats = Some(stored.stats());
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Image cache").strong());
+
+        let before = self.instance_cache;
+        ui.checkbox(&mut self.instance_cache, "Cache retrieved images locally")
+            .on_hover_text(
+                "Images retrieved from remote archives are kept on this computer so they open \
+                 without being downloaded again. This stores patient data locally, not \
+                 encrypted by this application.\n\n\
+                 Only connections where caching is also enabled are cached. Turning this \
+                 off deletes everything stored.",
+            );
+        if self.instance_cache != before {
+            self.dirty = true;
+        }
+
+        ui.add_enabled_ui(self.instance_cache, |ui| {
+            Grid::new("settings_instance_cache_grid")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Size limit:");
+                    let before = self.instance_cache_gb;
+                    ui.add(egui::Slider::new(&mut self.instance_cache_gb, 1..=500).suffix(" GB"))
+                        .on_hover_text(
+                            "Whole series are dropped, least recently used first, to stay \
+                             under this.",
+                        );
+                    if self.instance_cache_gb != before {
+                        self.dirty = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("Keep for:");
+                    let before = self.instance_cache_retention_days;
+                    ui.add(
+                        egui::Slider::new(
+                            &mut self.instance_cache_retention_days,
+                            1..=MAX_RETENTION_DAYS,
+                        )
+                        .suffix(" days after last use"),
+                    )
+                    .on_hover_text(
+                        "Images not opened for this long are deleted. There is no \
+                         \"keep forever\": the cache holds patient data.",
+                    );
+                    if self.instance_cache_retention_days != before {
+                        self.dirty = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("Location:");
+                    ui.horizontal(|ui| {
+                        ui.label(root.display().to_string());
+                        if ui.button("Change…").clicked()
+                            && let Some(dir) =
+                                rfd::FileDialog::new().set_directory(&root).pick_folder()
+                        {
+                            self.instance_cache_dir = Some(dir.to_string_lossy().into_owned());
+                            self.dirty = true;
+                        }
+                        if self.instance_cache_dir.is_some() && ui.button("Default").clicked() {
+                            self.instance_cache_dir = None;
+                            self.dirty = true;
+                        }
+                    });
+                    ui.end_row();
+                });
+        });
+
+        // Say what Apply will delete before it does (plan-50 §4.2, §5.3).
+        let stats = self.instance_cache_stats.unwrap_or_default();
+        let warn = ui.visuals().warn_fg_color;
+        if stats.instances > 0 && self.instance_cache_saved && !self.instance_cache {
+            ui.label(
+                egui::RichText::new("Everything stored is deleted on Apply.")
+                    .small()
+                    .color(warn),
+            );
+        } else if stats.instances > 0 && root != saved_root {
+            ui.label(
+                egui::RichText::new(format!(
+                    "The cache is not moved: the {:.1} GB stored at {} are deleted on Apply.",
+                    gb(stats.bytes),
+                    saved_root.display()
+                ))
+                .small()
+                .color(warn),
+            );
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "In use: {:.1} GB, {} series, {} archive(s)",
+                gb(stats.bytes),
+                stats.series,
+                stats.archives
+            ));
+            if ui
+                .add_enabled(stats.instances > 0, egui::Button::new("Clear image cache"))
+                .on_hover_text(format!(
+                    "{}\n\nThe next open of each series retrieves it from the archive again.",
+                    stored.dir().display()
+                ))
+                .clicked()
+            {
+                // The live handle, when there is one, so its running byte
+                // total is reset too. Removing many GB of files does not
+                // belong on the UI thread.
+                let target = crate::instance_cache::global()
+                    .filter(|c| c.dir() == stored.dir())
+                    .unwrap_or(stored);
+                std::thread::spawn(move || target.clear());
+                self.instance_cache_stats = Some(Default::default());
+            }
+        });
+        ui.label(
+            egui::RichText::new(
+                "Images are not encrypted by this application; use the operating system's \
+                 disk encryption (BitLocker, FileVault, LUKS) where that is required. \
+                 Individual archives are enabled in Connection settings.",
+            )
+            .small()
+            .weak(),
+        );
     }
 
     /// The archive tree cache (plan-46): the last known patient/study list per
@@ -1360,6 +1531,17 @@ The next connect to each archive queries it in full.",
         self.archive_tree_cache_turned_off
     }
 
+    /// `(switch, GB, retention days, location override)` of the instance
+    /// cache (plan-50).
+    pub fn applied_instance_cache(&self) -> (bool, u32, u32, Option<String>) {
+        (
+            self.instance_cache,
+            self.instance_cache_gb,
+            self.instance_cache_retention_days,
+            self.instance_cache_dir.clone(),
+        )
+    }
+
     pub fn applied_text_colors(&self) -> TextColors {
         self.text_colors.clone()
     }
@@ -1488,4 +1670,9 @@ The next connect to each archive queries it in full.",
     pub fn applied_webhook_bind_port(&self) -> u16 {
         self.webhook_bind_port
     }
+}
+
+/// Bytes as GB, for the cache stats line.
+fn gb(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
 }

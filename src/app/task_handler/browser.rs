@@ -169,6 +169,10 @@ impl DicomBrowserApp {
             let Some(bi) = self.browser_idx_by_id(*id) else {
                 continue;
             };
+            // Before the marks move: a patient-wide scope is resolved to the
+            // studies the tree shows for it.
+            let changed = changed_studies(&self.browser_tabs[bi], scopes);
+            self.forget_cached_studies(bi, changed);
             marked += apply_change_report(&mut self.browser_tabs[bi], scopes, truncated);
         }
 
@@ -1260,6 +1264,31 @@ fn restore_mark_ancestors(tab: &mut crate::app::browser_tab::BrowserTab, study: 
         tab.changed_studies.insert(study.study_uid.clone());
         tab.changed_patients.insert(study.patient_id.clone());
     }
+}
+
+/// The studies a change-feed report says changed, as far as this tab can tell:
+/// a study-level scope names its study; a patient-level one stands for every
+/// study the tree shows for that patient. Their cached instances may no longer
+/// be what the archive holds (plan-50 §4.5).
+fn changed_studies(
+    tab: &crate::app::browser_tab::BrowserTab,
+    scopes: &[crate::backend::watch::ChangedScope],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for scope in scopes {
+        match &scope.study_instance_uid {
+            Some(uid) => out.push(uid.clone()),
+            None => out.extend(
+                tab.patients
+                    .iter()
+                    .filter(|p| p.patient_id == scope.patient_id)
+                    .flat_map(|p| p.studies.iter().map(|s| s.study_instance_uid.clone())),
+            ),
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Apply one change-feed report to a single tab. Returns how many patients this

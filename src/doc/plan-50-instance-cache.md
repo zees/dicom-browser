@@ -1,6 +1,9 @@
 # Plan 50 — Local instance cache for slow archives
 
-> **Status: proposed** (2026-09-30).
+> **Status: implemented** (2026-10-01), phases 1–5, except the free-disk
+> guard of §4.6 (needs a free-space query std does not have; left out rather
+> than adding a crate). Store: `src/instance_cache/`; decorator:
+> `src/backend/caching_backend.rs`.
 
 > *For a slow archive or a slow link, keep the SOP instances this workstation
 > has already retrieved on local disk, and serve the next retrieval from there.

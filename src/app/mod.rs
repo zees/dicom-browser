@@ -275,6 +275,25 @@ impl DicomBrowserApp {
                     .prune(tree_cap, crate::archive_tree_cache::DEFAULT_MAX_AGE_DAYS);
             });
         }
+        // The instance cache (plan-50): switch the process-wide store on or
+        // off, then reconcile it with its files and apply retention and the
+        // size limit, in the background.
+        crate::instance_cache::configure(
+            app_settings.instance_cache,
+            &crate::instance_cache::cache_root(app_settings.instance_cache_dir.as_deref()),
+            crate::instance_cache::Limits::new(
+                app_settings.instance_cache_gb,
+                app_settings.instance_cache_retention_days,
+            ),
+        );
+        if let Some(cache) = crate::instance_cache::global() {
+            std::thread::spawn(move || {
+                crate::backend::activity::run_in_background(|| {
+                    cache.reconcile();
+                    cache.enforce_limits();
+                });
+            });
+        }
         crate::ui::mpr_viewer::set_figure_hand_colors(app_settings.figure_hand_colors);
 
         // Restore the browser tabs open when the app last exited (legacy

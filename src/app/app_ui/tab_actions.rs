@@ -577,11 +577,15 @@ impl DicomBrowserApp {
                     viewer.receive_results(rx);
                     let delete_backend = Arc::clone(backend);
                     let browser_id = *browser_id;
+                    let instance_cache = self
+                        .browser_idx_by_id(browser_id)
+                        .and_then(|bi| self.tab_instance_cache(bi));
                     let task_tx = self.task_tx.clone();
                     let ctx_clone = ui.ctx().clone();
                     std::thread::spawn(move || {
                         run_delete_worker(
                             delete_backend,
+                            instance_cache,
                             browser_id,
                             request,
                             tx,

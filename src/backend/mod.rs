@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod caching_backend;
 pub mod delete;
 pub mod delta;
 pub mod dicomweb;

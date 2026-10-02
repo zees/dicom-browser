@@ -169,6 +169,8 @@ impl eframe::App for DicomBrowserApp {
                             self.forget_cached_archives(dropped);
                             let retuned = self.address_bar.take_cache_mode_changes();
                             self.apply_archive_cache_modes(retuned);
+                            let image_cache = self.address_bar.take_instance_cache_changes();
+                            self.apply_instance_cache_modes(image_cache);
                         }
                     });
                     ui.add_space(4.0);
@@ -239,6 +241,7 @@ impl eframe::App for DicomBrowserApp {
                     crate::archive_tree_cache::ArchiveTreeCache::open_default().clear();
                 });
             }
+            self.apply_instance_cache_settings(&mut s);
             self.tab_bar_position = s.tab_bar_position;
             self.download_store_layout = s.download_store_layout;
             self.query_checkin_secs = s.query_checkin_secs;
