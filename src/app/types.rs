@@ -436,6 +436,19 @@ pub(super) enum TaskResult {
         series_uid: String,
         result: Result<crate::ui::mpr_viewer::LoadedBaseSet, String>,
     },
+    /// A plan-referenced RT Image for the MLC pane finished loading (plan-53).
+    RtImageReady {
+        tab_idx: usize,
+        sop_uid: String,
+        image:   Box<crate::model::RtImage2d>,
+    },
+    /// A plan-referenced RT Image could not be loaded. Noted in the MLC pane's
+    /// overlay only; never the viewer's error.
+    RtImageFailed {
+        tab_idx: usize,
+        sop_uid: String,
+        error:   String,
+    },
     /// Intermediate status message while loading.
     RegViewerStatus {
         tab_idx: usize,

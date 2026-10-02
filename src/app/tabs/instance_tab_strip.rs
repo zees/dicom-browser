@@ -73,6 +73,12 @@ pub(in crate::app) enum TabAction {
         study_uid: String,
         series_uid: String,
     },
+    /// Load the plan-referenced RT Images the MLC pane of the MPR tab at
+    /// `tab_idx` asked for (plan-53).
+    LoadRtImages {
+        tab_idx: usize,
+        images: Vec<crate::model::BundleRtImage>,
+    },
     /// An inline action from the combined Patient Overview tab's panel (Stop /
     /// Resume thumbnails, Rescan, select a series not yet in the tree).
     PatientOverview {

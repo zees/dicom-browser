@@ -15,6 +15,7 @@ pub mod registration_graph;
 pub mod rigid_transform;
 pub mod rt_bundle;
 pub mod rt_dose_ref;
+pub mod rt_image;
 pub mod rt_plan;
 pub mod series_overview;
 pub mod slice_lattice;
@@ -46,11 +47,15 @@ pub use registration_graph::{
 };
 pub use rigid_transform::{RigidAdjustment, RigidComponents, decompose_rigid};
 pub use rt_bundle::{
-    PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtFetchProgress,
-    RtFetchStage, RtImageRef, RtPlanInfo, RtPreviewPass, RtStructInfo, RtTransferProgress,
-    assemble_bundles, classify_plan_doses, extents_identical, extents_overlap,
+    BundleRtImage, PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo,
+    RtFetchProgress, RtFetchStage, RtImageLocations, RtImageRef, RtPlanImageRef, RtPlanInfo,
+    RtPreviewPass, RtStructInfo, RtTransferProgress, assemble_bundles, classify_plan_doses,
+    extents_identical, extents_overlap,
 };
 pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview};
+pub use rt_image::{
+    ImageToBeamMap, RtImage2d, RtImagePlane, image_shown_at, rt_image_to_iso_plane,
+};
 pub use rt_plan::{
     BeamTrajectory, DosimeterUnit, LEAF_MOVE_EPS_MM, MetersetSource, MetersetUnit, MlcEncoding,
     MlcStrip, PlanPatient, PlanSite, PlanSiteCode, RtControlPoint, RtDoseRefPoint, RtMlcDefinition,

@@ -7,6 +7,8 @@ use super::super::MprViewer;
 use super::super::body_region;
 use super::super::linac_room;
 use super::super::orientation_figure::FigureBody;
+use super::super::rt_images::BeamRtImage;
+use crate::model::{RtImage2d, rt_image_to_iso_plane};
 use super::super::structure_cache;
 use super::super::types::{MlcBackground, PaneDirtyFlags, RoiShadowCache, RoiShadowMsg, ShadowKey};
 use super::{TAB_STROKE, TEXT_PRIMARY, TEXT_SECONDARY};
@@ -333,6 +335,70 @@ fn ensure_roi_shadows(
     false
 }
 
+/// Draw `img` as a textured quad in the beam's isocenter plane. The map is
+/// affine, so its four corners carry the whole picture; the texture is
+/// uploaded once per SOP UID and kept in `BevState`.
+fn paint_rt_image(
+    viewer: &mut MprViewer,
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    img: &RtImage2d,
+    to_screen: impl Fn(f32, f32) -> Pos2,
+) {
+    let Some(map) = rt_image_to_iso_plane(img) else {
+        return;
+    };
+    let options = viewer.slice_texture_options();
+    let tex = viewer
+        .bev_state
+        .rt_image_tex
+        .entry(img.sop_uid.clone())
+        .or_insert_with(|| {
+            ctx.load_texture(
+                format!("rt_image_{}", img.sop_uid),
+                rt_image_color(img),
+                options,
+            )
+        });
+    // Pixel edges, not centres: the quad covers every pixel whole.
+    let (c1, r1) = (img.cols as f32 - 0.5, img.rows as f32 - 0.5);
+    let corners = [
+        ((-0.5, -0.5), (0.0, 0.0)),
+        ((c1, -0.5), (1.0, 0.0)),
+        ((-0.5, r1), (0.0, 1.0)),
+        ((c1, r1), (1.0, 1.0)),
+    ];
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    for ((col, row), (u, v)) in corners {
+        let [x, y] = map.map(col, row);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: to_screen(x, y),
+            uv: Pos2::new(u, v),
+            color: Color32::WHITE,
+        });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 2, 1, 3]);
+    painter.add(egui::Shape::Mesh(Arc::new(mesh)));
+}
+
+/// The image windowed to grey, inverted where its photometric interpretation
+/// and intensity sign say so.
+fn rt_image_color(img: &RtImage2d) -> egui::ColorImage {
+    let (center, width) = img.window;
+    let lo = center - width / 2.0;
+    let width = width.max(1e-6);
+    let gray: Vec<u8> = img
+        .pixels
+        .iter()
+        .map(|&p| {
+            let g = ((p as f64 - lo) / width).clamp(0.0, 1.0);
+            let g = if img.invert { 1.0 - g } else { g };
+            (g * 255.0).round() as u8
+        })
+        .collect();
+    egui::ColorImage::from_gray([img.cols, img.rows], &gray)
+}
+
 pub(super) fn render_mlc_view(
     viewer: &mut MprViewer,
     ui: &mut Ui,
@@ -523,6 +589,22 @@ pub(super) fn render_mlc_view(
         .input(|i| i.pointer.hover_pos())
         .filter(|p| rect.contains(*p));
 
+    // ── RT Image under the ROI shadows (plan-53) ─────────────────────────────
+    // Only in ROI mode, where nothing else fills the background. The beam's
+    // referenced images are asked for the first time this mode shows the beam;
+    // the image receptor frame turns with the gantry but not the collimator,
+    // so the image lands in the same pre-collimation frame as the shadows.
+    let rt_image = if roi_projection {
+        viewer.request_beam_rt_images(beam.number);
+        let choice = viewer.beam_rt_image(&beam, cp_idx);
+        if let BeamRtImage::Show(img) = &choice {
+            paint_rt_image(viewer, ui.ctx(), &painter, img, to_screen);
+        }
+        choice
+    } else {
+        BeamRtImage::None
+    };
+
     // ── Structures: beam-plane cross-section, or the shadow they cast ───────
     // Either way the geometry comes from the reconstructed meshes, which are
     // built in the background while the user works in the MPR view, so they are
@@ -672,6 +754,27 @@ pub(super) fn render_mlc_view(
         if !shadows_settled {
             overlay.push_str(" (projecting…)");
         }
+    }
+    match &rt_image {
+        BeamRtImage::None => {}
+        BeamRtImage::Show(img) => {
+            let label = if img.label.is_empty() {
+                "RT Image"
+            } else {
+                img.label.as_str()
+            };
+            match img.gantry_angle_deg {
+                Some(g) => overlay.push_str(&format!(" | RT Image: {label} (G {g:.1}°)")),
+                None => overlay.push_str(&format!(" | RT Image: {label}")),
+            }
+        }
+        BeamRtImage::Loading => overlay.push_str(" | RT Image loading…"),
+        BeamRtImage::NotNormal => overlay.push_str(" | RT Image not normal to the beam"),
+        BeamRtImage::Failed(e) => {
+            let e: String = e.chars().take(60).collect();
+            overlay.push_str(&format!(" | RT Image unavailable: {e}"));
+        }
+        BeamRtImage::NoneAtThisAngle => overlay.push_str(" | no RT Image at this angle"),
     }
     // The layers are drawn as one, so the picture alone does not say there are
     // two of them.

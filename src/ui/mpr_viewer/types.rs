@@ -204,6 +204,8 @@ pub(super) struct BevState {
     /// re-render the beam-plane slice when the dose wash changes (show/hide,
     /// alpha, display range, or the underlying dose volume).
     pub(super) beam_plane_dose_sig: u64,
+    /// Uploaded RT Image textures for the ROI mode, by SOP UID (plan-53).
+    pub(super) rt_image_tex: std::collections::HashMap<String, TextureHandle>,
 }
 
 impl BevState {
@@ -223,6 +225,7 @@ impl BevState {
             beam_plane_size_px: 0,
             beam_plane_extent_mm: 0.0,
             beam_plane_dose_sig: 0,
+            rt_image_tex: std::collections::HashMap::new(),
         }
     }
 
@@ -245,6 +248,7 @@ impl BevState {
         self.beam_plane_size_px = 0;
         self.beam_plane_extent_mm = 0.0;
         self.beam_plane_dose_sig = 0;
+        self.rt_image_tex.clear();
     }
 }
 

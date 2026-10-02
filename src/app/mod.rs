@@ -25,6 +25,7 @@ mod recent_dialog;
 mod recent_items;
 mod reg_worker;
 mod rt_bundle_worker;
+mod rtimage_worker;
 mod rtplan_worker;
 mod rtstruct_worker;
 mod scope_fetch_worker;

@@ -395,6 +395,7 @@ mod tests {
             referenced_rtstruct_uid: ss.map(str::to_owned),
             plan_date: String::new(),
             plan_time: String::new(),
+            referenced_images: Default::default(),
         }
     }
 

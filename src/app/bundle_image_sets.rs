@@ -231,25 +231,7 @@ impl DicomBrowserApp {
         series_uid: String,
         ctx: &egui::Context,
     ) {
-        let Some(tab) = self.instance_tabs.get(tab_idx) else {
-            return;
-        };
-        let TabContent::Mpr { viewer, .. } = &tab.content else {
-            return;
-        };
-        let browser_id = viewer.bundle_image_sets.map(|b| b.browser_id);
-        let group = tab.group.clone();
-        let backend = browser_id.and_then(|id| {
-            self.instance_tabs.iter().find_map(|t| match &t.content {
-                TabContent::PatientOverview {
-                    backend,
-                    browser_id: owner,
-                    ..
-                } if *owner == id && t.group.same_tab(&group) => Some(Arc::clone(backend)),
-                _ => None,
-            })
-        });
-        let Some(backend) = backend else {
+        let Some(backend) = self.bundle_backend(tab_idx) else {
             let why = "the Patient Overview whose archive holds this image set is closed";
             self.on_base_image_set_loaded(tab_idx, series_uid, Err(why.to_owned()));
             return;
@@ -263,6 +245,25 @@ impl DicomBrowserApp {
             self.task_tx.clone(),
             ctx.clone(),
         );
+    }
+
+    /// The backend of the Patient Overview the RT bundle tab `tab_idx` was
+    /// opened from — the archive its bundle was read from. `None` when the tab
+    /// is not a bundle tab or that overview has been closed.
+    pub(super) fn bundle_backend(&self, tab_idx: usize) -> Option<Arc<dyn DicomBackend>> {
+        let tab = self.instance_tabs.get(tab_idx)?;
+        let TabContent::Mpr { viewer, .. } = &tab.content else {
+            return None;
+        };
+        let id = viewer.bundle_image_sets.map(|b| b.browser_id)?;
+        self.instance_tabs.iter().find_map(|t| match &t.content {
+            TabContent::PatientOverview {
+                backend,
+                browser_id: owner,
+                ..
+            } if *owner == id && t.group.same_tab(&tab.group) => Some(Arc::clone(backend)),
+            _ => None,
+        })
     }
 
     pub(super) fn on_base_image_set_loaded(

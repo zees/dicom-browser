@@ -14,7 +14,9 @@
 //!
 //! - **Phase 0** paints bundles rebuilt from the cache, before any query runs.
 //! - **Phase A** re-queries series and instances — the cheap part, and the
-//!   freshness check. Its result is diffed against the cache.
+//!   freshness check. Its result is diffed against the cache. It also lists
+//!   the instances of every RTIMAGE series, only to locate the RT Images the
+//!   plans reference (plan-53); those are never retrieved here.
 //! - **Phase 1** retrieves the new RTPLANs, then the new RTSTRUCTs.
 //! - **Phase 2** retrieves the new RTDOSEs — header-only where that bounds
 //!   the transfer.
@@ -51,12 +53,12 @@ use std::time::{Duration, Instant};
 use log::{debug, error, info, warn};
 
 use crate::backend::{
-    DicomBackend, QueryCancel, RetrieveRef, Series, TransferMeter, is_rtdose, is_rtplan,
-    is_rtstruct,
+    DicomBackend, QueryCancel, RetrieveRef, Series, TransferMeter, is_rtdose, is_rtimage,
+    is_rtplan, is_rtstruct,
 };
 use crate::model::{
-    RtBundle, RtDoseInfo, RtFetchProgress, RtFetchStage, RtPlanInfo, RtStructInfo,
-    RtTransferProgress, ThumbImage, assemble_bundles,
+    RtBundle, RtDoseInfo, RtFetchProgress, RtFetchStage, RtImageLocations, RtPlanInfo,
+    RtStructInfo, RtTransferProgress, ThumbImage, assemble_bundles,
 };
 use crate::rt_bundle_cache::{CachedRtScope, PreviewBlob, RtBundleCache, RtKind};
 
@@ -145,6 +147,11 @@ struct WorkingSet {
     /// say), remembered in the cache so the preview pass does not fetch them
     /// again on every open. A Rescan forgets them with the other previews.
     unrenderable: HashSet<String>,
+    /// Every RT Image the live query listed, by SOP UID — what lets a bundle
+    /// show the images its plan references. Kept apart from the RT instances
+    /// the sweep reads: none of these is ever retrieved, diffed or cached.
+    /// Empty until Phase A has run, so the cache-only paint shows no images.
+    image_locations: RtImageLocations,
 }
 
 impl WorkingSet {
@@ -182,6 +189,7 @@ impl WorkingSet {
             outlines: HashMap::new(),
             previewed_bundles: HashSet::new(),
             unrenderable: HashSet::new(),
+            image_locations: RtImageLocations::new(),
         }
     }
 
@@ -231,7 +239,13 @@ impl WorkingSet {
         });
         let struct_uids: Vec<String> = structs.iter().map(|s| s.sop_uid.clone()).collect();
 
-        assemble_bundles(&plans, &self.structs, &doses, &struct_uids)
+        assemble_bundles(
+            &plans,
+            &self.structs,
+            &doses,
+            &struct_uids,
+            &self.image_locations,
+        )
     }
 
     fn update(&self, generation: u64) -> RtBundleUpdate {
@@ -423,8 +437,34 @@ fn run(req: RtBundleRequest) {
     // what to retrieve.
     let mut live: RtInstanceLookup = HashMap::new();
     let mut queried_series: HashSet<String> = HashSet::new();
+    // RT Images go into their own map, never into `live`: `diff_scope` would
+    // schedule them for retrieval and `mark_seen` would track them. This
+    // C-FIND is all the sweep ever does with them.
+    let mut image_locations = RtImageLocations::new();
     for (study_uid, series) in &series_by_study {
         for s in series {
+            if is_rtimage(&s.modality) {
+                match backend.query_instances(study_uid, &s.series_instance_uid, "RTIMAGE") {
+                    Ok(instances) => {
+                        for inst in instances {
+                            image_locations.insert(
+                                inst.sop_instance_uid,
+                                (
+                                    study_uid.clone(),
+                                    s.series_instance_uid.clone(),
+                                    inst.sop_class_uid,
+                                ),
+                            );
+                        }
+                    }
+                    // The bundles simply show no images from this series.
+                    Err(e) => warn!(
+                        "[rt_bundle_worker] query_instances failed for RT Image series {}: {e}",
+                        s.series_instance_uid
+                    ),
+                }
+                continue;
+            }
             // The canonical spelling, not the archive's: some backends pass the
             // modality straight into a C-FIND key, and an archive that reported
             // "rtplan" must not turn into a query that matches nothing.
@@ -473,6 +513,11 @@ fn run(req: RtBundleRequest) {
 
     let mut work = WorkingSet::from_cache(&cached, &usable);
     work.load_cached_previews(&cache, &archive_key);
+    debug!(
+        "[rt_bundle_worker] {} RT Image(s) listed (located only, never retrieved)",
+        image_locations.len()
+    );
+    work.image_locations = image_locations;
 
     // Partition the retrieval list by modality, keeping the sorted order.
     let by_modality = |pred: fn(&str) -> bool| -> Vec<String> {

@@ -449,6 +449,20 @@ impl DicomBrowserApp {
         }
     }
 
+    /// Hand the bundle's plan-referenced RT Images to the MLC pane of the MPR
+    /// tab at `tab_idx` (plan-53). Nothing loads until that pane asks.
+    pub(super) fn set_rt_image_refs(
+        &mut self,
+        tab_idx: usize,
+        rt_images: Vec<crate::model::BundleRtImage>,
+    ) {
+        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.set_rt_image_refs(rt_images);
+        }
+    }
+
     /// Derive the plan/date display info from the RT bundle that contains the
     /// given plan, dose, or struct SOP UID, and store it on the viewer.
     pub(super) fn set_rt_bundle_display_info(

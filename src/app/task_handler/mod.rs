@@ -356,6 +356,16 @@ impl DicomBrowserApp {
                     series_uid,
                     result,
                 } => self.on_base_image_set_loaded(tab_idx, series_uid, result),
+                TaskResult::RtImageReady {
+                    tab_idx,
+                    sop_uid,
+                    image,
+                } => self.on_rt_image_loaded(tab_idx, sop_uid, Ok(*image)),
+                TaskResult::RtImageFailed {
+                    tab_idx,
+                    sop_uid,
+                    error,
+                } => self.on_rt_image_loaded(tab_idx, sop_uid, Err(error)),
                 TaskResult::RegViewerError { tab_idx, error } => {
                     self.on_reg_viewer_error(tab_idx, error)
                 }

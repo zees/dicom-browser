@@ -19,6 +19,7 @@ mod info_pane;
 pub(crate) mod linac_room;
 mod object_downloads;
 mod orientation_figure;
+mod rt_images;
 mod slice_extraction;
 mod structure_cache;
 mod structure_masks;
@@ -138,6 +139,9 @@ pub struct MprViewer {
     /// section is collapsed. Only one meta pane can be open at a time.
     active_meta_pane: Option<InfoPaneKind>,
     rt_plan: Option<RtPlan>,
+    /// The bundle's plan-referenced RT Images and their lazy loads, drawn by
+    /// the MLC pane in ROI mode (plan-53).
+    rt_images: rt_images::RtImageState,
     /// PatientPosition (0018,5100) of the loaded image series. The *fallback*
     /// source for the RT beam frame: a plan states its own patient setup, and
     /// that wins where it exists — see [`MprViewer::patient_position`].
@@ -492,6 +496,7 @@ impl MprViewer {
             active_info_pane: InfoPaneKind::MlcView,
             active_meta_pane: None,
             rt_plan: None,
+            rt_images: rt_images::RtImageState::default(),
             image_patient_position: None,
             bev_state: BevState::new(),
             three_d_state: three_d::ThreeDState::new(),

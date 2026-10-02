@@ -56,6 +56,7 @@ fn init_sql() -> String {
             plan_time        TEXT NOT NULL DEFAULT '',
             num_beams        INTEGER NOT NULL DEFAULT 0,
             ref_rtstruct_uid TEXT NOT NULL DEFAULT '',
+            ref_images       TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (archive_key, sop_uid)
         );
         CREATE TABLE IF NOT EXISTS rt_struct (
@@ -114,8 +115,10 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, String> {
 /// declaration)`. `CREATE TABLE IF NOT EXISTS` leaves a table from an older
 /// build as it was, so each is added here when absent. The rows such a table
 /// already holds are of an older [`super::RT_SCAN_GEN`] and never read.
-const ADDED_COLUMNS: &[(&str, &str, &str)] =
-    &[("rt_struct", "ref_images", "TEXT NOT NULL DEFAULT ''")];
+const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("rt_struct", "ref_images", "TEXT NOT NULL DEFAULT ''"),
+    ("rt_plan", "ref_images", "TEXT NOT NULL DEFAULT ''"),
+];
 
 fn add_missing_columns(conn: &Connection) {
     for (table, column, decl) in ADDED_COLUMNS {

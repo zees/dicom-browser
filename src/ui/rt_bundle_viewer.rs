@@ -406,6 +406,7 @@ fn view_action(bundle: &RtBundle, pi: usize) -> Option<TreeAction> {
             rtstruct_series_uid: ss.map(|s| s.series_uid.clone()),
             rtstruct_sop_uid: ss.map(|s| s.sop_uid.clone()),
             rtstruct_sop_class_uid: ss.map(|s| s.sop_class_uid.clone()),
+            rt_images: bundle.rt_images.clone(),
         })
     } else if let Some(plan) = &bundle.plan {
         let ss = bundle.structure_set.as_ref();
@@ -419,6 +420,7 @@ fn view_action(bundle: &RtBundle, pi: usize) -> Option<TreeAction> {
             rtstruct_series_uid: ss.map(|s| s.series_uid.clone()),
             rtstruct_sop_uid: ss.map(|s| s.sop_uid.clone()),
             rtstruct_sop_class_uid: ss.map(|s| s.sop_class_uid.clone()),
+            rt_images: bundle.rt_images.clone(),
         })
     } else {
         bundle
@@ -1113,7 +1115,25 @@ fn show_bundle_row(
                     });
                 }
             }
+
+            // ── RT Images ────────────────────────────────────────────────
+            // Only the ones the plan references and the archive has; no kind
+            // breakdown, since in practice these are DRRs.
+            if let Some(line) = rt_images_line(bundle) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(line).small().color(GRAY));
+                });
+            }
         });
+}
+
+/// "4 RT images" — `None` when the plan references none the archive has.
+fn rt_images_line(bundle: &RtBundle) -> Option<String> {
+    match bundle.rt_images.len() {
+        0 => None,
+        1 => Some("1 RT image".to_owned()),
+        n => Some(format!("{n} RT images")),
+    }
 }
 
 #[cfg(test)]
@@ -1133,6 +1153,7 @@ mod tests {
             referenced_rtstruct_uid: None,
             plan_date: String::new(),
             plan_time: String::new(),
+            referenced_images: Default::default(),
         }
     }
 
@@ -1142,7 +1163,25 @@ mod tests {
             plan,
             structure_set: None,
             doses: Vec::new(),
+            rt_images: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_rt_image_line_counts_and_is_absent_without_images() {
+        let mut b = bundle_with(Some(plan("Prostate", "", 2)));
+        assert_eq!(rt_images_line(&b), None);
+        let img = |sop: &str| crate::model::BundleRtImage {
+            beam_number: 1,
+            study_uid: "ST1".to_owned(),
+            series_uid: "SE_DRR".to_owned(),
+            sop_uid: sop.to_owned(),
+            sop_class_uid: String::new(),
+        };
+        b.rt_images = vec![img("A")];
+        assert_eq!(rt_images_line(&b).as_deref(), Some("1 RT image"));
+        b.rt_images = vec![img("A"), img("B"), img("C"), img("D")];
+        assert_eq!(rt_images_line(&b).as_deref(), Some("4 RT images"));
     }
 
     #[test]

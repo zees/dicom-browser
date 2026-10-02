@@ -101,6 +101,7 @@ mod tests {
                 referenced_rtstruct_uid: None,
                 plan_date: String::new(),
                 plan_time: String::new(),
+                referenced_images: Default::default(),
             },
         );
     }

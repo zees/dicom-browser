@@ -169,6 +169,13 @@ pub(super) fn show_active_tab_content(
                             series_uid,
                         });
                     }
+                    let images = viewer.take_pending_rt_image_loads();
+                    if !images.is_empty() {
+                        actions.push(TabAction::LoadRtImages {
+                            tab_idx: active,
+                            images,
+                        });
+                    }
                 }
             }
             TabContent::StructuredReport { loading: true, .. } => {
