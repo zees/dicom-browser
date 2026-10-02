@@ -10,10 +10,10 @@ use crate::rt_bundle_cache::RtBundleCache;
 
 use super::super::DicomBrowserApp;
 use super::super::rt_bundle_worker::{RtBundleRequest, RtRunHandle, run_rt_bundle_worker};
-use super::super::types::TabContent;
+use super::super::types::{TabContent, TabId};
 
 impl DicomBrowserApp {
-    /// Run (or Rescan) the RT Bundles half of `tab_idx`'s combined tab over
+    /// Run (or Rescan) the RT Bundles half of `tab_id`'s combined tab over
     /// `study_uids`: discover every RTPLAN, RTSTRUCT and RTDOSE in scope and
     /// group them into bundles.
     ///
@@ -40,10 +40,10 @@ impl DicomBrowserApp {
     ///   is stored.
     pub(in crate::app) fn refresh_rt_bundles_for_changes(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         ctx: &egui::Context,
     ) {
-        let Some(tab) = self.instance_tabs.get(tab_idx) else {
+        let Some(tab) = self.tab_by_id(tab_id) else {
             return;
         };
         let TabContent::PatientOverview { viewer, .. } = &tab.content else {
@@ -64,17 +64,17 @@ impl DicomBrowserApp {
         if scope.is_empty() {
             return;
         }
-        self.run_rt_bundles_for_tab(tab_idx, scope, false, ctx);
+        self.run_rt_bundles_for_tab(tab_id, scope, false, ctx);
     }
 
     pub(in crate::app) fn run_rt_bundles_for_tab(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         study_uids: Vec<String>,
         ignore_cache: bool,
         ctx: &egui::Context,
     ) {
-        let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
+        let Some(tab) = self.tab_by_id_mut(tab_id) else {
             return;
         };
         let TabContent::PatientOverview {
@@ -127,7 +127,7 @@ impl DicomBrowserApp {
         );
         run_rt_bundle_worker(RtBundleRequest {
             backend,
-            tab_idx,
+            tab_id,
             generation,
             archive_key,
             study_uids,

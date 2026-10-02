@@ -212,20 +212,20 @@ pub(super) enum TaskResult {
         result: Result<Vec<Instance>, BackendError>,
     },
     InstanceFileReady {
-        tab_idx: usize,
+        tab_id: TabId,
         series_desc: String,
         inst_num: String,
         result: Result<DefaultDicomObject, BackendError>,
     },
     /// Initial window/level determined for a series viewer tab.
     SeriesViewerWl {
-        tab_idx: usize,
+        tab_id: TabId,
         wc: f64,
         ww: f64,
     },
     /// One decoded frame ready to append to the series viewer.
     SeriesViewerFrame {
-        tab_idx: usize,
+        tab_id: TabId,
         instance_order: usize,
         frame_in_instance: usize,
         frame: RawFrame,
@@ -234,55 +234,55 @@ pub(super) enum TaskResult {
     },
     /// Pixel data absent or decode failed.
     SeriesViewerError {
-        tab_idx: usize,
+        tab_id: TabId,
         error: String,
     },
     /// A non-fatal problem during the load (referenced images that could not be
     /// read and were skipped, …). The viewer shows it as a dismissible banner
     /// and stays usable; first line is the summary, the rest are details.
     SeriesViewerWarning {
-        tab_idx: usize,
+        tab_id: TabId,
         message: String,
     },
     /// Total number of frames expected for a series viewer tab.
     SeriesViewerTotal {
-        tab_idx: usize,
+        tab_id: TabId,
         total: usize,
     },
     /// Progress of DICOM instance retrieval for a series viewer tab.
     SeriesViewerRetrieveProgress {
-        tab_idx: usize,
+        tab_id: TabId,
         retrieved: usize,
         total: usize,
     },
     /// All frames have been sent; series viewer is complete.
     SeriesViewerDone {
-        tab_idx: usize,
+        tab_id: TabId,
     },
     /// Physical voxel spacing extracted from the first decoded instance.
     /// Tuple: (slice_distance_mm, row_spacing_mm, col_spacing_mm).
     SeriesViewerSpacing {
-        tab_idx:    usize,
+        tab_id: TabId,
         spacing_mm: (f32, f32, f32),
     },
     /// ImageOrientationPatient extracted from the first decoded instance.
     /// Six direction cosines: [row_x, row_y, row_z, col_x, col_y, col_z].
     SeriesViewerIop {
-        tab_idx: usize,
+        tab_id: TabId,
         iop:     [f32; 6],
     },
     /// PatientPosition (0018,5100) of the series — how the patient lay in the
     /// scanner. The RT beam frame needs it to turn machine angles into patient
     /// coordinates; the plan's own patient setup wins where it has one.
     SeriesViewerPatientPosition {
-        tab_idx:          usize,
+        tab_id: TabId,
         patient_position: crate::model::PatientPosition,
     },
     /// DICOM Modality (0008,0060) for the series viewer. Used to pick
     /// modality-specific iso-surface thresholds for the 3D pane (CT uses
     /// Hounsfield-Unit thresholds; non-CT data uses an Otsu-derived envelope).
     SeriesViewerModality {
-        tab_idx:  usize,
+        tab_id: TabId,
         modality: String,
     },
     /// What kind of MR acquisition the series is (plan-38), probed from the
@@ -293,14 +293,14 @@ pub(super) enum TaskResult {
     /// carries no instance tags, so widening that message would force the
     /// seeding site to invent empty acquisition parameters.
     SeriesViewerMrAcquisition {
-        tab_idx: usize,
+        tab_id: TabId,
         mr:      crate::model::MrAcquisition,
     },
     /// A representative instance from the native (acquired) plane of the series.
     /// Used to populate the eye-button shortcut in the Axial viewport so the
     /// user can jump straight to the DICOM attributes of the current series.
     SeriesViewerNativeRef {
-        tab_idx:      usize,
+        tab_id: TabId,
         study_uid:    String,
         series_uid:   String,
         sop_uid:      String,
@@ -309,25 +309,25 @@ pub(super) enum TaskResult {
     },
     /// Slice-by-slice progress while the MPR volume is being assembled.
     MprBuildProgress {
-        tab_idx: usize,
+        tab_id: TabId,
         done:    usize,
         total:   usize,
     },
     /// Volume build finished on a background thread; ready to apply to the MPR viewer.
     MprVolumeReady {
-        tab_idx: usize,
+        tab_id: TabId,
         volume:  ImageVolume,
     },
     /// SOPInstanceUIDs in the same order as the volume's Z slices (sorted by IPP·normal).
     /// Sent immediately after `MprVolumeReady` from the same build thread.
     MprSliceSopUids {
-        tab_idx:  usize,
+        tab_id: TabId,
         sop_uids: Vec<String>,
     },
     /// Parsed 3D structures (RTSTRUCT contours or SEG voxel masks), converted
     /// into MPR-local millimetres and ready to reconstruct as meshes.
     Structures3DReady {
-        tab_idx: usize,
+        tab_id: TabId,
         structures: Vec<Structure3D>,
         /// Display label for the tab (StructureSetLabel / SEG series desc);
         /// empty when absent.
@@ -335,14 +335,14 @@ pub(super) enum TaskResult {
     },
     /// RT Dose pixel grid decoded and ready to display as a dose-wash overlay.
     DoseOverlayReady {
-        tab_idx: usize,
+        tab_id: TabId,
         overlay: Box<OverlayLayer>,
         /// DoseComment (3004,0006); empty when absent.
         dose_comment: String,
     },
     /// A (re-)selected set of RT Doses decoded, combined, and ready to display.
     DoseSelectionReady {
-        tab_idx: usize,
+        tab_id: TabId,
         /// The combined dose as an overlay; `None` in dose-only (primary) mode,
         /// where the volume is delivered via `MprVolumeReady` instead.
         overlay: Option<Box<OverlayLayer>>,
@@ -356,28 +356,28 @@ pub(super) enum TaskResult {
     /// Tab label update for viewers that have no dedicated ready-result
     /// (e.g. dose-only primary volumes).
     RtTabLabel {
-        tab_idx: usize,
+        tab_id: TabId,
         label: String,
     },
     /// Parsed RT Plan beam/control-point data ready to attach to the MPR viewer.
     RtPlanReady {
-        tab_idx: usize,
+        tab_id: TabId,
         plan: RtPlan,
     },
     /// Parsed RT Plan for the in-pane MLC Viewer tab. `None` when the plan could
     /// not be fetched or parsed — the tab reports that rather than spinning.
     RtPlanForMlcTab {
-        tab_idx: usize,
+        tab_id: TabId,
         plan: Option<RtPlan>,
     },
     /// Parsed dose-reference overview ready for the in-pane DoseReference Viewer tab.
     DoseRefOverviewReady {
-        tab_idx: usize,
+        tab_id: TabId,
         overview: DoseReferenceOverview,
     },
     /// A fetched FHIR resource (ImagingStudy) is ready for its viewer tab.
     FhirResourceReady {
-        tab_idx: usize,
+        tab_id: TabId,
         result: Result<serde_json::Value, String>,
     },
     /// Reference data loaded for a single SOP instance.
@@ -388,14 +388,14 @@ pub(super) enum TaskResult {
     },
     /// Two DICOM objects are ready to load into the diff viewer.
     DiffViewerReady {
-        tab_idx: usize,
+        tab_id: TabId,
         result: Box<Result<(String, DefaultDicomObject, String, DefaultDicomObject), String>>,
     },
     /// REG DICOM parsed: primary + secondary series UIDs and matrix extracted.
     /// The primary series is loaded via the standard MPR pipeline; the secondary
     /// is loaded in the same background thread and arrives as RegSecondaryVolumeReady.
     RegParsed {
-        tab_idx:              usize,
+        tab_id: TabId,
         /// Backend the REG instance came from; the primary series is loaded
         /// from the same backend (which may not be the active tab's).
         backend:              std::sync::Arc<dyn crate::backend::DicomBackend>,
@@ -408,7 +408,7 @@ pub(super) enum TaskResult {
     },
     /// Secondary series volume built and ready to attach as MPR registration overlay.
     RegSecondaryVolumeReady {
-        tab_idx:        usize,
+        tab_id: TabId,
         volume:         ImageVolume,
         iop:            [f32; 6],
         reg_matrix:     [[f32; 4]; 4],
@@ -418,7 +418,7 @@ pub(super) enum TaskResult {
     },
     /// Loading failed.
     RegViewerError {
-        tab_idx: usize,
+        tab_id: TabId,
         error: String,
     },
     /// Alternate background image sets for a KOS composite tab. The native
@@ -426,32 +426,32 @@ pub(super) enum TaskResult {
     /// the other referenced image sets the user can swap in via the base-image
     /// selector. Each carries the transform placing it under the fixed overlays.
     BaseImageSetsReady {
-        tab_idx: usize,
+        tab_id: TabId,
         sets:    Vec<BaseImageSetMsg>,
     },
     /// An RT bundle tab's on-demand background image set finished loading
     /// (plan-52). Applied only if that set is still `Loading` on the tab.
     BaseImageSetLoaded {
-        tab_idx: usize,
+        tab_id: TabId,
         series_uid: String,
         result: Result<crate::ui::mpr_viewer::LoadedBaseSet, String>,
     },
     /// A plan-referenced RT Image for the MLC pane finished loading (plan-53).
     RtImageReady {
-        tab_idx: usize,
+        tab_id: TabId,
         sop_uid: String,
         image:   Box<crate::model::RtImage2d>,
     },
     /// A plan-referenced RT Image could not be loaded. Noted in the MLC pane's
     /// overlay only; never the viewer's error.
     RtImageFailed {
-        tab_idx: usize,
+        tab_id: TabId,
         sop_uid: String,
         error:   String,
     },
     /// Intermediate status message while loading.
     RegViewerStatus {
-        tab_idx: usize,
+        tab_id: TabId,
         message: String,
     },
     /// Phase 0: bundles rebuilt from the RT bundle cache, sent before any query
@@ -459,7 +459,7 @@ pub(super) enum TaskResult {
     /// (plan-37). Superseded by Phase 1/2 the moment the live sweep lands.
     RtBundlesCached {
         /// The `PatientOverview` viewer tab this run was started from.
-        tab_idx: usize,
+        tab_id: TabId,
         update: RtBundleUpdate,
     },
     /// Retrieval under way: the bundles re-assembled with every object
@@ -467,21 +467,21 @@ pub(super) enum TaskResult {
     /// arrive instead of all at the end. `update.progress` says which stage.
     /// Throttled by the worker; completion is `RtBundlesPhase2`.
     RtBundlesProgress {
-        tab_idx: usize,
+        tab_id: TabId,
         update: RtBundleUpdate,
     },
     /// Bytes arriving within the current stage, between two
     /// `RtBundlesProgress` steps. Throttled by the backend's transfer meter;
     /// dropped by the UI unless it matches the run and the stage on screen.
     RtBundlesTransfer {
-        tab_idx: usize,
+        tab_id: TabId,
         generation: u64,
         transfer: crate::model::RtTransferProgress,
     },
     /// An RT object (dose, structure set) a viewer tab is downloading:
     /// `download` is its progress, `None` once it has arrived or failed.
     ObjectDownload {
-        tab_idx: usize,
+        tab_id: TabId,
         sop_uid: String,
         download: Option<crate::model::ObjectDownload>,
     },
@@ -489,20 +489,20 @@ pub(super) enum TaskResult {
     /// (`None` once it is over) and `previews` the cards rendered since the
     /// last message. Dropped unless `generation` is the tab's current run.
     RtBundlePreviewPass {
-        tab_idx: usize,
+        tab_id: TabId,
         generation: u64,
         pass: Option<crate::model::RtPreviewPass>,
         previews: Vec<(String, std::sync::Arc<crate::model::ThumbImage>)>,
     },
     /// Phase 2 complete: RT Dose instances sorted into bundles; final state.
     RtBundlesPhase2 {
-        tab_idx: usize,
+        tab_id: TabId,
         update: RtBundleUpdate,
     },
     /// RT bundle query failed unrecoverably (e.g. all series queries failed).
     /// Any bundles already painted from the cache stay on screen.
     RtBundlesError {
-        tab_idx: usize,
+        tab_id: TabId,
         generation: u64,
         message: String,
     },
@@ -511,7 +511,7 @@ pub(super) enum TaskResult {
     /// one study's live series list and are merged in by series UID.
     SeriesOverviewRows {
         /// The `PatientOverview` viewer tab this run was started from.
-        tab_idx: usize,
+        tab_id: TabId,
         generation: u64,
         replace: bool,
         rows: Vec<SeriesPreviewRow>,
@@ -527,7 +527,7 @@ pub(super) enum TaskResult {
     /// Every study in scope has been queried. `live_uids` is the authoritative
     /// series list: cached rows the archive no longer reports are dropped.
     SeriesOverviewQueryDone {
-        tab_idx: usize,
+        tab_id: TabId,
         generation: u64,
         live_uids: Vec<String>,
         /// Set only when every study query failed.
@@ -535,7 +535,7 @@ pub(super) enum TaskResult {
     },
     /// One series' thumbnail changed state.
     SeriesOverviewThumb {
-        tab_idx: usize,
+        tab_id: TabId,
         generation: u64,
         series_uid: String,
         thumb: ThumbState,
@@ -566,21 +566,21 @@ pub(super) enum TaskResult {
     /// `live_uids`: a partial run has not enumerated the scope, so it has no
     /// authority to drop rows.
     SeriesOverviewRefreshDone {
-        tab_idx: usize,
+        tab_id: TabId,
         generation: u64,
         study_uids: Vec<String>,
     },
     /// The thumbnail pool drained (or was stopped). `pool_id` distinguishes a
     /// stopped pool finishing from the one a Resume started after it.
     SeriesOverviewThumbsDone {
-        tab_idx: usize,
+        tab_id: TabId,
         generation: u64,
         pool_id: u64,
     },
     /// One registration scan's results for the Series Overview's registration
     /// view (plan-44), merged by REG SOP UID.
     SeriesOverviewRegistrations {
-        tab_idx: usize,
+        tab_id: TabId,
         generation: u64,
         batch: RegistrationBatch,
     },
@@ -1018,7 +1018,53 @@ impl TabGroup {
     }
 }
 
+/// Stable identity of a viewer tab, never reused. Everything that refers to a
+/// tab across frames (task results, pending per-tab state) holds this, never
+/// a position in `instance_tabs`, which shifts when a tab is closed.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) struct TabId(u64);
+
+impl TabId {
+    /// The first id handed out.
+    pub(super) const FIRST: TabId = TabId(0);
+
+    /// The id after this one; `DicomBrowserApp::push_tab` hands them out.
+    pub(super) fn next(self) -> TabId {
+        TabId(self.0 + 1)
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(n: u64) -> TabId {
+        TabId(n)
+    }
+}
+
+impl std::fmt::Display for TabId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{}", self.0)
+    }
+}
+
+/// Everything a new viewer tab needs except its id, which
+/// `DicomBrowserApp::push_tab` assigns.
+pub(super) struct ViewerTabInit {
+    pub label: String,
+    pub detail: Option<String>,
+    pub content: TabContent,
+    pub origin_address: String,
+    pub group: TabGroup,
+}
+
+impl ViewerTabInit {
+    pub(super) fn into_tab(self, id: TabId) -> ViewerTab {
+        let ViewerTabInit { label, detail, content, origin_address, group } = self;
+        ViewerTab { id, label, detail, content, origin_address, group }
+    }
+}
+
 pub(super) struct ViewerTab {
+    /// Stable identity; see [`TabId`].
+    pub id: TabId,
     /// Short display label shown on the tab strip.
     pub label: String,
     /// First line of the tab's tooltip: whatever identifying information didn't
@@ -1033,8 +1079,7 @@ pub(super) struct ViewerTab {
     /// from when saving a workspace; empty for tabs with no archive origin.
     pub origin_address: String,
     /// Patient tab this tab is filed under. Purely a display-time partition:
-    /// `instance_tabs` stays flat and every `tab_idx` in `TaskResult` remains a
-    /// global index into it.
+    /// `instance_tabs` stays flat, and task results address tabs by `id`.
     pub group: TabGroup,
 }
 

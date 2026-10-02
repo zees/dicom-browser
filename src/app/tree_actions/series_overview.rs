@@ -16,20 +16,20 @@ use super::super::series_overview::{
     RegistrationScanRequest, SeriesMeta, SeriesOverviewRequest, SeriesRef, StudyScope, ThumbQueue,
     refresh_studies, resume_thumbnails, run_registration_scan, run_series_overview_worker,
 };
-use super::super::types::{PendingNavigation, TabContent};
+use super::super::types::{PendingNavigation, TabContent, TabId};
 
 impl DicomBrowserApp {
-    /// Run the Series Overview half of `tab_idx`'s combined tab over
+    /// Run the Series Overview half of `tab_id`'s combined tab over
     /// `studies`. Always a fresh run — unlike RT Bundles, Series Overview has
     /// no cache-preserving "same scope" path: it simply replaces what was
     /// there, matching its existing behavior before plan-39.
     pub(in crate::app) fn run_series_overview_for_tab(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         studies: Vec<StudyScope>,
         ctx: &egui::Context,
     ) {
-        let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
+        let Some(tab) = self.tab_by_id_mut(tab_id) else {
             return;
         };
         let TabContent::PatientOverview {
@@ -96,7 +96,7 @@ impl DicomBrowserApp {
         );
         run_series_overview_worker(SeriesOverviewRequest {
             backend,
-            tab_idx,
+            tab_id,
             generation,
             pool_id,
             archive_key,
@@ -114,7 +114,7 @@ impl DicomBrowserApp {
 
     pub(in crate::app) fn handle_series_overview_action(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         action: SeriesOverviewAction,
         ui: &mut egui::Ui,
     ) {
@@ -128,7 +128,7 @@ impl DicomBrowserApp {
                 // the tree yet, so there is no `(pi, si, ri)` to use. Resolved
                 // against the browser tab this overview was opened from, not
                 // necessarily the one currently active.
-                let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                let Some(tab) = self.tab_by_id(tab_id) else {
                     return;
                 };
                 let TabContent::PatientOverview { browser_id, .. } = &tab.content else {
@@ -147,7 +147,7 @@ impl DicomBrowserApp {
             SeriesOverviewAction::Stop => {
                 // Only the thumbnail pool — the series query, if still running,
                 // is what the user actually came for.
-                if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                if let Some(tab) = self.tab_by_id_mut(tab_id)
                     && let TabContent::PatientOverview { series_queue, .. } = &mut tab.content
                     && let Some(queue) = series_queue.take()
                 {
@@ -155,8 +155,8 @@ impl DicomBrowserApp {
                 }
                 self.status = "Series overview: thumbnail fetching stopped".to_owned();
             }
-            SeriesOverviewAction::Resume => self.resume_series_overview(tab_idx, ui.ctx()),
-            SeriesOverviewAction::Rescan => self.rescan_series_overview_for_tab(tab_idx, ui.ctx()),
+            SeriesOverviewAction::Resume => self.resume_series_overview(tab_id, ui.ctx()),
+            SeriesOverviewAction::Rescan => self.rescan_series_overview_for_tab(tab_id, ui.ctx()),
             SeriesOverviewAction::OpenRegistration {
                 pi,
                 study_uid,
@@ -166,7 +166,7 @@ impl DicomBrowserApp {
             } => {
                 // `pi` indexes the browser tab this overview was opened from,
                 // so make that tab active first — as card tree actions do.
-                let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                let Some(tab) = self.tab_by_id(tab_id) else {
                     return;
                 };
                 let TabContent::PatientOverview { browser_id, .. } = &tab.content else {
@@ -197,8 +197,8 @@ impl DicomBrowserApp {
     /// of reference — the frames of the image series. Both sets only grow, so
     /// the loop ends. Waits for the series list to be complete, since until then
     /// "every REG series" is not known.
-    pub(in crate::app) fn pick_up_registrations(&mut self, tab_idx: usize, ctx: &egui::Context) {
-        let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
+    pub(in crate::app) fn pick_up_registrations(&mut self, tab_id: TabId, ctx: &egui::Context) {
+        let Some(tab) = self.tab_by_id_mut(tab_id) else {
             return;
         };
         let TabContent::PatientOverview {
@@ -269,7 +269,7 @@ impl DicomBrowserApp {
         );
         run_registration_scan(RegistrationScanRequest {
             backend,
-            tab_idx,
+            tab_id,
             generation,
             archive_key,
             patient_id,
@@ -298,12 +298,12 @@ impl DicomBrowserApp {
     /// for.
     pub(in crate::app) fn rescan_series_overview_for_tab(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         ctx: &egui::Context,
     ) {
         // Everything the re-run needs, gathered before anything is mutated —
         // `run_series_overview_for_tab` replaces the state this reads.
-        let Some(tab) = self.instance_tabs.get(tab_idx) else {
+        let Some(tab) = self.tab_by_id(tab_id) else {
             return;
         };
         let TabContent::PatientOverview {
@@ -375,7 +375,7 @@ impl DicomBrowserApp {
         );
         PreviewCache::open_default().forget_studies(&archive_key, &patient_id, &scope);
 
-        self.run_series_overview_for_tab(tab_idx, studies, ctx);
+        self.run_series_overview_for_tab(tab_id, studies, ctx);
         // `run_series_overview_for_tab` has already set the status; say which
         // of the two kinds of run this was.
         self.status = format!("Series overview: rescanning {} study(ies)…", scope.len());
@@ -389,11 +389,11 @@ impl DicomBrowserApp {
     /// on a diff rather than rebuilding.
     pub(in crate::app) fn refresh_series_overview_studies(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         changed: &[String],
         ctx: &egui::Context,
     ) {
-        let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
+        let Some(tab) = self.tab_by_id_mut(tab_id) else {
             return;
         };
         let TabContent::PatientOverview {
@@ -456,7 +456,7 @@ impl DicomBrowserApp {
             })
             .collect();
         if studies.is_empty() {
-            self.clear_series_refreshing(tab_idx, &wanted);
+            self.clear_series_refreshing(tab_id, &wanted);
             return;
         }
 
@@ -466,7 +466,7 @@ impl DicomBrowserApp {
         );
         refresh_studies(SeriesOverviewRequest {
             backend,
-            tab_idx,
+            tab_id,
             generation,
             pool_id: 0,
             archive_key,
@@ -485,8 +485,8 @@ impl DicomBrowserApp {
     }
 
     /// Drop these studies from the in-flight set.
-    pub(in crate::app) fn clear_series_refreshing(&mut self, tab_idx: usize, studies: &[String]) {
-        let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
+    pub(in crate::app) fn clear_series_refreshing(&mut self, tab_id: TabId, studies: &[String]) {
+        let Some(tab) = self.tab_by_id_mut(tab_id) else {
             return;
         };
         let TabContent::PatientOverview {
@@ -506,8 +506,8 @@ impl DicomBrowserApp {
     /// Extends the live queue when a pool is still running, and starts one only
     /// when it has drained — two pools on one tab would fetch the same series
     /// twice.
-    pub(in crate::app) fn pick_up_new_thumbnails(&mut self, tab_idx: usize, ctx: &egui::Context) {
-        let Some(tab) = self.instance_tabs.get(tab_idx) else {
+    pub(in crate::app) fn pick_up_new_thumbnails(&mut self, tab_id: TabId, ctx: &egui::Context) {
+        let Some(tab) = self.tab_by_id(tab_id) else {
             return;
         };
         let TabContent::PatientOverview {
@@ -533,7 +533,7 @@ impl DicomBrowserApp {
             queue.extend(items);
             return;
         }
-        self.resume_series_overview(tab_idx, ctx);
+        self.resume_series_overview(tab_id, ctx);
     }
 
     /// Pick the remaining thumbnails back up after a Stop.
@@ -541,8 +541,8 @@ impl DicomBrowserApp {
     /// A stopped run's queue is gone, so this rebuilds one from the rows still
     /// waiting and starts a fresh pool over it — no metadata re-query, and
     /// nothing already fetched is refetched.
-    fn resume_series_overview(&mut self, tab_idx: usize, ctx: &egui::Context) {
-        let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
+    fn resume_series_overview(&mut self, tab_id: TabId, ctx: &egui::Context) {
+        let Some(tab) = self.tab_by_id_mut(tab_id) else {
             return;
         };
         let TabContent::PatientOverview {
@@ -582,7 +582,7 @@ impl DicomBrowserApp {
         resume_thumbnails(
             SeriesOverviewRequest {
                 backend,
-                tab_idx,
+                tab_id,
                 generation,
                 pool_id,
                 archive_key,

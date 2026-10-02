@@ -1,3 +1,4 @@
+use crate::app::types::TabId;
 use log::error;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,7 +33,7 @@ pub(super) fn load_registration(
     sop_uid: String,
     sop_class_uid: String,
     patients: Vec<Patient>,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
@@ -43,11 +44,11 @@ pub(super) fn load_registration(
         &sop_uid,
         &sop_class_uid,
         &patients,
-        tab_idx,
+        tab_id,
         &tx,
         &ctx,
     ) {
-        let _ = tx.send(TaskResult::RegViewerError { tab_idx, error: e });
+        let _ = tx.send(TaskResult::RegViewerError { tab_id, error: e });
         ctx.request_repaint();
     }
 }
@@ -84,7 +85,7 @@ fn do_load(
     sop_uid: &str,
     sop_class_uid: &str,
     patients: &[Patient],
-    tab_idx: usize,
+    tab_id: TabId,
     tx: &mpsc::Sender<TaskResult>,
     ctx: &egui::Context,
 ) -> Result<(), String> {
@@ -112,7 +113,7 @@ fn do_load(
 
     // 5 – Report that parsing is done; primary series loading is now possible.
     let _ = tx.send(TaskResult::RegParsed {
-        tab_idx,
+        tab_id,
         backend: Arc::clone(&backend),
         primary_series_uid: primary_item.series_uid.clone(),
         primary_study_uid: primary_study_uid.clone(),
@@ -123,7 +124,7 @@ fn do_load(
 
     // 6 – Load the secondary series (while primary series loads in parallel via the MPR pipeline).
     let _ = tx.send(TaskResult::RegViewerStatus {
-        tab_idx,
+        tab_id,
         message: "Loading secondary series…".to_owned(),
     });
     ctx.request_repaint();
@@ -142,7 +143,7 @@ fn do_load(
 
     // 8 – Send secondary volume.
     let _ = tx.send(TaskResult::RegSecondaryVolumeReady {
-        tab_idx,
+        tab_id,
         volume: secondary_volume,
         iop: secondary_iop,
         reg_matrix,

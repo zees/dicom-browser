@@ -1,5 +1,6 @@
 //! The Series Overview worker: metadata sweep, then a thumbnail pool.
 
+use crate::app::types::TabId;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
 
@@ -31,7 +32,7 @@ pub(in crate::app) struct SeriesOverviewRequest {
     /// Index of the `PatientOverview` viewer tab that asked, so a late reply
     /// lands on the tab that started the run rather than on whichever is
     /// active when it lands.
-    pub tab_idx: usize,
+    pub tab_id: TabId,
     /// Bumped per open; results from a superseded run are dropped by the UI.
     pub generation: u64,
     /// Identifies this thumbnail pool, so a stopped pool's completion cannot be
@@ -54,7 +55,7 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
     std::thread::spawn(move || {
         let SeriesOverviewRequest {
             backend,
-            tab_idx,
+            tab_id,
             generation,
             pool_id,
             archive_key,
@@ -86,7 +87,7 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
                 &tx,
                 &ctx,
                 TaskResult::SeriesOverviewRows {
-                    tab_idx,
+                    tab_id,
                     generation,
                     replace: true,
                     rows: cached_rows,
@@ -128,7 +129,7 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
                 &tx,
                 &ctx,
                 TaskResult::SeriesOverviewRows {
-                    tab_idx,
+                    tab_id,
                     generation,
                     replace: false,
                     rows: one.rows,
@@ -146,7 +147,7 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
             &tx,
             &ctx,
             TaskResult::SeriesOverviewQueryDone {
-                tab_idx,
+                tab_id,
                 generation,
                 live_uids: live_uids.clone(),
                 error: all_failed
@@ -169,7 +170,7 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
         queue.extend(queued);
         run_thumb_pool(ThumbPool {
             backend,
-            tab_idx,
+            tab_id,
             generation,
             archive_key,
             patient_id,
@@ -185,7 +186,7 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
             &tx,
             &ctx,
             TaskResult::SeriesOverviewThumbsDone {
-                tab_idx,
+                tab_id,
                 generation,
                 pool_id,
             },
@@ -297,7 +298,7 @@ pub(in crate::app) fn refresh_studies(req: SeriesOverviewRequest) {
     std::thread::spawn(move || {
         let SeriesOverviewRequest {
             backend,
-            tab_idx,
+            tab_id,
             generation,
             archive_key,
             patient_id,
@@ -327,7 +328,7 @@ pub(in crate::app) fn refresh_studies(req: SeriesOverviewRequest) {
                         &tx,
                         &ctx,
                         TaskResult::SeriesOverviewRows {
-                            tab_idx,
+                            tab_id,
                             generation,
                             replace: false,
                             rows: one.rows,
@@ -351,7 +352,7 @@ pub(in crate::app) fn refresh_studies(req: SeriesOverviewRequest) {
             &tx,
             &ctx,
             TaskResult::SeriesOverviewRefreshDone {
-                tab_idx,
+                tab_id,
                 generation,
                 study_uids: refreshed,
             },
@@ -368,7 +369,7 @@ pub(in crate::app) fn resume_thumbnails(req: SeriesOverviewRequest, items: Vec<Q
     std::thread::spawn(move || {
         let SeriesOverviewRequest {
             backend,
-            tab_idx,
+            tab_id,
             generation,
             pool_id,
             archive_key,
@@ -385,7 +386,7 @@ pub(in crate::app) fn resume_thumbnails(req: SeriesOverviewRequest, items: Vec<Q
         queue.extend(items);
         run_thumb_pool(ThumbPool {
             backend,
-            tab_idx,
+            tab_id,
             generation,
             archive_key,
             patient_id,
@@ -401,7 +402,7 @@ pub(in crate::app) fn resume_thumbnails(req: SeriesOverviewRequest, items: Vec<Q
             &tx,
             &ctx,
             TaskResult::SeriesOverviewThumbsDone {
-                tab_idx,
+                tab_id,
                 generation,
                 pool_id,
             },
@@ -411,7 +412,7 @@ pub(in crate::app) fn resume_thumbnails(req: SeriesOverviewRequest, items: Vec<Q
 
 struct ThumbPool {
     backend: Arc<dyn DicomBackend>,
-    tab_idx: usize,
+    tab_id: TabId,
     generation: u64,
     archive_key: String,
     patient_id: String,
@@ -432,7 +433,7 @@ struct ThumbPool {
 fn run_thumb_pool(pool: ThumbPool) {
     let ThumbPool {
         backend,
-        tab_idx,
+        tab_id,
         generation,
         archive_key,
         patient_id,
@@ -467,7 +468,7 @@ fn run_thumb_pool(pool: ThumbPool) {
                         &tx,
                         &ctx,
                         TaskResult::SeriesOverviewThumb {
-                            tab_idx,
+                            tab_id,
                             generation,
                             series_uid: item.series_uid.clone(),
                             thumb: ThumbState::Loading,
@@ -490,7 +491,7 @@ fn run_thumb_pool(pool: ThumbPool) {
                         &tx,
                         &ctx,
                         TaskResult::SeriesOverviewThumb {
-                            tab_idx,
+                            tab_id,
                             generation,
                             series_uid: item.series_uid.clone(),
                             thumb: outcome.0,

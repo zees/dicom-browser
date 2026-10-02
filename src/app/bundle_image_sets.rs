@@ -12,6 +12,7 @@
 //! A set's volume loads only when it is selected, on its own thread, from the
 //! overview's backend.
 
+use crate::app::types::TabId;
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 
@@ -39,7 +40,7 @@ pub(super) fn load_base_image_set(
     backend: Arc<dyn DicomBackend>,
     study_uid: String,
     series_uid: String,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
@@ -56,7 +57,7 @@ pub(super) fn load_base_image_set(
         }
         if tx
             .send(TaskResult::BaseImageSetLoaded {
-                tab_idx,
+                tab_id,
                 series_uid,
                 result,
             })
@@ -76,10 +77,10 @@ struct OverviewView<'a> {
 }
 
 impl DicomBrowserApp {
-    /// Mark `tab_idx` as an RT bundle tab fed by the Patient Overview of
+    /// Mark `tab_id` as an RT bundle tab fed by the Patient Overview of
     /// browser tab `browser_id`, and fill its Images pane.
-    pub(super) fn attach_bundle_image_sets(&mut self, tab_idx: usize, browser_id: u64) {
-        let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
+    pub(super) fn attach_bundle_image_sets(&mut self, tab_id: TabId, browser_id: u64) {
+        let Some(tab) = self.tab_by_id_mut(tab_id) else {
             return;
         };
         let TabContent::Mpr { viewer, .. } = &mut tab.content else {
@@ -96,9 +97,9 @@ impl DicomBrowserApp {
     }
 
     /// Rebuild the Images list of every bundle tab of the overview at
-    /// `overview_idx`, after its rows, registrations or bundles changed.
-    pub(super) fn refresh_bundle_image_sets_for_overview(&mut self, overview_idx: usize) {
-        let Some(tab) = self.instance_tabs.get(overview_idx) else {
+    /// `overview`, after its rows, registrations or bundles changed.
+    pub(super) fn refresh_bundle_image_sets_for_overview(&mut self, overview: TabId) {
+        let Some(tab) = self.tab_by_id(overview) else {
             return;
         };
         let TabContent::PatientOverview { browser_id, .. } = &tab.content else {
@@ -222,18 +223,18 @@ impl DicomBrowserApp {
         }
     }
 
-    /// Start loading the image set an Images selection on `tab_idx` asked
+    /// Start loading the image set an Images selection on `tab_id` asked
     /// for. The volume comes from the bundle's Patient Overview backend.
     pub(super) fn start_base_set_load(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         study_uid: String,
         series_uid: String,
         ctx: &egui::Context,
     ) {
-        let Some(backend) = self.bundle_backend(tab_idx) else {
+        let Some(backend) = self.bundle_backend(tab_id) else {
             let why = "the Patient Overview whose archive holds this image set is closed";
-            self.on_base_image_set_loaded(tab_idx, series_uid, Err(why.to_owned()));
+            self.on_base_image_set_loaded(tab_id, series_uid, Err(why.to_owned()));
             return;
         };
         self.status = "Loading image set…".to_owned();
@@ -241,17 +242,17 @@ impl DicomBrowserApp {
             backend,
             study_uid,
             series_uid,
-            tab_idx,
+            tab_id,
             self.task_tx.clone(),
             ctx.clone(),
         );
     }
 
-    /// The backend of the Patient Overview the RT bundle tab `tab_idx` was
+    /// The backend of the Patient Overview the RT bundle tab `tab_id` was
     /// opened from — the archive its bundle was read from. `None` when the tab
     /// is not a bundle tab or that overview has been closed.
-    pub(super) fn bundle_backend(&self, tab_idx: usize) -> Option<Arc<dyn DicomBackend>> {
-        let tab = self.instance_tabs.get(tab_idx)?;
+    pub(super) fn bundle_backend(&self, tab_id: TabId) -> Option<Arc<dyn DicomBackend>> {
+        let tab = self.tab_by_id(tab_id)?;
         let TabContent::Mpr { viewer, .. } = &tab.content else {
             return None;
         };
@@ -268,11 +269,11 @@ impl DicomBrowserApp {
 
     pub(super) fn on_base_image_set_loaded(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         series_uid: String,
         result: Result<LoadedBaseSet, String>,
     ) {
-        let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
+        let Some(tab) = self.tab_by_id_mut(tab_id) else {
             return;
         };
         let TabContent::Mpr { viewer, .. } = &mut tab.content else {

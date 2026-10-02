@@ -309,12 +309,11 @@ impl DicomBrowserApp {
                         self.show_viewer = true;
                         continue;
                     }
-                    let tab_idx = self.instance_tabs.len();
                     let diff_label = {
                         let tail_start = inst.sop_uid.len().saturating_sub(8);
                         format!("{} …{}", inst.modality, &inst.sop_uid[tail_start..])
                     };
-                    self.instance_tabs.push(super::super::types::ViewerTab {
+                    let (tab_idx, tab_id) = self.push_tab(super::super::types::ViewerTabInit {
                         origin_address: self.active_origin_address(),
                         group: group.clone(),
                         label: inst.modality.clone(),
@@ -370,7 +369,7 @@ impl DicomBrowserApp {
                         let _ = tx.send(super::super::types::TaskResult::InstanceFileReady {
                             series_desc,
                             inst_num: String::new(),
-                            tab_idx,
+                            tab_id,
                             result,
                         });
                         ctx2.request_repaint();
@@ -469,6 +468,7 @@ impl DicomBrowserApp {
                     let Some(tab) = self.instance_tabs.get(tab_idx) else {
                         continue;
                     };
+                    let tab_id = tab.id;
                     let TabContent::Mpr { viewer, .. } = &tab.content else {
                         continue;
                     };
@@ -505,7 +505,7 @@ impl DicomBrowserApp {
                             as_primary,
                             // The tab's image is already up.
                             super::super::dose_worker::FirstImageGate::open(),
-                            tab_idx,
+                            tab_id,
                             tx,
                             ctx2,
                         );
@@ -516,9 +516,15 @@ impl DicomBrowserApp {
                     tab_idx,
                     study_uid,
                     series_uid,
-                } => self.start_base_set_load(tab_idx, study_uid, series_uid, ui.ctx()),
+                } => {
+                    if let Some(tab_id) = self.instance_tabs.get(tab_idx).map(|t| t.id) {
+                        self.start_base_set_load(tab_id, study_uid, series_uid, ui.ctx());
+                    }
+                }
                 TabAction::LoadRtImages { tab_idx, images } => {
-                    self.start_rt_image_loads(tab_idx, images, ui.ctx())
+                    if let Some(tab_id) = self.instance_tabs.get(tab_idx).map(|t| t.id) {
+                        self.start_rt_image_loads(tab_id, images, ui.ctx());
+                    }
                 }
                 TabAction::StartExtraction { tab_idx, request } => {
                     use crate::app::extract_data_worker::{
@@ -630,7 +636,9 @@ impl DicomBrowserApp {
                     });
                 }
                 TabAction::PatientOverview { tab_idx, action } => {
-                    self.handle_patient_overview_action(tab_idx, action, ui);
+                    if let Some(tab_id) = self.instance_tabs.get(tab_idx).map(|t| t.id) {
+                        self.handle_patient_overview_action(tab_id, action, ui);
+                    }
                 }
                 TabAction::PatientOverviewTree { tab_idx, actions } => {
                     let Some(tab) = self.instance_tabs.get(tab_idx) else {

@@ -11,7 +11,7 @@ use crate::ui::patient_overview::PatientOverviewTab;
 
 use super::super::DicomBrowserApp;
 use super::super::series_overview::StudyScope;
-use super::super::types::{TabContent, TabGroup, ViewerTab};
+use super::super::types::{TabContent, TabGroup, TabId, ViewerTab, ViewerTabInit};
 
 /// Tab-strip label for a Patient Overview.
 ///
@@ -87,13 +87,13 @@ impl DicomBrowserApp {
 
     /// Open-or-focus the combined tab for `pi` (a tree index in the active
     /// browser tab), creating it with empty Series/RT halves if it does not
-    /// exist yet. Returns the tab's index, or `None` if there is no active
+    /// exist yet. Returns the tab's id, or `None` if there is no active
     /// backend/connection/patient to open it against.
-    pub(in crate::app) fn open_or_focus_patient_overview(&mut self, pi: usize) -> Option<usize> {
+    pub(in crate::app) fn open_or_focus_patient_overview(&mut self, pi: usize) -> Option<TabId> {
         if let Some(idx) = self.find_patient_overview_tab(pi) {
             self.active_tab = idx;
             self.show_viewer = true;
-            return Some(idx);
+            return Some(self.instance_tabs[idx].id);
         }
 
         let bi = self.active_browser;
@@ -104,8 +104,7 @@ impl DicomBrowserApp {
         let browser_id = self.browser_tabs[bi].id;
         let group = self.patient_group(pi);
 
-        let tab_idx = self.instance_tabs.len();
-        self.instance_tabs.push(ViewerTab {
+        let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group,
             label: OVERVIEW_LABEL.to_owned(),
@@ -127,7 +126,7 @@ impl DicomBrowserApp {
         });
         self.active_tab = tab_idx;
         self.show_viewer = true;
-        Some(tab_idx)
+        Some(tab_id)
     }
 
     /// "Patient Overview" on a Patient node: open-or-focus the patient's
@@ -159,12 +158,12 @@ impl DicomBrowserApp {
         let study_uids: Vec<String> = studies.iter().map(|s| s.uid.clone()).collect();
         let n_studies = studies.len();
 
-        let Some(tab_idx) = self.open_or_focus_patient_overview(pi) else {
+        let Some(tab_id) = self.open_or_focus_patient_overview(pi) else {
             self.status = "No active backend".to_owned();
             return;
         };
-        self.run_series_overview_for_tab(tab_idx, studies, ctx);
-        self.run_rt_bundles_for_tab(tab_idx, study_uids, false, ctx);
+        self.run_series_overview_for_tab(tab_id, studies, ctx);
+        self.run_rt_bundles_for_tab(tab_id, study_uids, false, ctx);
         // Each half sets its own `self.status` as it starts, so the last one to
         // run would otherwise leave only half the story on the status bar.
         self.status = format!("Patient Overview: querying {n_studies} study(ies)…");
@@ -175,14 +174,14 @@ impl DicomBrowserApp {
     /// Stop/Resume thumbnails, select a series not yet in the tree).
     pub(in crate::app) fn handle_patient_overview_action(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         action: crate::ui::patient_overview::PatientOverviewAction,
         ui: &mut egui::Ui,
     ) {
         use crate::ui::patient_overview::PatientOverviewAction;
         match action {
             PatientOverviewAction::RescanRtBundles => {
-                let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                let Some(tab) = self.tab_by_id(tab_id) else {
                     return;
                 };
                 let TabContent::PatientOverview { viewer, .. } = &tab.content else {
@@ -194,11 +193,11 @@ impl DicomBrowserApp {
                     return;
                 };
                 let study_uids = rt_bundles.study_uids.clone();
-                self.run_rt_bundles_for_tab(tab_idx, study_uids, true, ui.ctx());
+                self.run_rt_bundles_for_tab(tab_id, study_uids, true, ui.ctx());
             }
             PatientOverviewAction::RescanSeries => {
                 self.handle_series_overview_action(
-                    tab_idx,
+                    tab_id,
                     crate::ui::series_overview::SeriesOverviewAction::Rescan,
                     ui,
                 );
@@ -211,7 +210,7 @@ impl DicomBrowserApp {
                 //
                 // `start_patient_overview` runs again once the query lands; the
                 // flag is cleared here so a second report can raise it anew.
-                let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
+                let Some(tab) = self.tab_by_id_mut(tab_id) else {
                     return;
                 };
                 let TabContent::PatientOverview {
@@ -232,14 +231,14 @@ impl DicomBrowserApp {
             }
             PatientOverviewAction::StopSeriesThumbs => {
                 self.handle_series_overview_action(
-                    tab_idx,
+                    tab_id,
                     crate::ui::series_overview::SeriesOverviewAction::Stop,
                     ui,
                 );
             }
             PatientOverviewAction::ResumeSeriesThumbs => {
                 self.handle_series_overview_action(
-                    tab_idx,
+                    tab_id,
                     crate::ui::series_overview::SeriesOverviewAction::Resume,
                     ui,
                 );
@@ -249,7 +248,7 @@ impl DicomBrowserApp {
                 series_uid,
             } => {
                 self.handle_series_overview_action(
-                    tab_idx,
+                    tab_id,
                     crate::ui::series_overview::SeriesOverviewAction::Select {
                         study_uid,
                         series_uid,
@@ -265,7 +264,7 @@ impl DicomBrowserApp {
                 sop_class_uid,
             } => {
                 self.handle_series_overview_action(
-                    tab_idx,
+                    tab_id,
                     crate::ui::series_overview::SeriesOverviewAction::OpenRegistration {
                         pi,
                         study_uid,

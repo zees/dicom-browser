@@ -22,6 +22,7 @@
 //! quiet for [`RESUME_QUIET`], since one viewer load is several retrieves in a
 //! row.
 
+use crate::app::types::TabId;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -51,7 +52,7 @@ pub(super) struct PreviewPass<'a> {
     pub backend: &'a dyn DicomBackend,
     pub cache: &'a RtBundleCache,
     pub archive_key: &'a str,
-    pub tab_idx: usize,
+    pub tab_id: TabId,
     pub generation: u64,
     pub tx: &'a mpsc::Sender<TaskResult>,
     pub ctx: &'a egui::Context,
@@ -256,7 +257,7 @@ fn fetch(
     let item = job.item();
     let meter = {
         let (tx, ctx) = (p.tx.clone(), p.ctx.clone());
-        let (tab_idx, generation) = (p.tab_idx, p.generation);
+        let (tab_id, generation) = (p.tab_id, p.generation);
         let (cancel, busy) = (p.cancel.clone(), Arc::clone(activity));
         TransferMeter::new(1, move |s| {
             let pass = RtPreviewPass {
@@ -269,7 +270,7 @@ fn fetch(
                 indeterminate: s.indeterminate,
             };
             let msg = TaskResult::RtBundlePreviewPass {
-                tab_idx,
+                tab_id,
                 generation,
                 pass: Some(pass),
                 previews: Vec::new(),
@@ -368,7 +369,7 @@ fn keep_and_cache(
 
 fn send(p: &PreviewPass, pass: Option<RtPreviewPass>, previews: Vec<(String, Arc<ThumbImage>)>) {
     let msg = TaskResult::RtBundlePreviewPass {
-        tab_idx: p.tab_idx,
+        tab_id: p.tab_id,
         generation: p.generation,
         pass,
         previews,

@@ -1,3 +1,4 @@
+use crate::app::types::TabId;
 use log::{debug, error, info, warn};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
@@ -21,13 +22,13 @@ use super::types::TaskResult;
 /// monotonic and always reaches its total even when instances are skipped.
 fn bump_retrieve_progress(
     tx: &mpsc::Sender<TaskResult>,
-    tab_idx: usize,
+    tab_id: TabId,
     retrieved: &mut usize,
     total: usize,
 ) {
     *retrieved += 1;
     let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
-        tab_idx,
+        tab_id,
         retrieved: *retrieved,
         total,
     });
@@ -305,7 +306,7 @@ pub(super) fn load_rtstruct_into_mpr(
     rtstruct_sop_uid: String,
     rtstruct_sop_class_uid: String,
     cached: Option<RtStructInfo>,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
@@ -319,12 +320,12 @@ pub(super) fn load_rtstruct_into_mpr(
     let cached =
         cached.filter(|c| c.sop_uid == rtstruct_sop_uid && !c.referenced_images.is_empty());
     if let Some(info) = cached {
-        load_from_cached_references(&backend, &rt, &info, tab_idx, &tx, &ctx);
+        load_from_cached_references(&backend, &rt, &info, tab_id, &tx, &ctx);
         return;
     }
 
-    let Some((parsed, decoded)) = retrieve_rtstruct(&backend, &rt, tab_idx, &tx, &ctx)
-        .and_then(|parsed| load_images_after_rtstruct(&backend, &rt, parsed, tab_idx, &tx, &ctx))
+    let Some((parsed, decoded)) = retrieve_rtstruct(&backend, &rt, tab_id, &tx, &ctx)
+        .and_then(|parsed| load_images_after_rtstruct(&backend, &rt, parsed, tab_id, &tx, &ctx))
     else {
         return;
     };
@@ -342,17 +343,17 @@ pub(super) fn load_rtstruct_into_mpr(
     );
 
     let _ = tx.send(TaskResult::Structures3DReady {
-        tab_idx,
+        tab_id,
         structures,
         label: parsed.ss_label,
     });
     let _ = tx.send(TaskResult::SeriesViewerTotal {
-        tab_idx,
+        tab_id,
         total: decoded.total_frames,
     });
-    let _ = tx.send(TaskResult::SeriesViewerDone { tab_idx });
+    let _ = tx.send(TaskResult::SeriesViewerDone { tab_id });
     info!(
-        "[load-timing] tab {tab_idx}: structures materialized, SeriesViewerDone sent {:.0} ms after start",
+        "[load-timing] tab {tab_id}: structures materialized, SeriesViewerDone sent {:.0} ms after start",
         t_start.elapsed().as_secs_f64() * 1000.0
     );
     ctx.request_repaint();
@@ -362,7 +363,7 @@ pub(super) fn load_rtstruct_into_mpr(
 fn retrieve_rtstruct(
     backend: &Arc<dyn DicomBackend>,
     rt: &RtStructAddress<'_>,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: &mpsc::Sender<TaskResult>,
     ctx: &egui::Context,
 ) -> Option<ParsedRtStruct> {
@@ -371,12 +372,12 @@ fn retrieve_rtstruct(
         &**backend,
         &RetrieveRef::new(rt.study_uid, rt.series_uid, rt.sop_uid, rt.sop_class_uid),
         "RT Structure Set",
-        &DownloadReport { tab_idx, tx, ctx },
+        &DownloadReport { tab_id, tx, ctx },
     ) {
         Ok(o) => o,
         Err(e) => {
             let _ = tx.send(TaskResult::SeriesViewerError {
-                tab_idx,
+                tab_id,
                 error: format!("Could not retrieve RT Structure Set: {e}"),
             });
             ctx.request_repaint();
@@ -388,7 +389,7 @@ fn retrieve_rtstruct(
     let t_parse = std::time::Instant::now();
     let parsed = parse_rtstruct(&rt_obj);
     info!(
-        "[load-timing] tab {tab_idx}: RTSTRUCT retrieve+object parse {retrieve_ms:.0} ms, \
+        "[load-timing] tab {tab_id}: RTSTRUCT retrieve+object parse {retrieve_ms:.0} ms, \
          contour parse {:.0} ms, {} referenced image(s)",
         t_parse.elapsed().as_secs_f64() * 1000.0,
         parsed.referenced_images.len()
@@ -401,7 +402,7 @@ fn retrieve_rtstruct(
         let t_free = std::time::Instant::now();
         drop(rt_obj);
         info!(
-            "[load-timing] tab {tab_idx}: RTSTRUCT object freed in {:.0} ms",
+            "[load-timing] tab {tab_id}: RTSTRUCT object freed in {:.0} ms",
             t_free.elapsed().as_secs_f64() * 1000.0
         );
     });
@@ -413,13 +414,13 @@ fn load_images_after_rtstruct(
     backend: &Arc<dyn DicomBackend>,
     rt: &RtStructAddress<'_>,
     parsed: ParsedRtStruct,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: &mpsc::Sender<TaskResult>,
     ctx: &egui::Context,
 ) -> Option<(ParsedRtStruct, DecodedRefImages)> {
     if parsed.referenced_images.is_empty() {
         let _ = tx.send(TaskResult::SeriesViewerError {
-            tab_idx,
+            tab_id,
             error: "RT Structure Set has no referenced images.".to_owned(),
         });
         ctx.request_repaint();
@@ -433,12 +434,12 @@ fn load_images_after_rtstruct(
         &parsed.referenced_images,
         rt.study_uid,
         &origin,
-        tab_idx,
+        tab_id,
         tx,
         ctx,
     )?;
     info!(
-        "[load-timing] tab {tab_idx}: {} image frame(s) retrieved+decoded in {:.0} ms",
+        "[load-timing] tab {tab_id}: {} image frame(s) retrieved+decoded in {:.0} ms",
         decoded.total_frames,
         t_images.elapsed().as_secs_f64() * 1000.0
     );
@@ -458,7 +459,7 @@ fn load_from_cached_references(
     backend: &Arc<dyn DicomBackend>,
     rt: &RtStructAddress<'_>,
     cached: &RtStructInfo,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: &mpsc::Sender<TaskResult>,
     ctx: &egui::Context,
 ) {
@@ -472,24 +473,24 @@ fn load_from_cached_references(
     // read it from this same object.
     let origin = ReferenceOrigin::new("RTSTRUCT", &cached.ss_label, rt.sop_uid);
     info!(
-        "[load-timing] tab {tab_idx}: loading {} image(s) from cached references, not waiting for the RTSTRUCT",
+        "[load-timing] tab {tab_id}: loading {} image(s) from cached references, not waiting for the RTSTRUCT",
         refs.len()
     );
 
     std::thread::scope(|scope| {
-        let structure_set = scope.spawn(|| retrieve_rtstruct(backend, rt, tab_idx, tx, ctx));
+        let structure_set = scope.spawn(|| retrieve_rtstruct(backend, rt, tab_id, tx, ctx));
 
         let decoded =
-            decode_reference_images(backend, &refs, rt.study_uid, &origin, tab_idx, tx, ctx);
+            decode_reference_images(backend, &refs, rt.study_uid, &origin, tab_id, tx, ctx);
         if let Some(d) = &decoded {
             let _ = tx.send(TaskResult::SeriesViewerTotal {
-                tab_idx,
+                tab_id,
                 total: d.total_frames,
             });
-            let _ = tx.send(TaskResult::SeriesViewerDone { tab_idx });
+            let _ = tx.send(TaskResult::SeriesViewerDone { tab_id });
             ctx.request_repaint();
             info!(
-                "[load-timing] tab {tab_idx}: {} image frame(s) retrieved+decoded, SeriesViewerDone sent {:.0} ms after start",
+                "[load-timing] tab {tab_id}: {} image frame(s) retrieved+decoded, SeriesViewerDone sent {:.0} ms after start",
                 d.total_frames,
                 t_start.elapsed().as_secs_f64() * 1000.0
             );
@@ -516,13 +517,13 @@ fn load_from_cached_references(
             &source,
         );
         let _ = tx.send(TaskResult::Structures3DReady {
-            tab_idx,
+            tab_id,
             structures,
             label: parsed.ss_label,
         });
         ctx.request_repaint();
         info!(
-            "[load-timing] tab {tab_idx}: structures materialized, sent {:.0} ms after start",
+            "[load-timing] tab {tab_id}: structures materialized, sent {:.0} ms after start",
             t_start.elapsed().as_secs_f64() * 1000.0
         );
     });
@@ -564,7 +565,7 @@ pub(super) fn decode_reference_images(
     referenced_images: &[ReferencedImage],
     fallback_study_uid: &str,
     origin: &ReferenceOrigin,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: &mpsc::Sender<TaskResult>,
     ctx: &egui::Context,
 ) -> Option<DecodedRefImages> {
@@ -610,7 +611,7 @@ pub(super) fn decode_reference_images(
                 origin,
                 "Missing referenced SeriesInstanceUID",
             ));
-            bump_retrieve_progress(tx, tab_idx, &mut retrieved, total_instances);
+            bump_retrieve_progress(tx, tab_id, &mut retrieved, total_instances);
             continue;
         }
         items.push(RetrieveRef::new(
@@ -647,7 +648,7 @@ pub(super) fn decode_reference_images(
                     origin,
                     &e.to_string(),
                 ));
-                bump_retrieve_progress(tx, tab_idx, &mut retrieved, total_instances);
+                bump_retrieve_progress(tx, tab_id, &mut retrieved, total_instances);
                 return;
             }
         };
@@ -671,49 +672,49 @@ pub(super) fn decode_reference_images(
                     origin,
                     &e.to_string(),
                 ));
-                bump_retrieve_progress(tx, tab_idx, &mut retrieved, total_instances);
+                bump_retrieve_progress(tx, tab_id, &mut retrieved, total_instances);
                 return;
             }
         };
 
         if !wl_sent && let Some((wc, ww)) = decoded.window {
-            let _ = tx.send(TaskResult::SeriesViewerWl { tab_idx, wc, ww });
+            let _ = tx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
             wl_sent = true;
         }
         if !spacing_sent && let Some(spacing_mm) = decoded.spacing_mm {
             let _ = tx.send(TaskResult::SeriesViewerSpacing {
-                tab_idx,
+                tab_id,
                 spacing_mm,
             });
             spacing_sent = true;
         }
         if !iop_sent && let Some(iop) = decoded.iop {
-            let _ = tx.send(TaskResult::SeriesViewerIop { tab_idx, iop });
+            let _ = tx.send(TaskResult::SeriesViewerIop { tab_id, iop });
             iop_for_origin = Some(iop);
             iop_sent = true;
         }
         if !patient_position_sent && let Some(p) = decoded.patient_position {
             let _ = tx.send(TaskResult::SeriesViewerPatientPosition {
-                tab_idx,
+                tab_id,
                 patient_position: p,
             });
             patient_position_sent = true;
         }
         if !modality_sent && let Some(m) = decoded.modality.clone() {
             let _ = tx.send(TaskResult::SeriesViewerModality {
-                tab_idx,
+                tab_id,
                 modality: m,
             });
             modality_sent = true;
         }
         if !mr_sent && let Some(mr) = decoded.mr {
-            let _ = tx.send(TaskResult::SeriesViewerMrAcquisition { tab_idx, mr });
+            let _ = tx.send(TaskResult::SeriesViewerMrAcquisition { tab_id, mr });
             mr_sent = true;
         }
 
         if !native_ref_sent && !img_ref.sop_instance_uid.is_empty() {
             let _ = tx.send(TaskResult::SeriesViewerNativeRef {
-                tab_idx,
+                tab_id,
                 study_uid: study_uid.to_owned(),
                 series_uid: img_ref.series_instance_uid.clone(),
                 sop_uid: img_ref.sop_instance_uid.clone(),
@@ -748,7 +749,7 @@ pub(super) fn decode_reference_images(
         for (frame_in_instance, frame) in decoded.frames.into_iter().enumerate() {
             total_frames += 1;
             let _ = tx.send(TaskResult::SeriesViewerFrame {
-                tab_idx,
+                tab_id,
                 instance_order,
                 frame_in_instance,
                 frame,
@@ -756,7 +757,7 @@ pub(super) fn decode_reference_images(
             });
         }
 
-        bump_retrieve_progress(tx, tab_idx, &mut retrieved, total_instances);
+        bump_retrieve_progress(tx, tab_id, &mut retrieved, total_instances);
         ctx.request_repaint();
     });
     if let Err(e) = batch {
@@ -776,14 +777,14 @@ pub(super) fn decode_reference_images(
             error.push_str("\n\n");
             error.push_str(first);
         }
-        let _ = tx.send(TaskResult::SeriesViewerError { tab_idx, error });
+        let _ = tx.send(TaskResult::SeriesViewerError { tab_id, error });
         ctx.request_repaint();
         return None;
     }
 
     if !failures.is_empty() {
         let _ = tx.send(TaskResult::SeriesViewerWarning {
-            tab_idx,
+            tab_id,
             message: skipped_images_warning(
                 &failures,
                 total_instances,
@@ -1721,7 +1722,7 @@ mod tests {
             SS_SOP.to_owned(),
             RTSTRUCT_CLASS.to_owned(),
             cached,
-            0,
+            TabId::for_test(0),
             tx,
             egui::Context::default(),
         );

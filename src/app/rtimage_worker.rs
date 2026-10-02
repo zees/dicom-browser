@@ -7,6 +7,7 @@
 //! reported per image and stays an overlay note — it never becomes the
 //! viewer's error, so the bundle remains usable.
 
+use crate::app::types::TabId;
 use std::sync::{Arc, mpsc};
 
 use dicom_core::Tag;
@@ -31,16 +32,16 @@ const TAG_PATIENT_SUPPORT_ANGLE: Tag = Tag(0x300A, 0x0122);
 const TAG_PIXEL_INTENSITY_SIGN: Tag = Tag(0x0028, 0x1041);
 
 impl super::DicomBrowserApp {
-    /// Start loading the RT Images the MLC pane of `tab_idx` asked for, from
+    /// Start loading the RT Images the MLC pane of `tab_id` asked for, from
     /// the archive its bundle came from (the active browser's when that
     /// Patient Overview is gone).
     pub(super) fn start_rt_image_loads(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         images: Vec<BundleRtImage>,
         ctx: &egui::Context,
     ) {
-        let backend = self.bundle_backend(tab_idx).or_else(|| {
+        let backend = self.bundle_backend(tab_id).or_else(|| {
             self.browser_tabs[self.active_browser]
                 .backend
                 .as_ref()
@@ -49,20 +50,20 @@ impl super::DicomBrowserApp {
         let Some(backend) = backend else {
             // Each image fails on its own; the bundle stays usable.
             for img in images {
-                self.on_rt_image_loaded(tab_idx, img.sop_uid, Err("no archive connected".into()));
+                self.on_rt_image_loaded(tab_id, img.sop_uid, Err("no archive connected".into()));
             }
             return;
         };
-        load_rt_images(backend, images, tab_idx, self.task_tx.clone(), ctx.clone());
+        load_rt_images(backend, images, tab_id, self.task_tx.clone(), ctx.clone());
     }
 
     pub(super) fn on_rt_image_loaded(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         sop_uid: String,
         result: Result<RtImage2d, String>,
     ) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        if let Some(tab) = self.tab_by_id_mut(tab_id)
             && let super::types::TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             viewer.apply_rt_image_loaded(&sop_uid, result);
@@ -75,7 +76,7 @@ impl super::DicomBrowserApp {
 pub(super) fn load_rt_images(
     backend: Arc<dyn DicomBackend>,
     images: Vec<BundleRtImage>,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
@@ -97,7 +98,7 @@ pub(super) fn load_rt_images(
                         img.sop_uid, image.cols, image.rows, image.gantry_angle_deg
                     );
                     TaskResult::RtImageReady {
-                        tab_idx,
+                        tab_id,
                         sop_uid: img.sop_uid,
                         image: Box::new(image),
                     }
@@ -105,7 +106,7 @@ pub(super) fn load_rt_images(
                 Err(error) => {
                     warn!("[rtimage_worker] RT Image {}: {error}", img.sop_uid);
                     TaskResult::RtImageFailed {
-                        tab_idx,
+                        tab_id,
                         sop_uid: img.sop_uid,
                         error,
                     }

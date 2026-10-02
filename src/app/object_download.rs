@@ -1,6 +1,7 @@
 //! Retrieve one RT object for a viewer tab, reporting its download to the tab
 //! as it arrives (`MprViewer::object_downloads`).
 
+use crate::app::types::TabId;
 use std::sync::mpsc;
 
 use dicom_object::DefaultDicomObject;
@@ -12,7 +13,7 @@ use super::types::TaskResult;
 
 /// Where a download's progress goes: the tab it is for.
 pub(super) struct DownloadReport<'a> {
-    pub tab_idx: usize,
+    pub tab_id: TabId,
     pub tx: &'a mpsc::Sender<TaskResult>,
     pub ctx: &'a egui::Context,
 }
@@ -31,10 +32,10 @@ pub(super) fn retrieve_reporting(
 ) -> Result<DefaultDicomObject, BackendError> {
     let sender = {
         let (tx, ctx) = (report.tx.clone(), report.ctx.clone());
-        let (tab_idx, sop_uid) = (report.tab_idx, item.sop_uid.clone());
+        let (tab_id, sop_uid) = (report.tab_id, item.sop_uid.clone());
         move |download: Option<ObjectDownload>| {
             let msg = TaskResult::ObjectDownload {
-                tab_idx,
+                tab_id,
                 sop_uid: sop_uid.clone(),
                 download,
             };

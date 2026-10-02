@@ -7,7 +7,7 @@ use crate::ui::diff_viewer::DicomDiffViewer;
 
 use super::DicomBrowserApp;
 use super::types::{
-    DiffSelection, DiffSource, PatientTag, TabContent, TabGroup, TaskResult, ViewerTab,
+    DiffSelection, DiffSource, PatientTag, TabContent, TabGroup, TabId, TaskResult, ViewerTabInit,
 };
 
 impl DicomBrowserApp {
@@ -123,7 +123,7 @@ impl DicomBrowserApp {
         left: DiffSource,
         right: DiffSource,
         ctx: &egui::Context,
-    ) {
+    ) -> Option<TabId> {
         let left_uid = left.sop_uid().to_owned();
         let right_uid = right.sop_uid().to_owned();
 
@@ -131,7 +131,7 @@ impl DicomBrowserApp {
             self.status =
                 "Diff requires two different instances (this is the same copy on the same source)"
                     .to_owned();
-            return;
+            return None;
         }
 
         // Focus an already-open diff of the same pair. Same-UID diffs (the
@@ -152,11 +152,10 @@ impl DicomBrowserApp {
         {
             self.active_tab = idx;
             self.show_viewer = true;
-            return;
+            return Some(self.instance_tabs[idx].id);
         }
 
-        let tab_idx = self.instance_tabs.len();
-        self.instance_tabs.push(ViewerTab {
+        let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group: Self::diff_group(&left, &right),
             label: "DIFF".to_owned(),
@@ -184,13 +183,14 @@ impl DicomBrowserApp {
                 Ok((left_label, left_obj, right_label, right_obj))
             })();
             let _ = tx.send(TaskResult::DiffViewerReady {
-                tab_idx,
+                tab_id,
                 result: Box::new(result),
             });
             ctx.request_repaint();
         });
 
         self.status = status_label;
+        Some(tab_id)
     }
 
     /// A local file's SOP Instance UID (falling back to its path, which is what
@@ -259,7 +259,7 @@ impl DicomBrowserApp {
                     label: right_path.to_string_lossy().into_owned(),
                     group: TabGroup::of(right_patient),
                 };
-                self.instance_tabs.push(ViewerTab {
+                self.push_tab(ViewerTabInit {
                     origin_address: self.active_origin_address(),
                     group: Self::diff_group(&left, &right),
                     label: "DIFF".to_owned(),

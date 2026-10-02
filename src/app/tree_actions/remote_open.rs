@@ -8,7 +8,7 @@ use crate::ui::sr_viewer::SrViewer;
 use super::super::DicomBrowserApp;
 use super::super::reg_worker::load_registration;
 use super::super::types::{
-    DiffSelection, SpecializedViewAction, TabContent, TaskResult, ViewerTab,
+    DiffSelection, SpecializedViewAction, TabContent, TaskResult, ViewerTabInit,
 };
 use super::viewer_open::patient_info_of;
 
@@ -105,9 +105,8 @@ impl DicomBrowserApp {
             return;
         }
 
-        let tab_idx = self.instance_tabs.len();
-        if backend::is_structured_report(&modality) {
-            self.instance_tabs.push(ViewerTab {
+        let (tab_idx, tab_id) = if backend::is_structured_report(&modality) {
+            self.push_tab(ViewerTabInit {
                 origin_address: self.active_origin_address(),
                 group: self.patient_group(pi),
                 label: modality.clone(),
@@ -118,9 +117,9 @@ impl DicomBrowserApp {
                     viewer: SrViewer::default(),
                     loading: true,
                 },
-            });
+            })
         } else {
-            self.instance_tabs.push(ViewerTab {
+            self.push_tab(ViewerTabInit {
                 origin_address: self.active_origin_address(),
                 group: self.patient_group(pi),
                 label: modality.clone(),
@@ -136,8 +135,8 @@ impl DicomBrowserApp {
                     viewer: Box::new(AttributeEditorDialog::default()),
                     loading: true,
                 },
-            });
-        }
+            })
+        };
 
         self.active_tab = tab_idx;
         self.show_viewer = true;
@@ -156,7 +155,7 @@ impl DicomBrowserApp {
             let _ = tx.send(TaskResult::InstanceFileReady {
                 series_desc,
                 inst_num,
-                tab_idx,
+                tab_id,
                 result,
             });
             ctx.request_repaint();
@@ -193,8 +192,7 @@ impl DicomBrowserApp {
             return;
         }
 
-        let tab_idx = self.instance_tabs.len();
-        self.instance_tabs.push(ViewerTab {
+        let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group: self.patient_group(pi),
             label: series.modality.clone(),
@@ -224,7 +222,7 @@ impl DicomBrowserApp {
             let _ = tx.send(TaskResult::InstanceFileReady {
                 series_desc,
                 inst_num,
-                tab_idx,
+                tab_id,
                 result,
             });
             ctx.request_repaint();
@@ -281,7 +279,6 @@ impl DicomBrowserApp {
             return;
         }
 
-        let tab_idx = self.instance_tabs.len();
         let mut mpr_viewer = MprViewer::new(patient_info_of(patient));
         // Record the REG object's own identity as a loaded source instance so a
         // workspace save can recover its study/SOP-class UIDs (which are moved
@@ -295,7 +292,7 @@ impl DicomBrowserApp {
             sop_class_uid: sop_class_uid.clone(),
         });
 
-        self.instance_tabs.push(ViewerTab {
+        let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group: self.patient_group(pi),
             label: "REG".to_owned(),
@@ -330,7 +327,7 @@ impl DicomBrowserApp {
                 sop_uid,
                 sop_class_uid,
                 patients,
-                tab_idx,
+                tab_id,
                 tx,
                 ctx,
             );

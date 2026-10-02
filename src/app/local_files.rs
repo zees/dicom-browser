@@ -9,7 +9,7 @@ use super::DicomBrowserApp;
 use super::instance_title::instance_title;
 use super::recent_items::RecentItemMetadata;
 use super::types::{
-    DiffSource, PatientTag, SpecializedViewAction, TabContent, TabGroup, TaskResult, ViewerTab,
+    DiffSource, PatientTag, SpecializedViewAction, TabContent, TabGroup, TabId, TaskResult, ViewerTabInit,
 };
 
 impl DicomBrowserApp {
@@ -76,7 +76,7 @@ impl DicomBrowserApp {
             Some(title) => (title.label, title.detail),
             None => ("FS".to_owned(), None),
         };
-        self.instance_tabs.push(ViewerTab {
+        self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group: group.clone(),
             label,
@@ -129,7 +129,7 @@ impl DicomBrowserApp {
         let title = instance_title(&obj);
         let group = TabGroup::of(PatientTag::from_object(&obj));
 
-        self.instance_tabs.push(ViewerTab {
+        self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group: group.clone(),
             label: title.label,
@@ -166,7 +166,7 @@ impl DicomBrowserApp {
         group: TabGroup,
         // Beam Number to open on, when the caller asked for a particular beam.
         preselect_beam: Option<i32>,
-    ) -> usize {
+    ) -> TabId {
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::MlcLeaves { sop_uid: u, .. } if *u == sop_uid),
         );
@@ -179,15 +179,14 @@ impl DicomBrowserApp {
             {
                 viewer.request_beam_number(number);
             }
-            return idx;
+            return self.instance_tabs[idx].id;
         }
 
         let mut viewer = Box::new(crate::ui::mlc_view::MlcView::default());
         if let Some(number) = preselect_beam {
             viewer.request_beam_number(number);
         }
-        let tab_idx = self.instance_tabs.len();
-        self.instance_tabs.push(ViewerTab {
+        let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group,
             label: "MLC".to_owned(),
@@ -204,10 +203,10 @@ impl DicomBrowserApp {
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            super::rtplan_worker::load_rtplan_for_mlc_tab_from_path(path, tab_idx, tx, ctx);
+            super::rtplan_worker::load_rtplan_for_mlc_tab_from_path(path, tab_id, tx, ctx);
         });
 
-        tab_idx
+        tab_id
     }
 
     /// Open the DoseReference viewer for an RT Plan loaded from disk. Mirrors
@@ -220,18 +219,17 @@ impl DicomBrowserApp {
         path: std::path::PathBuf,
         // Patient of the plan tab this was opened from.
         group: TabGroup,
-    ) -> usize {
+    ) -> TabId {
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::DoseReference { sop_uid: u, .. } if *u == sop_uid),
         );
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
-            return idx;
+            return self.instance_tabs[idx].id;
         }
 
-        let tab_idx = self.instance_tabs.len();
-        self.instance_tabs.push(ViewerTab {
+        let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group,
             label: "Dose Ref".to_owned(),
@@ -248,10 +246,10 @@ impl DicomBrowserApp {
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            super::rtplan_worker::load_dose_ref_overview_from_path(path, tab_idx, tx, ctx);
+            super::rtplan_worker::load_dose_ref_overview_from_path(path, tab_id, tx, ctx);
         });
 
-        tab_idx
+        tab_id
     }
 
     pub(super) fn process_local_paths(&mut self, local_paths: Vec<std::path::PathBuf>) {

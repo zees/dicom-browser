@@ -1,5 +1,5 @@
 use super::super::DicomBrowserApp;
-use super::super::types::{TabContent, TabGroup, TaskResult, ViewerTab};
+use super::super::types::{TabContent, TabGroup, TabId, TaskResult, ViewerTabInit};
 
 impl DicomBrowserApp {
     /// The `FhirConfig` of the active browser tab, if it is a FHIR connection.
@@ -76,8 +76,7 @@ impl DicomBrowserApp {
             self.show_viewer = true;
             return;
         }
-        let tab_idx = self.instance_tabs.len();
-        self.instance_tabs.push(ViewerTab {
+        let (tab_idx, _) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             // Not a patient's object: the notifications view is a singleton fed
             // by the shared FHIR state.
@@ -103,13 +102,13 @@ impl DicomBrowserApp {
         ctx: &egui::Context,
         study_uid: String,
         group: TabGroup,
-    ) {
+    ) -> Option<TabId> {
         if let Some(idx) = self.instance_tabs.iter().position(|t| {
             matches!(&t.content, TabContent::FhirResource { study_uid: u, .. } if *u == study_uid)
         }) {
             self.active_tab = idx;
             self.show_viewer = true;
-            return;
+            return Some(self.instance_tabs[idx].id);
         }
 
         // Preferred path: the raw ImagingStudy is already cached in the backend
@@ -124,8 +123,7 @@ impl DicomBrowserApp {
             let label = viewer
                 .tab_label()
                 .unwrap_or_else(|| "ImagingStudy".to_owned());
-            let tab_idx = self.instance_tabs.len();
-            self.instance_tabs.push(ViewerTab {
+            let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
                 origin_address: self.active_origin_address(),
                 group,
                 label,
@@ -138,18 +136,17 @@ impl DicomBrowserApp {
             });
             self.active_tab = tab_idx;
             self.show_viewer = true;
-            return;
+            return Some(tab_id);
         }
 
         // Fallback: not cached — fetch it from the active FHIR connection async.
         let Some(cfg) = self.active_fhir_config() else {
             self.status =
                 "View ImagingStudy: study not cached and no active FHIR connection.".to_owned();
-            return;
+            return None;
         };
 
-        let tab_idx = self.instance_tabs.len();
-        self.instance_tabs.push(ViewerTab {
+        let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group,
             label: "ImagingStudy".to_owned(),
@@ -171,9 +168,10 @@ impl DicomBrowserApp {
             let url = format!("{base}/ImagingStudy?identifier=urn:dicom:uid|{study_uid}");
             let result = crate::backend::fhir::updates::get_fhir_json(&url, &auth)
                 .and_then(|bundle| extract_imaging_study(&bundle, &study_uid));
-            let _ = tx.send(TaskResult::FhirResourceReady { tab_idx, result });
+            let _ = tx.send(TaskResult::FhirResourceReady { tab_id, result });
             ctx.request_repaint();
         });
+        Some(tab_id)
     }
 }
 

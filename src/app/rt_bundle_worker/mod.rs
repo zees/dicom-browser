@@ -45,6 +45,7 @@ mod extract;
 mod preview;
 mod preview_pass;
 
+use crate::app::types::TabId;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
@@ -86,7 +87,7 @@ pub(in crate::app) struct RtBundleRequest {
     /// Index of the `PatientOverview` viewer tab that asked, so a late reply
     /// lands on the tab that started the query rather than on whichever is
     /// active when it lands.
-    pub tab_idx: usize,
+    pub tab_id: TabId,
     /// Bumped per open; results from a superseded run are dropped by the UI.
     pub generation: u64,
     pub archive_key: String,
@@ -358,7 +359,7 @@ pub(in crate::app) fn run_rt_bundle_worker(req: RtBundleRequest) {
 fn run(req: RtBundleRequest) {
     let RtBundleRequest {
         backend,
-        tab_idx,
+        tab_id,
         generation,
         archive_key,
         study_uids,
@@ -399,7 +400,7 @@ fn run(req: RtBundleRequest) {
             seed.doses.len()
         );
         send(TaskResult::RtBundlesCached {
-            tab_idx,
+            tab_id,
             update: seed.update(generation),
         });
     }
@@ -424,7 +425,7 @@ fn run(req: RtBundleRequest) {
     if series_by_study.is_empty() {
         // Anything painted from the cache stays on screen behind the banner.
         send(TaskResult::RtBundlesError {
-            tab_idx,
+            tab_id,
             generation,
             message: "No series could be queried for the selected scope.".to_owned(),
         });
@@ -542,7 +543,7 @@ fn run(req: RtBundleRequest) {
     let send_progress = |work: &WorkingSet, progress: RtFetchProgress| {
         last_sent.set(Instant::now());
         send(TaskResult::RtBundlesProgress {
-            tab_idx,
+            tab_id,
             update: RtBundleUpdate {
                 progress: Some(progress),
                 ..work.update(generation)
@@ -574,7 +575,7 @@ fn run(req: RtBundleRequest) {
                     indeterminate: s.indeterminate,
                 };
                 let msg = TaskResult::RtBundlesTransfer {
-                    tab_idx,
+                    tab_id,
                     generation,
                     transfer,
                 };
@@ -640,7 +641,7 @@ fn run(req: RtBundleRequest) {
     );
 
     send(TaskResult::RtBundlesPhase2 {
-        tab_idx,
+        tab_id,
         update: work.update(generation),
     });
 
@@ -657,7 +658,7 @@ fn run(req: RtBundleRequest) {
             backend: &*backend,
             cache: &cache,
             archive_key: &archive_key,
-            tab_idx,
+            tab_id,
             generation,
             tx: &tx,
             ctx: &ctx,

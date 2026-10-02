@@ -19,7 +19,7 @@ use super::recent_items::RecentItemKind;
 use super::tree_update::StudyKey;
 use super::types::{
     BrowseHint, DiffSelection, DiffSource, PatientTag, PendingNavigation, SpecializedViewAction,
-    TabContent, TabGroup, TaskResult, ViewerTab,
+    TabContent, TabGroup, TaskResult, ViewerTabInit,
 };
 
 /// Forwards what a running top-level query learns to the UI thread, where the
@@ -1230,8 +1230,7 @@ impl DicomBrowserApp {
         } else {
             // Not `tab_idx` — that is the *browser* tab this navigation runs in,
             // and it is still needed below to reach the right backend.
-            let new_tab_idx = self.instance_tabs.len();
-            self.instance_tabs.push(ViewerTab {
+            let (new_tab_idx, new_tab_id) = self.push_tab(ViewerTabInit {
                 origin_address: self.active_origin_address(),
                 group: group.clone(),
                 label: modality.clone(),
@@ -1280,7 +1279,7 @@ impl DicomBrowserApp {
                 let _ = tx.send(TaskResult::InstanceFileReady {
                     series_desc,
                     inst_num,
-                    tab_idx: new_tab_idx,
+                    tab_id: new_tab_id,
                     result,
                 });
                 ctx.request_repaint();

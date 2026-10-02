@@ -30,6 +30,7 @@ mod rtplan_worker;
 mod rtstruct_worker;
 mod scope_fetch_worker;
 mod search;
+mod tab_ids;
 mod seg_worker;
 mod series_overview;
 mod series_worker;
@@ -51,7 +52,6 @@ pub(crate) use rtstruct_worker::structures_from_rtstruct_standalone;
 pub(crate) use temp_dir::TempDirGuard;
 
 use crate::config::{AppSettings, Config};
-use crate::model::RawFrame;
 use crate::ui::{
     address_bar::AddressBar, attribute_lookup_dialog::AttributeLookupDialog,
     fhir_subscriptions_dialog::FhirSubscriptionsDialog, settings_dialog::SettingsDialog,
@@ -60,7 +60,7 @@ use crate::ui::{
 
 use self::browser_tab::BrowserTab;
 use self::recent_items::RecentItemsStore;
-use self::types::{DiffSource, PatientTag, TabGroup, TaskResult, ViewerTab};
+use self::types::{DiffSource, PatientTag, TabGroup, TabId, TaskResult, ViewerTab};
 
 #[derive(Clone)]
 pub(super) struct TlsCertPromptState {
@@ -85,9 +85,12 @@ pub struct DicomBrowserApp {
     show_viewer: bool,
 
     // Tabbed viewer (attribute views + series image views). Flat: the Viewer's
-    // patient tabs are a display-time partition of this vector, so every
-    // `tab_idx` in a `TaskResult` stays a valid index into it.
+    // patient tabs are a display-time partition of this vector. Positions in it
+    // shift when a tab closes, so anything that outlives a frame (task results,
+    // `tab_pending`) addresses a tab by its `TabId` (plan-54).
     instance_tabs: Vec<ViewerTab>,
+    // Next id handed to a new viewer tab (monotonic, never reused).
+    next_tab_id: TabId,
     active_tab: usize,
     // Per patient group (`None` = "Misc."), the position *within that group* of
     // the tab last active in it, so switching patient tabs returns to what the
@@ -100,16 +103,9 @@ pub struct DicomBrowserApp {
     task_rx: Receiver<TaskResult>,
     task_tx: mpsc::Sender<TaskResult>,
 
-    // Frames buffered from the worker until `release_pending_frames` hands them
-    // all to their viewer, later in the same `process_background_results` pass.
-    frame_inbox: std::collections::VecDeque<(usize, usize, usize, RawFrame, String)>,
-    // Tab indices for which SeriesViewerDone arrived but frame_inbox still
-    // holds frames; finalized once the inbox drains.
-    pending_done: std::collections::HashSet<usize>,
-
-    // MPR viewer settings from a workspace restore, keyed by tab index, applied
-    // once the tab's volume (and structures, for RT tabs) have loaded.
-    pending_workspace_mpr: std::collections::HashMap<usize, workspace_restore::PendingMpr>,
+    // Per-tab state kept across frames: buffered streamed frames, pending
+    // `SeriesViewerDone`s, workspace MPR settings waiting for their data.
+    tab_pending: tab_ids::PendingTabState,
 
     // Seconds a top-level query may run before the tab asks the user whether to
     // keep waiting (0 = never ask). Mirrors AppSettings::query_checkin_secs.
@@ -361,14 +357,13 @@ impl DicomBrowserApp {
             show_structure_view,
             show_viewer: preload_file.is_some(),
             instance_tabs,
+            next_tab_id: TabId::FIRST,
             active_tab: 0,
             last_active_in_group: std::collections::HashMap::new(),
             tab_bar_position: AppSettings::load_or_default().tab_bar_position,
             task_rx,
             task_tx,
-            frame_inbox: std::collections::VecDeque::new(),
-            pending_done: std::collections::HashSet::new(),
-            pending_workspace_mpr: std::collections::HashMap::new(),
+            tab_pending: tab_ids::PendingTabState::default(),
             query_checkin_secs: app_settings.query_checkin_secs,
             download_store_layout: app_settings.download_store_layout,
             series_preview_thumb_px: app_settings.series_preview_thumb_px,

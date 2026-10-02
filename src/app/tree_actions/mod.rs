@@ -29,7 +29,7 @@ use super::dose_worker::{FirstImageGate, load_dose_selection};
 use super::series_worker::decode_series_frames;
 use super::tree_update::StudyKey;
 use super::types::{
-    DiffSelection, DiffSource, SpecializedViewAction, TabContent, TaskResult, ViewerTab,
+    DiffSelection, DiffSource, SpecializedViewAction, TabContent, TaskResult, ViewerTabInit,
 };
 use viewer_open::patient_info_of;
 
@@ -148,6 +148,7 @@ impl DicomBrowserApp {
                         }
                     }
                     let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
+                    let study_uid = study.study_instance_uid.clone();
                     let series = &study.series[ri];
                     let series_uid = series.series_instance_uid.clone();
                     let series_desc = series.series_description.clone();
@@ -170,7 +171,6 @@ impl DicomBrowserApp {
                     } else {
                         series_desc.clone()
                     };
-                    let tab_idx = self.instance_tabs.len();
                     let patient = &self.browser_tabs[self.active_browser].patients[pi];
                     let mut mpr_viewer = MprViewer::new(patient_info_of(patient));
                     // The series-metadata modality is also a fine hint for the
@@ -185,8 +185,11 @@ impl DicomBrowserApp {
                     }
                     mpr_viewer.series_date = series_date;
                     mpr_viewer.series_time = series_time;
+                    // Use the known count if instances are already loaded;
+                    // otherwise 0 (updated as frames arrive).
+                    let total_instances = series.instances.len();
 
-                    self.instance_tabs.push(ViewerTab {
+                    let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
                         origin_address: self.active_origin_address(),
                         group: self.patient_group(pi),
                         label: tab_label,
@@ -197,16 +200,13 @@ impl DicomBrowserApp {
                             loading: true,
                             total_frames: 0,
                             retrieved_instances: 0,
-                            // Use the known count if instances are already
-                            // loaded; otherwise 0 (updated as frames arrive).
-                            total_instances: series.instances.len(),
+                            total_instances,
                             reg_sop_uid: None,
                         },
                     });
                     self.active_tab = tab_idx;
                     self.show_viewer = true;
 
-                    let study_uid = study.study_instance_uid.clone();
                     let tx = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
                     let backend = Arc::clone(
@@ -216,7 +216,7 @@ impl DicomBrowserApp {
                             .unwrap(),
                     );
                     std::thread::spawn(move || {
-                        decode_series_frames(backend, study_uid, series_uid, tab_idx, tx, ctx);
+                        decode_series_frames(backend, study_uid, series_uid, tab_id, tx, ctx);
                     });
                 }
                 TreeAction::LoadSeries(pi, si) => {
@@ -533,8 +533,8 @@ impl DicomBrowserApp {
                         sop_uid: dose.sop_uid.clone(),
                         sop_class_uid: dose.sop_class_uid.clone(),
                     };
-                    let tab_idx = self.open_dose_viewer(pi, dose.sop_uid.clone(), true);
-                    self.set_loaded_instances(tab_idx, vec![loaded_instance]);
+                    let tab_id = self.open_dose_viewer(pi, dose.sop_uid.clone(), true);
+                    self.set_loaded_instances(tab_id, vec![loaded_instance]);
 
                     let tx = self.task_tx.clone();
                     let ctx = ui.ctx().clone();
@@ -552,7 +552,7 @@ impl DicomBrowserApp {
                             /* as_primary */ true,
                             // The dose is the image; nothing to wait for.
                             FirstImageGate::open(),
-                            tab_idx,
+                            tab_id,
                             tx,
                             ctx,
                         );
@@ -596,7 +596,7 @@ impl DicomBrowserApp {
                         sop_class_uid: sop_class_uid.clone(),
                     };
                     let ss_sop = sop_uid.clone();
-                    let tab_idx = self.open_rtstruct_viewer(
+                    let tab_id = self.open_rtstruct_viewer(
                         ui,
                         pi,
                         study_uid,
@@ -604,8 +604,8 @@ impl DicomBrowserApp {
                         sop_uid,
                         sop_class_uid,
                     );
-                    self.set_loaded_instances(tab_idx, vec![inst]);
-                    self.set_rt_bundle_display_info(tab_idx, None, None, Some(&ss_sop));
+                    self.set_loaded_instances(tab_id, vec![inst]);
+                    self.set_rt_bundle_display_info(tab_id, None, None, Some(&ss_sop));
                 }
                 TreeAction::ViewRtPlan {
                     pi,
@@ -654,7 +654,7 @@ impl DicomBrowserApp {
                         },
                     ];
                     let plan_sop = sop_uid.clone();
-                    let tab_idx =
+                    let tab_id =
                         self.open_rtstruct_viewer(ui, pi, ss_study, ss_series, ss_sop, ss_cls);
                     self.spawn_rtplan_load(
                         ui,
@@ -662,11 +662,11 @@ impl DicomBrowserApp {
                         series_uid,
                         sop_uid,
                         sop_class_uid,
-                        tab_idx,
+                        tab_id,
                     );
-                    self.set_loaded_instances(tab_idx, instances);
-                    self.set_rt_bundle_display_info(tab_idx, Some(&plan_sop), None, None);
-                    self.set_rt_image_refs(tab_idx, rt_images);
+                    self.set_loaded_instances(tab_id, instances);
+                    self.set_rt_bundle_display_info(tab_id, Some(&plan_sop), None, None);
+                    self.set_rt_image_refs(tab_id, rt_images);
                 }
                 TreeAction::ViewRtDose {
                     pi,
@@ -784,7 +784,7 @@ impl DicomBrowserApp {
                     let plan_sop_for_lookup = rtplan_sop_uid.as_deref().map(str::to_owned);
                     let as_primary = !has_rtstruct;
 
-                    let tab_idx = if has_rtstruct {
+                    let tab_id = if has_rtstruct {
                         // open_rtstruct_viewer spawns thread 1: RTSTRUCT + CT.
                         self.open_rtstruct_viewer(
                             ui,
@@ -814,7 +814,7 @@ impl DicomBrowserApp {
                         let selection = initial_selection;
                         // With a structure set its CT loads alongside: hold the
                         // dose's pixel conversion until the first image is up.
-                        let gate = match self.instance_tabs.get_mut(tab_idx).map(|t| &mut t.content)
+                        let gate = match self.tab_by_id_mut(tab_id).map(|t| &mut t.content)
                         {
                             Some(TabContent::Mpr { viewer, .. })
                                 if has_rtstruct && viewer.volume.is_none() =>
@@ -832,7 +832,7 @@ impl DicomBrowserApp {
                                 std::collections::HashMap::new(),
                                 as_primary,
                                 gate,
-                                tab_idx,
+                                tab_id,
                                 tx,
                                 ctx,
                             );
@@ -851,20 +851,20 @@ impl DicomBrowserApp {
                             plan_series,
                             plan_sop,
                             plan_cls,
-                            tab_idx,
+                            tab_id,
                         );
                     }
-                    self.set_loaded_instances(tab_idx, instances);
+                    self.set_loaded_instances(tab_id, instances);
                     self.set_rt_bundle_display_info(
-                        tab_idx,
+                        tab_id,
                         plan_sop_for_lookup.as_deref(),
                         Some(&dose_sop_for_lookup),
                         None,
                     );
-                    self.set_rt_image_refs(tab_idx, rt_images);
+                    self.set_rt_image_refs(tab_id, rt_images);
                     // Install the dose list for the selection UI (no-op when
                     // the bundle has fewer than two doses).
-                    if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+                    if let Some(tab) = self.tab_by_id_mut(tab_id)
                         && let TabContent::Mpr { viewer, .. } = &mut tab.content
                     {
                         viewer.init_dose_selection(
@@ -903,8 +903,7 @@ impl DicomBrowserApp {
                         continue;
                     }
 
-                    let tab_idx = self.instance_tabs.len();
-                    self.instance_tabs.push(ViewerTab {
+                    let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
                         origin_address: self.active_origin_address(),
                         group: self.patient_group(pi),
                         label: modality.clone(),
@@ -942,7 +941,7 @@ impl DicomBrowserApp {
                         let _ = tx.send(TaskResult::InstanceFileReady {
                             series_desc,
                             inst_num,
-                            tab_idx,
+                            tab_id,
                             result,
                         });
                         ctx.request_repaint();
@@ -975,8 +974,7 @@ impl DicomBrowserApp {
                         format!("{} …{}", modality, &sop_uid[tail_start..])
                     };
 
-                    let tab_idx = self.instance_tabs.len();
-                    self.instance_tabs.push(ViewerTab {
+                    let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
                         origin_address: self.active_origin_address(),
                         group: self.patient_group(pi),
                         label: modality.clone(),
@@ -1030,7 +1028,7 @@ impl DicomBrowserApp {
                         let _ = tx.send(TaskResult::InstanceFileReady {
                             series_desc,
                             inst_num: String::new(),
-                            tab_idx,
+                            tab_id,
                             result,
                         });
                         ctx.request_repaint();
@@ -1135,7 +1133,7 @@ impl DicomBrowserApp {
                         crate::model::extract_data::ExtractionScope::Study { pi, si },
                         label.clone(),
                     );
-                    self.instance_tabs.push(crate::app::types::ViewerTab {
+                    self.push_tab(crate::app::types::ViewerTabInit {
                         origin_address: self.active_origin_address(),
                         group: self.patient_group(pi),
                         label,
@@ -1158,7 +1156,7 @@ impl DicomBrowserApp {
                         crate::model::extract_data::ExtractionScope::Series { pi, si, ri },
                         label.clone(),
                     );
-                    self.instance_tabs.push(crate::app::types::ViewerTab {
+                    self.push_tab(crate::app::types::ViewerTabInit {
                         origin_address: self.active_origin_address(),
                         group: self.patient_group(pi),
                         label,

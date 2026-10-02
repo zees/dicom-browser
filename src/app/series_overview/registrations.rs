@@ -12,6 +12,7 @@
 //!   frame. The app asks for this in a second scan, once the first has shown it
 //!   is needed.
 
+use crate::app::types::TabId;
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 
@@ -57,7 +58,7 @@ pub(in crate::app) struct SeriesRef {
 
 pub(in crate::app) struct RegistrationScanRequest {
     pub backend: Arc<dyn DicomBackend>,
-    pub tab_idx: usize,
+    pub tab_id: TabId,
     pub generation: u64,
     pub archive_key: String,
     pub patient_id: String,
@@ -78,7 +79,7 @@ pub(in crate::app) fn run_registration_scan(req: RegistrationScanRequest) {
     std::thread::spawn(move || {
         let RegistrationScanRequest {
             backend,
-            tab_idx,
+            tab_id,
             generation,
             archive_key,
             patient_id,
@@ -199,7 +200,7 @@ pub(in crate::app) fn run_registration_scan(req: RegistrationScanRequest) {
         );
         if tx
             .send(TaskResult::SeriesOverviewRegistrations {
-                tab_idx,
+                tab_id,
                 generation,
                 batch,
             })

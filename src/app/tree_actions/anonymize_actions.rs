@@ -4,7 +4,7 @@ use crate::backend::{AddressKind, classify_address};
 use crate::ui::anonymize_tab::{AnonymizeTab, SCOPE_TREE_SALT, SourceKind};
 
 use super::super::DicomBrowserApp;
-use super::super::types::{TabContent, ViewerTab};
+use super::super::types::{TabContent, ViewerTabInit};
 
 impl DicomBrowserApp {
     /// Open an "Anonymize…" tab for the selected scope (plan-33 §9.5). The
@@ -50,7 +50,7 @@ impl DicomBrowserApp {
             open.rx,
         );
 
-        self.instance_tabs.push(ViewerTab {
+        self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group: self.patient_group(pi),
             label: open.tab_label,

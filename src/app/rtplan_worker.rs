@@ -1,3 +1,4 @@
+use crate::app::types::TabId;
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 
@@ -153,7 +154,7 @@ pub(super) fn load_rtplan_into_mpr(
     series_uid: String,
     sop_uid: String,
     sop_class_uid: String,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
@@ -168,7 +169,7 @@ pub(super) fn load_rtplan_into_mpr(
         return;
     };
 
-    let _ = tx.send(TaskResult::RtPlanReady { tab_idx, plan });
+    let _ = tx.send(TaskResult::RtPlanReady { tab_id, plan });
     ctx.request_repaint();
 }
 
@@ -181,7 +182,7 @@ pub(super) fn load_rtplan_for_mlc_tab(
     series_uid: String,
     sop_uid: String,
     sop_class_uid: String,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
@@ -191,7 +192,7 @@ pub(super) fn load_rtplan_for_mlc_tab(
         .and_then(|obj| parse_rtplan(&obj))
         .filter(|plan| !plan.beams.is_empty());
 
-    let _ = tx.send(TaskResult::RtPlanForMlcTab { tab_idx, plan });
+    let _ = tx.send(TaskResult::RtPlanForMlcTab { tab_id, plan });
     ctx.request_repaint();
 }
 
@@ -201,7 +202,7 @@ pub(super) fn load_rtplan_for_mlc_tab(
 /// active backend.
 pub(super) fn load_rtplan_for_mlc_tab_from_path(
     path: PathBuf,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
@@ -210,7 +211,7 @@ pub(super) fn load_rtplan_for_mlc_tab_from_path(
         .and_then(|obj| parse_rtplan(&obj))
         .filter(|plan| !plan.beams.is_empty());
 
-    let _ = tx.send(TaskResult::RtPlanForMlcTab { tab_idx, plan });
+    let _ = tx.send(TaskResult::RtPlanForMlcTab { tab_id, plan });
     ctx.request_repaint();
 }
 
@@ -224,7 +225,7 @@ pub(super) fn load_dose_ref_overview(
     series_uid: String,
     sop_uid: String,
     sop_class_uid: String,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
@@ -238,7 +239,7 @@ pub(super) fn load_dose_ref_overview(
             references: Vec::new(),
         });
 
-    let _ = tx.send(TaskResult::DoseRefOverviewReady { tab_idx, overview });
+    let _ = tx.send(TaskResult::DoseRefOverviewReady { tab_id, overview });
     ctx.request_repaint();
 }
 
@@ -248,7 +249,7 @@ pub(super) fn load_dose_ref_overview(
 /// (with an empty overview on failure) so the tab's loading spinner is cleared.
 pub(super) fn load_dose_ref_overview_from_path(
     path: PathBuf,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
@@ -261,7 +262,7 @@ pub(super) fn load_dose_ref_overview_from_path(
             references: Vec::new(),
         });
 
-    let _ = tx.send(TaskResult::DoseRefOverviewReady { tab_idx, overview });
+    let _ = tx.send(TaskResult::DoseRefOverviewReady { tab_id, overview });
     ctx.request_repaint();
 }
 

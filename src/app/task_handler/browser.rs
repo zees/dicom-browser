@@ -6,7 +6,10 @@ use crate::backend::{BackendError, Instance, Patient, Series};
 use super::super::DicomBrowserApp;
 use super::super::instance_title::instance_title;
 use super::super::tree_update::StudyKey;
-use super::super::types::{BrowseHint, FolderUpdate, PatientTag, TabContent, TabGroup, TaskResult};
+use super::super::tab_ids::tab_mut;
+use super::super::types::{
+    BrowseHint, FolderUpdate, PatientTag, TabContent, TabGroup, TabId, TaskResult,
+};
 
 fn patient_sort_key(value: &str) -> String {
     value.trim().to_lowercase()
@@ -610,14 +613,13 @@ impl DicomBrowserApp {
         // patient — the same patient opened from another source has its own
         // overview, which this report says nothing about. Collected first: the
         // refresh calls take `&mut self`.
-        let overviews: Vec<(usize, String)> = self
+        let overviews: Vec<(TabId, String)> = self
             .instance_tabs
             .iter()
-            .enumerate()
-            .filter_map(|(i, tab)| match &tab.content {
+            .filter_map(|tab| match &tab.content {
                 TabContent::PatientOverview {
                     viewer, browser_id, ..
-                } if browser_ids.contains(browser_id) => Some((i, viewer.patient_id.clone())),
+                } if browser_ids.contains(browser_id) => Some((tab.id, viewer.patient_id.clone())),
                 _ => None,
             })
             .collect();
@@ -628,13 +630,13 @@ impl DicomBrowserApp {
         if truncated {
             // Nothing is named, so nothing can be targeted. The banner is the
             // honest signal.
-            for (tab_idx, _) in overviews {
-                self.flag_overview_stale(tab_idx);
+            for (tab_id, _) in overviews {
+                self.flag_overview_stale(tab_id);
             }
             return;
         }
 
-        for (tab_idx, patient_id) in overviews {
+        for (tab_id, patient_id) in overviews {
             let studies: Vec<String> = scopes
                 .iter()
                 .filter(|s| s.patient_id == patient_id)
@@ -644,30 +646,30 @@ impl DicomBrowserApp {
                 // A patient-granularity feed, or a change with no study named:
                 // there is nothing to target, so say so rather than guessing.
                 if scopes.iter().any(|s| s.patient_id == patient_id) {
-                    self.flag_overview_stale(tab_idx);
+                    self.flag_overview_stale(tab_id);
                 }
                 continue;
             }
 
-            let (in_scope, outside) = self.split_overview_scope(tab_idx, &studies);
+            let (in_scope, outside) = self.split_overview_scope(tab_id, &studies);
             if outside {
                 // A study this tab was never opened across. Widening the scope
                 // would mean inventing the StudyScope fields the feed does not
                 // carry, so this is the banner's case.
-                self.flag_overview_stale(tab_idx);
+                self.flag_overview_stale(tab_id);
             }
             if in_scope.is_empty() {
                 continue;
             }
-            self.refresh_series_overview_studies(tab_idx, &in_scope, ctx);
-            self.refresh_rt_bundles_for_changes(tab_idx, ctx);
+            self.refresh_series_overview_studies(tab_id, &in_scope, ctx);
+            self.refresh_rt_bundles_for_changes(tab_id, ctx);
         }
     }
 
     /// Split changed studies into "this tab's Series half covers it" and
     /// "something fell outside".
-    fn split_overview_scope(&self, tab_idx: usize, studies: &[String]) -> (Vec<String>, bool) {
-        let Some(tab) = self.instance_tabs.get(tab_idx) else {
+    fn split_overview_scope(&self, tab_id: TabId, studies: &[String]) -> (Vec<String>, bool) {
+        let Some(tab) = self.tab_by_id(tab_id) else {
             return (Vec::new(), false);
         };
         let TabContent::PatientOverview { series_scope, .. } = &tab.content else {
@@ -685,8 +687,8 @@ impl DicomBrowserApp {
         (inside, outside)
     }
 
-    fn flag_overview_stale(&mut self, tab_idx: usize) {
-        let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
+    fn flag_overview_stale(&mut self, tab_id: TabId) {
+        let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id) else {
             return;
         };
         let TabContent::PatientOverview { stale, .. } = &mut tab.content else {
@@ -1183,14 +1185,14 @@ impl DicomBrowserApp {
 
     pub(super) fn on_instance_file_ready(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         series_desc: String,
         inst_num: String,
         result: Result<DefaultDicomObject, BackendError>,
     ) {
         match result {
             Ok(obj) => {
-                if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id) {
                     // The tab was opened with the modality as a placeholder label,
                     // since only the retrieved object carries the attributes that
                     // actually identify it.
@@ -1228,7 +1230,7 @@ impl DicomBrowserApp {
                 );
             }
             Err(e) => {
-                if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+                if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id) {
                     match &mut tab.content {
                         TabContent::Attribute { loading, .. }
                         | TabContent::StructuredReport { loading, .. } => {

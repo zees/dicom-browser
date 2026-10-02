@@ -3,15 +3,16 @@ use crate::backend::delete::DeleteTarget;
 use crate::backend::references::{InstanceReference, RefsLoadState};
 
 use super::super::DicomBrowserApp;
-use super::super::types::TabContent;
+use super::super::tab_ids::tab_mut;
+use super::super::types::{TabContent, TabId};
 
 impl DicomBrowserApp {
     pub(super) fn on_fhir_resource_ready(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         result: Result<serde_json::Value, String>,
     ) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::FhirResource {
                 viewer, loading, ..
             } = &mut tab.content
