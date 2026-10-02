@@ -473,6 +473,12 @@ impl DicomBrowserApp {
             }
             tab.group = TabGroup::of(tag);
         }
+        // A restored bundle tab lists its registered image sets once the
+        // patient's overview, opened from this browser tab, has read them.
+        if matches!(recipe.kind, TabKind::Rtstruct | TabKind::RtDose) {
+            let browser_id = self.browser_tabs[self.active_browser].id;
+            self.attach_bundle_image_sets(tab_idx, browser_id);
+        }
         Some(tab_idx)
     }
 

@@ -58,6 +58,7 @@ pub(super) enum InfoPaneKind {
     RoiTable,
     DoseWash,
     Markers,
+    Images,
     Registration,
     Dvh,
     MlcView,

@@ -66,6 +66,13 @@ pub(in crate::app) enum TabAction {
         tab_idx: usize,
         indices: Vec<usize>,
     },
+    /// Load the background image set the Images pane selected on the MPR tab
+    /// at `tab_idx` (plan-52).
+    LoadBaseImageSet {
+        tab_idx: usize,
+        study_uid: String,
+        series_uid: String,
+    },
     /// An inline action from the combined Patient Overview tab's panel (Stop /
     /// Resume thumbnails, Rescan, select a series not yet in the tree).
     PatientOverview {

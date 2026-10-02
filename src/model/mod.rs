@@ -2,6 +2,7 @@ pub mod cursor;
 pub mod extract_data;
 pub mod fluence;
 pub mod image_volume;
+pub mod matrix4;
 pub mod mlc_dynamics;
 pub mod mr_acquisition;
 pub mod object_download;
@@ -40,8 +41,8 @@ pub use patient_position::PatientPosition;
 pub use radial_series::{RadialSeries, Spoke, detect_radial};
 pub use raw_frame::RawFrame;
 pub use registration_graph::{
-    ParsedRegistration, RegKind, RegLink, RegSide, RegTree, RegistrationBatch, RegistrationState,
-    build_forest,
+    ImageSetCandidate, ParsedRegistration, RegKind, RegLink, RegSide, RegTree, RegistrationBatch,
+    RegistrationState, Unplaceable, build_forest, registered_image_sets,
 };
 pub use rigid_transform::{RigidAdjustment, RigidComponents, decompose_rigid};
 pub use rt_bundle::{

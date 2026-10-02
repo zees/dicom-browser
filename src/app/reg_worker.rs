@@ -9,6 +9,7 @@ use dicom_object::DefaultDicomObject;
 use dicom_pixeldata::PixelDecoder;
 
 use crate::backend::{DicomBackend, Patient};
+use crate::model::matrix4::{invert_4x4, is_identity};
 use crate::model::{ImageVolume, RawFrame};
 
 use super::types::TaskResult;
@@ -768,20 +769,6 @@ fn parse_reg_seq_item(
 // Helpers
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::needless_range_loop)]
-pub(in crate::app) fn is_identity(m: &[[f32; 4]; 4]) -> bool {
-    let eps = 1e-4f32;
-    for i in 0..4 {
-        for j in 0..4 {
-            let expected = if i == j { 1.0 } else { 0.0 };
-            if (m[i][j] - expected).abs() > eps {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 fn find_study_uid_for_series(series_uid: &str, patients: &[Patient]) -> Option<String> {
     for patient in patients {
         for study in &patient.studies {
@@ -813,52 +800,4 @@ fn auto_window_from_volume(vol: &ImageVolume) -> (f64, f64) {
         return (128.0, 256.0);
     }
     (((min + max) / 2.0) as f64, (max - min) as f64)
-}
-
-/// General 4×4 matrix inversion.
-pub(super) fn invert_4x4(m: &[[f32; 4]; 4]) -> Option<[[f32; 4]; 4]> {
-    let a = m;
-
-    let s0 = a[0][0] * a[1][1] - a[1][0] * a[0][1];
-    let s1 = a[0][0] * a[1][2] - a[1][0] * a[0][2];
-    let s2 = a[0][0] * a[1][3] - a[1][0] * a[0][3];
-    let s3 = a[0][1] * a[1][2] - a[1][1] * a[0][2];
-    let s4 = a[0][1] * a[1][3] - a[1][1] * a[0][3];
-    let s5 = a[0][2] * a[1][3] - a[1][2] * a[0][3];
-
-    let c5 = a[2][2] * a[3][3] - a[3][2] * a[2][3];
-    let c4 = a[2][1] * a[3][3] - a[3][1] * a[2][3];
-    let c3 = a[2][1] * a[3][2] - a[3][1] * a[2][2];
-    let c2 = a[2][0] * a[3][3] - a[3][0] * a[2][3];
-    let c1 = a[2][0] * a[3][2] - a[3][0] * a[2][2];
-    let c0 = a[2][0] * a[3][1] - a[3][0] * a[2][1];
-
-    let det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
-    if det.abs() < 1e-10 {
-        return None;
-    }
-    let d = 1.0 / det;
-
-    let mut b = [[0.0f32; 4]; 4];
-    b[0][0] = (a[1][1] * c5 - a[1][2] * c4 + a[1][3] * c3) * d;
-    b[0][1] = (-a[0][1] * c5 + a[0][2] * c4 - a[0][3] * c3) * d;
-    b[0][2] = (a[3][1] * s5 - a[3][2] * s4 + a[3][3] * s3) * d;
-    b[0][3] = (-a[2][1] * s5 + a[2][2] * s4 - a[2][3] * s3) * d;
-
-    b[1][0] = (-a[1][0] * c5 + a[1][2] * c2 - a[1][3] * c1) * d;
-    b[1][1] = (a[0][0] * c5 - a[0][2] * c2 + a[0][3] * c1) * d;
-    b[1][2] = (-a[3][0] * s5 + a[3][2] * s2 - a[3][3] * s1) * d;
-    b[1][3] = (a[2][0] * s5 - a[2][2] * s2 + a[2][3] * s1) * d;
-
-    b[2][0] = (a[1][0] * c4 - a[1][1] * c2 + a[1][3] * c0) * d;
-    b[2][1] = (-a[0][0] * c4 + a[0][1] * c2 - a[0][3] * c0) * d;
-    b[2][2] = (a[3][0] * s4 - a[3][1] * s2 + a[3][3] * s0) * d;
-    b[2][3] = (-a[2][0] * s4 + a[2][1] * s2 - a[2][3] * s0) * d;
-
-    b[3][0] = (-a[1][0] * c3 + a[1][1] * c1 - a[1][2] * c0) * d;
-    b[3][1] = (a[0][0] * c3 - a[0][1] * c1 + a[0][2] * c0) * d;
-    b[3][2] = (-a[3][0] * s3 + a[3][1] * s1 - a[3][2] * s0) * d;
-    b[3][3] = (a[2][0] * s3 - a[2][1] * s1 + a[2][2] * s0) * d;
-
-    Some(b)
 }

@@ -7,7 +7,7 @@ use crate::model::{
     RtPlan, Structure3D,
 };
 use crate::ui::diff_viewer::DicomDiffViewer;
-use crate::ui::mpr_viewer::BaseImageSet;
+use crate::ui::mpr_viewer::{BaseImageSet, BaseSetState};
 
 use super::super::DicomBrowserApp;
 use super::super::types::{BaseImageSetMsg, PatientTag, RtBundleUpdate, TabContent, TabGroup};
@@ -203,14 +203,29 @@ impl DicomBrowserApp {
         {
             let sets: Vec<BaseImageSet> = sets
                 .into_iter()
-                .map(|m| BaseImageSet {
-                    label: m.label,
-                    volume: Arc::new(m.volume),
-                    iop: m.iop,
-                    to_ref_inv: m.to_ref_inv,
-                    wc: m.wc,
-                    ww: m.ww,
-                    placeable: m.placeable,
+                .map(|m| {
+                    let modality = m.volume.modality.clone().unwrap_or_default();
+                    let slices = m.volume.n_slices();
+                    BaseImageSet {
+                        label: m.label,
+                        series_uid: m.series_uid,
+                        study_uid: m.study_uid,
+                        depth: 0,
+                        details: vec![
+                            ("Modality".to_owned(), modality),
+                            ("Images".to_owned(), slices.to_string()),
+                        ],
+                        to_ref_inv: m.to_ref_inv,
+                        unplaceable: (!m.placeable)
+                            .then(|| "No registration to the current structures".to_owned()),
+                        on_demand: false,
+                        state: BaseSetState::Ready {
+                            volume: Arc::new(m.volume),
+                            iop: m.iop,
+                            wc: m.wc,
+                            ww: m.ww,
+                        },
+                    }
                 })
                 .collect();
             viewer.set_alt_base_sets(sets);
@@ -421,6 +436,8 @@ impl DicomBrowserApp {
             state.transfer = None;
         }
         set_phase(state);
+        // A bundle tab restored before the scan finds its bundle only now.
+        self.refresh_bundle_image_sets_for_overview(tab_idx);
         true
     }
 }

@@ -71,6 +71,7 @@ impl DicomBrowserApp {
         }
         sort_newest_first(&mut state.rows);
         apply_registration_preference(state);
+        self.refresh_bundle_image_sets_for_overview(tab_idx);
     }
 
     /// A per-study refresh finished (plan-43). Clear the in-flight entries and
@@ -118,6 +119,7 @@ impl DicomBrowserApp {
                 format!("Series overview: {failures} registration read(s) failed — see the log");
         }
         self.pick_up_registrations(tab_idx, ctx);
+        self.refresh_bundle_image_sets_for_overview(tab_idx);
     }
 
     /// Fill a study's series into the browser tree from the overview's own
@@ -190,6 +192,7 @@ impl DicomBrowserApp {
         };
         // Only now is every REG series of the scope known.
         self.pick_up_registrations(tab_idx, ctx);
+        self.refresh_bundle_image_sets_for_overview(tab_idx);
     }
 
     pub(super) fn on_series_overview_thumb(

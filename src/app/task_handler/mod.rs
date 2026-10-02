@@ -351,6 +351,11 @@ impl DicomBrowserApp {
                 TaskResult::BaseImageSetsReady { tab_idx, sets } => {
                     self.on_base_image_sets_ready(tab_idx, sets)
                 }
+                TaskResult::BaseImageSetLoaded {
+                    tab_idx,
+                    series_uid,
+                    result,
+                } => self.on_base_image_set_loaded(tab_idx, series_uid, result),
                 TaskResult::RegViewerError { tab_idx, error } => {
                     self.on_reg_viewer_error(tab_idx, error)
                 }

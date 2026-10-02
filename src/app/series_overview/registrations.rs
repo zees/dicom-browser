@@ -24,7 +24,8 @@ use crate::model::{ParsedRegistration, RegKind, RegSide, RegistrationBatch};
 use crate::preview_cache::{CachedRegistration, PreviewCache};
 
 use crate::app::for_graph::read_item_matrix;
-use crate::app::reg_worker::{build_reference_maps, is_identity};
+use crate::app::reg_worker::build_reference_maps;
+use crate::model::matrix4::is_identity;
 use crate::app::types::TaskResult;
 
 const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
@@ -275,7 +276,7 @@ pub(in crate::app) fn parse_registration(
             ));
         }
     }
-    if fixed == moving {
+    if fixed.for_uid == moving.for_uid && fixed.series_uids == moving.series_uids {
         return Err("both sides name the same image set".to_owned());
     }
 
@@ -321,10 +322,12 @@ fn rigid_sides(
             items.len()
         ));
     };
-    let identity = |it: &InMemDicomObject| read_item_matrix(it).is_some_and(|m| is_identity(&m));
-    let side_a = side_of(a, TAG_FRAME_OF_REFERENCE_UID, sop_to_series);
-    let side_b = side_of(b, TAG_FRAME_OF_REFERENCE_UID, sop_to_series);
-    let a_is_fixed = match (identity(a), identity(b)) {
+    let mut side_a = side_of(a, TAG_FRAME_OF_REFERENCE_UID, sop_to_series);
+    let mut side_b = side_of(b, TAG_FRAME_OF_REFERENCE_UID, sop_to_series);
+    side_a.matrix = read_item_matrix(a);
+    side_b.matrix = read_item_matrix(b);
+    let identity = |s: &RegSide| s.matrix.is_some_and(|m| is_identity(&m));
+    let a_is_fixed = match (identity(&side_a), identity(&side_b)) {
         (true, false) => true,
         (false, true) => false,
         _ if !own_frame.is_empty() && side_a.for_uid == own_frame => true,
@@ -384,6 +387,7 @@ fn deformable_sides(
             RegSide {
                 for_uid: own_frame.to_owned(),
                 series_uids,
+                matrix: None,
             }
         }
     };
@@ -412,6 +416,7 @@ fn side_of(
     RegSide {
         for_uid: prim_str(item, frame_tag),
         series_uids,
+        matrix: None,
     }
 }
 
@@ -527,6 +532,9 @@ mod tests {
         assert_eq!(p.moving.series_uids, vec!["MR"]);
         assert_eq!(p.label, "CT_MR");
         assert_eq!(p.date, "20260312");
+        // Both matrices are kept, each on its own side.
+        assert!(is_identity(&p.fixed.matrix.unwrap()));
+        assert_eq!(p.moving.matrix.unwrap()[0][3], 5.0);
     }
 
     #[test]
@@ -601,6 +609,7 @@ mod tests {
         // No item for the fixed set: the other referenced series stands in.
         assert_eq!(p.fixed.series_uids, vec!["CT"]);
         assert_eq!(p.fixed.for_uid, "FOR-CT");
+        assert!(p.fixed.matrix.is_none() && p.moving.matrix.is_none());
     }
 
     #[test]

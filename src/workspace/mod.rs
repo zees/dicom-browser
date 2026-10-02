@@ -268,6 +268,10 @@ pub struct MprState {
     /// Label of the selected alternate base image set, if not the native one.
     #[serde(default)]
     pub selected_base_label: Option<String>,
+    /// Series UID of the registered image set shown behind an RT bundle
+    /// (plan-52). Re-selected once the bundle's candidate list contains it.
+    #[serde(default)]
+    pub selected_base_series_uid: Option<String>,
     /// Per-dose-object visibility (parallel to the viewer's dose `available`).
     #[serde(default)]
     pub dose_shown: Option<Vec<bool>>,

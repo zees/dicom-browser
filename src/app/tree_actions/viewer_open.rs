@@ -466,6 +466,9 @@ impl DicomBrowserApp {
             return;
         };
         let browser_id = self.browser_tabs[self.active_browser].id;
+        // The Images pane lists the image sets registered to the bundle's CT,
+        // from the same overview (plan-52).
+        self.attach_bundle_image_sets(tab_idx, browser_id);
         let Some(state) = self
             .instance_tabs
             .iter()

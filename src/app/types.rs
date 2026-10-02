@@ -429,6 +429,13 @@ pub(super) enum TaskResult {
         tab_idx: usize,
         sets:    Vec<BaseImageSetMsg>,
     },
+    /// An RT bundle tab's on-demand background image set finished loading
+    /// (plan-52). Applied only if that set is still `Loading` on the tab.
+    BaseImageSetLoaded {
+        tab_idx: usize,
+        series_uid: String,
+        result: Result<crate::ui::mpr_viewer::LoadedBaseSet, String>,
+    },
     /// Intermediate status message while loading.
     RegViewerStatus {
         tab_idx: usize,
@@ -620,6 +627,8 @@ pub(super) enum TaskResult {
 pub struct BaseImageSetMsg {
     /// Short label for the selector, e.g. `"MR (208 img)"`.
     pub label: String,
+    pub study_uid: String,
+    pub series_uid: String,
     pub volume: ImageVolume,
     pub iop: [f32; 6],
     /// Reference-patient → this-set-patient transform (per-pixel lookup, row-major).

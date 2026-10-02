@@ -7,6 +7,7 @@ use super::types::{InfoPaneKind, MaximizedQuadrant, PaneDirtyFlags};
 mod dose_wash;
 mod dvh_pane;
 mod geometry_pane;
+mod images;
 mod mlc_pane;
 mod patient_info;
 mod registration;
@@ -17,6 +18,7 @@ pub(in crate::ui::mpr_viewer) mod three_d_pane;
 use dose_wash::render_dose_wash;
 use dvh_pane::render_dvh;
 use geometry_pane::{render_geometry, render_geometry_compact};
+use images::{images_pane_visible, render_images, show_base_image_selector};
 use mlc_pane::{render_mlc_view, show_mlc_beam_selector};
 use patient_info::{show_cursor_coordinates, show_loaded_instances, show_patient_summary};
 use registration::render_registration_overlay;
@@ -98,6 +100,13 @@ const INFO_PANES: &[InfoPanePlugin] = &[
         render: render_dose_wash,
     },
     InfoPanePlugin {
+        kind: InfoPaneKind::Images,
+        label: "Images",
+        category: PaneCategory::Meta,
+        is_visible: images_pane_visible,
+        render: render_images,
+    },
+    InfoPanePlugin {
         kind: InfoPaneKind::Markers,
         label: "Geometry",
         category: PaneCategory::Meta,
@@ -169,7 +178,7 @@ pub(super) fn show_info_sidebar(
             ui.separator();
             ui.label(RichText::new("Base Image").strong().color(TEXT_PRIMARY));
             ui.add_space(4.0);
-            show_base_image_selector(viewer, ui);
+            show_base_image_selector(viewer, ui, "sidebar");
         }
 
         ui.separator();
@@ -193,64 +202,6 @@ pub(super) fn show_info_sidebar(
 
         ui.style_mut().visuals.override_text_color = None;
     });
-}
-
-/// Drop-down to swap the background image set among the KOS's registered image
-/// sets. Overlays stay fixed; only the underlying images (and W/L) change. Sets
-/// with no registration path to the overlay frame are shown disabled.
-fn show_base_image_selector(viewer: &mut MprViewer, ui: &mut Ui) {
-    let native_label = {
-        let modality = viewer
-            .volume
-            .as_ref()
-            .and_then(|v| v.modality.clone())
-            .unwrap_or_else(|| "image".to_owned());
-        format!("Native — {modality}")
-    };
-    let selected_text = if viewer.selected_base == 0 {
-        native_label.clone()
-    } else {
-        viewer
-            .alt_bases
-            .get(viewer.selected_base - 1)
-            .map(|b| b.label.clone())
-            .unwrap_or_else(|| native_label.clone())
-    };
-
-    let mut new_sel: Option<usize> = None;
-    // `width()` is a *minimum*: without a truncating wrap mode a long label
-    // grows the box past the sidebar, and — because egui's region expands to
-    // include it — inflates `available_width()` for every widget placed below.
-    egui::ComboBox::from_id_salt("mpr_base_image")
-        .selected_text(selected_text)
-        .width(ui.available_width())
-        .truncate()
-        .show_ui(ui, |ui| {
-            if ui
-                .selectable_label(viewer.selected_base == 0, &native_label)
-                .clicked()
-            {
-                new_sel = Some(0);
-            }
-            for (i, base) in viewer.alt_bases.iter().enumerate() {
-                let idx = i + 1;
-                if base.placeable {
-                    if ui
-                        .selectable_label(viewer.selected_base == idx, &base.label)
-                        .clicked()
-                    {
-                        new_sel = Some(idx);
-                    }
-                } else {
-                    ui.add_enabled(false, egui::Button::selectable(false, &base.label))
-                        .on_disabled_hover_text("No registration to the current structures");
-                }
-            }
-        });
-
-    if let Some(idx) = new_sel {
-        viewer.select_base(idx);
-    }
 }
 
 /// Heavier rule between the sidebar's major groups (View Panes, Info Panes),

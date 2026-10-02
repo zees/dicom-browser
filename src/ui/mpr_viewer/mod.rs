@@ -14,6 +14,7 @@ mod conformity;
 mod dose_layer;
 mod dvh;
 mod geometry;
+mod image_sets;
 mod info_pane;
 pub(crate) mod linac_room;
 mod object_downloads;
@@ -57,6 +58,10 @@ pub use types::{
     GeometryItem, GeometryTool, LoadedInstanceRef, PatientInfo, PendingVolumeMeta, PointMarker,
     RtBundleDisplayInfo, RtDoseSelection,
 };
+pub use image_sets::{
+    BaseImageSet, BaseSetState, BundleImageSets, BundleImageSetsStatus,
+    LoadedBaseSet,
+};
 pub use viewport_render::labels::anatomical_edge_labels;
 
 /// Default opacity of the 3D pane's isodose shells. Low enough that a nested
@@ -90,21 +95,6 @@ pub const ISODOSE_ALPHA_RANGE: std::ops::RangeInclusive<f32> = 0.05..=1.0;
 /// dose-wash overlays or RT contour structures become available they can be
 /// pushed into these collections without changing the viewer's core
 /// architecture.
-/// An alternate background image set that can be swapped in behind the fixed
-/// overlays. Displayed by reslicing `volume` onto the reference grid through
-/// `to_ref_inv` (reference-patient → this-set-patient).
-pub struct BaseImageSet {
-    pub label: String,
-    pub volume: Arc<ImageVolume>,
-    pub iop: [f32; 6],
-    pub to_ref_inv: [[f32; 4]; 4],
-    pub wc: f64,
-    pub ww: f64,
-    /// False when no registration relates this set to the overlay frame; the
-    /// selector shows it disabled.
-    pub placeable: bool,
-}
-
 pub struct MprViewer {
     // ── Raw frames, kept for W/L re-application and streaming build ─────────
     frames: Vec<RawFrame>,
@@ -315,9 +305,18 @@ pub struct MprViewer {
     pub alt_bases: Vec<BaseImageSet>,
     /// 0 = native `self.volume`; `k` = `alt_bases[k-1]`.
     pub selected_base: usize,
-    /// Native window/level, saved when switching to an alternate so it can be
-    /// restored on return.
-    native_wl: Option<(f64, f64)>,
+    /// An on-demand set the app should start loading (drained after `show`).
+    pending_base_load: Option<image_sets::BaseSetLoadRequest>,
+    /// Series UID of the set to show as soon as it has loaded.
+    base_select_pending: Option<String>,
+    /// Workspace-restored selection, held until the candidate list holds it.
+    pending_base_selection: Option<String>,
+    /// Set on RT bundle tabs: the Patient Overview that lists their
+    /// registered image sets (plan-52). `None` on every other tab.
+    pub bundle_image_sets: Option<image_sets::BundleImageSets>,
+    /// Native window/level of the MPR views and of the MLC view's image,
+    /// saved when switching to an alternate so they can be restored on return.
+    native_wl: Option<((f64, f64), (f64, f64))>,
 
     /// Texture filter for displayed slice imagery. Controlled via File→Settings.
     pub image_interpolation: ImageInterpolation,
@@ -515,6 +514,10 @@ impl MprViewer {
             pending_reg_adjustment: None,
             alt_bases: Vec::new(),
             selected_base: 0,
+            pending_base_load: None,
+            base_select_pending: None,
+            pending_base_selection: None,
+            bundle_image_sets: None,
             native_wl: None,
             image_interpolation: crate::config::AppSettings::load_or_default().image_interpolation,
             dose_interpolation: crate::config::AppSettings::load_or_default().dose_interpolation,
@@ -728,15 +731,7 @@ impl MprViewer {
 
             // Base-image override: when an alternate set is selected, its pixels
             // fill the background (resampled onto the reference grid).
-            let base_snapshot: Option<BaseOverrideParams> = (self.selected_base > 0)
-                .then(|| self.alt_bases.get(self.selected_base - 1))
-                .flatten()
-                .filter(|b| b.placeable)
-                .map(|b| BaseOverrideParams {
-                    volume: Arc::clone(&b.volume),
-                    iop: b.iop,
-                    matrix_inv: b.to_ref_inv,
-                });
+            let base_snapshot: Option<BaseOverrideParams> = self.base_override_params();
             let base_arc: Arc<Option<BaseOverrideParams>> = Arc::new(base_snapshot);
 
             let mut any_pending = false;

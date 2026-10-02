@@ -162,6 +162,13 @@ pub(super) fn show_active_tab_content(
                             indices,
                         });
                     }
+                    if let Some((study_uid, series_uid)) = viewer.take_pending_base_load() {
+                        actions.push(TabAction::LoadBaseImageSet {
+                            tab_idx: active,
+                            study_uid,
+                            series_uid,
+                        });
+                    }
                 }
             }
             TabContent::StructuredReport { loading: true, .. } => {

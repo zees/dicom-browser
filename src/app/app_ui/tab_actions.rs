@@ -512,6 +512,11 @@ impl DicomBrowserApp {
                     });
                     self.status = "Loading dose selection…".to_owned();
                 }
+                TabAction::LoadBaseImageSet {
+                    tab_idx,
+                    study_uid,
+                    series_uid,
+                } => self.start_base_set_load(tab_idx, study_uid, series_uid, ui.ctx()),
                 TabAction::StartExtraction { tab_idx, request } => {
                     use crate::app::extract_data_worker::{
                         ScopeRequest, parse_tag_string, run_extraction,

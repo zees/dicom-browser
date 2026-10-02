@@ -6,6 +6,7 @@ use eframe::CreationContext;
 mod anonymize_worker;
 mod app_ui;
 mod browser_tab;
+mod bundle_image_sets;
 pub(crate) mod change_poll;
 mod delete_worker;
 mod diff;

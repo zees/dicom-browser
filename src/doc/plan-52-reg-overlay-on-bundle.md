@@ -194,6 +194,37 @@ itself restored by the workspace, so its scan supplies the list.
    plan-51 lands. Same-FoR series that no REG links (identity transform), taken
    from `series_frames`.
 
+## Implementation notes (phases 1–3 done)
+
+Where the code departs from the design above:
+
+- **Anchor source.** The anchor is not carried through the series/rtstruct/dose
+  ready paths. `app/bundle_image_sets.rs` derives it from the overview's
+  `RtBundle` for the tab's key (`RTSTRUCT:{sop}` / `RTDOSE:{sop}`): the series
+  the structure set references most, and the doses' frame of reference. It is
+  therefore known as soon as the bundle opens, and a restored tab picks it up
+  when the RT bundle scan lands (`apply_rt_bundle_update` triggers a refresh).
+- **Matrix helpers** live in `model/matrix4.rs` (`identity4`, `mat_mul`,
+  `invert_4x4`, `is_identity`, `transform_point`).
+- **Images pane** is a Meta (sidebar) pane. Its body is the drop-down plus the
+  details grid. The compact "Base Image" selector above the panes is the same
+  widget (`info_pane/images.rs`).
+- **Viewer state** is in `ui/mpr_viewer/image_sets.rs`: `BaseImageSet` carries
+  `unplaceable: Option<String>`, `on_demand` and `BaseSetState`. A selection
+  records `pending_base_load`. `tab_content_view` turns that into
+  `TabAction::LoadBaseImageSet`, and the worker answers with
+  `TaskResult::BaseImageSetLoaded`.
+- **MLC view.** In *Image* mode the beam-plane background samples the
+  displayed set too (`bev::render_beam_plane_slice` takes the same
+  `BaseOverrideParams`). The beam geometry stays on the native volume. The MLC
+  view's own window/level is swapped and restored together with the MPR views'.
+- **Workspace.** The Patient Overview is *not* restored by a workspace. A
+  restored bundle tab holds `selected_base_series_uid` until the user opens the
+  overview and its scan lists that set.
+- **Readouts.** The cursor value tooltip still samples the native volume. While
+  another set is displayed it is labelled "(native)". Point markers' HU stays
+  native too.
+
 ## Tests (automated, machine-independent)
 
 `registered_image_sets` on hand-built forests (no DICOM files):

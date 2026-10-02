@@ -6,7 +6,7 @@ use crate::config::{
 };
 use crate::model::{Cursor3D, ImageVolume, MrAcquisition, RawFrame, RigidAdjustment};
 
-use super::{BaseImageSet, InfoPaneKind, MaximizedQuadrant, MprViewer};
+use super::{InfoPaneKind, MaximizedQuadrant, MprViewer};
 
 type PrepareForBuildResult = (
     Vec<RawFrame>,
@@ -301,45 +301,5 @@ impl MprViewer {
             self.reg_matrix_inv = Some(inv);
         }
     }
-
-    /// Attach the alternate background image sets for this tab (registration base
-    /// swap). Resets the selection to the native volume.
-    pub fn set_alt_base_sets(&mut self, sets: Vec<BaseImageSet>) {
-        self.alt_bases = sets;
-        self.selected_base = 0;
-    }
-
-    /// Switch the displayed background to base index `idx` (0 = native volume,
-    /// `k` = `alt_bases[k-1]`). Overlays and the reference grid are unchanged;
-    /// only the background pixels and window/level swap. Unplaceable alternates
-    /// are ignored.
-    pub fn select_base(&mut self, idx: usize) {
-        if idx == self.selected_base {
-            return;
-        }
-        if idx > 0 {
-            let Some(alt) = self.alt_bases.get(idx - 1) else {
-                return;
-            };
-            if !alt.placeable {
-                return;
-            }
-            // Save the (possibly user-adjusted) native W/L before leaving it.
-            if self.selected_base == 0 {
-                self.native_wl = Some((self.window_center, self.window_width));
-            }
-            self.window_center = alt.wc;
-            self.window_width = alt.ww;
-        } else {
-            // Returning to native: restore its saved W/L.
-            if let Some((wc, ww)) = self.native_wl {
-                self.window_center = wc;
-                self.window_width = ww;
-            }
-        }
-        self.selected_base = idx;
-        for vp in &mut self.viewports {
-            vp.invalidate();
-        }
-    }
 }
+

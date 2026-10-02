@@ -24,7 +24,7 @@ use std::collections::{HashMap, VecDeque};
 use dicom_core::{Tag, value::Value as DicomValue};
 use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
 
-use super::reg_worker::invert_4x4;
+use crate::model::matrix4::{identity4, invert_4x4, mat_mul};
 
 // ── DICOM tags ────────────────────────────────────────────────────────────────
 const TAG_REGISTRATION_SEQ: Tag = Tag(0x0070, 0x0308);
@@ -163,31 +163,6 @@ impl ForGraph {
         }
         None
     }
-}
-
-// ── Matrix helpers (row-major) ──────────────────────────────────────────────────
-
-pub(super) fn identity4() -> [[f32; 4]; 4] {
-    let mut m = [[0.0f32; 4]; 4];
-    for (i, row) in m.iter_mut().enumerate() {
-        row[i] = 1.0;
-    }
-    m
-}
-
-/// Row-major 4×4 multiply: `(a·b)[i][j] = Σ_k a[i][k] b[k][j]`.
-pub(super) fn mat_mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
-    let mut r = [[0.0f32; 4]; 4];
-    for i in 0..4 {
-        for j in 0..4 {
-            let mut s = 0.0;
-            for k in 0..4 {
-                s += a[i][k] * b[k][j];
-            }
-            r[i][j] = s;
-        }
-    }
-    r
 }
 
 // ── Small DICOM accessors ───────────────────────────────────────────────────────

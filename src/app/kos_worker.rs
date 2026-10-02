@@ -33,7 +33,8 @@ use crate::backend::{DicomBackend, RetrieveRef};
 use crate::model::{Structure3D, StructureSource};
 
 use super::dose_worker::{load_dose_as_primary, load_dose_overlay};
-use super::for_graph::{ForGraph, RegItem, identity4, parse_registration_items};
+use super::for_graph::{ForGraph, RegItem, parse_registration_items};
+use crate::model::matrix4::identity4;
 use super::reg_worker::build_series_volume;
 use super::rtstruct_worker::{
     ReferenceOrigin, ReferencedImage, decode_reference_images, materialize_structures,
@@ -593,6 +594,8 @@ fn build_alt_bases(
         let label = format!("{modality} ({} img)", sv.volume.n_slices());
         out.push(BaseImageSetMsg {
             label,
+            study_uid: study.to_owned(),
+            series_uid: g.series_uid.clone(),
             volume: sv.volume,
             iop: sv.iop,
             to_ref_inv,
