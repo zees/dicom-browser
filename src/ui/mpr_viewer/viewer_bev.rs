@@ -135,6 +135,9 @@ impl MprViewer {
 
         let iop = self.iop_or_identity();
         let patient_position = self.patient_position(Some(&beam));
+        // The image set selected in the Images pane fills the background; the
+        // beam geometry stays on the native volume (plan-52).
+        let base = self.base_override_params();
         let wc = self.bev_state.window_center;
         let ww = self.bev_state.window_width;
         let (tx, rx) = mpsc::channel::<BevRenderMsg>();
@@ -152,6 +155,7 @@ impl MprViewer {
                 ww,
                 size_px,
                 view_extent,
+                base.as_ref(),
                 dose_snapshot.as_ref(),
             );
             let _ = tx.send(BevRenderMsg {

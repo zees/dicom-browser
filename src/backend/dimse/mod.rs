@@ -19,9 +19,10 @@ use std::sync::atomic::{AtomicBool, AtomicU16};
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::{
-    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, OnBatchResult, Patient,
-    QueryCancel, RetrieveOutcome, RetrieveRef, Series, Study, StudyQuery, StudyQueryObserver,
-    is_image_modality, is_rtdose, is_rtplan, is_rtstruct, run_batch_with, write_scratch_file,
+    BackendError, DicomAttribute, DicomBackend, Instance, InstanceTransfer, LoadState,
+    OnBatchResult, Patient, QueryCancel, RetrieveOutcome, RetrieveRef, Series, Study, StudyQuery,
+    StudyQueryObserver, TransferMeter, is_image_modality, is_rtdose, is_rtplan, is_rtstruct,
+    run_batch_with, write_scratch_file,
 };
 use crate::config::{DimseConfig, RetrieveMethod, RetrieveMode};
 use assoc::aet_implied_port;
@@ -206,9 +207,34 @@ impl DimseBackend {
         }
     }
 
+    /// Retrieve one instance with the configured `retrieve_method`. C-GET
+    /// reads up to `stop_tag` and feeds `transfer` (`do_cget`); C-MOVE takes
+    /// neither and receives the instance whole.
+    fn retrieve_one(
+        &self,
+        item: &RetrieveRef,
+        stop_tag: Option<dicom_core::Tag>,
+        transfer: Option<&InstanceTransfer>,
+    ) -> Result<DefaultDicomObject, BackendError> {
+        match self.config.retrieve_method {
+            RetrieveMethod::CGet => self.do_cget(
+                &item.study_uid,
+                &item.series_uid,
+                &item.sop_uid,
+                &item.sop_class_uid,
+                stop_tag,
+                transfer,
+            ),
+            RetrieveMethod::CMove => {
+                self.do_cmove_instance(&item.study_uid, &item.series_uid, &item.sop_uid)
+            }
+        }
+    }
+
     /// Retrieve an arbitrary set of instances over a bounded pool of parallel
     /// IMAGE-level retrievals (plan-32 §3.4), each one through
-    /// `get_instance_object` — i.e. with the configured `retrieve_method`.
+    /// [`retrieve_one`](Self::retrieve_one) — i.e. with the configured
+    /// `retrieve_method`, up to `stop_tag`, fed to `meter`.
     ///
     /// The pool is sized by `retrieve_parallelism()` and workers drain a
     /// shared index queue, so a 500-instance batch spawns `parallelism`
@@ -221,6 +247,8 @@ impl DimseBackend {
         &self,
         items: &[RetrieveRef],
         label: &str,
+        stop_tag: Option<dicom_core::Tag>,
+        meter: Option<&TransferMeter>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
     ) -> Result<(), BackendError> {
         if items.is_empty() {
@@ -240,12 +268,9 @@ impl DimseBackend {
             items,
             workers,
             |item| {
-                self.get_instance_object(
-                    &item.study_uid,
-                    &item.series_uid,
-                    &item.sop_uid,
-                    &item.sop_class_uid,
-                )
+                // Counts as finished when it drops, at the end of this call.
+                let transfer = meter.map(TransferMeter::start);
+                self.retrieve_one(item, stop_tag, transfer.as_ref())
             },
             &mut |out| {
                 let elapsed = t_total.elapsed();
@@ -319,10 +344,16 @@ impl DimseBackend {
             .collect();
         on_total(items.len());
 
-        self.do_retrieve_batch(&items, "parallel-instance", &mut |out| match out.object {
-            Ok(obj) => on_instance(obj),
-            Err(e) => error!("{op} parallel-instance error: {e}"),
-        })?;
+        self.do_retrieve_batch(
+            &items,
+            "parallel-instance",
+            None,
+            None,
+            &mut |out| match out.object {
+                Ok(obj) => on_instance(obj),
+                Err(e) => error!("{op} parallel-instance error: {e}"),
+            },
+        )?;
 
         debug!(
             "{op} parallel-instance: {} instances in {:.0}ms (incl. C-FIND)",
@@ -550,11 +581,35 @@ impl DicomBackend for DimseBackend {
                 series_instance_uid,
                 sop_instance_uid,
                 sop_class_uid,
+                None,
+                None,
             ),
             RetrieveMethod::CMove => {
                 self.do_cmove_instance(study_instance_uid, series_instance_uid, sop_instance_uid)
             }
         }
+    }
+
+    /// C-GET parses the object off the wire up to `stop_tag` (and skips an
+    /// RT Dose grid outright, see `do_cget`); C-MOVE receives it whole.
+    fn get_instance_object_until(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        sop_class_uid: &str,
+        stop_tag: dicom_core::Tag,
+    ) -> Result<DefaultDicomObject, BackendError> {
+        self.retrieve_one(
+            &RetrieveRef::new(
+                study_instance_uid,
+                series_instance_uid,
+                sop_instance_uid,
+                sop_class_uid,
+            ),
+            Some(stop_tag),
+            None,
+        )
     }
 
     fn get_series_objects_with_total(
@@ -609,16 +664,37 @@ impl DicomBackend for DimseBackend {
     fn get_instance_objects(
         &self,
         items: &[RetrieveRef],
-        // C-GET and C-MOVE always transfer the whole instance — there is no way
-        // to bound the read on the wire, so `stop_tag` is accepted and ignored,
-        // exactly as `get_instance_object_until` documents for this backend.
-        _stop_tag: Option<dicom_core::Tag>,
+        // C-MOVE receives the whole instance; C-GET honours it (`do_cget`).
+        stop_tag: Option<dicom_core::Tag>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
     ) -> Result<(), BackendError> {
         match self.config.retrieve_method {
-            RetrieveMethod::CGet => self.do_retrieve_batch(items, "batch", on_instance),
+            RetrieveMethod::CGet => {
+                self.do_retrieve_batch(items, "batch", stop_tag, None, on_instance)
+            }
             RetrieveMethod::CMove => self.do_cmove_batch(items, on_instance),
         }
+    }
+
+    fn get_instance_objects_metered(
+        &self,
+        items: &[RetrieveRef],
+        stop_tag: Option<dicom_core::Tag>,
+        meter: &TransferMeter,
+        on_instance: &mut dyn FnMut(RetrieveOutcome),
+    ) -> Result<(), BackendError> {
+        match self.config.retrieve_method {
+            RetrieveMethod::CGet => {
+                self.do_retrieve_batch(items, "batch", stop_tag, Some(meter), on_instance)
+            }
+            RetrieveMethod::CMove => self.do_cmove_batch(items, on_instance),
+        }
+    }
+
+    /// Only C-GET reads its own sub-operation and can stop it (`do_cget`); a
+    /// C-MOVE arrives on the archive's association to our SCP, in full.
+    fn stop_tag_bounds_transfer(&self) -> bool {
+        matches!(self.config.retrieve_method, RetrieveMethod::CGet)
     }
 
     /// C-MOVE goes through the planned batch, so a series the batch covers

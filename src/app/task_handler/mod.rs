@@ -22,8 +22,8 @@ impl DicomBrowserApp {
     /// The three phases below run in this exact order every call, and that
     /// order is load-bearing (see CLAUDE.md's `SeriesViewerDone`/
     /// `MprVolumeReady` worker-completion-contract note): `drain_task_results`
-    /// only *marks* a tab done (`pending_done.insert`) when `SeriesViewerDone`
-    /// arrives, buffering frames into `frame_inbox` as they stream in;
+    /// only *marks* a tab done (`tab_pending.done.insert`) when `SeriesViewerDone`
+    /// arrives, buffering frames into `tab_pending.frame_inbox` as they stream in;
     /// `release_pending_frames` then hands that whole buffer to the viewers;
     /// only once a "done" tab's inbox is fully empty does
     /// `finalize_completed_mpr_builds` spawn the volume-build thread. Do not
@@ -69,7 +69,7 @@ impl DicomBrowserApp {
         self.release_pending_frames();
         self.finalize_completed_mpr_builds(ui);
 
-        if !self.frame_inbox.is_empty() || !self.pending_done.is_empty() {
+        if !self.tab_pending.frame_inbox.is_empty() || !self.tab_pending.done.is_empty() {
             ui.ctx().request_repaint();
         }
     }
@@ -203,68 +203,68 @@ impl DicomBrowserApp {
                     ui,
                 ),
                 TaskResult::InstanceFileReady {
-                    tab_idx,
+                    tab_id,
                     series_desc,
                     inst_num,
                     result,
-                } => self.on_instance_file_ready(tab_idx, series_desc, inst_num, result),
-                TaskResult::SeriesViewerWl { tab_idx, wc, ww } => {
-                    self.on_series_viewer_wl(tab_idx, wc, ww)
+                } => self.on_instance_file_ready(tab_id, series_desc, inst_num, result),
+                TaskResult::SeriesViewerWl { tab_id, wc, ww } => {
+                    self.on_series_viewer_wl(tab_id, wc, ww)
                 }
-                TaskResult::SeriesViewerTotal { tab_idx, total } => {
-                    self.on_series_viewer_total(tab_idx, total)
+                TaskResult::SeriesViewerTotal { tab_id, total } => {
+                    self.on_series_viewer_total(tab_id, total)
                 }
                 TaskResult::SeriesViewerRetrieveProgress {
-                    tab_idx,
+                    tab_id,
                     retrieved,
                     total,
-                } => self.on_series_viewer_retrieve_progress(tab_idx, retrieved, total),
+                } => self.on_series_viewer_retrieve_progress(tab_id, retrieved, total),
                 TaskResult::SeriesViewerFrame {
-                    tab_idx,
+                    tab_id,
                     instance_order,
                     frame_in_instance,
                     frame,
                     sop_uid,
                 } => self.on_series_viewer_frame(
-                    tab_idx,
+                    tab_id,
                     instance_order,
                     frame_in_instance,
                     frame,
                     sop_uid,
                 ),
-                TaskResult::SeriesViewerError { tab_idx, error } => {
-                    self.on_series_viewer_error(tab_idx, error)
+                TaskResult::SeriesViewerError { tab_id, error } => {
+                    self.on_series_viewer_error(tab_id, error)
                 }
-                TaskResult::SeriesViewerWarning { tab_idx, message } => {
-                    self.on_series_viewer_warning(tab_idx, message)
+                TaskResult::SeriesViewerWarning { tab_id, message } => {
+                    self.on_series_viewer_warning(tab_id, message)
                 }
-                TaskResult::SeriesViewerDone { tab_idx } => self.on_series_viewer_done(tab_idx),
+                TaskResult::SeriesViewerDone { tab_id } => self.on_series_viewer_done(tab_id),
                 TaskResult::SeriesViewerSpacing {
-                    tab_idx,
+                    tab_id,
                     spacing_mm,
-                } => self.on_series_viewer_spacing(tab_idx, spacing_mm),
-                TaskResult::SeriesViewerIop { tab_idx, iop } => {
-                    self.on_series_viewer_iop(tab_idx, iop)
+                } => self.on_series_viewer_spacing(tab_id, spacing_mm),
+                TaskResult::SeriesViewerIop { tab_id, iop } => {
+                    self.on_series_viewer_iop(tab_id, iop)
                 }
                 TaskResult::SeriesViewerPatientPosition {
-                    tab_idx,
+                    tab_id,
                     patient_position,
-                } => self.on_series_viewer_patient_position(tab_idx, patient_position),
-                TaskResult::SeriesViewerModality { tab_idx, modality } => {
-                    self.on_series_viewer_modality(tab_idx, modality)
+                } => self.on_series_viewer_patient_position(tab_id, patient_position),
+                TaskResult::SeriesViewerModality { tab_id, modality } => {
+                    self.on_series_viewer_modality(tab_id, modality)
                 }
-                TaskResult::SeriesViewerMrAcquisition { tab_idx, mr } => {
-                    self.on_series_viewer_mr_acquisition(tab_idx, mr)
+                TaskResult::SeriesViewerMrAcquisition { tab_id, mr } => {
+                    self.on_series_viewer_mr_acquisition(tab_id, mr)
                 }
                 TaskResult::SeriesViewerNativeRef {
-                    tab_idx,
+                    tab_id,
                     study_uid,
                     series_uid,
                     sop_uid,
                     sop_class_uid,
                     modality,
                 } => self.on_series_viewer_native_ref(
-                    tab_idx,
+                    tab_id,
                     study_uid,
                     series_uid,
                     sop_uid,
@@ -272,43 +272,43 @@ impl DicomBrowserApp {
                     modality,
                 ),
                 TaskResult::MprBuildProgress {
-                    tab_idx,
+                    tab_id,
                     done,
                     total,
-                } => self.on_mpr_build_progress(tab_idx, done, total),
-                TaskResult::MprVolumeReady { tab_idx, volume } => {
-                    self.on_mpr_volume_ready(tab_idx, volume)
+                } => self.on_mpr_build_progress(tab_id, done, total),
+                TaskResult::MprVolumeReady { tab_id, volume } => {
+                    self.on_mpr_volume_ready(tab_id, volume)
                 }
-                TaskResult::MprSliceSopUids { tab_idx, sop_uids } => {
-                    self.on_mpr_slice_sop_uids(tab_idx, sop_uids)
+                TaskResult::MprSliceSopUids { tab_id, sop_uids } => {
+                    self.on_mpr_slice_sop_uids(tab_id, sop_uids)
                 }
                 TaskResult::Structures3DReady {
-                    tab_idx,
+                    tab_id,
                     structures,
                     label,
-                } => self.on_structures3d_ready(tab_idx, structures, label),
+                } => self.on_structures3d_ready(tab_id, structures, label),
                 TaskResult::DoseOverlayReady {
-                    tab_idx,
+                    tab_id,
                     overlay,
                     dose_comment,
-                } => self.on_dose_overlay_ready(tab_idx, overlay, dose_comment),
+                } => self.on_dose_overlay_ready(tab_id, overlay, dose_comment),
                 TaskResult::DoseSelectionReady {
-                    tab_idx,
+                    tab_id,
                     overlay,
                     decoded,
                     shown_indices,
                     label,
-                } => self.on_dose_selection_ready(tab_idx, overlay, decoded, shown_indices, label),
-                TaskResult::RtTabLabel { tab_idx, label } => self.on_rt_tab_label(tab_idx, label),
-                TaskResult::RtPlanReady { tab_idx, plan } => self.on_rt_plan_ready(tab_idx, plan),
-                TaskResult::RtPlanForMlcTab { tab_idx, plan } => {
-                    self.on_rt_plan_for_mlc_tab(tab_idx, plan)
+                } => self.on_dose_selection_ready(tab_id, overlay, decoded, shown_indices, label),
+                TaskResult::RtTabLabel { tab_id, label } => self.on_rt_tab_label(tab_id, label),
+                TaskResult::RtPlanReady { tab_id, plan } => self.on_rt_plan_ready(tab_id, plan),
+                TaskResult::RtPlanForMlcTab { tab_id, plan } => {
+                    self.on_rt_plan_for_mlc_tab(tab_id, plan)
                 }
-                TaskResult::DoseRefOverviewReady { tab_idx, overview } => {
-                    self.on_dose_ref_overview_ready(tab_idx, overview)
+                TaskResult::DoseRefOverviewReady { tab_id, overview } => {
+                    self.on_dose_ref_overview_ready(tab_id, overview)
                 }
-                TaskResult::FhirResourceReady { tab_idx, result } => {
-                    self.on_fhir_resource_ready(tab_idx, result)
+                TaskResult::FhirResourceReady { tab_id, result } => {
+                    self.on_fhir_resource_ready(tab_id, result)
                 }
                 TaskResult::ReferencesLoaded {
                     browser_id,
@@ -316,14 +316,14 @@ impl DicomBrowserApp {
                     result,
                 } => self.on_references_loaded(browser_id, sop_uid, result),
                 TaskResult::RegParsed {
-                    tab_idx,
+                    tab_id,
                     backend,
                     primary_series_uid,
                     primary_study_uid,
                     reg_matrix,
                     reg_matrix_inv,
                 } => self.on_reg_parsed(
-                    tab_idx,
+                    tab_id,
                     backend,
                     primary_series_uid,
                     primary_study_uid,
@@ -332,7 +332,7 @@ impl DicomBrowserApp {
                     ui,
                 ),
                 TaskResult::RegSecondaryVolumeReady {
-                    tab_idx,
+                    tab_id,
                     volume,
                     iop,
                     reg_matrix,
@@ -340,7 +340,7 @@ impl DicomBrowserApp {
                     wc,
                     ww,
                 } => self.on_reg_secondary_volume_ready(
-                    tab_idx,
+                    tab_id,
                     volume,
                     iop,
                     reg_matrix,
@@ -348,42 +348,73 @@ impl DicomBrowserApp {
                     wc,
                     ww,
                 ),
-                TaskResult::BaseImageSetsReady { tab_idx, sets } => {
-                    self.on_base_image_sets_ready(tab_idx, sets)
+                TaskResult::BaseImageSetsReady { tab_id, sets } => {
+                    self.on_base_image_sets_ready(tab_id, sets)
                 }
-                TaskResult::RegViewerError { tab_idx, error } => {
-                    self.on_reg_viewer_error(tab_idx, error)
+                TaskResult::BaseImageSetLoaded {
+                    tab_id,
+                    series_uid,
+                    result,
+                } => self.on_base_image_set_loaded(tab_id, series_uid, result),
+                TaskResult::RtImageReady {
+                    tab_id,
+                    sop_uid,
+                    image,
+                } => self.on_rt_image_loaded(tab_id, sop_uid, Ok(*image)),
+                TaskResult::RtImageFailed {
+                    tab_id,
+                    sop_uid,
+                    error,
+                } => self.on_rt_image_loaded(tab_id, sop_uid, Err(error)),
+                TaskResult::RegViewerError { tab_id, error } => {
+                    self.on_reg_viewer_error(tab_id, error)
                 }
-                TaskResult::RegViewerStatus { tab_idx, message } => {
-                    self.on_reg_viewer_status(tab_idx, message)
+                TaskResult::RegViewerStatus { tab_id, message } => {
+                    self.on_reg_viewer_status(tab_id, message)
                 }
                 TaskResult::DiffViewerReady {
-                    tab_idx,
+                    tab_id,
                     result: boxed_result,
-                } => self.on_diff_viewer_ready(tab_idx, boxed_result),
-                TaskResult::RtBundlesCached { tab_idx, update } => {
-                    self.on_rt_bundles_cached(tab_idx, update)
+                } => self.on_diff_viewer_ready(tab_id, boxed_result),
+                TaskResult::RtBundlesCached { tab_id, update } => {
+                    self.on_rt_bundles_cached(tab_id, update)
                 }
-                TaskResult::RtBundlesProgress { tab_idx, update } => {
-                    self.on_rt_bundles_progress(tab_idx, update)
+                TaskResult::RtBundlesProgress { tab_id, update } => {
+                    self.on_rt_bundles_progress(tab_id, update)
                 }
-                TaskResult::RtBundlesPhase2 { tab_idx, update } => {
-                    self.on_rt_bundles_phase2(tab_idx, update)
+                TaskResult::RtBundlesPhase2 { tab_id, update } => {
+                    self.on_rt_bundles_phase2(tab_id, update)
                 }
+                TaskResult::ObjectDownload {
+                    tab_id,
+                    sop_uid,
+                    download,
+                } => self.on_object_download(tab_id, sop_uid, download),
+                TaskResult::RtBundlePreviewPass {
+                    tab_id,
+                    generation,
+                    pass,
+                    previews,
+                } => self.on_rt_bundle_preview_pass(tab_id, generation, pass, previews),
+                TaskResult::RtBundlesTransfer {
+                    tab_id,
+                    generation,
+                    transfer,
+                } => self.on_rt_bundles_transfer(tab_id, generation, transfer),
                 TaskResult::RtBundlesError {
-                    tab_idx,
+                    tab_id,
                     generation,
                     message,
-                } => self.on_rt_bundles_error(tab_idx, generation, message),
+                } => self.on_rt_bundles_error(tab_id, generation, message),
                 TaskResult::SeriesOverviewRows {
-                    tab_idx,
+                    tab_id,
                     generation,
                     replace,
                     rows,
                     study_uid,
                     tree_series,
                 } => self.on_series_overview_rows(
-                    tab_idx,
+                    tab_id,
                     generation,
                     replace,
                     rows,
@@ -403,41 +434,41 @@ impl DicomBrowserApp {
                     entries,
                 } => self.on_tree_series_refreshed(&browser_ids, entries),
                 TaskResult::SeriesOverviewRefreshDone {
-                    tab_idx,
+                    tab_id,
                     generation,
                     study_uids,
                 } => {
-                    self.on_series_overview_refresh_done(tab_idx, generation, &study_uids, ui.ctx())
+                    self.on_series_overview_refresh_done(tab_id, generation, &study_uids, ui.ctx())
                 }
                 TaskResult::SeriesOverviewQueryDone {
-                    tab_idx,
+                    tab_id,
                     generation,
                     live_uids,
                     error,
                 } => self.on_series_overview_query_done(
-                    tab_idx,
+                    tab_id,
                     generation,
                     live_uids,
                     error,
                     ui.ctx(),
                 ),
                 TaskResult::SeriesOverviewRegistrations {
-                    tab_idx,
+                    tab_id,
                     generation,
                     batch,
-                } => self.on_series_overview_registrations(tab_idx, generation, batch, ui.ctx()),
+                } => self.on_series_overview_registrations(tab_id, generation, batch, ui.ctx()),
                 TaskResult::SeriesOverviewThumb {
-                    tab_idx,
+                    tab_id,
                     generation,
                     series_uid,
                     thumb,
                     sop_uid,
-                } => self.on_series_overview_thumb(tab_idx, generation, series_uid, thumb, sop_uid),
+                } => self.on_series_overview_thumb(tab_id, generation, series_uid, thumb, sop_uid),
                 TaskResult::SeriesOverviewThumbsDone {
-                    tab_idx,
+                    tab_id,
                     generation,
                     pool_id,
-                } => self.on_series_overview_thumbs_done(tab_idx, generation, pool_id),
+                } => self.on_series_overview_thumbs_done(tab_id, generation, pool_id),
                 TaskResult::ZipExtracted {
                     temp_guard,
                     zip_name,

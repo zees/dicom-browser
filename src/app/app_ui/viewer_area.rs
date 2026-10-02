@@ -97,9 +97,18 @@ impl DicomBrowserApp {
             overview_ctx,
             ui,
         );
+        // The strip closes tabs on the vector directly; drop what the app
+        // still holds for them.
+        self.forget_closed_tabs();
         // After the strip, which is where a tab click lands.
         self.remember_active_group_tab(&groups);
         self.handle_tab_actions(actions, ui);
+
+        // Closing the last patient tab (or its last instance tab) closes the
+        // whole Viewer area rather than leaving an empty one behind.
+        if self.instance_tabs.is_empty() {
+            self.show_viewer = false;
+        }
     }
 
     /// Which patient tab is showing: the one holding the active viewer tab.
@@ -139,9 +148,7 @@ impl DicomBrowserApp {
                 PatientTabAction::CloseGroup(g) => {
                     let Some(group) = groups.get(g) else { continue };
                     for &i in group.tabs.iter().rev() {
-                        if i < self.instance_tabs.len() {
-                            self.instance_tabs.remove(i);
-                        }
+                        self.remove_tab(i);
                     }
                     self.active_tab = self
                         .active_tab

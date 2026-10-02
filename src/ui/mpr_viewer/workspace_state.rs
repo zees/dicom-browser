@@ -25,6 +25,7 @@ fn info_pane_to_str(p: InfoPaneKind) -> &'static str {
         InfoPaneKind::RoiTable => "roi",
         InfoPaneKind::DoseWash => "dose",
         InfoPaneKind::Markers => "markers",
+        InfoPaneKind::Images => "images",
         InfoPaneKind::Registration => "registration",
         InfoPaneKind::Dvh => "dvh",
         InfoPaneKind::MlcView => "mlc",
@@ -37,6 +38,7 @@ fn info_pane_from_str(s: &str) -> Option<InfoPaneKind> {
         "roi" => InfoPaneKind::RoiTable,
         "dose" => InfoPaneKind::DoseWash,
         "markers" => InfoPaneKind::Markers,
+        "images" => InfoPaneKind::Images,
         "registration" => InfoPaneKind::Registration,
         "dvh" => InfoPaneKind::Dvh,
         "mlc" => InfoPaneKind::MlcView,
@@ -112,13 +114,20 @@ impl MprViewer {
             })
             .collect();
 
-        let selected_base_label = if self.selected_base > 0 {
-            self.alt_bases
-                .get(self.selected_base - 1)
-                .map(|b| b.label.clone())
-        } else {
-            None
-        };
+        // KOS sets are re-found by label; bundle sets by series UID, since
+        // their labels come from the overview and may change (plan-52).
+        let selected_base_label = self
+            .displayed_base()
+            .filter(|b| !b.on_demand)
+            .map(|b| b.label.clone());
+        let selected_base_series_uid = self
+            .base_select_pending()
+            .map(str::to_owned)
+            .or_else(|| {
+                self.displayed_base()
+                    .filter(|b| b.on_demand)
+                    .map(|b| b.series_uid.clone())
+            });
 
         MprState {
             window_center: self.window_center,
@@ -147,6 +156,7 @@ impl MprViewer {
             dvh_sort_alphabetical: self.dvh_sort_alphabetical,
             dvh_dose_axis_gy: self.dvh_dose_axis_gy,
             selected_base_label,
+            selected_base_series_uid,
             dose_shown: self.rt_dose_selection.as_ref().map(|d| d.shown.clone()),
             reg_blend: Some(self.reg_blend),
             reg_show_primary: Some(self.reg_show_primary),
@@ -358,6 +368,9 @@ impl MprViewer {
             && let Some(idx) = self.alt_bases.iter().position(|b| &b.label == label)
         {
             self.select_base(idx + 1);
+        }
+        if st.selected_base_series_uid.is_some() {
+            self.set_pending_base_selection(st.selected_base_series_uid.clone());
         }
 
         // Dose selection: re-apply the shown subset through the normal pipeline.

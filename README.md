@@ -1,6 +1,8 @@
 # DICOM Browser
 
-A DICOM-Query-Browser written in Rust using `egui` / `eframe`.
+![](img/DICOM_Browser.png)
+
+A DICOM Browser written in Rust working on multiple backends.
 
 ## Motivation
 
@@ -9,7 +11,7 @@ The main motivations for this project are:
 - Create a viewer that natively supports DICOMWeb
 - Create an application that natively can handle TLS encrypted connections
 - Create an application that can work with DIMSE, DICOMWeb and file system interchangeably
-- ... and while doing all of the provide some "amenities" (see below)
+- ... and while doing all of the provide some viewing "amenities" (see below)
 
 ## Features
 

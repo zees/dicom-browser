@@ -14,9 +14,12 @@ mod conformity;
 mod dose_layer;
 mod dvh;
 mod geometry;
+mod image_sets;
 mod info_pane;
 pub(crate) mod linac_room;
+mod object_downloads;
 mod orientation_figure;
+mod rt_images;
 mod slice_extraction;
 mod structure_cache;
 mod structure_masks;
@@ -56,6 +59,10 @@ pub use types::{
     GeometryItem, GeometryTool, LoadedInstanceRef, PatientInfo, PendingVolumeMeta, PointMarker,
     RtBundleDisplayInfo, RtDoseSelection,
 };
+pub use image_sets::{
+    BaseImageSet, BaseSetState, BundleImageSets, BundleImageSetsStatus,
+    LoadedBaseSet,
+};
 pub use viewport_render::labels::anatomical_edge_labels;
 
 /// Default opacity of the 3D pane's isodose shells. Low enough that a nested
@@ -89,21 +96,6 @@ pub const ISODOSE_ALPHA_RANGE: std::ops::RangeInclusive<f32> = 0.05..=1.0;
 /// dose-wash overlays or RT contour structures become available they can be
 /// pushed into these collections without changing the viewer's core
 /// architecture.
-/// An alternate background image set that can be swapped in behind the fixed
-/// overlays. Displayed by reslicing `volume` onto the reference grid through
-/// `to_ref_inv` (reference-patient → this-set-patient).
-pub struct BaseImageSet {
-    pub label: String,
-    pub volume: Arc<ImageVolume>,
-    pub iop: [f32; 6],
-    pub to_ref_inv: [[f32; 4]; 4],
-    pub wc: f64,
-    pub ww: f64,
-    /// False when no registration relates this set to the overlay frame; the
-    /// selector shows it disabled.
-    pub placeable: bool,
-}
-
 pub struct MprViewer {
     // ── Raw frames, kept for W/L re-application and streaming build ─────────
     frames: Vec<RawFrame>,
@@ -147,6 +139,9 @@ pub struct MprViewer {
     /// section is collapsed. Only one meta pane can be open at a time.
     active_meta_pane: Option<InfoPaneKind>,
     rt_plan: Option<RtPlan>,
+    /// The bundle's plan-referenced RT Images and their lazy loads, drawn by
+    /// the MLC pane in ROI mode (plan-53).
+    rt_images: rt_images::RtImageState,
     /// PatientPosition (0018,5100) of the loaded image series. The *fallback*
     /// source for the RT beam frame: a plan states its own patient setup, and
     /// that wins where it exists — see [`MprViewer::patient_position`].
@@ -314,9 +309,18 @@ pub struct MprViewer {
     pub alt_bases: Vec<BaseImageSet>,
     /// 0 = native `self.volume`; `k` = `alt_bases[k-1]`.
     pub selected_base: usize,
-    /// Native window/level, saved when switching to an alternate so it can be
-    /// restored on return.
-    native_wl: Option<(f64, f64)>,
+    /// An on-demand set the app should start loading (drained after `show`).
+    pending_base_load: Option<image_sets::BaseSetLoadRequest>,
+    /// Series UID of the set to show as soon as it has loaded.
+    base_select_pending: Option<String>,
+    /// Workspace-restored selection, held until the candidate list holds it.
+    pending_base_selection: Option<String>,
+    /// Set on RT bundle tabs: the Patient Overview that lists their
+    /// registered image sets (plan-52). `None` on every other tab.
+    pub bundle_image_sets: Option<image_sets::BundleImageSets>,
+    /// Native window/level of the MPR views and of the MLC view's image,
+    /// saved when switching to an alternate so they can be restored on return.
+    native_wl: Option<((f64, f64), (f64, f64))>,
 
     /// Texture filter for displayed slice imagery. Controlled via File→Settings.
     pub image_interpolation: ImageInterpolation,
@@ -418,6 +422,12 @@ pub struct MprViewer {
     /// other panels and the OS title bar. Toggled by the button in the
     /// lower-right corner of the viewer.
     pub app_fullscreen: bool,
+
+    /// RT objects (dose, structure set) still downloading for this tab, keyed
+    /// by SOP Instance UID. Shown as their own progress lines, which outlive
+    /// the image series' progress: over a slow link a dose lands minutes after
+    /// the last image, and the tab must not look finished meanwhile.
+    pub object_downloads: std::collections::BTreeMap<String, crate::model::ObjectDownload>,
 }
 
 impl MprViewer {
@@ -486,6 +496,7 @@ impl MprViewer {
             active_info_pane: InfoPaneKind::MlcView,
             active_meta_pane: None,
             rt_plan: None,
+            rt_images: rt_images::RtImageState::default(),
             image_patient_position: None,
             bev_state: BevState::new(),
             three_d_state: three_d::ThreeDState::new(),
@@ -508,6 +519,10 @@ impl MprViewer {
             pending_reg_adjustment: None,
             alt_bases: Vec::new(),
             selected_base: 0,
+            pending_base_load: None,
+            base_select_pending: None,
+            pending_base_selection: None,
+            bundle_image_sets: None,
             native_wl: None,
             image_interpolation: crate::config::AppSettings::load_or_default().image_interpolation,
             dose_interpolation: crate::config::AppSettings::load_or_default().dose_interpolation,
@@ -531,6 +546,7 @@ impl MprViewer {
             hovered_vertex: None,
             maximized_quadrant: None,
             app_fullscreen: false,
+            object_downloads: std::collections::BTreeMap::new(),
         }
     }
 
@@ -720,15 +736,7 @@ impl MprViewer {
 
             // Base-image override: when an alternate set is selected, its pixels
             // fill the background (resampled onto the reference grid).
-            let base_snapshot: Option<BaseOverrideParams> = (self.selected_base > 0)
-                .then(|| self.alt_bases.get(self.selected_base - 1))
-                .flatten()
-                .filter(|b| b.placeable)
-                .map(|b| BaseOverrideParams {
-                    volume: Arc::clone(&b.volume),
-                    iop: b.iop,
-                    matrix_inv: b.to_ref_inv,
-                });
+            let base_snapshot: Option<BaseOverrideParams> = self.base_override_params();
             let base_arc: Arc<Option<BaseOverrideParams>> = Arc::new(base_snapshot);
 
             let mut any_pending = false;

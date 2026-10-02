@@ -66,6 +66,19 @@ pub(in crate::app) enum TabAction {
         tab_idx: usize,
         indices: Vec<usize>,
     },
+    /// Load the background image set the Images pane selected on the MPR tab
+    /// at `tab_idx` (plan-52).
+    LoadBaseImageSet {
+        tab_idx: usize,
+        study_uid: String,
+        series_uid: String,
+    },
+    /// Load the plan-referenced RT Images the MLC pane of the MPR tab at
+    /// `tab_idx` asked for (plan-53).
+    LoadRtImages {
+        tab_idx: usize,
+        images: Vec<crate::model::BundleRtImage>,
+    },
     /// An inline action from the combined Patient Overview tab's panel (Stop /
     /// Resume thumbnails, Rescan, select a series not yet in the tree).
     PatientOverview {
@@ -85,8 +98,9 @@ pub(in crate::app) enum TabAction {
 ///
 /// `visible` holds the *global* `tabs` indices of the active patient group, in
 /// tab order; only those are drawn. Every index that leaves this function —
-/// in a `TabAction`, in `active_tab`, in a widget id — stays a global index
-/// into `tabs`, which is what keeps the `tab_idx` in every `TaskResult` valid.
+/// in a `TabAction`, in `active_tab` — stays a global index into `tabs`, valid
+/// for this frame only. Tabs closed here are removed from `tabs` directly; the
+/// caller then drops their per-tab app state (`forget_closed_tabs`).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::app) fn show_instance_tabs(
     tabs: &mut Vec<ViewerTab>,
@@ -367,7 +381,7 @@ fn draw_one_tab(
     );
     let close_resp = ui.interact(
         close_rect,
-        ui.id().with("tab_close").with(i),
+        ui.id().with("tab_close").with(tab.id),
         Sense::click(),
     );
 
@@ -379,7 +393,7 @@ fn draw_one_tab(
         Pos2::new(close_rect.left() - MENU_SIZE / 2.0, rect.center().y),
         Vec2::new(MENU_SIZE, CLOSE_SIZE),
     );
-    let menu_resp = ui.interact(menu_rect, ui.id().with("tab_menu").with(i), Sense::click());
+    let menu_resp = ui.interact(menu_rect, ui.id().with("tab_menu").with(tab.id), Sense::click());
     let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&menu_resp));
 
     let hovered = body_resp.hovered() && !close_resp.hovered() && !menu_resp.hovered();
@@ -783,10 +797,12 @@ fn collect_diff_targets(tabs: &[ViewerTab]) -> Vec<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::types::TabGroup;
+    use crate::app::types::{TabGroup, TabId};
 
     fn tab(label: &str) -> ViewerTab {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         ViewerTab {
+            id: TabId::for_test(NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
             label: label.to_owned(),
             detail: None,
             origin_address: String::new(),

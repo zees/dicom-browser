@@ -18,7 +18,8 @@ use dicom_object::{DefaultDicomObject, open_file as dicom_open_file};
 
 use crate::backend::trans_move::{
     InstanceRef, Shard, ShardInstance, TransMoveInstance, TransMoveSeries, TransMoveSource,
-    TransMoveSpec, TransMoveTransport, TransMoveUpdate, chunk_into_shards, phase_label,
+    TransMoveSpec, TransMoveStudy, TransMoveTransport, TransMoveUpdate, chunk_into_shards,
+    phase_label,
 };
 use crate::backend::{
     BackendError, CMovePushScope, DicomBackend, Instance, SendRsScope, SendRsStatus, Series,
@@ -678,28 +679,8 @@ fn run_send_rs_push(
             break 'studies;
         }
 
-        // Determine scope variant as owned strings, reconstructed fresh each time needed.
-        // Single-series, single-instance → Instances scope; single-series → Series scope; else Studies.
-        let study_uid_owned = study.study_uid.clone();
-        let scope_series_uid: Option<String> = if study.series.len() == 1 {
-            Some(study.series[0].series_uid.clone())
-        } else {
-            None
-        };
-        let is_single_instance = study.series.len() == 1 && study.series[0].instances.len() == 1;
-
-        let make_scope = || -> SendRsScope<'_> {
-            match (&scope_series_uid, is_single_instance) {
-                (Some(series_uid), true) => SendRsScope::Instances {
-                    study_uid: &study_uid_owned,
-                    series_uid,
-                },
-                (Some(_), false) => SendRsScope::Series {
-                    study_uid: &study_uid_owned,
-                },
-                (None, _) => SendRsScope::Studies,
-            }
-        };
+        let target = SendRsTarget::for_study(study);
+        let is_single_instance = matches!(target, SendRsTarget::Instance { .. });
 
         let label: String = if is_single_instance {
             let s = &study.series[0];
@@ -717,7 +698,8 @@ fn run_send_rs_push(
         });
         ctx.request_repaint();
 
-        let post_result = capable.post_send_request(make_scope(), &tx_uid, &destination_url, &[]);
+        let post_result =
+            capable.post_send_request(target.scope(), &tx_uid, &destination_url, &target.filter());
         let initial = match post_result {
             Ok(r) => r,
             Err(e) => {
@@ -768,7 +750,7 @@ fn run_send_rs_push(
                 break;
             }
 
-            let poll_result = capable.get_send_result(make_scope(), &tx_uid);
+            let poll_result = capable.get_send_result(target.scope(), &tx_uid);
             match poll_result {
                 Err(e) => {
                     total_errors += 1;
@@ -814,6 +796,82 @@ fn run_send_rs_push(
         total_errors,
     });
     ctx.request_repaint();
+}
+
+/// What one SEND-RS transaction covers.
+///
+/// The target resource of a send request names a *collection* — `…/studies`,
+/// `…/studies/{s}/series`, `…/studies/{s}/series/{r}/instances` — and the
+/// origin server sends every match of the request's QIDO-style filter within
+/// it. Unfiltered, `/studies/send-requests/{tx}` is the whole archive, so
+/// every target carries the UID filter that narrows it to the selection.
+///
+/// Built on how `TransMoveSpec` is filled (`app/trans_move.rs`): a selected
+/// study or series lists everything loaded under it, so the only proper subset
+/// a spec can express is a single instance. A study with one series is sent
+/// as that series, and a series with one instance as that instance — the same
+/// objects either way.
+#[derive(Debug, Clone, PartialEq)]
+enum SendRsTarget {
+    Study {
+        study_uid: String,
+    },
+    Series {
+        study_uid: String,
+        series_uid: String,
+    },
+    Instance {
+        study_uid: String,
+        series_uid: String,
+        sop_uid: String,
+    },
+}
+
+impl SendRsTarget {
+    fn for_study(study: &TransMoveStudy) -> Self {
+        let study_uid = study.study_uid.clone();
+        let [series] = study.series.as_slice() else {
+            return SendRsTarget::Study { study_uid };
+        };
+        let series_uid = series.series_uid.clone();
+        match series.instances.as_slice() {
+            [instance] => SendRsTarget::Instance {
+                study_uid,
+                series_uid,
+                sop_uid: instance.sop_uid.clone(),
+            },
+            _ => SendRsTarget::Series {
+                study_uid,
+                series_uid,
+            },
+        }
+    }
+
+    fn scope(&self) -> SendRsScope<'_> {
+        match self {
+            SendRsTarget::Study { .. } => SendRsScope::Studies,
+            SendRsTarget::Series { study_uid, .. } => SendRsScope::Series { study_uid },
+            SendRsTarget::Instance {
+                study_uid,
+                series_uid,
+                ..
+            } => SendRsScope::Instances {
+                study_uid,
+                series_uid,
+            },
+        }
+    }
+
+    /// The matching key that narrows [`Self::scope`]'s collection to exactly
+    /// this target.
+    fn filter(&self) -> Vec<(String, String)> {
+        let (key, uid) = match self {
+            SendRsTarget::Study { study_uid } => ("StudyInstanceUID", study_uid),
+            SendRsTarget::Series { series_uid, .. } => ("SeriesInstanceUID", series_uid),
+            SendRsTarget::Instance { sop_uid, .. } => ("SOPInstanceUID", sop_uid),
+        };
+        vec![(key.to_owned(), uid.clone())]
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -997,5 +1055,93 @@ mod tests {
         assert_eq!(stored.len(), 7, "expected 7 files stored by storescp");
         // One phase per rank, in RT dependency order regardless of input order.
         assert_eq!(phase_labels, vec!["CT", "RTStruct", "RTPlan", "RTDose"]);
+    }
+
+    fn spec_study(series: &[&[&str]]) -> TransMoveStudy {
+        TransMoveStudy {
+            study_uid: "1.2.3".to_owned(),
+            series: series
+                .iter()
+                .enumerate()
+                .map(|(n, sops)| TransMoveSeries {
+                    series_uid: format!("1.2.3.{n}"),
+                    series_label: String::new(),
+                    modality: String::new(),
+                    instances: sops
+                        .iter()
+                        .map(|sop| TransMoveInstance {
+                            sop_uid: (*sop).to_owned(),
+                            sop_class_uid: String::new(),
+                            instance_number: String::new(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    fn filter_of(study: &TransMoveStudy) -> Vec<(String, String)> {
+        SendRsTarget::for_study(study).filter()
+    }
+
+    /// A study whose series were never loaded is still narrowed to that study —
+    /// the unfiltered `/studies` collection is the whole archive.
+    #[test]
+    fn send_rs_study_without_loaded_series_is_filtered_by_study() {
+        let study = spec_study(&[]);
+        let target = SendRsTarget::for_study(&study);
+        assert!(matches!(target.scope(), SendRsScope::Studies));
+        assert_eq!(
+            target.filter(),
+            [("StudyInstanceUID".to_owned(), "1.2.3".to_owned())]
+        );
+    }
+
+    #[test]
+    fn send_rs_multi_series_study_is_filtered_by_study() {
+        let study = spec_study(&[&["1.1"], &["2.1", "2.2"]]);
+        assert!(matches!(
+            SendRsTarget::for_study(&study).scope(),
+            SendRsScope::Studies
+        ));
+        assert_eq!(
+            filter_of(&study),
+            [("StudyInstanceUID".to_owned(), "1.2.3".to_owned())]
+        );
+    }
+
+    /// One series — loaded or not — is that series of that study, not every
+    /// series in the study.
+    #[test]
+    fn send_rs_single_series_is_filtered_by_series() {
+        for sops in [&[][..], &["1.1", "1.2", "1.3"][..]] {
+            let study = spec_study(&[sops]);
+            let target = SendRsTarget::for_study(&study);
+            assert!(
+                matches!(target.scope(), SendRsScope::Series { study_uid: "1.2.3" }),
+                "{target:?}"
+            );
+            assert_eq!(
+                target.filter(),
+                [("SeriesInstanceUID".to_owned(), "1.2.3.0".to_owned())]
+            );
+        }
+    }
+
+    #[test]
+    fn send_rs_single_instance_is_filtered_by_sop_instance() {
+        let study = spec_study(&[&["1.1"]]);
+        let target = SendRsTarget::for_study(&study);
+        assert!(matches!(
+            target.scope(),
+            SendRsScope::Instances {
+                study_uid: "1.2.3",
+                series_uid: "1.2.3.0"
+            }
+        ));
+        assert_eq!(
+            target.filter(),
+            [("SOPInstanceUID".to_owned(), "1.1".to_owned())]
+        );
     }
 }

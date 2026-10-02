@@ -1,3 +1,4 @@
+use crate::app::types::TabId;
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 
@@ -5,11 +6,12 @@ use dicom_core::Tag;
 use log::{info, warn};
 use ndarray::{Array3, Axis, Zip};
 
-use crate::backend::DicomBackend;
+use crate::backend::{DicomBackend, RetrieveRef};
 use crate::model::{
     Colormap, DecodedDose, ImageVolume, OverlayLayer, RtDoseInfo, default_dose_stops,
 };
 
+use super::object_download::{DownloadReport, retrieve_reporting};
 use super::types::TaskResult;
 
 // ── DICOM tags ────────────────────────────────────────────────────────────────
@@ -40,7 +42,7 @@ pub(super) fn load_dose_overlay(
     series_uid: String,
     sop_uid: String,
     sop_class_uid: String,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
@@ -51,6 +53,11 @@ pub(super) fn load_dose_overlay(
         &sop_uid,
         &sop_class_uid,
         &mut FirstImageGate::open(),
+        &DownloadReport {
+            tab_id,
+            tx: &tx,
+            ctx: &ctx,
+        },
     ) {
         Ok((decoded, dose_comment)) => {
             let label = if dose_comment.is_empty() {
@@ -60,14 +67,14 @@ pub(super) fn load_dose_overlay(
             };
             let overlay = Box::new(dose_overlay_layer(&decoded, label));
             let _ = tx.send(TaskResult::DoseOverlayReady {
-                tab_idx,
+                tab_id,
                 overlay,
                 dose_comment,
             });
         }
         Err(e) => {
             let _ = tx.send(TaskResult::SeriesViewerError {
-                tab_idx,
+                tab_id,
                 error: format!("RT Dose load failed: {e}"),
             });
         }
@@ -86,7 +93,7 @@ pub(super) fn load_dose_as_primary(
     series_uid: String,
     sop_uid: String,
     sop_class_uid: String,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
@@ -97,19 +104,24 @@ pub(super) fn load_dose_as_primary(
         &sop_uid,
         &sop_class_uid,
         &mut FirstImageGate::open(),
+        &DownloadReport {
+            tab_id,
+            tx: &tx,
+            ctx: &ctx,
+        },
     ) {
         Ok((decoded, dose_comment)) => {
-            send_dose_as_primary(&tx, tab_idx, &decoded);
+            send_dose_as_primary(&tx, tab_id, &decoded);
             if !dose_comment.is_empty() {
                 let _ = tx.send(TaskResult::RtTabLabel {
-                    tab_idx,
+                    tab_id,
                     label: dose_comment,
                 });
             }
         }
         Err(e) => {
             let _ = tx.send(TaskResult::SeriesViewerError {
-                tab_idx,
+                tab_id,
                 error: format!("RT Dose load failed: {e}"),
             });
         }
@@ -120,23 +132,23 @@ pub(super) fn load_dose_as_primary(
 /// Deliver a decoded dose grid as the primary MPR volume via the standard
 /// message sequence. Per the worker invariant, `SeriesViewerDone` must NOT be
 /// sent for in-memory volumes.
-fn send_dose_as_primary(tx: &mpsc::Sender<TaskResult>, tab_idx: usize, decoded: &DecodedDose) {
+fn send_dose_as_primary(tx: &mpsc::Sender<TaskResult>, tab_id: TabId, decoded: &DecodedDose) {
     let _ = tx.send(TaskResult::SeriesViewerSpacing {
-        tab_idx,
+        tab_id,
         spacing_mm: decoded.volume.spacing,
     });
     let _ = tx.send(TaskResult::SeriesViewerIop {
-        tab_idx,
+        tab_id,
         iop: decoded.iop,
     });
     let wc = (decoded.max_gy / 2.0) as f64;
     let ww = decoded.max_gy.max(1.0) as f64;
-    let _ = tx.send(TaskResult::SeriesViewerWl { tab_idx, wc, ww });
+    let _ = tx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
     // `ImageVolume` is deliberately not `Clone`; rebuild it from parts (the
     // voxel array clone is the unavoidable cost of handing over ownership).
     let v = decoded.volume.as_ref();
     let _ = tx.send(TaskResult::MprVolumeReady {
-        tab_idx,
+        tab_id,
         volume: ImageVolume {
             data: v.data.clone(),
             spacing: v.spacing,
@@ -183,7 +195,7 @@ pub(super) fn load_dose_selection(
     cached: HashMap<String, DecodedDose>,
     as_primary: bool,
     mut gate: FirstImageGate,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
@@ -200,7 +212,7 @@ pub(super) fn load_dose_selection(
                 None => fo_ref = Some(&info.frame_of_reference_uid),
                 Some(f) if f != info.frame_of_reference_uid => {
                     let _ = tx.send(TaskResult::SeriesViewerError {
-                        tab_idx,
+                        tab_id,
                         error:
                             "Selected doses use different frames of reference and cannot be summed."
                                 .to_owned(),
@@ -221,6 +233,11 @@ pub(super) fn load_dose_selection(
                 &info.sop_uid,
                 &info.sop_class_uid,
                 &mut gate,
+                &DownloadReport {
+                    tab_id,
+                    tx: &tx,
+                    ctx: &ctx,
+                },
             ) {
                 Ok((decoded, _comment)) => {
                     newly_decoded.push((info.sop_uid.clone(), decoded.clone()));
@@ -242,7 +259,7 @@ pub(super) fn load_dose_selection(
 
     if grids.is_empty() {
         let _ = tx.send(TaskResult::SeriesViewerError {
-            tab_idx,
+            tab_id,
             error: "None of the selected RT Doses could be loaded.".to_owned(),
         });
         ctx.request_repaint();
@@ -255,7 +272,7 @@ pub(super) fn load_dose_selection(
             Ok(c) => c,
             Err(e) => {
                 let _ = tx.send(TaskResult::SeriesViewerError {
-                    tab_idx,
+                    tab_id,
                     error: format!("RT Dose sum failed: {e}"),
                 });
                 ctx.request_repaint();
@@ -275,7 +292,7 @@ pub(super) fn load_dose_selection(
     };
 
     let overlay = if as_primary {
-        send_dose_as_primary(&tx, tab_idx, &combined);
+        send_dose_as_primary(&tx, tab_id, &combined);
         None
     } else {
         let overlay_label = if label.is_empty() {
@@ -287,7 +304,7 @@ pub(super) fn load_dose_selection(
     };
 
     let _ = tx.send(TaskResult::DoseSelectionReady {
-        tab_idx,
+        tab_id,
         overlay,
         decoded: newly_decoded,
         shown_indices,
@@ -597,11 +614,18 @@ fn decode_dose(
     sop_uid: &str,
     sop_class_uid: &str,
     gate: &mut FirstImageGate,
+    report: &DownloadReport,
 ) -> Result<(DecodedDose, String), String> {
     let t_start = std::time::Instant::now();
-    let obj = backend
-        .get_instance_object(study_uid, series_uid, sop_uid, sop_class_uid)
-        .map_err(|e| format!("Could not retrieve RT Dose: {e}"))?;
+    // Shown on the tab while it arrives: a dose can take minutes after the
+    // last image over a slow link.
+    let obj = retrieve_reporting(
+        &**backend,
+        &RetrieveRef::new(study_uid, series_uid, sop_uid, sop_class_uid),
+        "RT Dose",
+        report,
+    )
+    .map_err(|e| format!("Could not retrieve RT Dose: {e}"))?;
     let retrieve_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
     let held = gate.wait();

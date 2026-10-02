@@ -259,6 +259,8 @@ pub enum TreeAction {
         rtstruct_series_uid: Option<String>,
         rtstruct_sop_uid: Option<String>,
         rtstruct_sop_class_uid: Option<String>,
+        /// The bundle's plan-referenced RT Images (plan-53), for the MLC pane.
+        rt_images: Vec<crate::model::BundleRtImage>,
     },
     /// User clicked "View" on a bundle whose primary component is an RT Dose.
     ViewRtDose {
@@ -285,6 +287,8 @@ pub enum TreeAction {
         rtstruct_series_uid: Option<String>,
         rtstruct_sop_uid: Option<String>,
         rtstruct_sop_class_uid: Option<String>,
+        /// The bundle's plan-referenced RT Images (plan-53), for the MLC pane.
+        rt_images: Vec<crate::model::BundleRtImage>,
     },
     /// User selected "View DICOM attributes" on an instance – always opens the
     /// raw attribute tree, regardless of modality (e.g. for SR instances).

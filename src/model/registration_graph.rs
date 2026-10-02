@@ -17,6 +17,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use super::matrix4::{Mat4, identity4, invert_4x4, mat_mul};
+
 /// Which kind of registration object a link comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RegKind {
@@ -37,12 +39,18 @@ impl RegKind {
 
 /// One side of a registration: the frame of reference it describes and the
 /// series its referenced images belong to.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RegSide {
     pub for_uid: String,
     /// Series of the images this side references, in first-reference order.
     /// Empty when the REG names only a frame of reference for this side.
     pub series_uids: Vec<String>,
+    /// This side's Frame of Reference Transformation Matrix: its frame →
+    /// the REG's registered frame (row-major, see `model::matrix4`). `None`
+    /// for deformable REGs and for a missing, non-`RIGID` or unreadable
+    /// matrix.
+    #[serde(default)]
+    pub matrix: Option<[[f32; 4]; 4]>,
 }
 
 impl RegSide {
@@ -54,7 +62,7 @@ impl RegSide {
 }
 
 /// A REG instance reduced to what the graph needs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParsedRegistration {
     pub study_uid: String,
     pub series_uid: String,
@@ -262,6 +270,175 @@ pub fn build_forest(links: &[RegLink], order: &[&str]) -> Vec<RegTree> {
     forest
 }
 
+/// Why an image set in a registration tree cannot be placed under the anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unplaceable {
+    /// A deformable registration lies on the path (plan-51).
+    Deformable,
+    /// A REG on the path carries no usable rigid matrix for a side.
+    NoMatrix,
+    /// A matrix on the path cannot be inverted.
+    Singular,
+}
+
+impl Unplaceable {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Unplaceable::Deformable => "deformable registration — not yet supported",
+            Unplaceable::NoMatrix => "the registration carries no usable rigid matrix",
+            Unplaceable::Singular => "the registration matrix cannot be inverted",
+        }
+    }
+}
+
+/// One image set registered, directly or through a chain, to an anchor series.
+#[derive(Debug, Clone)]
+pub struct ImageSetCandidate {
+    pub series_uid: String,
+    /// Indentation: depth in the registration tree, relative to its root.
+    pub depth: usize,
+    /// The REG used on each edge of the path anchor → candidate, in path order.
+    pub path_regs: Vec<Arc<ParsedRegistration>>,
+    /// Anchor patient mm → this set's patient mm (`BaseImageSet::to_ref_inv`).
+    pub to_ref_inv: Result<Mat4, Unplaceable>,
+}
+
+/// The image sets of the tree that holds `anchor_series`, each with the
+/// transform that places it under the anchor.
+///
+/// The anchor is the node for `anchor_series`; failing that, the first node
+/// (tree order) that some link describes in frame `anchor_for` — so a bundle
+/// whose own series is not registered still finds the tree of its frame. A node
+/// matched that way is itself a candidate (another series in the anchor's
+/// frame). `None` when neither is in any tree.
+///
+/// Candidates come in tree order, the anchor's own node left out. The path
+/// follows the spanning tree (cross links are ignored) and each edge uses its
+/// newest REG.
+pub fn registered_image_sets(
+    forest: &[RegTree],
+    anchor_series: &str,
+    anchor_for: Option<&str>,
+) -> Option<Vec<ImageSetCandidate>> {
+    let by_series = forest.iter().find_map(|t| {
+        t.nodes
+            .iter()
+            .position(|n| n.series_uid == anchor_series)
+            .map(|i| (t, i))
+    });
+    let (tree, anchor) = match by_series {
+        Some(hit) => hit,
+        None => {
+            let frame = anchor_for.filter(|f| !f.is_empty())?;
+            forest.iter().find_map(|t| {
+                t.nodes
+                    .iter()
+                    .position(|n| node_in_frame(t, n, frame))
+                    .map(|i| (t, i))
+            })?
+        }
+    };
+
+    // The anchor's ancestors, anchor first.
+    let mut up = vec![anchor];
+    while let Some(p) = tree.nodes[*up.last().unwrap()].parent {
+        up.push(p);
+    }
+
+    let mut out = Vec::new();
+    for (c, node) in tree.nodes.iter().enumerate() {
+        if c == anchor && node.series_uid == anchor_series {
+            continue;
+        }
+        // Climb from the candidate to the first common ancestor.
+        let mut down = vec![c];
+        let lca_at = loop {
+            let here = *down.last().unwrap();
+            if let Some(k) = up.iter().position(|&a| a == here) {
+                break k;
+            }
+            match tree.nodes[here].parent {
+                Some(p) => down.push(p),
+                None => unreachable!("every node of a tree reaches its root"),
+            }
+        };
+        down.pop(); // the common ancestor, already the end of `up[..=lca_at]`
+        let path: Vec<usize> = up[..=lca_at]
+            .iter()
+            .copied()
+            .chain(down.into_iter().rev())
+            .collect();
+
+        let mut acc: Result<Mat4, Unplaceable> = Ok(identity4());
+        let mut path_regs = Vec::new();
+        for w in path.windows(2) {
+            let (from, to) = (w[0], w[1]);
+            let child = if tree.nodes[from].parent == Some(to) {
+                from
+            } else {
+                to
+            };
+            let Some(link) = newest(&tree.nodes[child].to_parent) else {
+                continue;
+            };
+            path_regs.push(Arc::clone(&link.reg));
+            let step = edge_transform(link, &tree.nodes[from].series_uid);
+            acc = match (acc, step) {
+                (Ok(a), Ok(s)) => Ok(mat_mul(&s, &a)),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            };
+        }
+        out.push(ImageSetCandidate {
+            series_uid: node.series_uid.clone(),
+            depth: node.depth,
+            path_regs,
+            to_ref_inv: acc,
+        });
+    }
+    Some(out)
+}
+
+/// Some link of `tree` touching `node` describes it in frame `frame`.
+fn node_in_frame(tree: &RegTree, node: &RegTreeNode, frame: &str) -> bool {
+    let mut links = tree
+        .nodes
+        .iter()
+        .flat_map(|n| n.to_parent.iter().chain(n.cross.iter().flat_map(|(_, l)| l)));
+    links.any(|l| {
+        (l.moving == node.series_uid && l.reg.moving.for_uid == frame)
+            || (l.fixed == node.series_uid && l.reg.fixed.for_uid == frame)
+    })
+}
+
+/// The link of the newest REG (content date/time); the later one on a tie.
+fn newest(links: &[RegLink]) -> Option<&RegLink> {
+    links
+        .iter()
+        .max_by(|a, b| (&a.reg.date, &a.reg.time).cmp(&(&b.reg.date, &b.reg.time)))
+}
+
+/// The step across `link` from the series `from` to the other end:
+/// `inv(M_to) · M_from`, where each `M` maps its side's frame into the REG's
+/// registered frame. Identity when both sides share a frame.
+fn edge_transform(link: &RegLink, from: &str) -> Result<Mat4, Unplaceable> {
+    if link.reg.kind == RegKind::Deformable {
+        return Err(Unplaceable::Deformable);
+    }
+    let (from_side, to_side) = if link.moving == from {
+        (&link.reg.moving, &link.reg.fixed)
+    } else {
+        (&link.reg.fixed, &link.reg.moving)
+    };
+    if !from_side.for_uid.is_empty() && from_side.for_uid == to_side.for_uid {
+        return Ok(identity4());
+    }
+    let (Some(m_from), Some(m_to)) = (from_side.matrix, to_side.matrix) else {
+        return Err(Unplaceable::NoMatrix);
+    };
+    let inv_to = invert_4x4(&m_to).ok_or(Unplaceable::Singular)?;
+    Ok(mat_mul(&inv_to, &m_from))
+}
+
 /// One registration scan's worth of results, as the worker reports them.
 #[derive(Debug, Clone, Default)]
 pub struct RegistrationBatch {
@@ -335,6 +512,7 @@ mod tests {
         RegSide {
             for_uid: String::new(),
             series_uids: series.iter().map(|s| (*s).to_owned()).collect(),
+            matrix: None,
         }
     }
 
@@ -473,6 +651,7 @@ mod tests {
         let frame_side = RegSide {
             for_uid: "FOR-CT".to_owned(),
             series_uids: Vec::new(),
+            matrix: None,
         };
         let regs = vec![reg("r1", side(&["mr"]), frame_side)];
         let frames: HashMap<String, String> = [
@@ -522,5 +701,209 @@ mod tests {
         assert_eq!(state.links[0].moving, "c");
         assert_eq!(state.unusable.len(), 1);
         assert!(!state.needs_frames());
+    }
+
+    // ── registered_image_sets ────────────────────────────────────────────────
+
+    use crate::model::matrix4::{is_identity, transform_point};
+
+    fn shift(x: f32, y: f32, z: f32) -> Mat4 {
+        let mut m = identity4();
+        m[0][3] = x;
+        m[1][3] = y;
+        m[2][3] = z;
+        m
+    }
+
+    /// A rigid REG: `moving` (series, frame, matrix) onto `fixed`.
+    fn rigid(
+        sop: &str,
+        date: &str,
+        moving: (&str, &str, Option<Mat4>),
+        fixed: (&str, &str, Option<Mat4>),
+    ) -> Arc<ParsedRegistration> {
+        let mk = |(s, f, m): (&str, &str, Option<Mat4>)| RegSide {
+            for_uid: f.to_owned(),
+            series_uids: vec![s.to_owned()],
+            matrix: m,
+        };
+        let mut r = (*reg(sop, mk(moving), mk(fixed))).clone();
+        r.date = date.to_owned();
+        Arc::new(r)
+    }
+
+    fn forest_of(regs: &[Arc<ParsedRegistration>], order: &[&str]) -> Vec<RegTree> {
+        build_forest(&resolve_links(regs, &HashMap::new()), order)
+    }
+
+    fn find<'a>(c: &'a [ImageSetCandidate], uid: &str) -> &'a ImageSetCandidate {
+        c.iter().find(|c| c.series_uid == uid).unwrap()
+    }
+
+    fn assert_maps(m: &Mat4, p: [f32; 3], want: [f32; 3]) {
+        let got = transform_point(m, p);
+        for k in 0..3 {
+            assert!((got[k] - want[k]).abs() < 1e-4, "{got:?} != {want:?}");
+        }
+    }
+
+    /// MR is registered onto CT: a point at MR (0,0,0) is CT (10,0,0).
+    fn ct_mr() -> Arc<ParsedRegistration> {
+        rigid(
+            "r1",
+            "20260101",
+            ("mr", "FOR-MR", Some(shift(10.0, 0.0, 0.0))),
+            ("ct", "FOR-CT", Some(identity4())),
+        )
+    }
+
+    #[test]
+    fn anchor_on_the_fixed_side_maps_into_the_moving_set() {
+        let forest = forest_of(&[ct_mr()], &["ct", "mr"]);
+        let c = registered_image_sets(&forest, "ct", None).unwrap();
+        assert_eq!(c.len(), 1, "the anchor itself is not a candidate");
+        let mr = find(&c, "mr");
+        assert_eq!(mr.path_regs.len(), 1);
+        // CT (10,0,0) is MR (0,0,0): to_ref_inv = inv(M_mr) · M_ct.
+        assert_maps(mr.to_ref_inv.as_ref().unwrap(), [10.0, 0.0, 0.0], [0.0; 3]);
+    }
+
+    #[test]
+    fn anchor_on_the_moving_side_gets_the_inverse() {
+        let forest = forest_of(&[ct_mr()], &["ct", "mr"]);
+        let c = registered_image_sets(&forest, "mr", None).unwrap();
+        let ct = find(&c, "ct");
+        assert_maps(ct.to_ref_inv.as_ref().unwrap(), [0.0; 3], [10.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_chain_composes_through_the_middle_set() {
+        // CBCT onto CT (+5 y), MR onto CBCT (+10 x).
+        let regs = [
+            rigid(
+                "r1",
+                "20260101",
+                ("cbct", "FOR-CB", Some(shift(0.0, 5.0, 0.0))),
+                ("ct", "FOR-CT", Some(identity4())),
+            ),
+            rigid(
+                "r2",
+                "20260102",
+                ("mr", "FOR-MR", Some(shift(10.0, 0.0, 0.0))),
+                ("cbct", "FOR-CB", Some(identity4())),
+            ),
+        ];
+        let forest = forest_of(&regs, &["ct", "cbct", "mr"]);
+        let c = registered_image_sets(&forest, "ct", None).unwrap();
+        let mr = find(&c, "mr");
+        assert_eq!(mr.depth, 2);
+        assert_eq!(mr.path_regs.len(), 2);
+        // MR (0,0,0) = CBCT (10,0,0) = CT (10,5,0).
+        assert_maps(mr.to_ref_inv.as_ref().unwrap(), [10.0, 5.0, 0.0], [0.0; 3]);
+    }
+
+    #[test]
+    fn siblings_are_reached_through_their_parent() {
+        let regs = [
+            ct_mr(),
+            rigid(
+                "r2",
+                "20260101",
+                ("pet", "FOR-PT", Some(shift(0.0, 0.0, 7.0))),
+                ("ct", "FOR-CT", Some(identity4())),
+            ),
+        ];
+        let forest = forest_of(&regs, &["ct", "mr", "pet"]);
+        let c = registered_image_sets(&forest, "mr", None).unwrap();
+        let order: Vec<_> = c.iter().map(|c| c.series_uid.as_str()).collect();
+        assert_eq!(order, vec!["ct", "pet"], "tree order");
+        // MR (0,0,0) = CT (10,0,0) = PET (10,0,-7).
+        let pet = find(&c, "pet");
+        assert_maps(pet.to_ref_inv.as_ref().unwrap(), [0.0; 3], [10.0, 0.0, -7.0]);
+    }
+
+    #[test]
+    fn an_anchor_in_no_tree_is_none_unless_its_frame_is() {
+        let forest = forest_of(&[ct_mr()], &["ct", "mr"]);
+        assert!(registered_image_sets(&forest, "other", None).is_none());
+        assert!(registered_image_sets(&forest, "other", Some("FOR-X")).is_none());
+
+        // A dose-only bundle in the CT's frame anchors on the CT node, which is
+        // then a candidate itself, placed by the identity.
+        let c = registered_image_sets(&forest, "dose", Some("FOR-CT")).unwrap();
+        let order: Vec<_> = c.iter().map(|c| c.series_uid.as_str()).collect();
+        assert_eq!(order, vec!["ct", "mr"]);
+        assert!(is_identity(find(&c, "ct").to_ref_inv.as_ref().unwrap()));
+        assert_maps(
+            find(&c, "mr").to_ref_inv.as_ref().unwrap(),
+            [10.0, 0.0, 0.0],
+            [0.0; 3],
+        );
+    }
+
+    #[test]
+    fn a_deformable_edge_blocks_only_what_lies_behind_it() {
+        let mut dir = (*rigid(
+            "r2",
+            "20260101",
+            ("pet", "FOR-PT", None),
+            ("ct", "FOR-CT", None),
+        ))
+        .clone();
+        dir.kind = RegKind::Deformable;
+        let forest = forest_of(&[ct_mr(), Arc::new(dir)], &["ct", "mr", "pet"]);
+        let c = registered_image_sets(&forest, "ct", None).unwrap();
+        assert_eq!(find(&c, "pet").to_ref_inv, Err(Unplaceable::Deformable));
+        assert!(find(&c, "mr").to_ref_inv.is_ok());
+    }
+
+    #[test]
+    fn a_missing_or_singular_matrix_is_unplaceable() {
+        let no_matrix = rigid(
+            "r1",
+            "20260101",
+            ("mr", "FOR-MR", None),
+            ("ct", "FOR-CT", Some(identity4())),
+        );
+        let forest = forest_of(&[no_matrix], &["ct", "mr"]);
+        let c = registered_image_sets(&forest, "ct", None).unwrap();
+        assert_eq!(c[0].to_ref_inv, Err(Unplaceable::NoMatrix));
+
+        let singular = rigid(
+            "r1",
+            "20260101",
+            ("mr", "FOR-MR", Some([[0.0; 4]; 4])),
+            ("ct", "FOR-CT", Some(identity4())),
+        );
+        let forest = forest_of(&[singular], &["ct", "mr"]);
+        let c = registered_image_sets(&forest, "ct", None).unwrap();
+        assert_eq!(c[0].to_ref_inv, Err(Unplaceable::Singular));
+    }
+
+    #[test]
+    fn the_newest_of_several_registrations_on_an_edge_wins() {
+        let old = rigid(
+            "old",
+            "20250101",
+            ("mr", "FOR-MR", Some(shift(99.0, 0.0, 0.0))),
+            ("ct", "FOR-CT", Some(identity4())),
+        );
+        let forest = forest_of(&[ct_mr(), old], &["ct", "mr"]);
+        let c = registered_image_sets(&forest, "ct", None).unwrap();
+        assert_eq!(c[0].path_regs[0].sop_uid, "r1");
+        assert_maps(c[0].to_ref_inv.as_ref().unwrap(), [10.0, 0.0, 0.0], [0.0; 3]);
+    }
+
+    #[test]
+    fn a_shared_frame_is_the_identity_whatever_the_matrices() {
+        let same = rigid(
+            "r1",
+            "20260101",
+            ("ct2", "FOR-CT", None),
+            ("ct", "FOR-CT", None),
+        );
+        let forest = forest_of(&[same], &["ct", "ct2"]);
+        let c = registered_image_sets(&forest, "ct", None).unwrap();
+        assert!(is_identity(c[0].to_ref_inv.as_ref().unwrap()));
     }
 }

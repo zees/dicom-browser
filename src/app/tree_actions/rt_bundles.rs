@@ -9,11 +9,11 @@ use crate::model::{RtBundlePhase, RtBundleState};
 use crate::rt_bundle_cache::RtBundleCache;
 
 use super::super::DicomBrowserApp;
-use super::super::rt_bundle_worker::{RtBundleRequest, run_rt_bundle_worker};
-use super::super::types::TabContent;
+use super::super::rt_bundle_worker::{RtBundleRequest, RtRunHandle, run_rt_bundle_worker};
+use super::super::types::{TabContent, TabId};
 
 impl DicomBrowserApp {
-    /// Run (or Rescan) the RT Bundles half of `tab_idx`'s combined tab over
+    /// Run (or Rescan) the RT Bundles half of `tab_id`'s combined tab over
     /// `study_uids`: discover every RTPLAN, RTSTRUCT and RTDOSE in scope and
     /// group them into bundles.
     ///
@@ -40,10 +40,10 @@ impl DicomBrowserApp {
     ///   is stored.
     pub(in crate::app) fn refresh_rt_bundles_for_changes(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         ctx: &egui::Context,
     ) {
-        let Some(tab) = self.instance_tabs.get(tab_idx) else {
+        let Some(tab) = self.tab_by_id(tab_id) else {
             return;
         };
         let TabContent::PatientOverview { viewer, .. } = &tab.content else {
@@ -64,23 +64,24 @@ impl DicomBrowserApp {
         if scope.is_empty() {
             return;
         }
-        self.run_rt_bundles_for_tab(tab_idx, scope, false, ctx);
+        self.run_rt_bundles_for_tab(tab_id, scope, false, ctx);
     }
 
     pub(in crate::app) fn run_rt_bundles_for_tab(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         study_uids: Vec<String>,
         ignore_cache: bool,
         ctx: &egui::Context,
     ) {
-        let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
+        let Some(tab) = self.tab_by_id_mut(tab_id) else {
             return;
         };
         let TabContent::PatientOverview {
             viewer,
             backend,
             archive_key,
+            rt_run,
             ..
         } = &mut tab.content
         else {
@@ -100,6 +101,7 @@ impl DicomBrowserApp {
             state.generation = generation;
             state.phase = RtBundlePhase::Phase1InProgress;
             state.failed_scans.clear();
+            state.preview_pass = None;
         } else {
             let view = viewer
                 .rt_bundles
@@ -113,6 +115,10 @@ impl DicomBrowserApp {
 
         let backend = Arc::clone(backend);
         let archive_key = archive_key.clone();
+        // Replacing the handle cancels the previous run, whose preview pass
+        // may still be fetching doses in the background.
+        let (handle, cancel) = RtRunHandle::new();
+        *rt_run = Some(handle);
 
         info!(
             "[rt_bundle_worker] starting over {} study(ies){}",
@@ -121,7 +127,7 @@ impl DicomBrowserApp {
         );
         run_rt_bundle_worker(RtBundleRequest {
             backend,
-            tab_idx,
+            tab_id,
             generation,
             archive_key,
             study_uids,
@@ -129,6 +135,7 @@ impl DicomBrowserApp {
             ignore_cache,
             tx: self.task_tx.clone(),
             ctx: ctx.clone(),
+            cancel,
         });
         self.status = if ignore_cache {
             "Rescanning RT data…".to_owned()

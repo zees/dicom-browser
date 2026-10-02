@@ -170,6 +170,9 @@ struct EntryEditBuffer {
     // Remote kinds — what this connection may remember about its archive
     // between sessions (plan-46 §6.1).
     archive_cache: ArchiveCacheMode,
+    // Remote kinds — keep retrieved instances in the local instance cache
+    // (plan-50 §5.2).
+    instance_cache: bool,
     // DICOMweb — how instances travel on retrieve and store (plan-49).
     instance_encoding: InstanceEncoding,
     // FileSystem — folder layout used when storing into this connection.
@@ -219,6 +222,7 @@ impl Default for EntryEditBuffer {
             watch_poll_secs: WatchMode::DEFAULT_POLL_SECS.to_string(),
             change_poll_secs: DicomWebConfig::DEFAULT_CHANGE_POLL_SECS.to_string(),
             archive_cache: ArchiveCacheMode::default(),
+            instance_cache: false,
             instance_encoding: InstanceEncoding::default(),
             jwt_token: String::new(),
             webhook_callback_url: String::new(),
@@ -283,6 +287,7 @@ impl EntryEditBuffer {
         buf.default_query = c.default_query().unwrap_or("").to_owned();
         buf.send_only = c.send_only();
         buf.archive_cache = c.archive_cache();
+        buf.instance_cache = c.instance_cache();
         if let Connection::DicomWeb(d) = c {
             buf.change_poll_secs = d.change_poll_secs.to_string();
             buf.instance_encoding = d.instance_encoding;
@@ -360,6 +365,7 @@ impl EntryEditBuffer {
                 send_only: self.send_only,
                 change_poll_secs: self.change_poll_secs(),
                 archive_cache: self.archive_cache,
+                instance_cache: self.instance_cache,
                 instance_encoding: self.instance_encoding,
             }),
             ConnectionKind::Fhir => Connection::Fhir(FhirConfig {
@@ -375,6 +381,7 @@ impl EntryEditBuffer {
                     if u.is_empty() { None } else { Some(u) }
                 },
                 archive_cache: self.archive_cache,
+                instance_cache: self.instance_cache,
             }),
             ConnectionKind::FileSystem => Connection::FileSystem(FileSystemConfig {
                 name,
@@ -393,6 +400,7 @@ impl EntryEditBuffer {
                 default_query: default_query.clone(),
                 send_only: self.send_only,
                 archive_cache: self.archive_cache,
+                instance_cache: self.instance_cache,
                 retrieve_method: self.retrieve_method.clone(),
                 retrieve_mode: self.retrieve_mode.clone(),
                 move_aet: {
@@ -504,6 +512,10 @@ pub struct ConnectionSettingsDialog {
     /// explicitly said no (plan-46 §6.1). The app drains this and applies the
     /// new mode to that archive; the dialog still knows nothing about caches.
     pub cache_mode_changed: Vec<Connection>,
+    /// Connections whose *Cache retrieved images* switch was just changed, as
+    /// saved. Switching it off deletes that archive's cached instances
+    /// (plan-50 §5.3); the app drains this.
+    pub instance_cache_changed: Vec<Connection>,
 }
 
 impl Default for ConnectionSettingsDialog {
@@ -527,6 +539,7 @@ impl Default for ConnectionSettingsDialog {
             capabilities_dialog_idx: None,
             dropped: Vec::new(),
             cache_mode_changed: Vec::new(),
+            instance_cache_changed: Vec::new(),
         }
     }
 }
@@ -880,6 +893,33 @@ impl ConnectionSettingsDialog {
                             })
                             .response
                             .on_hover_text(archive_cache_hint(self.buffer.archive_cache));
+                        ui.end_row();
+
+                        // Beside "Remember this archive", and like it only
+                        // for the remote kinds: a filesystem connection's data
+                        // is already local (plan-50 §5.2).
+                        let global_on = crate::instance_cache::global().is_some();
+                        ui.label("Image cache:");
+                        ui.vertical(|ui| {
+                            ui.add_enabled(
+                                global_on,
+                                egui::Checkbox::new(
+                                    &mut self.buffer.instance_cache,
+                                    "Cache retrieved images on this computer",
+                                ),
+                            )
+                            .on_hover_text(
+                                "Keep the images retrieved from this archive on this computer,                                  so a series opens again without being downloaded. This stores                                  patient data locally. Switching it off deletes what is stored                                  for this archive.",
+                            )
+                            .on_disabled_hover_text("Enable the image cache in Settings first.");
+                            if !global_on {
+                                ui.label(
+                                    egui::RichText::new("Enable the image cache in Settings first.")
+                                        .small()
+                                        .weak(),
+                                );
+                            }
+                        });
                         ui.end_row();
                     }
 
@@ -1237,6 +1277,9 @@ impl ConnectionSettingsDialog {
                             if previous.archive_cache() != entries[i].archive_cache() {
                                 self.cache_mode_changed.push(entries[i].clone());
                             }
+                            if previous.instance_cache() != entries[i].instance_cache() {
+                                self.instance_cache_changed.push(entries[i].clone());
+                            }
                         }
                         None => entries.push(conn),
                     }
@@ -1266,6 +1309,7 @@ impl ConnectionSettingsDialog {
                 send_only: false,
                 change_poll_secs: self.buffer.change_poll_secs(),
                 archive_cache: self.buffer.archive_cache,
+                instance_cache: false,
                 instance_encoding: self.buffer.instance_encoding,
             };
             self.spawn_capabilities(i, cfg);

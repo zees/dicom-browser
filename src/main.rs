@@ -6,6 +6,7 @@ mod backend;
 pub mod config;
 pub mod dicom_attribute_lookup;
 pub mod dicomhelper;
+mod instance_cache;
 mod logging;
 pub mod model;
 mod preview_cache;

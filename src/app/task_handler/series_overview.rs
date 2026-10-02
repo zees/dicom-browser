@@ -3,9 +3,9 @@
 //!
 //! Every handler drops results whose `generation` no longer matches the
 //! tab's: re-opening the overview for another scope bumps it, so a slow
-//! thumbnail from the previous scope cannot land in the new one. `tab_idx`
-//! routes to the right patient's tab in the first place — a stale index (the
-//! tab was closed) is dropped the same way.
+//! thumbnail from the previous scope cannot land in the new one. `tab_id`
+//! routes to the right patient's tab in the first place — a result for a
+//! closed tab finds no tab and is dropped the same way.
 
 use std::collections::HashSet;
 
@@ -17,17 +17,18 @@ use crate::model::{
 use crate::backend::{LoadState, Series, is_spatial_reg};
 
 use super::super::DicomBrowserApp;
-use super::super::types::TabContent;
+use super::super::tab_ids::tab_mut;
+use super::super::types::{TabContent, TabId};
 
 impl DicomBrowserApp {
     /// The Series Overview half of a `PatientOverview` tab, but only if this
     /// result is still current.
     fn series_overview_for(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         generation: u64,
     ) -> Option<&mut SeriesOverviewState> {
-        let tab = self.instance_tabs.get_mut(tab_idx)?;
+        let tab = tab_mut(&mut self.instance_tabs, tab_id)?;
         let TabContent::PatientOverview { viewer, .. } = &mut tab.content else {
             return None;
         };
@@ -38,9 +39,9 @@ impl DicomBrowserApp {
     }
 
     /// The browser tab id a `PatientOverview` tab was opened from, if
-    /// `tab_idx` still names one.
-    fn origin_browser_id(&self, tab_idx: usize) -> Option<u64> {
-        let tab = self.instance_tabs.get(tab_idx)?;
+    /// `tab_id` still names one.
+    fn origin_browser_id(&self, tab_id: TabId) -> Option<u64> {
+        let tab = self.tab_by_id(tab_id)?;
         let TabContent::PatientOverview { browser_id, .. } = &tab.content else {
             return None;
         };
@@ -49,7 +50,7 @@ impl DicomBrowserApp {
 
     pub(super) fn on_series_overview_rows(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         generation: u64,
         replace: bool,
         rows: Vec<SeriesPreviewRow>,
@@ -57,11 +58,11 @@ impl DicomBrowserApp {
         tree_series: Vec<Series>,
     ) {
         if !tree_series.is_empty()
-            && let Some(browser_id) = self.origin_browser_id(tab_idx)
+            && let Some(browser_id) = self.origin_browser_id(tab_id)
         {
             self.fill_tree_series(browser_id, &study_uid, tree_series);
         }
-        let Some(state) = self.series_overview_for(tab_idx, generation) else {
+        let Some(state) = self.series_overview_for(tab_id, generation) else {
             return;
         };
         if replace {
@@ -71,6 +72,7 @@ impl DicomBrowserApp {
         }
         sort_newest_first(&mut state.rows);
         apply_registration_preference(state);
+        self.refresh_bundle_image_sets_for_overview(tab_id);
     }
 
     /// A per-study refresh finished (plan-43). Clear the in-flight entries and
@@ -81,20 +83,20 @@ impl DicomBrowserApp {
     /// did not mention.
     pub(super) fn on_series_overview_refresh_done(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         generation: u64,
         study_uids: &[String],
         ctx: &egui::Context,
     ) {
-        self.clear_series_refreshing(tab_idx, study_uids);
+        self.clear_series_refreshing(tab_id, study_uids);
         // A run this old has been superseded by a full re-open; its rows were
         // already dropped by the generation filter, so there is nothing to fetch.
-        if self.series_overview_for(tab_idx, generation).is_none() {
+        if self.series_overview_for(tab_id, generation).is_none() {
             return;
         }
-        self.pick_up_new_thumbnails(tab_idx, ctx);
+        self.pick_up_new_thumbnails(tab_id, ctx);
         // A new REG series, or one that gained an instance, is scanned here.
-        self.pick_up_registrations(tab_idx, ctx);
+        self.pick_up_registrations(tab_id, ctx);
     }
 
     /// A registration scan finished (plan-44): merge it, then start whatever
@@ -102,12 +104,12 @@ impl DicomBrowserApp {
     /// out to name one without images.
     pub(super) fn on_series_overview_registrations(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         generation: u64,
         batch: RegistrationBatch,
         ctx: &egui::Context,
     ) {
-        let Some(state) = self.series_overview_for(tab_idx, generation) else {
+        let Some(state) = self.series_overview_for(tab_id, generation) else {
             return;
         };
         let failures = batch.failures.len();
@@ -117,7 +119,8 @@ impl DicomBrowserApp {
             self.status =
                 format!("Series overview: {failures} registration read(s) failed — see the log");
         }
-        self.pick_up_registrations(tab_idx, ctx);
+        self.pick_up_registrations(tab_id, ctx);
+        self.refresh_bundle_image_sets_for_overview(tab_id);
     }
 
     /// Fill a study's series into the browser tree from the overview's own
@@ -156,13 +159,13 @@ impl DicomBrowserApp {
 
     pub(super) fn on_series_overview_query_done(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         generation: u64,
         live_uids: Vec<String>,
         error: Option<String>,
         ctx: &egui::Context,
     ) {
-        let Some(state) = self.series_overview_for(tab_idx, generation) else {
+        let Some(state) = self.series_overview_for(tab_id, generation) else {
             return;
         };
         if let Some(err) = error {
@@ -189,18 +192,19 @@ impl DicomBrowserApp {
             )
         };
         // Only now is every REG series of the scope known.
-        self.pick_up_registrations(tab_idx, ctx);
+        self.pick_up_registrations(tab_id, ctx);
+        self.refresh_bundle_image_sets_for_overview(tab_id);
     }
 
     pub(super) fn on_series_overview_thumb(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         generation: u64,
         series_uid: String,
         thumb: ThumbState,
         sop_uid: Option<String>,
     ) {
-        let Some(state) = self.series_overview_for(tab_idx, generation) else {
+        let Some(state) = self.series_overview_for(tab_id, generation) else {
             return;
         };
         let Some(i) = state.index_of(&series_uid) else {
@@ -214,11 +218,11 @@ impl DicomBrowserApp {
 
     pub(super) fn on_series_overview_thumbs_done(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         generation: u64,
         pool_id: u64,
     ) {
-        let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
+        let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id) else {
             return;
         };
         let TabContent::PatientOverview {

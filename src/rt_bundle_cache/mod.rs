@@ -49,7 +49,8 @@ pub use maintenance::RtCacheStats;
 ///
 /// 2: RTSTRUCT rows carry their referenced images (`ref_images`).
 /// 3: RT Ion Plans count their Ion Beam Sequence in `num_beams`.
-pub const RT_SCAN_GEN: i64 = 3;
+/// 4: RTPLAN rows carry their beams' referenced images (`ref_images`).
+pub const RT_SCAN_GEN: i64 = 4;
 
 /// Generation of the preview renderer. Bump whenever
 /// `app::rt_bundle_worker::preview` changes what it draws — stored previews of
@@ -107,6 +108,27 @@ pub struct PreviewBlob {
     pub png: Vec<u8>,
     pub w: u32,
     pub h: u32,
+}
+
+impl PreviewBlob {
+    /// A row recording that this object arrived but cannot be drawn (e.g. a
+    /// compressed dose grid), so it is not fetched again just to fail again.
+    /// Dropped with the other previews on Rescan or a renderer generation bump.
+    pub fn unrenderable(sop_uid: &str, study_uid: &str) -> Self {
+        Self {
+            sop_uid: sop_uid.to_owned(),
+            study_uid: study_uid.to_owned(),
+            png: Vec::new(),
+            w: 0,
+            h: 0,
+        }
+    }
+
+    /// Whether this row is an [`unrenderable`](Self::unrenderable) marker
+    /// rather than an image.
+    pub fn is_unrenderable_marker(&self) -> bool {
+        self.png.is_empty()
+    }
 }
 
 /// A retrieval that failed, remembered so it is not paid for again.

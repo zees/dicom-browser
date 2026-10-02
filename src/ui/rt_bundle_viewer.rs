@@ -30,7 +30,7 @@ use crate::ui::tree_view::{TreeAction, wire_row_menu};
 /// topology. Returns the anchor dose (tab identity / bundle lookup) and the
 /// SOP UIDs to load initially — empty when the PLAN doses overlap and the
 /// user must decide.
-fn initial_dose_selection(doses: &[RtDoseInfo]) -> (&RtDoseInfo, Vec<String>) {
+pub(crate) fn initial_dose_selection(doses: &[RtDoseInfo]) -> (&RtDoseInfo, Vec<String>) {
     let plans: Vec<&RtDoseInfo> = doses.iter().filter(|d| d.is_plan_family()).collect();
     match plans.len() {
         // No PLAN dose: fall back to the first dose (typically a beam dose).
@@ -151,17 +151,50 @@ pub fn show_rt_bundles(
                             RtFetchStage::Structures => "RT structure sets",
                             RtFetchStage::Doses => "RT doses",
                         };
-                        format!("Retrieving {what}… {} / {}", p.done, p.total)
+                        let mut text = format!("Retrieving {what}… {} / {}", p.done, p.total);
+                        if let Some(t) = state.transfer {
+                            text.push_str(&rate_suffix(t.bytes, t.bytes_per_sec));
+                        }
+                        text
                     }
                 };
                 ui.label(RichText::new(text).small().color(GRAY));
                 if let Some(p) = state.progress {
-                    ui.add(
-                        egui::ProgressBar::new(p.done as f32 / p.total.max(1) as f32)
-                            .desired_width(120.0)
-                            .desired_height(6.0),
+                    // Whole objects done, or — mid-object — the received share
+                    // of what is still arriving, whichever is further along.
+                    let by_objects = p.done as f32 / p.total.max(1) as f32;
+                    let by_bytes = state.transfer.map_or(0.0, |t| t.fraction);
+                    progress_bar(
+                        ui,
+                        by_objects.max(by_bytes),
+                        state.transfer.is_some_and(|t| t.indeterminate),
                     );
                 }
+            });
+            ui.ctx().request_repaint();
+            ui.add_space(2.0);
+        }
+        // The bundles are final; the card previews are still being fetched in
+        // the background, one dose per card.
+        RtBundlePhase::Complete if state.preview_pass.is_some() => {
+            let pass = state.preview_pass.expect("guarded by is_some");
+            ui.horizontal(|ui| {
+                let text = if pass.paused {
+                    format!(
+                        "Previews paused while a viewer loads… {} / {}",
+                        pass.done, pass.total
+                    )
+                } else {
+                    format!(
+                        "Fetching previews… {} / {}{}",
+                        pass.done,
+                        pass.total,
+                        rate_suffix(pass.bytes, pass.bytes_per_sec)
+                    )
+                };
+                ui.label(RichText::new(text).small().color(GRAY));
+                let fill = (pass.done as f32 + pass.fraction) / pass.total.max(1) as f32;
+                progress_bar(ui, fill, pass.indeterminate && !pass.paused);
             });
             ui.ctx().request_repaint();
             ui.add_space(2.0);
@@ -266,6 +299,68 @@ pub fn show_rt_bundles(
 /// Display-only: the model keeps its assembly order, which is what the rows'
 /// persistent ids are keyed on. Ties break on the label and then the index, so
 /// two identically named bundles keep a stable order.
+const PROGRESS_BAR_SIZE: Vec2 = Vec2::new(120.0, 6.0);
+
+/// ` · 22.4 MB at 0.37 MB/s`, or nothing before the first byte.
+fn rate_suffix(bytes: u64, bytes_per_sec: f64) -> String {
+    if bytes == 0 {
+        return String::new();
+    }
+    format!(
+        " · {:.1} MB at {:.2} MB/s",
+        bytes as f64 / 1e6,
+        bytes_per_sec / 1e6
+    )
+}
+
+/// A filling bar at `fill`, or — when the total is unknown but bytes are
+/// flowing — an [`indeterminate_bar`] filled up to it.
+fn progress_bar(ui: &mut Ui, fill: f32, indeterminate: bool) {
+    if indeterminate {
+        indeterminate_bar(ui, fill);
+    } else {
+        ui.add(
+            egui::ProgressBar::new(fill)
+                .desired_width(PROGRESS_BAR_SIZE.x)
+                .desired_height(PROGRESS_BAR_SIZE.y),
+        );
+    }
+}
+
+/// A progress bar for bytes of unknown total (a chunked response): filled up
+/// to `fill`, with a stripe sweeping the rest so a long download still shows
+/// movement. The caller keeps repainting while the sweep runs.
+fn indeterminate_bar(ui: &mut Ui, fill: f32) {
+    let (rect, _) = ui.allocate_exact_size(PROGRESS_BAR_SIZE, Sense::hover());
+    let radius = rect.height() / 2.0;
+    let visuals = ui.visuals();
+    let bar = visuals.selection.bg_fill;
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, visuals.extreme_bg_color);
+
+    let split = rect.left() + rect.width() * fill.clamp(0.0, 1.0);
+    if split > rect.left() {
+        let done = Rect::from_min_max(rect.min, egui::pos2(split, rect.bottom()));
+        painter.rect_filled(done, radius, bar);
+    }
+
+    let rest = rect.right() - split;
+    if rest > 0.0 {
+        let stripe = (rest * 0.3).max(radius * 2.0).min(rest);
+        let phase = (ui.input(|i| i.time) * 0.6).fract() as f32;
+        // Sweeps in from beyond the left edge and out beyond the right, clipped
+        // to the unfilled part so it never covers finished work.
+        let x = split - stripe + (rest + stripe) * phase;
+        let sweep = Rect::from_min_max(
+            egui::pos2(x.max(split), rect.top()),
+            egui::pos2((x + stripe).min(rect.right()), rect.bottom()),
+        );
+        if sweep.width() > 0.0 {
+            painter.rect_filled(sweep, radius, bar.gamma_multiply(0.6));
+        }
+    }
+}
+
 fn visible_bundles(state: &RtBundleState) -> Vec<usize> {
     let needle = state.view.needle();
     let mut shown: Vec<usize> = (0..state.bundles.len())
@@ -311,6 +406,7 @@ fn view_action(bundle: &RtBundle, pi: usize) -> Option<TreeAction> {
             rtstruct_series_uid: ss.map(|s| s.series_uid.clone()),
             rtstruct_sop_uid: ss.map(|s| s.sop_uid.clone()),
             rtstruct_sop_class_uid: ss.map(|s| s.sop_class_uid.clone()),
+            rt_images: bundle.rt_images.clone(),
         })
     } else if let Some(plan) = &bundle.plan {
         let ss = bundle.structure_set.as_ref();
@@ -324,6 +420,7 @@ fn view_action(bundle: &RtBundle, pi: usize) -> Option<TreeAction> {
             rtstruct_series_uid: ss.map(|s| s.series_uid.clone()),
             rtstruct_sop_uid: ss.map(|s| s.sop_uid.clone()),
             rtstruct_sop_class_uid: ss.map(|s| s.sop_class_uid.clone()),
+            rt_images: bundle.rt_images.clone(),
         })
     } else {
         bundle
@@ -715,12 +812,15 @@ fn show_bundle_card(
         // the cache. The status box says what the bundle is made of instead.
         None => paint_status_box(ui, box_rect, bundle, &c),
     }
-    // The sweep may still add to this bundle: mark it as filling in.
+    // The sweep may still add to this bundle: mark it as filling in. Painted,
+    // not added: `ui.put` would advance the row's layout cursor to the
+    // spinner, back inside this card, and the next card would overlap it.
     if pending.any() && !bundle.is_complete() {
-        ui.put(
+        egui::Spinner::new().size(14.0).paint_at(
+            ui,
             Rect::from_min_size(box_rect.min + Vec2::splat(5.0), Vec2::splat(14.0)),
-            egui::Spinner::new().size(14.0),
         );
+        ui.ctx().request_repaint();
     }
 
     let mut text = TextCursor::new(rect.left() + 8.0, box_rect.bottom() + 5.0, CARD_W - 16.0);
@@ -1015,7 +1115,25 @@ fn show_bundle_row(
                     });
                 }
             }
+
+            // ── RT Images ────────────────────────────────────────────────
+            // Only the ones the plan references and the archive has; no kind
+            // breakdown, since in practice these are DRRs.
+            if let Some(line) = rt_images_line(bundle) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(line).small().color(GRAY));
+                });
+            }
         });
+}
+
+/// "4 RT images" — `None` when the plan references none the archive has.
+fn rt_images_line(bundle: &RtBundle) -> Option<String> {
+    match bundle.rt_images.len() {
+        0 => None,
+        1 => Some("1 RT image".to_owned()),
+        n => Some(format!("{n} RT images")),
+    }
 }
 
 #[cfg(test)]
@@ -1035,6 +1153,7 @@ mod tests {
             referenced_rtstruct_uid: None,
             plan_date: String::new(),
             plan_time: String::new(),
+            referenced_images: Default::default(),
         }
     }
 
@@ -1044,7 +1163,25 @@ mod tests {
             plan,
             structure_set: None,
             doses: Vec::new(),
+            rt_images: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_rt_image_line_counts_and_is_absent_without_images() {
+        let mut b = bundle_with(Some(plan("Prostate", "", 2)));
+        assert_eq!(rt_images_line(&b), None);
+        let img = |sop: &str| crate::model::BundleRtImage {
+            beam_number: 1,
+            study_uid: "ST1".to_owned(),
+            series_uid: "SE_DRR".to_owned(),
+            sop_uid: sop.to_owned(),
+            sop_class_uid: String::new(),
+        };
+        b.rt_images = vec![img("A")];
+        assert_eq!(rt_images_line(&b).as_deref(), Some("1 RT image"));
+        b.rt_images = vec![img("A"), img("B"), img("C"), img("D")];
+        assert_eq!(rt_images_line(&b).as_deref(), Some("4 RT images"));
     }
 
     #[test]

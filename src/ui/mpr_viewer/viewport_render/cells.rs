@@ -271,6 +271,7 @@ pub(super) fn draw_value_tooltip(
     painter: &egui::Painter,
     anchor: Pos2,
     modality: Option<&str>,
+    native_only: bool,
     probe: &input::VoxelProbe,
 ) {
     const PAD: f32 = 6.0;
@@ -296,7 +297,11 @@ pub(super) fn draw_value_tooltip(
             "{:.2}/{:.2}/{:.2}",
             probe.point_mm[0], probe.point_mm[1], probe.point_mm[2]
         ),
-        format!("{value_label}: {:.0}", probe.value),
+        if native_only {
+            format!("{value_label} (native): {:.0}", probe.value)
+        } else {
+            format!("{value_label}: {:.0}", probe.value)
+        },
     ];
     if let Some(dose) = probe.point_dose_gy {
         lines.push(format!("Dose: {dose:.3} Gy"));

@@ -151,6 +151,20 @@ pub struct AppSettings {
     /// background, under a painted tree.
     #[serde(default = "default_archive_tree_max_age_hours")]
     pub archive_tree_max_age_hours: u64,
+    /// Master switch for the local instance cache (plan-50). Off by default.
+    /// Turning it off deletes what is stored. Only connections that opt in
+    /// themselves are cached even while it is on.
+    #[serde(default)]
+    pub instance_cache: bool,
+    /// Size limit of the instance cache, in GB.
+    #[serde(default = "default_instance_cache_gb")]
+    pub instance_cache_gb: u32,
+    /// Entries not accessed for this many days are deleted (1–365).
+    #[serde(default = "default_instance_cache_retention_days")]
+    pub instance_cache_retention_days: u32,
+    /// Cache location; `None` = [`config::cache_dir`](super::cache_dir).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_cache_dir: Option<String>,
     /// Folder layout used by the tree's "Download…" action (plan-42). Kept
     /// separate from a filesystem *connection*'s `store_layout`: a download
     /// target is picked ad hoc and is usually not a saved connection at all, so
@@ -305,6 +319,14 @@ fn default_archive_tree_max_age_hours() -> u64 {
     24
 }
 
+fn default_instance_cache_gb() -> u32 {
+    crate::instance_cache::DEFAULT_GB
+}
+
+fn default_instance_cache_retention_days() -> u32 {
+    crate::instance_cache::DEFAULT_RETENTION_DAYS
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -336,6 +358,10 @@ impl Default for AppSettings {
             archive_tree_cache: default_archive_tree_cache(),
             archive_tree_cache_mb: default_archive_tree_cache_mb(),
             archive_tree_max_age_hours: default_archive_tree_max_age_hours(),
+            instance_cache: false,
+            instance_cache_gb: default_instance_cache_gb(),
+            instance_cache_retention_days: default_instance_cache_retention_days(),
+            instance_cache_dir: None,
             download_store_layout: StoreLayout::default(),
             download_dir: None,
         }

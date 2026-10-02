@@ -71,6 +71,13 @@ the UI thread on network/disk.
   nothing may attribute a copied slice to the instance it was copied from.
 - **`Structure3D.geometry`** is either `Contours` (RTSTRUCT) or `VoxelMask` (SEG);
   downstream code must handle both — they reconstruct into the same mesh type.
+- **Viewer tabs are addressed across frames by `TabId`, never by position.**
+  `instance_tabs` positions shift when a tab closes. Anything that outlives a
+  frame (a `TaskResult`, a worker's arguments, `tab_pending`) holds the tab's
+  `TabId` and resolves it with `tab_mut`/`tab_by_id`/`tab_idx_by_id` when used;
+  `None` means the tab was closed and the result is dropped. Positions
+  (`active_tab`, `TabAction`, patient groups) are fine within one frame. New
+  tabs go through `push_tab`, removals through `remove_tab` (`app/tab_ids.rs`).
 - Workers signal completion carefully: streamed-frame paths need
   `SeriesViewerTotal`/`SeriesViewerDone`; in-memory volumes use `MprVolumeReady` and
   must NOT send `SeriesViewerDone` (it would rebuild from an empty frame inbox).

@@ -7,19 +7,20 @@ use crate::model::{
     RtPlan, Structure3D,
 };
 use crate::ui::diff_viewer::DicomDiffViewer;
-use crate::ui::mpr_viewer::BaseImageSet;
+use crate::ui::mpr_viewer::{BaseImageSet, BaseSetState};
 
 use super::super::DicomBrowserApp;
-use super::super::types::{BaseImageSetMsg, PatientTag, RtBundleUpdate, TabContent, TabGroup};
+use super::super::tab_ids::tab_mut;
+use super::super::types::{BaseImageSetMsg, PatientTag, RtBundleUpdate, TabContent, TabGroup, TabId};
 
 impl DicomBrowserApp {
     pub(super) fn on_structures3d_ready(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         structures: Vec<Structure3D>,
         label: String,
     ) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             if !label.is_empty() {
@@ -29,7 +30,7 @@ impl DicomBrowserApp {
         }
         // Structures are present now — apply and clear any workspace-restored
         // settings (including per-structure visibility/color/DVH).
-        self.apply_pending_workspace_mpr(tab_idx, true);
+        self.apply_pending_workspace_mpr(tab_id, true);
     }
 
     // `overlay` is boxed because that's how `TaskResult::DoseOverlayReady`
@@ -38,11 +39,11 @@ impl DicomBrowserApp {
     #[allow(clippy::boxed_local)]
     pub(super) fn on_dose_overlay_ready(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         overlay: Box<OverlayLayer>,
         dose_comment: String,
     ) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             if !dose_comment.is_empty() {
@@ -55,13 +56,13 @@ impl DicomBrowserApp {
 
     pub(super) fn on_dose_selection_ready(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         overlay: Option<Box<OverlayLayer>>,
         decoded: Vec<(String, DecodedDose)>,
         shown_indices: Vec<usize>,
         label: String,
     ) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             for (sop_uid, grid) in decoded {
@@ -83,20 +84,20 @@ impl DicomBrowserApp {
                 tab.label = label;
             }
         }
-        log::info!("[load-timing] tab {tab_idx}: dose selection applied");
+        log::info!("[load-timing] tab {tab_id}: dose selection applied");
         self.status = "Dose selection applied".to_owned();
     }
 
-    pub(super) fn on_rt_tab_label(&mut self, tab_idx: usize, label: String) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+    pub(super) fn on_rt_tab_label(&mut self, tab_id: TabId, label: String) {
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && !label.is_empty()
         {
             tab.label = label;
         }
     }
 
-    pub(super) fn on_rt_plan_ready(&mut self, tab_idx: usize, plan: RtPlan) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+    pub(super) fn on_rt_plan_ready(&mut self, tab_id: TabId, plan: RtPlan) {
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             tab.label = plan.label.clone();
@@ -105,8 +106,8 @@ impl DicomBrowserApp {
         self.status = "RT plan ready".to_owned();
     }
 
-    pub(super) fn on_rt_plan_for_mlc_tab(&mut self, tab_idx: usize, plan: Option<RtPlan>) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+    pub(super) fn on_rt_plan_for_mlc_tab(&mut self, tab_id: TabId, plan: Option<RtPlan>) {
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::MlcLeaves {
                 viewer, loading, ..
             } = &mut tab.content
@@ -123,10 +124,10 @@ impl DicomBrowserApp {
 
     pub(super) fn on_dose_ref_overview_ready(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         overview: DoseReferenceOverview,
     ) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::DoseReference {
                 viewer, loading, ..
             } = &mut tab.content
@@ -145,7 +146,7 @@ impl DicomBrowserApp {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn on_reg_parsed(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         backend: Arc<dyn crate::backend::DicomBackend>,
         primary_series_uid: String,
         primary_study_uid: String,
@@ -155,7 +156,7 @@ impl DicomBrowserApp {
     ) {
         // Store the matrix in the MPR viewer so it's available when the
         // secondary volume arrives later.
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             viewer.reg_matrix_fwd = Some(reg_matrix);
@@ -170,7 +171,7 @@ impl DicomBrowserApp {
                 backend,
                 primary_study_uid,
                 primary_series_uid,
-                tab_idx,
+                tab_id,
                 tx,
                 ctx,
             );
@@ -181,7 +182,7 @@ impl DicomBrowserApp {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn on_reg_secondary_volume_ready(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         volume: ImageVolume,
         iop: [f32; 6],
         reg_matrix: [[f32; 4]; 4],
@@ -189,7 +190,7 @@ impl DicomBrowserApp {
         wc: f64,
         ww: f64,
     ) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             viewer.apply_reg_overlay(volume, iop, reg_matrix, reg_matrix_inv, wc, ww);
@@ -197,28 +198,43 @@ impl DicomBrowserApp {
         self.status = "Registration overlay ready".to_owned();
     }
 
-    pub(super) fn on_base_image_sets_ready(&mut self, tab_idx: usize, sets: Vec<BaseImageSetMsg>) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+    pub(super) fn on_base_image_sets_ready(&mut self, tab_id: TabId, sets: Vec<BaseImageSetMsg>) {
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             let sets: Vec<BaseImageSet> = sets
                 .into_iter()
-                .map(|m| BaseImageSet {
-                    label: m.label,
-                    volume: Arc::new(m.volume),
-                    iop: m.iop,
-                    to_ref_inv: m.to_ref_inv,
-                    wc: m.wc,
-                    ww: m.ww,
-                    placeable: m.placeable,
+                .map(|m| {
+                    let modality = m.volume.modality.clone().unwrap_or_default();
+                    let slices = m.volume.n_slices();
+                    BaseImageSet {
+                        label: m.label,
+                        series_uid: m.series_uid,
+                        study_uid: m.study_uid,
+                        depth: 0,
+                        details: vec![
+                            ("Modality".to_owned(), modality),
+                            ("Images".to_owned(), slices.to_string()),
+                        ],
+                        to_ref_inv: m.to_ref_inv,
+                        unplaceable: (!m.placeable)
+                            .then(|| "No registration to the current structures".to_owned()),
+                        on_demand: false,
+                        state: BaseSetState::Ready {
+                            volume: Arc::new(m.volume),
+                            iop: m.iop,
+                            wc: m.wc,
+                            ww: m.ww,
+                        },
+                    }
                 })
                 .collect();
             viewer.set_alt_base_sets(sets);
         }
     }
 
-    pub(super) fn on_reg_viewer_error(&mut self, tab_idx: usize, error: String) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+    pub(super) fn on_reg_viewer_error(&mut self, tab_id: TabId, error: String) {
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id) {
             if let TabContent::Mpr {
                 viewer, loading, ..
             } = &mut tab.content
@@ -231,14 +247,14 @@ impl DicomBrowserApp {
         self.status = format!("Registration error: {error}");
     }
 
-    pub(super) fn on_reg_viewer_status(&mut self, tab_idx: usize, message: String) {
+    pub(super) fn on_reg_viewer_status(&mut self, tab_id: TabId, message: String) {
         self.status = message;
-        let _ = tab_idx;
+        let _ = tab_id;
     }
 
     pub(super) fn on_diff_viewer_ready(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         boxed_result: Box<Result<(String, DefaultDicomObject, String, DefaultDicomObject), String>>,
     ) {
         let result = *boxed_result;
@@ -256,13 +272,13 @@ impl DicomBrowserApp {
             }
             Err(_) => None,
         };
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && matches!(tab.group, TabGroup::Unresolved)
             && let Some(group) = resolved
         {
             tab.group = group;
         }
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Diff {
                 viewer,
                 loading,
@@ -302,8 +318,8 @@ impl DicomBrowserApp {
     /// flagged `from_cache` so the panel can say the live sweep is still
     /// running, and left in `Phase1InProgress` — the run has not been
     /// confirmed by any query yet.
-    pub(super) fn on_rt_bundles_cached(&mut self, tab_idx: usize, update: RtBundleUpdate) {
-        self.apply_rt_bundle_update(tab_idx, update, |state| {
+    pub(super) fn on_rt_bundles_cached(&mut self, tab_id: TabId, update: RtBundleUpdate) {
+        self.apply_rt_bundle_update(tab_id, update, |state| {
             state.from_cache = true;
             state.phase = RtBundlePhase::Phase1InProgress;
         });
@@ -311,19 +327,19 @@ impl DicomBrowserApp {
 
     /// Objects retrieved so far. The live query has run, so the bundles are
     /// no longer the cache's; the phase follows the stage being retrieved.
-    pub(super) fn on_rt_bundles_progress(&mut self, tab_idx: usize, update: RtBundleUpdate) {
+    pub(super) fn on_rt_bundles_progress(&mut self, tab_id: TabId, update: RtBundleUpdate) {
         let phase = update
             .progress
             .map_or(RtBundlePhase::Phase1InProgress, |p| p.stage.phase());
-        self.apply_rt_bundle_update(tab_idx, update, |state| {
+        self.apply_rt_bundle_update(tab_id, update, |state| {
             state.from_cache = false;
             state.phase = phase;
         });
     }
 
-    pub(super) fn on_rt_bundles_phase2(&mut self, tab_idx: usize, update: RtBundleUpdate) {
+    pub(super) fn on_rt_bundles_phase2(&mut self, tab_id: TabId, update: RtBundleUpdate) {
         let count = update.bundles.len();
-        let applied = self.apply_rt_bundle_update(tab_idx, update, |state| {
+        let applied = self.apply_rt_bundle_update(tab_id, update, |state| {
             state.from_cache = false;
             state.phase = RtBundlePhase::Complete;
         });
@@ -332,8 +348,45 @@ impl DicomBrowserApp {
         }
     }
 
-    pub(super) fn on_rt_bundles_error(&mut self, tab_idx: usize, generation: u64, message: String) {
-        let Some(state) = self.rt_bundle_state_for(tab_idx) else {
+    /// Bytes arriving within the stage on screen. A tick from a superseded
+    /// run, or one that lands after its stage has moved on, is dropped.
+    pub(super) fn on_rt_bundles_transfer(
+        &mut self,
+        tab_id: TabId,
+        generation: u64,
+        transfer: crate::model::RtTransferProgress,
+    ) {
+        let Some(state) = self.rt_bundle_state_for(tab_id) else {
+            return; // tab closed
+        };
+        if state.generation != generation || state.progress.map(|p| p.stage) != Some(transfer.stage)
+        {
+            return;
+        }
+        state.transfer = Some(transfer);
+    }
+
+    /// Progress of the background dose-preview pass, and the previews it
+    /// rendered since the last message.
+    pub(super) fn on_rt_bundle_preview_pass(
+        &mut self,
+        tab_id: TabId,
+        generation: u64,
+        pass: Option<crate::model::RtPreviewPass>,
+        previews: Vec<(String, std::sync::Arc<crate::model::ThumbImage>)>,
+    ) {
+        let Some(state) = self.rt_bundle_state_for(tab_id) else {
+            return; // tab closed
+        };
+        if state.generation != generation {
+            return; // a superseded run
+        }
+        state.previews.extend(previews);
+        state.preview_pass = pass;
+    }
+
+    pub(super) fn on_rt_bundles_error(&mut self, tab_id: TabId, generation: u64, message: String) {
+        let Some(state) = self.rt_bundle_state_for(tab_id) else {
             return; // tab closed
         };
         if state.generation != generation {
@@ -345,10 +398,10 @@ impl DicomBrowserApp {
         self.status = format!("RT data error: {message}");
     }
 
-    /// The RT Bundles half of a `PatientOverview` tab, if `tab_idx` still
+    /// The RT Bundles half of a `PatientOverview` tab, if `tab_id` still
     /// names one and it has a run in progress.
-    fn rt_bundle_state_for(&mut self, tab_idx: usize) -> Option<&mut RtBundleState> {
-        let tab = self.instance_tabs.get_mut(tab_idx)?;
+    fn rt_bundle_state_for(&mut self, tab_id: TabId) -> Option<&mut RtBundleState> {
+        let tab = tab_mut(&mut self.instance_tabs, tab_id)?;
         let TabContent::PatientOverview { viewer, .. } = &mut tab.content else {
             return None;
         };
@@ -363,11 +416,11 @@ impl DicomBrowserApp {
     /// overwrite the fresh list (plan-37).
     fn apply_rt_bundle_update(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         update: RtBundleUpdate,
         set_phase: impl FnOnce(&mut RtBundleState),
     ) -> bool {
-        let Some(state) = self.rt_bundle_state_for(tab_idx) else {
+        let Some(state) = self.rt_bundle_state_for(tab_id) else {
             return false; // tab closed
         };
         if state.generation != update.generation {
@@ -379,7 +432,13 @@ impl DicomBrowserApp {
         // must survive a later update that did not re-send it.
         state.previews.extend(update.previews);
         state.progress = update.progress;
+        // Byte counts belong to one stage; a new stage starts from nothing.
+        if state.transfer.map(|t| t.stage) != state.progress.map(|p| p.stage) {
+            state.transfer = None;
+        }
         set_phase(state);
+        // A bundle tab restored before the scan finds its bundle only now.
+        self.refresh_bundle_image_sets_for_overview(tab_id);
         true
     }
 }

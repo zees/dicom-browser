@@ -34,7 +34,7 @@ use super::browser_tab::BrowserTab;
 use super::tree_actions::patient_info_from_tag;
 use super::types::{
     DiffSelection, DiffSource, PatientTag, SpecializedViewAction, TabContent, TabGroup, TaskResult,
-    ViewerTab,
+    TabId, ViewerTabInit,
 };
 
 /// Where a diff's local side lives now. A `.dwz` export rewrites local sides to
@@ -150,20 +150,20 @@ impl DicomBrowserApp {
     /// tab once its data has loaded. Called from the task handler on
     /// volume-ready (`structures_ready = false`) and structures-ready
     /// (`structures_ready = true`).
-    pub(super) fn apply_pending_workspace_mpr(&mut self, tab_idx: usize, structures_ready: bool) {
-        let Some(pending) = self.pending_workspace_mpr.get(&tab_idx) else {
+    pub(super) fn apply_pending_workspace_mpr(&mut self, tab_id: TabId, structures_ready: bool) {
+        let Some(pending) = self.tab_pending.workspace_mpr.get(&tab_id) else {
             return;
         };
         let remove = structures_ready || !pending.wait_for_structures;
         // Clone the settings so the map borrow ends before touching the tab.
         let state = pending.state.clone();
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        if let Some(tab) = self.tab_by_id_mut(tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             viewer.apply_state(&state);
         }
         if remove {
-            self.pending_workspace_mpr.remove(&tab_idx);
+            self.tab_pending.workspace_mpr.remove(&tab_id);
         }
     }
 
@@ -189,9 +189,7 @@ impl DicomBrowserApp {
             // Drop all viewer tabs and their pending state.
             self.instance_tabs.clear();
             self.active_tab = 0;
-            self.pending_workspace_mpr.clear();
-            self.frame_inbox.clear();
-            self.pending_done.clear();
+            self.tab_pending.clear();
             // Shut down and drop every browser connection.
             for bt in &mut self.browser_tabs {
                 bt.shutdown();
@@ -277,8 +275,8 @@ impl DicomBrowserApp {
         let mut skipped = Vec::new();
         let mut restored = 0usize;
         for recipe in &ws.tabs {
-            let tab_idx = match self.open_recipe(recipe, bundle, ctx) {
-                Some(idx) => idx,
+            let tab_id = match self.open_recipe(recipe, bundle, ctx) {
+                Some(id) => id,
                 None => {
                     skipped.push(match (bundle.is_some(), recipe.kind) {
                         (true, TabKind::FhirResource) => {
@@ -293,8 +291,8 @@ impl DicomBrowserApp {
                 }
             };
             if let Some(state) = &recipe.mpr {
-                self.pending_workspace_mpr.insert(
-                    tab_idx,
+                self.tab_pending.workspace_mpr.insert(
+                    tab_id,
                     PendingMpr {
                         state: Box::new(state.clone()),
                         wait_for_structures: matches!(
@@ -451,20 +449,20 @@ impl DicomBrowserApp {
     }
 
     /// Open a viewer tab for one recipe, spawning its worker, and file it under
-    /// the patient the workspace recorded. Returns the new tab index, or `None`
+    /// the patient the workspace recorded. Returns the new tab's id, or `None`
     /// when the archive isn't connected or a source is gone.
     fn open_recipe(
         &mut self,
         recipe: &crate::workspace::TabRecipe,
         bundle: Option<&BundleCtx>,
         ctx: &egui::Context,
-    ) -> Option<usize> {
-        let tab_idx = self.open_recipe_kind(recipe, bundle, ctx)?;
+    ) -> Option<TabId> {
+        let tab_id = self.open_recipe_kind(recipe, bundle, ctx)?;
         // Workspaces written before demographics were saved (and tabs that had
         // none) leave the tab `Unresolved`; it is re-homed when its object
         // arrives.
         if let Some(tag) = recipe_patient(recipe)
-            && let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            && let Some(tab) = self.tab_by_id_mut(tab_id)
         {
             // Seed the MPR patient pane too — a restored viewer would otherwise
             // show empty demographics until the user re-opens the series.
@@ -473,7 +471,13 @@ impl DicomBrowserApp {
             }
             tab.group = TabGroup::of(tag);
         }
-        Some(tab_idx)
+        // A restored bundle tab lists its registered image sets once the
+        // patient's overview, opened from this browser tab, has read them.
+        if matches!(recipe.kind, TabKind::Rtstruct | TabKind::RtDose) {
+            let browser_id = self.browser_tabs[self.active_browser].id;
+            self.attach_bundle_image_sets(tab_id, browser_id);
+        }
+        Some(tab_id)
     }
 
     fn open_recipe_kind(
@@ -481,7 +485,7 @@ impl DicomBrowserApp {
         recipe: &crate::workspace::TabRecipe,
         bundle: Option<&BundleCtx>,
         ctx: &egui::Context,
-    ) -> Option<usize> {
+    ) -> Option<TabId> {
         // Diff tabs carry two independent sources (each remote or a local file),
         // possibly from different connections, so they resolve their own sources.
         if recipe.kind == TabKind::Diff {
@@ -502,9 +506,7 @@ impl DicomBrowserApp {
                     }
                 }
             }
-            let tab_idx = self.instance_tabs.len();
-            self.open_diff_between(left, right, ctx);
-            return Some(tab_idx);
+            return self.open_diff_between(left, right, ctx);
         }
 
         // FHIR resource tabs are keyed only by study UID (no series). They are
@@ -515,9 +517,7 @@ impl DicomBrowserApp {
             }
             let study_uid = recipe.study_uid.clone()?;
             self.activate_connection(&recipe.connection_address)?;
-            let tab_idx = self.instance_tabs.len();
-            self.open_fhir_imaging_study(ctx, study_uid, TabGroup::Unresolved);
-            return Some(tab_idx);
+            return self.open_fhir_imaging_study(ctx, study_uid, TabGroup::Unresolved);
         }
 
         // Under a bundle the recipe's `connection_address` is ignored: every
@@ -580,20 +580,19 @@ impl DicomBrowserApp {
         }
     }
 
-    /// Push a fresh MPR tab shell and return `(tab_idx, tx, ctx)` for the worker.
+    /// Push a fresh MPR tab shell and return `(tab_id, tx, ctx)` for the worker.
     fn push_mpr_shell(
         &mut self,
         dedup_series_uid: String,
         label: &str,
         ctx: &egui::Context,
     ) -> (
-        usize,
+        TabId,
         std::sync::mpsc::Sender<super::types::TaskResult>,
         egui::Context,
     ) {
         let viewer = MprViewer::new(PatientInfo::default());
-        let tab_idx = self.instance_tabs.len();
-        self.instance_tabs.push(ViewerTab {
+        let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group: TabGroup::Unresolved,
             label: label.to_owned(),
@@ -610,7 +609,7 @@ impl DicomBrowserApp {
         });
         self.active_tab = tab_idx;
         self.show_viewer = true;
-        (tab_idx, self.task_tx.clone(), ctx.clone())
+        (tab_id, self.task_tx.clone(), ctx.clone())
     }
 
     fn ws_open_series(
@@ -620,14 +619,14 @@ impl DicomBrowserApp {
         series_uid: String,
         label: &str,
         ctx: &egui::Context,
-    ) -> usize {
-        let (tab_idx, tx, ctx) = self.push_mpr_shell(series_uid.clone(), label, ctx);
+    ) -> TabId {
+        let (tab_id, tx, ctx) = self.push_mpr_shell(series_uid.clone(), label, ctx);
         std::thread::spawn(move || {
             super::series_worker::decode_series_frames(
-                backend, study_uid, series_uid, tab_idx, tx, ctx,
+                backend, study_uid, series_uid, tab_id, tx, ctx,
             );
         });
-        tab_idx
+        tab_id
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -640,8 +639,8 @@ impl DicomBrowserApp {
         sop_class_uid: String,
         label: &str,
         ctx: &egui::Context,
-    ) -> usize {
-        let (tab_idx, tx, ctx) = self.push_mpr_shell(format!("RTSTRUCT:{sop_uid}"), label, ctx);
+    ) -> TabId {
+        let (tab_id, tx, ctx) = self.push_mpr_shell(format!("RTSTRUCT:{sop_uid}"), label, ctx);
         std::thread::spawn(move || {
             super::rtstruct_worker::load_rtstruct_into_mpr(
                 backend,
@@ -650,12 +649,12 @@ impl DicomBrowserApp {
                 sop_uid,
                 sop_class_uid,
                 None,
-                tab_idx,
+                tab_id,
                 tx,
                 ctx,
             );
         });
-        tab_idx
+        tab_id
     }
 
     fn ws_open_seg(
@@ -665,12 +664,12 @@ impl DicomBrowserApp {
         series_uid: String,
         label: &str,
         ctx: &egui::Context,
-    ) -> usize {
-        let (tab_idx, tx, ctx) = self.push_mpr_shell(format!("SEG:{series_uid}"), label, ctx);
+    ) -> TabId {
+        let (tab_id, tx, ctx) = self.push_mpr_shell(format!("SEG:{series_uid}"), label, ctx);
         std::thread::spawn(move || {
-            super::seg_worker::load_seg_into_mpr(backend, study_uid, series_uid, tab_idx, tx, ctx);
+            super::seg_worker::load_seg_into_mpr(backend, study_uid, series_uid, tab_id, tx, ctx);
         });
-        tab_idx
+        tab_id
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -683,11 +682,11 @@ impl DicomBrowserApp {
         sop_class_uid: String,
         label: &str,
         ctx: &egui::Context,
-    ) -> usize {
+    ) -> TabId {
         let reference_backend = self.browser_tabs[self.active_browser]
             .reference_backend
             .clone();
-        let (tab_idx, tx, ctx) = self.push_mpr_shell(format!("KOS:{sop_uid}"), label, ctx);
+        let (tab_id, tx, ctx) = self.push_mpr_shell(format!("KOS:{sop_uid}"), label, ctx);
         std::thread::spawn(move || {
             super::kos_worker::load_kos_into_mpr(
                 backend,
@@ -696,12 +695,12 @@ impl DicomBrowserApp {
                 series_uid,
                 sop_uid,
                 sop_class_uid,
-                tab_idx,
+                tab_id,
                 tx,
                 ctx,
             );
         });
-        tab_idx
+        tab_id
     }
 
     /// Rebuild one diff side. A remote side resolves its backend from the
@@ -775,9 +774,9 @@ impl DicomBrowserApp {
         sop_class_uid: String,
         label: &str,
         ctx: &egui::Context,
-    ) -> usize {
-        let (tab_idx, tx, ctx) = self.push_mpr_shell(format!("RTDOSE:{sop_uid}"), label, ctx);
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+    ) -> TabId {
+        let (tab_id, tx, ctx) = self.push_mpr_shell(format!("RTDOSE:{sop_uid}"), label, ctx);
+        if let Some(tab) = self.tab_by_id_mut(tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             viewer.loaded_instances.push(LoadedInstanceRef {
@@ -796,12 +795,12 @@ impl DicomBrowserApp {
                 series_uid,
                 sop_uid,
                 sop_class_uid,
-                tab_idx,
+                tab_id,
                 tx,
                 ctx,
             );
         });
-        tab_idx
+        tab_id
     }
 
     /// Re-open a spatial-registration tab from UIDs (tree-independent variant of
@@ -818,7 +817,7 @@ impl DicomBrowserApp {
         sop_class_uid: String,
         label: &str,
         ctx: &egui::Context,
-    ) -> usize {
+    ) -> TabId {
         let mut viewer = MprViewer::new(PatientInfo::default());
         // Mirror the interactive open: record the REG identity so a later save
         // can recover it again.
@@ -831,8 +830,7 @@ impl DicomBrowserApp {
             sop_class_uid: sop_class_uid.clone(),
         });
 
-        let tab_idx = self.instance_tabs.len();
-        self.instance_tabs.push(ViewerTab {
+        let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group: TabGroup::Unresolved,
             label: label.to_owned(),
@@ -860,12 +858,12 @@ impl DicomBrowserApp {
                 sop_uid,
                 sop_class_uid,
                 Vec::new(),
-                tab_idx,
+                tab_id,
                 tx,
                 ctx,
             );
         });
-        tab_idx
+        tab_id
     }
 
     /// Re-open an attribute or structured-report tab from UIDs (tree-independent
@@ -882,7 +880,7 @@ impl DicomBrowserApp {
         sop_class_uid: String,
         label: &str,
         ctx: &egui::Context,
-    ) -> usize {
+    ) -> TabId {
         let selection = DiffSelection {
             study_uid: study_uid.clone(),
             series_uid: series_uid.clone(),
@@ -896,7 +894,6 @@ impl DicomBrowserApp {
             group: TabGroup::Unresolved,
         };
 
-        let tab_idx = self.instance_tabs.len();
         let content = if kind == TabKind::Sr {
             TabContent::StructuredReport {
                 sop_uid: sop_uid.clone(),
@@ -916,7 +913,7 @@ impl DicomBrowserApp {
                 loading: true,
             }
         };
-        self.instance_tabs.push(ViewerTab {
+        let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group: TabGroup::Unresolved,
             label: label.to_owned(),
@@ -934,11 +931,11 @@ impl DicomBrowserApp {
             let _ = tx.send(TaskResult::InstanceFileReady {
                 series_desc: String::new(),
                 inst_num: String::new(),
-                tab_idx,
+                tab_id,
                 result,
             });
             ctx.request_repaint();
         });
-        tab_idx
+        tab_id
     }
 }

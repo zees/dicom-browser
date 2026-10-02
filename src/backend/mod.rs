@@ -1,3 +1,5 @@
+pub mod activity;
+pub mod caching_backend;
 pub mod delete;
 pub mod delta;
 pub mod dicomweb;
@@ -19,6 +21,7 @@ mod modality;
 mod model;
 mod retrieve;
 mod store;
+mod transfer;
 
 pub use address::*;
 pub use cancel::*;
@@ -29,6 +32,7 @@ pub use send_rs::{
     SendRsResult, SendRsScope, SendRsStatus, new_transaction_uid, parse_send_result,
 };
 pub use store::*;
+pub use transfer::*;
 
 use dicom_object::DefaultDicomObject;
 use std::path::PathBuf;
@@ -357,6 +361,21 @@ pub trait DicomBackend: Send + Sync {
         Ok(())
     }
 
+    /// [`get_instance_objects`](Self::get_instance_objects), also feeding
+    /// `meter` bytes as they arrive so a caller blocked on a few large objects
+    /// can show movement. Backends that cannot observe their transfer (or
+    /// whose objects are local) keep this default, which ignores the meter;
+    /// wrappers must forward it.
+    fn get_instance_objects_metered(
+        &self,
+        items: &[RetrieveRef],
+        stop_tag: Option<dicom_core::Tag>,
+        _meter: &TransferMeter,
+        on_instance: &mut dyn FnMut(RetrieveOutcome),
+    ) -> Result<(), BackendError> {
+        self.get_instance_objects(items, stop_tag, on_instance)
+    }
+
     /// Retrieve a set of instances as Part-10 files, delivering each path as
     /// it completes (completion order, as for
     /// [`get_instance_objects`](Self::get_instance_objects)).
@@ -390,6 +409,18 @@ pub trait DicomBackend: Send + Sync {
     /// batch instead of instance by instance — true when the backend can move
     /// a whole series in a single request (DIMSE C-MOVE in series mode).
     fn prefers_series_batches(&self) -> bool {
+        false
+    }
+
+    /// Whether a `stop_tag` given to a retrieve bounds the **transfer**, not
+    /// only the parse: the object is read no further than the stop tag, so
+    /// asking for an RT Dose up to Pixel Data costs its header, not its grid.
+    ///
+    /// Callers that would otherwise read a heavy payload just to use it once
+    /// (the RT bundle sweep's dose previews) ask for the header first and
+    /// fetch the rest later only where this holds; elsewhere the whole object
+    /// crosses the wire regardless, so they may as well use it at once.
+    fn stop_tag_bounds_transfer(&self) -> bool {
         false
     }
 

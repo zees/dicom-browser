@@ -10,7 +10,7 @@
 | Maximum PDU size (send) | Limited by the maximum length the peer announces. C-STORE data is fragmented to the acceptor's announced maximum |
 | Asynchronous Operations Window | Not proposed; one outstanding operation per association |
 | SOP Class Extended Negotiation | Not proposed; extended negotiation items from the peer are ignored |
-| SCP/SCU Role Selection Negotiation | **Not proposed**, including on C-GET associations (see 7.2.1.3) |
+| SCP/SCU Role Selection Negotiation | Proposed on C-GET associations for every Storage SOP Class (SCU role 0, SCP role 1; see 7.2.1.3). Not proposed elsewhere |
 | User Identity Negotiation | SCU: optional JWT (PS3.7 D.3.3.7, User Identity Type 5), positive response not requested. SCP: not supported |
 | Implementation Class UID | `2.25.175220362680028036156011002668768058626`, provided by the `dicom-ul` library |
 | Implementation Version Name | `DICOM-rs 0.10.0`, provided by the `dicom-ul` library (follows the library version) |
@@ -62,10 +62,10 @@ In the tables below, *EVR LE* is Explicit VR Little Endian (1.2.840.10008.1.2.1)
 |----------------|--------------|---------------------------|------|
 | Study Root Q/R – Get | 1.2.840.10008.5.1.4.1.2.2.3 | EVR LE, IVR LE | SCU |
 | Storage SOP Classes of 9.2, except RT | see 9.2 | EVR LE, IVR LE | SCP of sub-operations |
-| RT Plan, RT Dose, RT Structure Set Storage | see 9.2 | IVR LE only | SCP of sub-operations |
-| SOP Class of the requested instance (IMAGE level only, if not in 9.2) | as recorded in the index | EVR LE, IVR LE (IVR LE only for RT Ion Plan) | SCP of sub-operations |
+| RT Plan, RT Ion Plan, RT Dose, RT Structure Set Storage | see 9.2 | IVR LE only | SCP of sub-operations |
+| SOP Class of the requested instance (IMAGE level only, if not in 9.2) | as recorded in the index | EVR LE, IVR LE | SCP of sub-operations |
 
-No SCP/SCU Role Selection sub-items are proposed for the Storage SOP Classes. An SCP that requires role selection before it performs C-GET sub-operations will not deliver instances over C-GET; use C-MOVE with such an SCP.
+Every Storage presentation context above is accompanied by an SCP/SCU Role Selection sub-item with SCU role = 0 and SCP role = 1 (PS3.7 D.3.3.4), since the browser receives the C-STORE sub-operations. The roles returned by the SCP are not checked; an SCP that declines the SCP role will not deliver instances over C-GET.
 
 Compressed transfer syntaxes are not proposed for C-GET. An SCP that stores instances compressed must be able to decompress them, or the retrieval has to use C-MOVE.
 
@@ -205,8 +205,8 @@ Any 2xx response is treated as success. Any other response is treated as a failu
 
 | Transaction | HTTP Status | Behaviour |
 |-------------|-------------|-----------|
-| QIDO-RS | 200 | Results (an empty JSON array means no matches) |
-| QIDO-RS | 204 | **Treated as a failure** (the empty body is rejected as invalid JSON). Servers that answer "no matches" with 204 produce an error instead of an empty result |
+| QIDO-RS | 200 | Results (an empty JSON array or empty body means no matches) |
+| QIDO-RS | 204 | No matches |
 | QIDO-RS | other | Query failed |
 | WADO-RS | 200 | Instance, metadata, or bulk data received |
 | WADO-RS | 406 | Failure; the message names the configured instance encoding (6.3) |

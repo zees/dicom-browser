@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::DicomBrowserApp;
-use super::super::types::{TabContent, TabGroup, TaskResult, ViewerTab};
+use super::super::types::{TabContent, TabGroup, TaskResult, ViewerTabInit};
 
 /// Next id handed to a Delete tab. Monotonic and never reused, so the
 /// enumeration result finds its tab even if the tab strip has been reordered
@@ -147,6 +147,7 @@ impl DicomBrowserApp {
         let Some(delete_backend) = self.browser_tabs[self.active_browser]
             .delete_backend
             .as_ref()
+            .map(Arc::clone)
         else {
             self.status = "Delete is not available for this backend.".to_owned();
             return;
@@ -170,14 +171,14 @@ impl DicomBrowserApp {
             max_cover,
         );
         let delete_id = NEXT_DELETE_ID.fetch_add(1, Ordering::Relaxed);
-        self.instance_tabs.push(ViewerTab {
+        self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group,
             label: tab_label,
             detail: None,
             content: TabContent::Delete {
                 viewer: Box::new(tab),
-                backend: Arc::clone(delete_backend),
+                backend: Arc::clone(&delete_backend),
                 browser_id: self.browser_tabs[self.active_browser].id,
                 delete_id,
             },
@@ -185,7 +186,6 @@ impl DicomBrowserApp {
         self.active_tab = self.instance_tabs.len() - 1;
         self.show_viewer = true;
 
-        let delete_backend = Arc::clone(delete_backend);
         let tx = self.task_tx.clone();
         let ctx = ui.ctx().clone();
         std::thread::spawn(move || {

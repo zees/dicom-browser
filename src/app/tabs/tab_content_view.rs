@@ -110,6 +110,7 @@ pub(super) fn show_active_tab_content(
                             if !has_retrieve_progress && !has_decode_progress {
                                 ui.add(egui::Spinner::new().size(32.0));
                             }
+                            viewer.show_object_downloads(ui);
                             ui.add_space(8.0);
                             ui.label(
                                 egui::RichText::new("Retrieving and decoding series...")
@@ -141,6 +142,9 @@ pub(super) fn show_active_tab_content(
                         }
                         ui.ctx().request_repaint();
                     }
+                    // RT objects outlive the image progress above: a dose can
+                    // land minutes after the last image.
+                    viewer.show_object_downloads(ui);
                     viewer.show(ui);
                     if let Some(inst) = viewer.pending_open_instance.take() {
                         actions.push(TabAction::OpenInstanceByUid {
@@ -156,6 +160,20 @@ pub(super) fn show_active_tab_content(
                         actions.push(TabAction::ApplyRtDoseSelection {
                             tab_idx: active,
                             indices,
+                        });
+                    }
+                    if let Some((study_uid, series_uid)) = viewer.take_pending_base_load() {
+                        actions.push(TabAction::LoadBaseImageSet {
+                            tab_idx: active,
+                            study_uid,
+                            series_uid,
+                        });
+                    }
+                    let images = viewer.take_pending_rt_image_loads();
+                    if !images.is_empty() {
+                        actions.push(TabAction::LoadRtImages {
+                            tab_idx: active,
+                            images,
                         });
                     }
                 }

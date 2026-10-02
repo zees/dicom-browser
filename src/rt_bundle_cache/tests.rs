@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use crate::backend::RetrieveRef;
-use crate::model::{RtDoseInfo, RtImageRef, RtPlanInfo, RtStructInfo};
+use crate::model::{RtDoseInfo, RtImageRef, RtPlanImageRef, RtPlanInfo, RtStructInfo};
 
 use super::{PreviewBlob, RtBundleCache, RtKind};
 
@@ -43,6 +43,15 @@ fn plan(sop: &str, ref_ss: Option<&str>) -> RtPlanInfo {
         plan_time: "143022.000".to_owned(),
         num_beams: 4,
         referenced_rtstruct_uid: ref_ss.map(str::to_owned),
+        referenced_images: vec![plan_image_ref(1, "DRR1"), plan_image_ref(2, "DRR2")].into(),
+    }
+}
+
+fn plan_image_ref(beam: i32, sop: &str) -> RtPlanImageRef {
+    RtPlanImageRef {
+        beam_number: beam,
+        sop_uid: sop.to_owned(),
+        sop_class_uid: "1.2.840.10008.5.1.4.1.1.481.1".to_owned(),
     }
 }
 
@@ -103,6 +112,60 @@ fn plan_round_trip() {
     assert_eq!(got.num_beams, 4);
     assert_eq!(got.referenced_rtstruct_uid.as_deref(), Some("SS1"));
     assert_eq!(got.series_uid, "SE1");
+    assert_eq!(
+        &*got.referenced_images,
+        &[plan_image_ref(1, "DRR1"), plan_image_ref(2, "DRR2")],
+        "beam image references round-trip in order, with their beam"
+    );
+}
+
+#[test]
+fn a_plan_without_image_references_reads_back_empty() {
+    let t = tmp_cache("plan_no_refs");
+    let mut p = plan("P1", None);
+    p.referenced_images = Default::default();
+    t.cache.put_plans("k", &[p]);
+    assert!(t.cache.scope_rows("k", &studies()).plans["P1"].referenced_images.is_empty());
+    assert!(super::read::decode_plan_image_refs("not json").is_empty());
+}
+
+/// A cache written before plans carried their image references gains the
+/// column on open, and its generation-3 plan rows stay invisible, so every
+/// plan is read again once rather than served without its references.
+#[test]
+fn a_cache_from_before_plan_image_references_is_migrated() {
+    let t = tmp_cache("migrate_plan_ref_images");
+    let path = t.dir.join("rt_bundle_cache.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE rt_plan (
+                archive_key TEXT NOT NULL, sop_uid TEXT NOT NULL,
+                study_uid TEXT NOT NULL DEFAULT '', series_uid TEXT NOT NULL DEFAULT '',
+                sop_class_uid TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'ok',
+                fetch_error TEXT NOT NULL DEFAULT '', scan_gen INTEGER NOT NULL,
+                built_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL,
+                last_seen_at INTEGER NOT NULL,
+                plan_label TEXT NOT NULL DEFAULT '', plan_name TEXT NOT NULL DEFAULT '',
+                plan_date TEXT NOT NULL DEFAULT '', plan_time TEXT NOT NULL DEFAULT '',
+                num_beams INTEGER NOT NULL DEFAULT 0,
+                ref_rtstruct_uid TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (archive_key, sop_uid)
+            );
+            INSERT INTO rt_plan (archive_key, sop_uid, study_uid, scan_gen, built_at,
+                                 last_used_at, last_seen_at)
+            VALUES ('k', 'OLD', 'ST1', 3, 0, 0, 0);",
+        )
+        .unwrap();
+    }
+
+    assert!(
+        t.cache.scope_rows("k", &studies()).plans.is_empty(),
+        "a generation-3 plan row must not be served"
+    );
+    t.cache.put_plans("k", &[plan("P1", None)]);
+    let scope = t.cache.scope_rows("k", &studies());
+    assert_eq!(scope.plans["P1"].referenced_images.len(), 2);
 }
 
 /// An absent reference is stored as `''` and must read back as `None`, not as

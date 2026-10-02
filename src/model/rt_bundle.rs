@@ -27,7 +27,38 @@ pub struct RtPlanInfo {
     pub plan_date: String,
     /// Raw DICOM TM string from RT Plan Time (300A,0007), e.g. "143022.000".
     pub plan_time: String,
+    /// Every image a beam of the plan names in its Referenced Reference Image
+    /// Sequence (300C,0042) — in practice DRRs. Plan order (beam by beam),
+    /// deduplicated by SOP UID. Empty when the plan references none.
+    pub referenced_images: Arc<[RtPlanImageRef]>,
 }
+
+/// One image a plan's beam names in Referenced Reference Image Sequence
+/// (300C,0042), inside Beam Sequence (300A,00B0) or Ion Beam Sequence
+/// (300A,03A2). The beam is the item that holds the reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RtPlanImageRef {
+    /// Beam Number (300A,00C0) of the beam that holds the reference.
+    pub beam_number: i32,
+    pub sop_uid: String,
+    pub sop_class_uid: String,
+}
+
+/// A plan-referenced RT Image that the archive actually has: the plan's
+/// reference, completed with the address the live query found it at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleRtImage {
+    pub beam_number: i32,
+    pub study_uid: String,
+    pub series_uid: String,
+    pub sop_uid: String,
+    pub sop_class_uid: String,
+}
+
+/// Where the archive keeps each RT Image it lists: SOP Instance UID →
+/// (study UID, series UID, SOP Class UID). Filled by the discovery sweep's
+/// instance query of every RTIMAGE series; nothing in it is ever retrieved.
+pub type RtImageLocations = HashMap<String, (String, String, String)>;
 
 #[derive(Debug, Clone)]
 pub struct RtStructInfo {
@@ -198,6 +229,10 @@ pub struct RtBundle {
     pub plan: Option<RtPlanInfo>,
     pub structure_set: Option<RtStructInfo>,
     pub doses: Vec<RtDoseInfo>,
+    /// The RT Images the plan references and the archive has, in plan order.
+    /// Taken in last and secondary to everything above: they never change the
+    /// grouping, the label, the date, completeness or the filter.
+    pub rt_images: Vec<BundleRtImage>,
 }
 
 impl RtBundle {
@@ -298,6 +333,9 @@ impl RtBundle {
 /// 3. Every dose joins the bundle of its referenced plan; failing that, the
 ///    bundle whose structure set it references; failing that, it opens a
 ///    standalone bundle of its own.
+/// 4. Every plan bundle takes the RT Images its plan references, when
+///    `image_locations` says the archive has them. This step only fills
+///    `rt_images`: an RT Image never opens a bundle and never changes one.
 ///
 /// `struct_uids` is every structure set in scope, in display order; the ones a
 /// plan claims are skipped by rule 2. It is a separate argument from `structs`
@@ -313,6 +351,7 @@ pub fn assemble_bundles(
     structs: &HashMap<String, RtStructInfo>,
     doses: &[RtDoseInfo],
     struct_uids: &[String],
+    image_locations: &RtImageLocations,
 ) -> Vec<RtBundle> {
     let mut bundles: Vec<RtBundle> = Vec::with_capacity(plans.len() + struct_uids.len());
 
@@ -328,6 +367,7 @@ pub fn assemble_bundles(
             plan: Some(plan.clone()),
             structure_set,
             doses: vec![],
+            rt_images: vec![],
         });
     }
 
@@ -350,6 +390,7 @@ pub fn assemble_bundles(
             plan: None,
             structure_set: info,
             doses: vec![],
+            rt_images: vec![],
         });
     }
 
@@ -393,12 +434,50 @@ pub fn assemble_bundles(
                     plan: None,
                     structure_set: ss_info,
                     doses: vec![dose.clone()],
+                    rt_images: vec![],
                 });
             }
         }
     }
 
+    // 4. RT Images, last: each plan bundle takes the images its plan's beams
+    //    reference, where the archive has them. References the archive does
+    //    not list are left out; nothing else in the bundle changes.
+    for bundle in &mut bundles {
+        let Some(plan) = &bundle.plan else {
+            continue;
+        };
+        bundle.rt_images = located_plan_images(&plan.referenced_images, image_locations);
+    }
+
     bundles
+}
+
+/// The plan's image references the archive has, in plan order, each SOP UID
+/// once (the first beam that names it keeps it).
+fn located_plan_images(
+    refs: &[RtPlanImageRef],
+    image_locations: &RtImageLocations,
+) -> Vec<BundleRtImage> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    refs.iter()
+        .filter(|r| seen.insert(r.sop_uid.as_str()))
+        .filter_map(|r| {
+            let (study_uid, series_uid, sop_class_uid) = image_locations.get(&r.sop_uid)?;
+            Some(BundleRtImage {
+                beam_number: r.beam_number,
+                study_uid: study_uid.clone(),
+                series_uid: series_uid.clone(),
+                sop_uid: r.sop_uid.clone(),
+                // The archive's word over the plan's: it is what retrieval uses.
+                sop_class_uid: if sop_class_uid.is_empty() {
+                    r.sop_class_uid.clone()
+                } else {
+                    sop_class_uid.clone()
+                },
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -441,6 +520,41 @@ pub struct RtFetchProgress {
     pub total: usize,
 }
 
+/// Bytes arriving for one stage's retrievals, between the per-object
+/// [`RtFetchProgress`] steps — which, for a few large doses over a slow link,
+/// can be minutes apart.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RtTransferProgress {
+    pub stage: RtFetchStage,
+    /// How far the stage has got, 0..=1, counting the received share of
+    /// objects still arriving.
+    pub fraction: f32,
+    pub bytes: u64,
+    pub bytes_per_sec: f64,
+    /// Something is arriving whose size the server did not announce, so
+    /// `fraction` stands still while bytes flow; the bar animates instead.
+    pub indeterminate: bool,
+}
+
+/// The background pass that fetches structure sets and anchor doses in full
+/// to render the card previews, after a sweep that read them header-only
+/// (`DicomBackend::stop_tag_bounds_transfer`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RtPreviewPass {
+    /// Objects finished (rendered, unrenderable or failed) of `total`.
+    pub done: usize,
+    pub total: usize,
+    /// Waiting while a viewer loads from the same archive.
+    pub paused: bool,
+    /// The object being fetched: its received share (0 while its size is
+    /// unknown), bytes so far and average rate.
+    pub fraction: f32,
+    pub bytes: u64,
+    pub bytes_per_sec: f64,
+    /// Bytes are flowing but the server did not announce the object's size.
+    pub indeterminate: bool,
+}
+
 /// State of the RT Bundles half of one patient's combined overview tab.
 ///
 /// The patient's own name/ID are not here: the combined tab prints them once
@@ -473,6 +587,12 @@ pub struct RtBundleState {
     /// Retrieval progress of the stage under way; `None` before the first
     /// retrieval starts and once the sweep is over.
     pub progress: Option<RtFetchProgress>,
+    /// Bytes arriving for the stage `progress` names; `None` when the backend
+    /// does not report them, and dropped whenever the stage changes.
+    pub transfer: Option<RtTransferProgress>,
+    /// The background dose-preview pass, while it runs; `None` otherwise.
+    /// Runs after the sweep, so `phase` is already `Complete`.
+    pub preview_pass: Option<RtPreviewPass>,
     /// Filter / sort / grid-or-list, shared with the Series Overview.
     /// Display only: `bundles` is never reordered or filtered in place — the
     /// collapsing rows' persistent ids are keyed by position in it.
@@ -491,6 +611,8 @@ impl RtBundleState {
             failed_scans: Vec::new(),
             previews: HashMap::new(),
             progress: None,
+            transfer: None,
+            preview_pass: None,
             view: OverviewViewOptions::default(),
         }
     }
@@ -623,7 +745,19 @@ mod tests {
             referenced_rtstruct_uid: ref_ss.map(str::to_owned),
             plan_date: String::new(),
             plan_time: String::new(),
+            referenced_images: Default::default(),
         }
+    }
+
+    /// Assembly without any RT Image in the archive — what every scenario
+    /// below that predates RT Images is about.
+    fn assemble_bundles(
+        plans: &[RtPlanInfo],
+        structs: &HashMap<String, RtStructInfo>,
+        doses: &[RtDoseInfo],
+        struct_uids: &[String],
+    ) -> Vec<RtBundle> {
+        super::assemble_bundles(plans, structs, doses, struct_uids, &RtImageLocations::new())
     }
 
     fn ss(sop: &str, label: &str) -> RtStructInfo {
@@ -854,6 +988,117 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // assemble_bundles — RT Images, taken in last
+    // -----------------------------------------------------------------------
+
+    fn img_ref(beam: i32, sop: &str) -> RtPlanImageRef {
+        RtPlanImageRef {
+            beam_number: beam,
+            sop_uid: sop.to_owned(),
+            sop_class_uid: "1.2.840.10008.5.1.4.1.1.481.1".to_owned(),
+        }
+    }
+
+    fn locations(sops: &[&str]) -> RtImageLocations {
+        sops.iter()
+            .map(|s| {
+                (
+                    (*s).to_owned(),
+                    (
+                        "ST".to_owned(),
+                        "SE.DRR".to_owned(),
+                        "1.2.840.10008.5.1.4.1.1.481.1".to_owned(),
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    /// Label, plan, structure set, doses and completeness of one bundle.
+    type BundleShape = (String, Option<String>, Option<String>, Vec<String>, bool);
+
+    /// Everything but `rt_images`, for comparing two assemblies.
+    fn bundle_shape(v: &[RtBundle]) -> Vec<BundleShape> {
+        v.iter()
+            .map(|b| {
+                (
+                    b.label.clone(),
+                    b.plan.as_ref().map(|p| p.sop_uid.clone()),
+                    b.structure_set.as_ref().map(|s| s.sop_uid.clone()),
+                    b.doses.iter().map(|d| d.sop_uid.clone()).collect(),
+                    b.is_complete(),
+                )
+            })
+            .collect()
+    }
+
+    /// RT Images change nothing but `rt_images`: same bundles, same order,
+    /// same labels and completeness with or without them.
+    #[test]
+    fn rt_images_only_fill_rt_images() {
+        let structs = struct_map(&[ss("SS1", "Organs"), ss("SS2", "Spare")]);
+        let mut p1 = plan("P1", "Plan A", Some("SS1"));
+        p1.referenced_images = vec![img_ref(1, "DRR1"), img_ref(2, "DRR2")].into();
+        let plans = [p1, plan("P2", "Plan B", None)];
+        let doses = [
+            linked_dose("D1", Some("P1"), None),
+            linked_dose("D2", None, Some("SS2")),
+        ];
+        let uids = ["SS1".to_owned(), "SS2".to_owned()];
+
+        let without = assemble_bundles(&plans, &structs, &doses, &uids);
+        let with = super::assemble_bundles(
+            &plans,
+            &structs,
+            &doses,
+            &uids,
+            &locations(&["DRR1", "DRR2", "PORTAL"]),
+        );
+        assert_eq!(bundle_shape(&without), bundle_shape(&with));
+        assert!(without.iter().all(|b| b.rt_images.is_empty()));
+        let sops: Vec<&str> = with[0].rt_images.iter().map(|i| i.sop_uid.as_str()).collect();
+        assert_eq!(sops, ["DRR1", "DRR2"], "plan order");
+        assert_eq!(with[0].rt_images[1].beam_number, 2);
+        assert_eq!(with[0].rt_images[0].series_uid, "SE.DRR");
+        assert!(
+            with[1..].iter().all(|b| b.rt_images.is_empty()),
+            "an image only the archive lists joins nothing"
+        );
+    }
+
+    /// A reference the archive does not list is left out.
+    #[test]
+    fn unlocated_image_references_are_skipped() {
+        let mut p = plan("P1", "Plan A", None);
+        p.referenced_images = vec![img_ref(1, "GONE"), img_ref(1, "DRR1")].into();
+        let bundles =
+            super::assemble_bundles(&[p], &HashMap::new(), &[], &[], &locations(&["DRR1"]));
+        assert_eq!(bundles[0].rt_images.len(), 1);
+        assert_eq!(bundles[0].rt_images[0].sop_uid, "DRR1");
+    }
+
+    /// The same image named by two beams is listed once, under the first.
+    #[test]
+    fn duplicate_image_references_are_removed() {
+        let mut p = plan("P1", "Plan A", None);
+        p.referenced_images =
+            vec![img_ref(1, "DRR1"), img_ref(2, "DRR1"), img_ref(2, "DRR2")].into();
+        let bundles = super::assemble_bundles(
+            &[p],
+            &HashMap::new(),
+            &[],
+            &[],
+            &locations(&["DRR1", "DRR2"]),
+        );
+        let got: Vec<(i32, &str)> = bundles[0]
+            .rt_images
+            .iter()
+            .map(|i| (i.beam_number, i.sop_uid.as_str()))
+            .collect();
+        assert_eq!(got, [(1, "DRR1"), (2, "DRR2")]);
+    }
+
+    // -----------------------------------------------------------------------
     // Display keys — what the panel sorts and filters on
     // -----------------------------------------------------------------------
 
@@ -863,6 +1108,7 @@ mod tests {
             plan: p,
             structure_set: s,
             doses: d,
+            rt_images: vec![],
         }
     }
 

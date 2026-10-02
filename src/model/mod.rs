@@ -2,8 +2,10 @@ pub mod cursor;
 pub mod extract_data;
 pub mod fluence;
 pub mod image_volume;
+pub mod matrix4;
 pub mod mlc_dynamics;
 pub mod mr_acquisition;
+pub mod object_download;
 pub mod overlay;
 pub mod overview_view;
 pub mod patient_position;
@@ -13,6 +15,7 @@ pub mod registration_graph;
 pub mod rigid_transform;
 pub mod rt_bundle;
 pub mod rt_dose_ref;
+pub mod rt_image;
 pub mod rt_plan;
 pub mod series_overview;
 pub mod slice_lattice;
@@ -27,6 +30,7 @@ pub use fluence::{
 pub use image_volume::{ImageVolume, SliceOrigin};
 pub use mlc_dynamics::{BeamDynamics, LeafSpeed, SegmentDynamics, beam_dynamics};
 pub use mr_acquisition::{AnatomicRegion, MrAcquisition, SequenceWeighting};
+pub use object_download::ObjectDownload;
 pub use overlay::{
     Colormap, DOSE_EXT_MAGENTA, DOSE_EXT_WHITE, DecodedDose, DoseColorStop, OverlayLayer,
     default_dose_stops, extend_dose_stops,
@@ -38,16 +42,20 @@ pub use patient_position::PatientPosition;
 pub use radial_series::{RadialSeries, Spoke, detect_radial};
 pub use raw_frame::RawFrame;
 pub use registration_graph::{
-    ParsedRegistration, RegKind, RegLink, RegSide, RegTree, RegistrationBatch, RegistrationState,
-    build_forest,
+    ImageSetCandidate, ParsedRegistration, RegKind, RegLink, RegSide, RegTree, RegistrationBatch,
+    RegistrationState, Unplaceable, build_forest, registered_image_sets,
 };
 pub use rigid_transform::{RigidAdjustment, RigidComponents, decompose_rigid};
 pub use rt_bundle::{
-    PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo, RtFetchProgress,
-    RtFetchStage, RtImageRef, RtPlanInfo, RtStructInfo, assemble_bundles, classify_plan_doses,
+    BundleRtImage, PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo,
+    RtFetchProgress, RtFetchStage, RtImageLocations, RtImageRef, RtPlanImageRef, RtPlanInfo,
+    RtPreviewPass, RtStructInfo, RtTransferProgress, assemble_bundles, classify_plan_doses,
     extents_identical, extents_overlap,
 };
 pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview};
+pub use rt_image::{
+    ImageToBeamMap, RtImage2d, RtImagePlane, image_shown_at, rt_image_to_iso_plane,
+};
 pub use rt_plan::{
     BeamTrajectory, DosimeterUnit, LEAF_MOVE_EPS_MM, MetersetSource, MetersetUnit, MlcEncoding,
     MlcStrip, PlanPatient, PlanSite, PlanSiteCode, RtControlPoint, RtDoseRefPoint, RtMlcDefinition,

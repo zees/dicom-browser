@@ -3,7 +3,7 @@
 use rusqlite::params;
 
 use crate::backend::RetrieveRef;
-use crate::model::{RtDoseInfo, RtImageRef, RtPlanInfo, RtStructInfo};
+use crate::model::{RtDoseInfo, RtImageRef, RtPlanImageRef, RtPlanInfo, RtStructInfo};
 
 use super::schema::{PREVIEW_TABLE, TABLES, now_secs, open_db, placeholders, soft_fail};
 use super::{PreviewBlob, RT_PREVIEW_GEN, RT_SCAN_GEN, RtBundleCache, RtKind};
@@ -35,6 +35,19 @@ pub(super) fn encode_image_refs(refs: &[RtImageRef]) -> String {
     serde_json::to_string(&rows).unwrap_or_default()
 }
 
+/// The `rt_plan.ref_images` column — see `read::decode_plan_image_refs`. An
+/// empty list is stored as the column default, `''`.
+pub(super) fn encode_plan_image_refs(refs: &[RtPlanImageRef]) -> String {
+    if refs.is_empty() {
+        return String::new();
+    }
+    let rows: Vec<(i32, &str, &str)> = refs
+        .iter()
+        .map(|r| (r.beam_number, &*r.sop_uid, &*r.sop_class_uid))
+        .collect();
+    serde_json::to_string(&rows).unwrap_or_default()
+}
+
 impl RtBundleCache {
     /// Store extracted RTPLAN metadata.
     pub fn put_plans(&self, archive_key: &str, infos: &[RtPlanInfo]) {
@@ -43,8 +56,10 @@ impl RtBundleCache {
                 "INSERT OR REPLACE INTO rt_plan (
                     archive_key, sop_uid, study_uid, series_uid, sop_class_uid,
                     state, fetch_error, scan_gen, built_at, last_used_at, last_seen_at,
-                    plan_label, plan_name, plan_date, plan_time, num_beams, ref_rtstruct_uid
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'ok', '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    plan_label, plan_name, plan_date, plan_time, num_beams, ref_rtstruct_uid,
+                    ref_images
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'ok', '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                           ?15, ?16)",
             )?;
             let s = stamps(now);
             for p in infos {
@@ -64,6 +79,7 @@ impl RtBundleCache {
                     p.plan_time,
                     p.num_beams as i64,
                     p.referenced_rtstruct_uid.clone().unwrap_or_default(),
+                    encode_plan_image_refs(&p.referenced_images),
                 ])?;
             }
             Ok(())

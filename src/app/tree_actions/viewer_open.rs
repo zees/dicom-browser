@@ -7,7 +7,7 @@ use super::super::DicomBrowserApp;
 use super::super::kos_worker::load_kos_into_mpr;
 use super::super::rtstruct_worker::load_rtstruct_into_mpr;
 use super::super::seg_worker::load_seg_into_mpr;
-use super::super::types::{PatientTag, TabContent, TabGroup, ViewerTab};
+use super::super::types::{PatientTag, TabContent, TabGroup, TabId, ViewerTabInit};
 
 /// Bundle the four patient-demographic fields from a `Patient` into the
 /// `PatientInfo` the MPR viewer expects. Used at every MPR tab construction
@@ -29,7 +29,7 @@ pub(in crate::app) fn patient_info_from_tag(t: &PatientTag) -> PatientInfo {
 
 impl DicomBrowserApp {
     /// Open (or focus) an RTSTRUCT MPR viewer tab, spawn the loading thread,
-    /// and return the tab index so callers can attach additional overlays.
+    /// and return the tab's id so callers can attach additional overlays.
     pub(super) fn open_rtstruct_viewer(
         &mut self,
         ui: &mut egui::Ui,
@@ -38,7 +38,7 @@ impl DicomBrowserApp {
         series_uid: String,
         sop_uid: String,
         sop_class_uid: String,
-    ) -> usize {
+    ) -> TabId {
         let tab_series_uid = format!("RTSTRUCT:{sop_uid}");
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid),
@@ -46,14 +46,13 @@ impl DicomBrowserApp {
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
-            return idx;
+            return self.instance_tabs[idx].id;
         }
 
         let patient = &self.browser_tabs[self.active_browser].patients[pi];
         let viewer = MprViewer::new(patient_info_of(patient));
 
-        let tab_idx = self.instance_tabs.len();
-        self.instance_tabs.push(ViewerTab {
+        let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group: self.patient_group(pi),
             label: "RTSTRUCT".to_owned(),
@@ -91,13 +90,13 @@ impl DicomBrowserApp {
                 sop_uid,
                 sop_class_uid,
                 cached,
-                tab_idx,
+                tab_id,
                 tx,
                 ctx,
             );
         });
 
-        tab_idx
+        tab_id
     }
 
     /// Open (or focus) a Segmentation (SEG) MPR viewer tab: opens the resolved
@@ -109,7 +108,7 @@ impl DicomBrowserApp {
         pi: usize,
         study_uid: String,
         series_uid: String,
-    ) -> usize {
+    ) -> TabId {
         let tab_series_uid = format!("SEG:{series_uid}");
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid),
@@ -117,14 +116,13 @@ impl DicomBrowserApp {
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
-            return idx;
+            return self.instance_tabs[idx].id;
         }
 
         let patient = &self.browser_tabs[self.active_browser].patients[pi];
         let viewer = MprViewer::new(patient_info_of(patient));
 
-        let tab_idx = self.instance_tabs.len();
-        self.instance_tabs.push(ViewerTab {
+        let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group: self.patient_group(pi),
             label: "SEG".to_owned(),
@@ -152,10 +150,10 @@ impl DicomBrowserApp {
                 .unwrap(),
         );
         std::thread::spawn(move || {
-            load_seg_into_mpr(backend, study_uid, series_uid, tab_idx, tx, ctx);
+            load_seg_into_mpr(backend, study_uid, series_uid, tab_id, tx, ctx);
         });
 
-        tab_idx
+        tab_id
     }
 
     /// Open (or focus) a Key Object Selection (KO) MPR viewer tab: resolves the
@@ -169,7 +167,7 @@ impl DicomBrowserApp {
         series_uid: String,
         sop_uid: String,
         sop_class_uid: String,
-    ) -> usize {
+    ) -> TabId {
         let tab_series_uid = format!("KOS:{sop_uid}");
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid),
@@ -177,14 +175,13 @@ impl DicomBrowserApp {
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
-            return idx;
+            return self.instance_tabs[idx].id;
         }
 
         let patient = &self.browser_tabs[self.active_browser].patients[pi];
         let viewer = MprViewer::new(patient_info_of(patient));
 
-        let tab_idx = self.instance_tabs.len();
-        self.instance_tabs.push(ViewerTab {
+        let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group: self.patient_group(pi),
             label: "KOS".to_owned(),
@@ -223,19 +220,19 @@ impl DicomBrowserApp {
                 series_uid,
                 sop_uid,
                 sop_class_uid,
-                tab_idx,
+                tab_id,
                 tx,
                 ctx,
             );
         });
 
-        tab_idx
+        tab_id
     }
 
     /// Open an RTDOSE-only MPR viewer tab (no RTSTRUCT in bundle). The caller
     /// spawns the dose load (`load_dose_selection`); `loading` is false when
     /// nothing is loaded yet because the dose choice is ambiguous.
-    pub(super) fn open_dose_viewer(&mut self, pi: usize, sop_uid: String, loading: bool) -> usize {
+    pub(super) fn open_dose_viewer(&mut self, pi: usize, sop_uid: String, loading: bool) -> TabId {
         let tab_series_uid = format!("RTDOSE:{sop_uid}");
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid),
@@ -243,14 +240,13 @@ impl DicomBrowserApp {
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
-            return idx;
+            return self.instance_tabs[idx].id;
         }
 
         let patient = &self.browser_tabs[self.active_browser].patients[pi];
         let viewer = MprViewer::new(patient_info_of(patient));
 
-        let tab_idx = self.instance_tabs.len();
-        self.instance_tabs.push(ViewerTab {
+        let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group: self.patient_group(pi),
             label: "RTDOSE".to_owned(),
@@ -269,11 +265,11 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        tab_idx
+        tab_id
     }
 
     /// Open (or focus) an in-pane MLC Viewer tab for an RT Plan and spawn the
-    /// background parse. Returns the tab index.
+    /// background parse. Returns the tab's id.
     ///
     /// The backend is passed in rather than taken from the active browser tab:
     /// a plan opened from an instance tab fetches from the backend that tab was
@@ -292,7 +288,7 @@ impl DicomBrowserApp {
         group: TabGroup,
         // Beam Number to open on, when the caller asked for a particular beam.
         preselect_beam: Option<i32>,
-    ) -> usize {
+    ) -> TabId {
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::MlcLeaves { sop_uid: u, .. } if *u == sop_uid),
         );
@@ -305,15 +301,14 @@ impl DicomBrowserApp {
             {
                 viewer.request_beam_number(number);
             }
-            return idx;
+            return self.instance_tabs[idx].id;
         }
 
         let mut viewer = Box::new(crate::ui::mlc_view::MlcView::default());
         if let Some(number) = preselect_beam {
             viewer.request_beam_number(number);
         }
-        let tab_idx = self.instance_tabs.len();
-        self.instance_tabs.push(ViewerTab {
+        let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group,
             label: "MLC".to_owned(),
@@ -336,17 +331,17 @@ impl DicomBrowserApp {
                 series_uid,
                 sop_uid,
                 sop_class_uid,
-                tab_idx,
+                tab_id,
                 tx,
                 ctx,
             );
         });
 
-        tab_idx
+        tab_id
     }
 
     /// Open (or focus) an in-pane DoseReference Viewer tab for an RT Plan and
-    /// spawn the background parse. Returns the tab index.
+    /// spawn the background parse. Returns the tab's id.
     pub(in crate::app) fn open_dose_ref_viewer(
         &mut self,
         ctx: &egui::Context,
@@ -356,18 +351,17 @@ impl DicomBrowserApp {
         sop_class_uid: String,
         // Patient of the plan this was opened from (see `open_mlc_viewer`).
         group: TabGroup,
-    ) -> usize {
+    ) -> TabId {
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::DoseReference { sop_uid: u, .. } if *u == sop_uid),
         );
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
-            return idx;
+            return self.instance_tabs[idx].id;
         }
 
-        let tab_idx = self.instance_tabs.len();
-        self.instance_tabs.push(ViewerTab {
+        let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group,
             label: "Dose Ref".to_owned(),
@@ -396,13 +390,13 @@ impl DicomBrowserApp {
                 series_uid,
                 sop_uid,
                 sop_class_uid,
-                tab_idx,
+                tab_id,
                 tx,
                 ctx,
             );
         });
 
-        tab_idx
+        tab_id
     }
 
     pub(super) fn spawn_rtplan_load(
@@ -412,7 +406,7 @@ impl DicomBrowserApp {
         series_uid: String,
         sop_uid: String,
         sop_class_uid: String,
-        tab_idx: usize,
+        tab_id: TabId,
     ) {
         let Some(backend) = self.browser_tabs[self.active_browser]
             .backend
@@ -430,7 +424,7 @@ impl DicomBrowserApp {
                 series_uid,
                 sop_uid,
                 sop_class_uid,
-                tab_idx,
+                tab_id,
                 tx,
                 ctx,
             );
@@ -439,13 +433,27 @@ impl DicomBrowserApp {
 
     pub(super) fn set_loaded_instances(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         instances: Vec<LoadedInstanceRef>,
     ) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        if let Some(tab) = self.tab_by_id_mut(tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             viewer.loaded_instances = instances;
+        }
+    }
+
+    /// Hand the bundle's plan-referenced RT Images to the MLC pane of the MPR
+    /// tab at `tab_id` (plan-53). Nothing loads until that pane asks.
+    pub(super) fn set_rt_image_refs(
+        &mut self,
+        tab_id: TabId,
+        rt_images: Vec<crate::model::BundleRtImage>,
+    ) {
+        if let Some(tab) = self.tab_by_id_mut(tab_id)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.set_rt_image_refs(rt_images);
         }
     }
 
@@ -453,19 +461,22 @@ impl DicomBrowserApp {
     /// given plan, dose, or struct SOP UID, and store it on the viewer.
     pub(super) fn set_rt_bundle_display_info(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         plan_sop_uid: Option<&str>,
         dose_sop_uid: Option<&str>,
         ss_sop_uid: Option<&str>,
     ) {
         // The RT Bundles state now lives on the patient's own `PatientOverview`
         // tab rather than a per-connection singleton — find that tab by the
-        // same patient group the newly-opened tab (`tab_idx`) was just filed
+        // same patient group the newly-opened tab (`tab_id`) was just filed
         // under, from the browser tab it was opened from (the active one).
-        let Some(group) = self.instance_tabs.get(tab_idx).map(|t| t.group.clone()) else {
+        let Some(group) = self.tab_by_id(tab_id).map(|t| t.group.clone()) else {
             return;
         };
         let browser_id = self.browser_tabs[self.active_browser].id;
+        // The Images pane lists the image sets registered to the bundle's CT,
+        // from the same overview (plan-52).
+        self.attach_bundle_image_sets(tab_id, browser_id);
         let Some(state) = self
             .instance_tabs
             .iter()
@@ -506,7 +517,7 @@ impl DicomBrowserApp {
             return;
         };
 
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        if let Some(tab) = self.tab_by_id_mut(tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             viewer.rt_bundle_info = Some(info);

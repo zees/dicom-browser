@@ -3,11 +3,12 @@ use crate::ui::mpr_viewer::LoadedInstanceRef;
 use crate::ui::radial_viewer::RadialViewer;
 
 use super::super::DicomBrowserApp;
-use super::super::types::{TabContent, TaskResult};
+use super::super::tab_ids::tab_mut;
+use super::super::types::{TabContent, TabId, TaskResult};
 
 impl DicomBrowserApp {
-    pub(super) fn on_series_viewer_wl(&mut self, tab_idx: usize, wc: f64, ww: f64) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+    pub(super) fn on_series_viewer_wl(&mut self, tab_id: TabId, wc: f64, ww: f64) {
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             viewer.window_center = wc;
@@ -15,8 +16,29 @@ impl DicomBrowserApp {
         }
     }
 
-    pub(super) fn on_series_viewer_total(&mut self, tab_idx: usize, total: usize) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+    /// Progress of an RT object the tab is downloading; `None` drops its line.
+    pub(super) fn on_object_download(
+        &mut self,
+        tab_id: TabId,
+        sop_uid: String,
+        download: Option<crate::model::ObjectDownload>,
+    ) {
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            match download {
+                Some(d) => {
+                    viewer.object_downloads.insert(sop_uid, d);
+                }
+                None => {
+                    viewer.object_downloads.remove(&sop_uid);
+                }
+            }
+        }
+    }
+
+    pub(super) fn on_series_viewer_total(&mut self, tab_id: TabId, total: usize) {
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { total_frames, .. } = &mut tab.content
         {
             *total_frames = total;
@@ -25,11 +47,11 @@ impl DicomBrowserApp {
 
     pub(super) fn on_series_viewer_retrieve_progress(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         retrieved: usize,
         total: usize,
     ) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr {
                 retrieved_instances,
                 total_instances,
@@ -43,20 +65,24 @@ impl DicomBrowserApp {
 
     pub(super) fn on_series_viewer_frame(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         instance_order: usize,
         frame_in_instance: usize,
         frame: RawFrame,
         sop_uid: String,
     ) {
-        // Buffer — released in batches below so the progress bar
-        // advances across multiple repaints.
-        self.frame_inbox
-            .push_back((tab_idx, instance_order, frame_in_instance, frame, sop_uid));
+        // Buffered, then handed over in `release_pending_frames`. A frame for
+        // a closed tab is dropped here, once, rather than per lookup later.
+        if self.tab_idx_by_id(tab_id).is_none() {
+            return;
+        }
+        self.tab_pending
+            .frame_inbox
+            .push_back((tab_id, instance_order, frame_in_instance, frame, sop_uid));
     }
 
-    pub(super) fn on_series_viewer_error(&mut self, tab_idx: usize, error: String) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx) {
+    pub(super) fn on_series_viewer_error(&mut self, tab_id: TabId, error: String) {
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id) {
             if let TabContent::Mpr {
                 viewer, loading, ..
             } = &mut tab.content
@@ -73,8 +99,8 @@ impl DicomBrowserApp {
 
     /// A non-fatal load problem: keep the tab loading/usable, just record the
     /// notice for the viewer's banner and the status line.
-    pub(super) fn on_series_viewer_warning(&mut self, tab_idx: usize, message: String) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+    pub(super) fn on_series_viewer_warning(&mut self, tab_id: TabId, message: String) {
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             viewer.warnings.push(message.clone());
@@ -85,30 +111,33 @@ impl DicomBrowserApp {
         );
     }
 
-    pub(super) fn on_series_viewer_done(&mut self, tab_idx: usize) {
+    pub(super) fn on_series_viewer_done(&mut self, tab_id: TabId) {
         // Mark as done; finalized in `finalize_completed_mpr_builds` once
         // `frame_inbox` is empty for this tab so we don't clear loading
         // prematurely.
         log::info!(
-            "[load-timing] tab {tab_idx}: SeriesViewerDone received, {} frame(s) still waiting for handover",
-            self.frame_inbox
+            "[load-timing] tab {tab_id}: SeriesViewerDone received, {} frame(s) still waiting for handover",
+            self.tab_pending
+                .frame_inbox
                 .iter()
-                .filter(|(i, ..)| *i == tab_idx)
+                .filter(|(i, ..)| *i == tab_id)
                 .count()
         );
-        self.pending_done.insert(tab_idx);
+        if self.tab_idx_by_id(tab_id).is_some() {
+            self.tab_pending.done.insert(tab_id);
+        }
     }
 
-    pub(super) fn on_series_viewer_spacing(&mut self, tab_idx: usize, spacing_mm: (f32, f32, f32)) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+    pub(super) fn on_series_viewer_spacing(&mut self, tab_id: TabId, spacing_mm: (f32, f32, f32)) {
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             viewer.pending.spacing_mm = Some(spacing_mm);
         }
     }
 
-    pub(super) fn on_series_viewer_iop(&mut self, tab_idx: usize, iop: [f32; 6]) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+    pub(super) fn on_series_viewer_iop(&mut self, tab_id: TabId, iop: [f32; 6]) {
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             viewer.pending.iop = Some(iop);
@@ -117,21 +146,21 @@ impl DicomBrowserApp {
 
     pub(super) fn on_series_viewer_patient_position(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         patient_position: crate::model::PatientPosition,
     ) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             viewer.image_patient_position = Some(patient_position);
         }
     }
 
-    pub(super) fn on_series_viewer_modality(&mut self, tab_idx: usize, modality: String) {
+    pub(super) fn on_series_viewer_modality(&mut self, tab_id: TabId, modality: String) {
         // Stage the modality so the streaming-build thread can
         // attach it to the finished ImageVolume. The viewer reads
         // modality back out of the volume in apply_volume.
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             viewer.pending.modality = Some(modality);
@@ -140,12 +169,12 @@ impl DicomBrowserApp {
 
     pub(super) fn on_series_viewer_mr_acquisition(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         mr: crate::model::MrAcquisition,
     ) {
         // Staged like the modality above: the build thread attaches it to the
         // finished ImageVolume, and the 3D pane reads it back from there.
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             viewer.pending.mr = Some(mr);
@@ -155,14 +184,14 @@ impl DicomBrowserApp {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn on_series_viewer_native_ref(
         &mut self,
-        tab_idx: usize,
+        tab_id: TabId,
         study_uid: String,
         series_uid: String,
         sop_uid: String,
         sop_class_uid: String,
         modality: String,
     ) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
             && viewer.native_instance_ref.is_none()
         {
@@ -177,16 +206,16 @@ impl DicomBrowserApp {
         }
     }
 
-    pub(super) fn on_mpr_build_progress(&mut self, tab_idx: usize, done: usize, total: usize) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+    pub(super) fn on_mpr_build_progress(&mut self, tab_id: TabId, done: usize, total: usize) {
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             viewer.build_progress = Some((done, total));
         }
     }
 
-    pub(super) fn on_mpr_volume_ready(&mut self, tab_idx: usize, volume: ImageVolume) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+    pub(super) fn on_mpr_volume_ready(&mut self, tab_id: TabId, volume: ImageVolume) {
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr {
                 viewer, loading, ..
             } = &mut tab.content
@@ -198,7 +227,7 @@ impl DicomBrowserApp {
                 let _ = signal.send(());
             }
             log::info!(
-                "[load-timing] tab {tab_idx}: volume applied in {:.1} ms — first image can render",
+                "[load-timing] tab {tab_id}: volume applied in {:.1} ms — first image can render",
                 t_apply.elapsed().as_secs_f64() * 1000.0
             );
             *loading = false;
@@ -210,11 +239,11 @@ impl DicomBrowserApp {
         // Apply workspace-restored settings now the volume exists. RT tabs also
         // wait for their structures (see `on_structures3d_ready`) before the
         // entry is dropped so per-structure settings land too.
-        self.apply_pending_workspace_mpr(tab_idx, false);
+        self.apply_pending_workspace_mpr(tab_id, false);
     }
 
-    pub(super) fn on_mpr_slice_sop_uids(&mut self, tab_idx: usize, sop_uids: Vec<String>) {
-        if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+    pub(super) fn on_mpr_slice_sop_uids(&mut self, tab_id: TabId, sop_uids: Vec<String>) {
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             viewer.slice_sop_uids = sop_uids;
@@ -234,10 +263,10 @@ impl DicomBrowserApp {
     /// and before `finalize_completed_mpr_builds` — see the ordering note on
     /// `process_background_results`.
     pub(super) fn release_pending_frames(&mut self) {
-        while let Some((tab_idx, instance_order, frame_in_instance, frame, sop_uid)) =
-            self.frame_inbox.pop_front()
+        while let Some((tab_id, instance_order, frame_in_instance, frame, sop_uid)) =
+            self.tab_pending.frame_inbox.pop_front()
         {
-            if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
                 && let TabContent::Mpr { viewer, .. } = &mut tab.content
             {
                 viewer.add_frame_with_order(frame, instance_order, frame_in_instance, sop_uid);
@@ -267,9 +296,9 @@ impl DicomBrowserApp {
     /// instance's `ImageOrientationPatient`, and the archive index does not
     /// carry those — only the decoded frames do. The tab has shown nothing but
     /// a progress spinner until now, so the swap is invisible.
-    fn try_convert_to_radial(&mut self, tab_idx: usize) -> bool {
+    fn try_convert_to_radial(&mut self, tab_id: TabId) -> bool {
         let replacement = {
-            let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
+            let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id) else {
                 return false;
             };
             let TabContent::Mpr {
@@ -307,29 +336,32 @@ impl DicomBrowserApp {
                 viewer: Box::new(radial_viewer),
             }
         };
-        self.instance_tabs[tab_idx].content = replacement;
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id) {
+            tab.content = replacement;
+        }
         true
     }
 
     pub(super) fn finalize_completed_mpr_builds(&mut self, ui: &mut egui::Ui) {
-        let finalized: Vec<usize> = self
-            .pending_done
+        let pending = &self.tab_pending;
+        let finalized: Vec<TabId> = pending
+            .done
             .iter()
-            .filter(|&&idx| self.frame_inbox.iter().all(|(i, _, _, _, _)| *i != idx))
+            .filter(|&&id| pending.frame_inbox.iter().all(|(i, ..)| *i != id))
             .copied()
             .collect();
-        for tab_idx in finalized {
-            self.pending_done.remove(&tab_idx);
-            log::info!("[load-timing] tab {tab_idx}: all frames handed over to the viewer");
+        for tab_id in finalized {
+            self.tab_pending.done.remove(&tab_id);
+            log::info!("[load-timing] tab {tab_id}: all frames handed over to the viewer");
             // A radial series has no slice axis and no volume, so it must not
             // reach the volume builder at all — see `model::radial_series`.
             // This is the first point where the per-instance orientations are
             // all in hand, so it is where the tab changes viewer.
-            if self.try_convert_to_radial(tab_idx) {
+            if self.try_convert_to_radial(tab_id) {
                 self.status = "Radial series — opened in the spoke viewer".to_owned();
                 continue;
             }
-            if let Some(tab) = self.instance_tabs.get_mut(tab_idx)
+            if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
                 && let TabContent::Mpr {
                     loading, viewer, ..
                 } = &mut tab.content
@@ -420,7 +452,7 @@ impl DicomBrowserApp {
                             if done % step == 0 || done == total {
                                 if let Ok(guard) = tx_prog.lock() {
                                     let _ = guard.send(TaskResult::MprBuildProgress {
-                                        tab_idx,
+                                        tab_id,
                                         done,
                                         total,
                                     });
@@ -454,11 +486,11 @@ impl DicomBrowserApp {
                             None => sorted_sop_uids,
                         };
                         log::info!(
-                            "[load-timing] tab {tab_idx}: volume built from {total} frame(s) in {:.0} ms (sort + build)",
+                            "[load-timing] tab {tab_id}: volume built from {total} frame(s) in {:.0} ms (sort + build)",
                             t_build.elapsed().as_secs_f64() * 1000.0
                         );
-                        let _ = tx.send(TaskResult::MprVolumeReady { tab_idx, volume });
-                        let _ = tx.send(TaskResult::MprSliceSopUids { tab_idx, sop_uids });
+                        let _ = tx.send(TaskResult::MprVolumeReady { tab_id, volume });
+                        let _ = tx.send(TaskResult::MprSliceSopUids { tab_id, sop_uids });
                         ctx.request_repaint();
                     }
                 });

@@ -289,6 +289,11 @@ impl DicomBackend for FilesystemBackend {
         crate::dicomhelper::open::open_lenient_until(&path, stop_tag).map_err(BackendError)
     }
 
+    /// A local file is read only up to the stop tag.
+    fn stop_tag_bounds_transfer(&self) -> bool {
+        true
+    }
+
     /// The retrieval pool is the disk reader pool: `get_instance_objects` reads
     /// and parses files across the same worker count `get_series_objects` uses.
     fn retrieve_parallelism(&self) -> usize {

@@ -13,6 +13,7 @@
 // approximately (see the `is_axial` guard).
 // ---------------------------------------------------------------------------
 
+use crate::app::types::TabId;
 use log::{debug, warn};
 use std::sync::{Arc, mpsc};
 
@@ -72,7 +73,7 @@ pub(super) fn load_seg_into_mpr(
     backend: Arc<dyn DicomBackend>,
     study_uid: String,
     series_uid: String,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
@@ -85,7 +86,7 @@ pub(super) fn load_seg_into_mpr(
         fail(
             &tx,
             &ctx,
-            tab_idx,
+            tab_id,
             format!("Could not retrieve SEG series: {e}"),
         );
         return;
@@ -94,7 +95,7 @@ pub(super) fn load_seg_into_mpr(
         fail(
             &tx,
             &ctx,
-            tab_idx,
+            tab_id,
             "SEG series contains no instances.".to_owned(),
         );
         return;
@@ -127,7 +128,7 @@ pub(super) fn load_seg_into_mpr(
         fail(
             &tx,
             &ctx,
-            tab_idx,
+            tab_id,
             "SEG series produced no reconstructable segments.".to_owned(),
         );
         return;
@@ -150,8 +151,8 @@ pub(super) fn load_seg_into_mpr(
         };
 
     let (wc, ww) = window.unwrap_or((40.0, 400.0));
-    let _ = tx.send(TaskResult::SeriesViewerWl { tab_idx, wc, ww });
-    let _ = tx.send(TaskResult::MprVolumeReady { tab_idx, volume });
+    let _ = tx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
+    let _ = tx.send(TaskResult::MprVolumeReady { tab_id, volume });
 
     // ── 4. Materialize source-agnostic structures ──────────────────────────
     let source = StructureSource {
@@ -167,7 +168,7 @@ pub(super) fn load_seg_into_mpr(
         series_description
     };
     let _ = tx.send(TaskResult::Structures3DReady {
-        tab_idx,
+        tab_id,
         structures,
         label,
     });
@@ -178,8 +179,8 @@ pub(super) fn load_seg_into_mpr(
     ctx.request_repaint();
 }
 
-fn fail(tx: &mpsc::Sender<TaskResult>, ctx: &egui::Context, tab_idx: usize, error: String) {
-    let _ = tx.send(TaskResult::SeriesViewerError { tab_idx, error });
+fn fail(tx: &mpsc::Sender<TaskResult>, ctx: &egui::Context, tab_id: TabId, error: String) {
+    let _ = tx.send(TaskResult::SeriesViewerError { tab_id, error });
     ctx.request_repaint();
 }
 

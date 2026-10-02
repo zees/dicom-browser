@@ -19,7 +19,7 @@ use super::schema::{now_secs, open_db, soft_fail};
 /// Generation of the REG parser. Bump whenever
 /// `app::series_overview::registrations` changes what it extracts, so REGs
 /// parsed by the old code are read again.
-pub const REG_GEN: i64 = 1;
+pub const REG_GEN: i64 = 2;
 
 /// What the cache remembers about one REG instance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -204,10 +204,12 @@ mod tests {
             fixed: RegSide {
                 for_uid: "FOR-CT".to_owned(),
                 series_uids: vec!["CT".to_owned()],
+                matrix: Some(crate::model::matrix4::identity4()),
             },
             moving: RegSide {
                 for_uid: "FOR-MR".to_owned(),
                 series_uids: Vec::new(),
+                matrix: None,
             },
         }
     }

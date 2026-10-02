@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::ui::create_zip_tab::{CreateZipTab, SCOPE_TREE_SALT};
 
 use super::super::DicomBrowserApp;
-use super::super::types::{TabContent, ViewerTab};
+use super::super::types::{TabContent, ViewerTabInit};
 
 impl DicomBrowserApp {
     /// Open a "Create Zip file…" tab for the selected scope. The scope tree,
@@ -30,7 +30,7 @@ impl DicomBrowserApp {
             open.rx,
         );
 
-        self.instance_tabs.push(ViewerTab {
+        self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group: self.patient_group(pi),
             label: open.tab_label,

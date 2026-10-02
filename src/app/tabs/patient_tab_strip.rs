@@ -3,9 +3,9 @@
 //! (a diff across two patients, the FHIR notifications view, a delete set
 //! spanning patients).
 //!
-//! The grouping is a *display-time partition*: `instance_tabs` stays flat and
-//! every `tab_idx` in a `TaskResult` remains a global index into it. A group
-//! therefore carries the indices of its tabs rather than the tabs themselves.
+//! The grouping is a *display-time partition*: `instance_tabs` stays flat, so a
+//! group carries the (this-frame) indices of its tabs rather than the tabs
+//! themselves.
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, FontId, Pos2, Rect, Sense, Vec2};
@@ -316,10 +316,12 @@ fn draw_hide_button(ui: &mut egui::Ui, pal: &TabPalette, actions: &mut Vec<Patie
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::types::{TabContent, TabGroup};
+    use crate::app::types::{TabContent, TabGroup, TabId};
 
     fn tab(group: TabGroup) -> ViewerTab {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         ViewerTab {
+            id: TabId::for_test(NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
             label: String::new(),
             detail: None,
             origin_address: String::new(),

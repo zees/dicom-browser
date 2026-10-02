@@ -1,5 +1,6 @@
 use rayon::prelude::*;
 
+use crate::model::matrix4::transform_point;
 use crate::model::{ImageVolume, PatientPosition, RtControlPoint, RtPlanBeam};
 
 use super::geometry::{add3, cross3, dot3, normalize3, scale3};
@@ -80,6 +81,7 @@ pub(super) fn render_beam_plane_slice(
     ww: f64,
     size_px: usize,
     extent_mm: f32,
+    base: Option<&super::slice_extraction::BaseOverrideParams>,
     dose: Option<&super::slice_extraction::DoseOverlayParams>,
 ) -> egui::ColorImage {
     use super::slice_extraction::composite_dose_wash_pixel;
@@ -106,10 +108,16 @@ pub(super) fn render_beam_plane_slice(
             let u = (((col as f32 + 0.5) / size_px as f32) * 2.0 - 1.0) * extent_mm;
             let v = (1.0 - ((row as f32 + 0.5) / size_px as f32) * 2.0) * extent_mm;
             let patient_mm = add3(iso, add3(scale3(right, u), scale3(up, v)));
-            // CT background: mid-grey window, black outside the volume.
-            let base = match patient_to_voxel(primary_iop, vol, patient_mm) {
+            // Image background: windowed grey, black outside the volume. An
+            // alternate image set is sampled at the point mapped into its own
+            // patient frame; the plane itself stays the native one.
+            let (img, img_iop, img_mm) = match base {
+                Some(b) => (&*b.volume, b.iop, transform_point(&b.matrix_inv, patient_mm)),
+                None => (vol, primary_iop, patient_mm),
+            };
+            let base = match patient_to_voxel(img_iop, img, img_mm) {
                 Some((zf, yf, xf)) => {
-                    let hu = sample_trilinear(vol, zf, yf, xf) as f64;
+                    let hu = sample_trilinear(img, zf, yf, xf) as f64;
                     let norm = ((hu - lower) / range).clamp(0.0, 1.0) as f32;
                     egui::Color32::from_gray((norm * 255.0) as u8)
                 }

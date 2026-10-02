@@ -289,7 +289,10 @@ pub(super) fn render_viewport_cells(
             && probe.inside
         {
             let modality = viewer.volume.as_ref().and_then(|v| v.modality.as_deref());
-            cells::draw_value_tooltip(&painter, pos, modality, &probe);
+            // The probe reads the native volume; say so while another image
+            // set is displayed (plan-52).
+            let native_only = viewer.displayed_base().is_some();
+            cells::draw_value_tooltip(&painter, pos, modality, native_only, &probe);
         }
 
         // ── Input: scroll (slice navigation — skip when Ctrl is held) ─────────

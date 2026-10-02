@@ -19,7 +19,7 @@ use super::recent_items::RecentItemKind;
 use super::tree_update::StudyKey;
 use super::types::{
     BrowseHint, DiffSelection, DiffSource, PatientTag, PendingNavigation, SpecializedViewAction,
-    TabContent, TabGroup, TaskResult, ViewerTab,
+    TabContent, TabGroup, TaskResult, ViewerTabInit,
 };
 
 /// Forwards what a running top-level query learns to the UI thread, where the
@@ -555,11 +555,15 @@ impl DicomBrowserApp {
             let previews = crate::preview_cache::PreviewCache::open_default();
             let rt = crate::rt_bundle_cache::RtBundleCache::open_default();
             let trees = ArchiveTreeCache::open_default();
+            let instances = crate::instance_cache::global();
             for key in &keys {
                 info!("[cache] forgetting archive {key}");
                 previews.forget_archive(key);
                 rt.forget_archive(key);
                 trees.forget_archive(key);
+                if let Some(instances) = &instances {
+                    instances.forget_archive(key);
+                }
             }
         });
     }
@@ -819,6 +823,110 @@ impl DicomBrowserApp {
                     ArchiveCacheMode::ProbeStateOnly => cache.forget_patients(&key),
                     ArchiveCacheMode::Off => cache.forget_archive(&key),
                 }
+            }
+        });
+    }
+
+    /// Take the instance cache settings from the Settings dialog into `s` and
+    /// apply them to the process-wide store (plan-50 §5.1).
+    ///
+    /// Switching the cache off deletes everything stored, and so does moving
+    /// it: the old location is not migrated. Either way that runs off the UI
+    /// thread. Open tabs keep their decorator until they reconnect; it stops
+    /// writing at once.
+    pub(super) fn apply_instance_cache_settings(&mut self, s: &mut crate::config::AppSettings) {
+        use crate::instance_cache::{InstanceCache, Limits, cache_root, configure, global};
+
+        let was_on = s.instance_cache;
+        let old_root = cache_root(s.instance_cache_dir.as_deref());
+        (
+            s.instance_cache,
+            s.instance_cache_gb,
+            s.instance_cache_retention_days,
+            s.instance_cache_dir,
+        ) = self.settings_dialog.applied_instance_cache();
+        let root = cache_root(s.instance_cache_dir.as_deref());
+        let limits = Limits::new(s.instance_cache_gb, s.instance_cache_retention_days);
+        // The live handle on the old store, captured before it is replaced so
+        // its in-memory totals go with the files.
+        let old_store = global().unwrap_or_else(|| InstanceCache::at(&old_root, limits));
+        configure(s.instance_cache, &root, limits);
+
+        let deletes_old = (was_on && !s.instance_cache) || old_root != root;
+        let now = global();
+        std::thread::spawn(move || {
+            crate::backend::activity::run_in_background(|| {
+                if deletes_old {
+                    old_store.clear();
+                }
+                // A lowered size limit or retention applies now, not at the
+                // next start.
+                if let Some(cache) = now {
+                    cache.enforce_limits();
+                }
+            });
+        });
+        if deletes_old && was_on {
+            log::info!(
+                "[instance_cache] deleting the store at {}",
+                old_root.display()
+            );
+        }
+    }
+
+    /// The instance cache and archive key a browser tab's retrievals are
+    /// cached under, if they are (plan-50 §5.3).
+    pub(in crate::app) fn tab_instance_cache(
+        &self,
+        bi: usize,
+    ) -> Option<(crate::instance_cache::InstanceCache, String)> {
+        let conn = self.browser_tabs.get(bi)?.connection.as_ref()?;
+        if !conn.instance_cache() {
+            return None;
+        }
+        Some((
+            crate::instance_cache::global()?,
+            crate::sqlite_cache::archive_key(conn),
+        ))
+    }
+
+    /// Drop the cached instances of studies known to have changed on the
+    /// archive behind browser tab `bi` — a change-feed mark or a reload that
+    /// found them updated (plan-50 §4.5). Off the UI thread.
+    pub(in crate::app) fn forget_cached_studies(&self, bi: usize, study_uids: Vec<String>) {
+        if study_uids.is_empty() {
+            return;
+        }
+        let Some((cache, key)) = self.tab_instance_cache(bi) else {
+            return;
+        };
+        std::thread::spawn(move || cache.forget_studies(&key, &study_uids));
+    }
+
+    /// Apply a changed *Cache retrieved images* switch (plan-50 §5.3).
+    ///
+    /// Switching it off **deletes** that archive's cached instances, and stops
+    /// tabs that still hold a caching decorator from writing more; switching it
+    /// on takes effect at the next connect.
+    pub(super) fn apply_instance_cache_modes(&mut self, changed: Vec<Connection>) {
+        let Some(cache) = crate::instance_cache::global() else {
+            return; // nothing is stored while the global switch is off
+        };
+        let mut dropped = Vec::new();
+        for conn in &changed {
+            let key = crate::sqlite_cache::archive_key(conn);
+            cache.set_archive_enabled(&key, conn.instance_cache());
+            if !conn.instance_cache() {
+                dropped.push(key);
+            }
+        }
+        if dropped.is_empty() {
+            return;
+        }
+        self.status = format!("Deleting cached images of {} archive(s)", dropped.len());
+        std::thread::spawn(move || {
+            for key in dropped {
+                cache.forget_archive(&key);
             }
         });
     }
@@ -1122,8 +1230,7 @@ impl DicomBrowserApp {
         } else {
             // Not `tab_idx` — that is the *browser* tab this navigation runs in,
             // and it is still needed below to reach the right backend.
-            let new_tab_idx = self.instance_tabs.len();
-            self.instance_tabs.push(ViewerTab {
+            let (new_tab_idx, new_tab_id) = self.push_tab(ViewerTabInit {
                 origin_address: self.active_origin_address(),
                 group: group.clone(),
                 label: modality.clone(),
@@ -1172,7 +1279,7 @@ impl DicomBrowserApp {
                 let _ = tx.send(TaskResult::InstanceFileReady {
                     series_desc,
                     inst_num,
-                    tab_idx: new_tab_idx,
+                    tab_id: new_tab_id,
                     result,
                 });
                 ctx.request_repaint();

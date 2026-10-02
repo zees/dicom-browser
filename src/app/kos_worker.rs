@@ -22,6 +22,7 @@
 // cycle guard) down to their concrete image / SEG / RT leaves.
 // ---------------------------------------------------------------------------
 
+use crate::app::types::TabId;
 use log::{debug, warn};
 use std::sync::{Arc, mpsc};
 
@@ -33,7 +34,8 @@ use crate::backend::{DicomBackend, RetrieveRef};
 use crate::model::{Structure3D, StructureSource};
 
 use super::dose_worker::{load_dose_as_primary, load_dose_overlay};
-use super::for_graph::{ForGraph, RegItem, identity4, parse_registration_items};
+use super::for_graph::{ForGraph, RegItem, parse_registration_items};
+use crate::model::matrix4::identity4;
 use super::reg_worker::build_series_volume;
 use super::rtstruct_worker::{
     ReferenceOrigin, ReferencedImage, decode_reference_images, materialize_structures,
@@ -112,7 +114,7 @@ pub(super) fn load_kos_into_mpr(
     series_uid: String,
     sop_uid: String,
     sop_class_uid: String,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
@@ -121,7 +123,7 @@ pub(super) fn load_kos_into_mpr(
         match backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid) {
             Ok(o) => o,
             Err(e) => {
-                fail(&tx, &ctx, tab_idx, format!("Could not retrieve KOS: {e}"));
+                fail(&tx, &ctx, tab_id, format!("Could not retrieve KOS: {e}"));
                 return;
             }
         };
@@ -139,7 +141,7 @@ pub(super) fn load_kos_into_mpr(
         fail(
             &tx,
             &ctx,
-            tab_idx,
+            tab_id,
             "KOS contains no resolvable references.".to_owned(),
         );
         return;
@@ -218,7 +220,7 @@ pub(super) fn load_kos_into_mpr(
         &struct_parsed,
         &seg_parsed,
         &dose_refs,
-        tab_idx,
+        tab_id,
         &tx,
         &ctx,
     );
@@ -266,7 +268,7 @@ pub(super) fn load_kos_into_mpr(
     if !structures.is_empty() {
         // Empty label: keep the "KOS" tab label set when the tab was opened.
         let _ = tx.send(TaskResult::Structures3DReady {
-            tab_idx,
+            tab_id,
             structures,
             label: String::new(),
         });
@@ -275,10 +277,10 @@ pub(super) fn load_kos_into_mpr(
     // ── 7. Finalize the streamed volume (if any) ───────────────────────────
     if bg.streamed {
         let _ = tx.send(TaskResult::SeriesViewerTotal {
-            tab_idx,
+            tab_id,
             total: bg.total_frames,
         });
-        let _ = tx.send(TaskResult::SeriesViewerDone { tab_idx });
+        let _ = tx.send(TaskResult::SeriesViewerDone { tab_id });
     }
 
     // ── 8. Dose overlays ───────────────────────────────────────────────────
@@ -294,7 +296,7 @@ pub(super) fn load_kos_into_mpr(
             ru.1,
             ru.2,
             ru.3,
-            tab_idx,
+            tab_id,
             tx.clone(),
             ctx.clone(),
         );
@@ -316,7 +318,7 @@ pub(super) fn load_kos_into_mpr(
             &reg_refs,
         );
         if !alt.is_empty() {
-            let _ = tx.send(TaskResult::BaseImageSetsReady { tab_idx, sets: alt });
+            let _ = tx.send(TaskResult::BaseImageSetsReady { tab_id, sets: alt });
         }
     }
 
@@ -353,7 +355,7 @@ fn build_background(
     struct_parsed: &[super::rtstruct_worker::ParsedRtStruct],
     seg_parsed: &[super::seg_worker::ParsedSegInstance],
     dose_refs: &[KosRef],
-    tab_idx: usize,
+    tab_id: TabId,
     tx: &mpsc::Sender<TaskResult>,
     ctx: &egui::Context,
 ) -> Option<Background> {
@@ -362,7 +364,7 @@ fn build_background(
     // (a) KOS references images directly — the common case.
     if !images.is_empty() {
         let decoded =
-            decode_reference_images(backend, images, kos_study_uid, kos_origin, tab_idx, tx, ctx)?;
+            decode_reference_images(backend, images, kos_study_uid, kos_origin, tab_id, tx, ctx)?;
         return Some(Background {
             origin_mm: decoded.origin_mm,
             ref_image_geometry: decoded.ref_image_geometry,
@@ -386,7 +388,7 @@ fn build_background(
             &parsed.referenced_images,
             kos_study_uid,
             &origin,
-            tab_idx,
+            tab_id,
             tx,
             ctx,
         )?;
@@ -408,8 +410,8 @@ fn build_background(
                 load_source_volume(backend, kos_study_uid, &parsed.source_series_uids)
             {
                 let (wc, ww) = window.unwrap_or((40.0, 400.0));
-                let _ = tx.send(TaskResult::SeriesViewerWl { tab_idx, wc, ww });
-                let _ = tx.send(TaskResult::MprVolumeReady { tab_idx, volume });
+                let _ = tx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
+                let _ = tx.send(TaskResult::MprVolumeReady { tab_id, volume });
                 return Some(Background {
                     origin_mm: origin,
                     ref_image_geometry: empty_geom,
@@ -428,7 +430,7 @@ fn build_background(
         if !all_segments.is_empty() {
             let volume = synthesize_empty_volume(&all_segments);
             let origin = volume.origin;
-            let _ = tx.send(TaskResult::MprVolumeReady { tab_idx, volume });
+            let _ = tx.send(TaskResult::MprVolumeReady { tab_id, volume });
             return Some(Background {
                 origin_mm: origin,
                 ref_image_geometry: empty_geom,
@@ -449,7 +451,7 @@ fn build_background(
             ru.1,
             ru.2,
             ru.3,
-            tab_idx,
+            tab_id,
             tx.clone(),
             ctx.clone(),
         );
@@ -466,7 +468,7 @@ fn build_background(
     fail(
         tx,
         ctx,
-        tab_idx,
+        tab_id,
         "KOS references no viewable image, segmentation, structure set, or dose.".to_owned(),
     );
     None
@@ -593,6 +595,8 @@ fn build_alt_bases(
         let label = format!("{modality} ({} img)", sv.volume.n_slices());
         out.push(BaseImageSetMsg {
             label,
+            study_uid: study.to_owned(),
+            series_uid: g.series_uid.clone(),
             volume: sv.volume,
             iop: sv.iop,
             to_ref_inv,
@@ -653,8 +657,8 @@ fn fetch_objects(
     slots.into_iter().flatten().collect()
 }
 
-fn fail(tx: &mpsc::Sender<TaskResult>, ctx: &egui::Context, tab_idx: usize, error: String) {
-    let _ = tx.send(TaskResult::SeriesViewerError { tab_idx, error });
+fn fail(tx: &mpsc::Sender<TaskResult>, ctx: &egui::Context, tab_id: TabId, error: String) {
+    let _ = tx.send(TaskResult::SeriesViewerError { tab_id, error });
     ctx.request_repaint();
 }
 

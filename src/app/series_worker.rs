@@ -1,3 +1,4 @@
+use crate::app::types::TabId;
 use log::{debug, error};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self};
@@ -244,7 +245,7 @@ pub(super) fn decode_series_frames(
     backend: Arc<dyn DicomBackend>,
     study_uid: String,
     series_uid: String,
-    tab_idx: usize,
+    tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
@@ -336,7 +337,7 @@ pub(super) fn decode_series_frames(
             }) => {
                 retrieved += 1;
                 let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
-                    tab_idx,
+                    tab_id,
                     retrieved,
                     // 0 while the backend could not state a count up front; the
                     // tab then keeps its indeterminate spinner.
@@ -348,7 +349,7 @@ pub(super) fn decode_series_frames(
 
                 if !native_ref_sent && !sop_uid.is_empty() {
                     let _ = tx.send(TaskResult::SeriesViewerNativeRef {
-                        tab_idx,
+                        tab_id,
                         study_uid: study_uid_for_ref.clone(),
                         series_uid: series_uid_for_ref.clone(),
                         sop_uid: sop_uid.clone(),
@@ -364,13 +365,13 @@ pub(super) fn decode_series_frames(
                             Some((c, w)) => (c, w),
                             None => compute_auto_window(&frame),
                         };
-                        let _ = tx.send(TaskResult::SeriesViewerWl { tab_idx, wc, ww });
+                        let _ = tx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
                         wl_sent = true;
                     }
                     if !spacing_sent {
                         if let Some(s) = spacing_mm {
                             let _ = tx.send(TaskResult::SeriesViewerSpacing {
-                                tab_idx,
+                                tab_id,
                                 spacing_mm: s,
                             });
                         }
@@ -378,14 +379,14 @@ pub(super) fn decode_series_frames(
                     }
                     if !iop_sent {
                         if let Some(o) = iop {
-                            let _ = tx.send(TaskResult::SeriesViewerIop { tab_idx, iop: o });
+                            let _ = tx.send(TaskResult::SeriesViewerIop { tab_id, iop: o });
                         }
                         iop_sent = true;
                     }
                     if !patient_position_sent {
                         if let Some(p) = patient_position {
                             let _ = tx.send(TaskResult::SeriesViewerPatientPosition {
-                                tab_idx,
+                                tab_id,
                                 patient_position: p,
                             });
                         }
@@ -394,7 +395,7 @@ pub(super) fn decode_series_frames(
                     if !modality_sent {
                         if let Some(m) = modality.clone() {
                             let _ = tx.send(TaskResult::SeriesViewerModality {
-                                tab_idx,
+                                tab_id,
                                 modality: m,
                             });
                         }
@@ -403,12 +404,12 @@ pub(super) fn decode_series_frames(
                     if !mr_sent {
                         if let Some(mr) = mr {
                             debug!("MR acquisition: {}", mr.summary());
-                            let _ = tx.send(TaskResult::SeriesViewerMrAcquisition { tab_idx, mr });
+                            let _ = tx.send(TaskResult::SeriesViewerMrAcquisition { tab_id, mr });
                         }
                         mr_sent = true;
                     }
                     let _ = tx.send(TaskResult::SeriesViewerFrame {
-                        tab_idx,
+                        tab_id,
                         instance_order,
                         frame_in_instance: frame_idx,
                         frame,
@@ -419,7 +420,7 @@ pub(super) fn decode_series_frames(
             }
             Err(err) => {
                 let _ = tx.send(TaskResult::SeriesViewerError {
-                    tab_idx,
+                    tab_id,
                     error: err,
                 });
                 ctx.request_repaint();
@@ -439,7 +440,7 @@ pub(super) fn decode_series_frames(
         let error = retrieval_error
             .unwrap_or_else(|| "No instances could be retrieved for this series.".to_owned());
         let _ = tx.send(TaskResult::SeriesViewerError {
-            tab_idx,
+            tab_id,
             error: format!("Could not retrieve series: {error}"),
         });
         ctx.request_repaint();
@@ -448,16 +449,16 @@ pub(super) fn decode_series_frames(
     if let Some(error) = retrieval_error {
         // Some instances made it: build what we have and say what is missing.
         let _ = tx.send(TaskResult::SeriesViewerWarning {
-            tab_idx,
+            tab_id,
             message: format!("Series retrieval was incomplete: {error}"),
         });
     }
 
     // Now the actual frame count is known.
     let _ = tx.send(TaskResult::SeriesViewerTotal {
-        tab_idx,
+        tab_id,
         total: retrieved,
     });
-    let _ = tx.send(TaskResult::SeriesViewerDone { tab_idx });
+    let _ = tx.send(TaskResult::SeriesViewerDone { tab_id });
     ctx.request_repaint();
 }

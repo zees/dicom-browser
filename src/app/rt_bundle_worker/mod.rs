@@ -1,29 +1,38 @@
 //! RT bundle discovery: find every RTPLAN / RTSTRUCT / RTDOSE in a scope,
 //! read the bundle-level metadata out of each, and group them into bundles.
 //!
-//! The expensive step is reading the metadata: the stop tags below bound
-//! *parsing*, not *transfer*, and DIMSE always sends the whole object — a full
-//! contour payload or dose grid for a handful of scalars. So results are cached
-//! per archive in [`rt_bundle_cache`](crate::rt_bundle_cache) and a re-open
-//! retrieves only what is genuinely new (plan-37).
+//! The expensive step is reading the metadata. Over C-MOVE the stop tags
+//! below bound *parsing*, not *transfer* — the archive sends the whole object,
+//! a full contour payload or dose grid for a handful of scalars. Backends that
+//! stop the transfer at the stop tag (`DicomBackend::stop_tag_bounds_transfer`:
+//! DICOMweb, FHIR, filesystem, DIMSE C-GET) read the doses header-only
+//! instead. Either way results are
+//! cached per archive in [`rt_bundle_cache`](crate::rt_bundle_cache) and a
+//! re-open retrieves only what is genuinely new (plan-37).
 //!
-//! The run has four stages:
+//! The run has five stages:
 //!
 //! - **Phase 0** paints bundles rebuilt from the cache, before any query runs.
 //! - **Phase A** re-queries series and instances — the cheap part, and the
-//!   freshness check. Its result is diffed against the cache.
+//!   freshness check. Its result is diffed against the cache. It also lists
+//!   the instances of every RTIMAGE series, only to locate the RT Images the
+//!   plans reference (plan-53); those are never retrieved here.
 //! - **Phase 1** retrieves the new RTPLANs, then the new RTSTRUCTs.
-//! - **Phase 2** retrieves the new RTDOSEs.
+//! - **Phase 2** retrieves the new RTDOSEs — header-only where that bounds
+//!   the transfer.
+//! - **Phase 3** ([`preview_pass`]), only after a header-only Phase 2, fetches
+//!   each bundle's anchor dose in full in the background to draw its card,
+//!   yielding to anything else retrieving from the archive.
 //!
 //! Phases 1 and 2 re-send the bundles as objects arrive (throttled): on a slow
 //! link a whole phase can take minutes, and the panel would otherwise sit
 //! unchanged through it. A plan's bundle appears with the plan, and its
 //! structure set and doses join it as they land.
 //!
-//! Phases 1 and 2 also *render* what they read: the stop tags bound parsing,
-//! not transfer, so a contour payload and a dose grid have already arrived by
-//! the time `extract` takes its scalars from them. `preview` turns them into a
-//! card image on the way past, at no retrieval cost — see that module.
+//! Phases 1 and 2 also *render* what they read: a structure set's contours,
+//! and a dose grid when one was read, are in hand by the time `extract` takes
+//! its scalars from them. `preview` turns them into a card image on the way
+//! past, at no retrieval cost — see that module.
 //!
 //! Each phase re-derives the whole bundle list with
 //! [`assemble_bundles`](crate::model::assemble_bundles) rather than patching
@@ -34,7 +43,9 @@
 mod diff;
 mod extract;
 mod preview;
+mod preview_pass;
 
+use crate::app::types::TabId;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
@@ -42,15 +53,21 @@ use std::time::{Duration, Instant};
 
 use log::{debug, error, info, warn};
 
-use crate::backend::{DicomBackend, RetrieveRef, Series, is_rtdose, is_rtplan, is_rtstruct};
+use crate::backend::{
+    DicomBackend, QueryCancel, RetrieveRef, Series, TransferMeter, is_rtdose, is_rtimage,
+    is_rtplan, is_rtstruct,
+};
 use crate::model::{
-    RtBundle, RtDoseInfo, RtFetchProgress, RtFetchStage, RtPlanInfo, RtStructInfo, ThumbImage,
-    assemble_bundles,
+    RtBundle, RtDoseInfo, RtFetchProgress, RtFetchStage, RtImageLocations, RtPlanInfo,
+    RtStructInfo, RtTransferProgress, ThumbImage, assemble_bundles,
 };
 use crate::rt_bundle_cache::{CachedRtScope, PreviewBlob, RtBundleCache, RtKind};
 
 use self::diff::{RtInstanceLookup, ScopeDiff, diff_scope};
-use self::extract::{TAG_STOP_RTDOSE, TAG_STOP_RTPLAN, TAG_STOP_RTSTRUCT};
+use self::extract::{
+    TAG_STOP_RTDOSE, TAG_STOP_RTDOSE_HEADER, TAG_STOP_RTPLAN, TAG_STOP_RTSTRUCT,
+    TAG_STOP_RTSTRUCT_HEADER,
+};
 
 use super::types::{RtBundleUpdate, TaskResult};
 
@@ -60,6 +77,9 @@ use super::types::{RtBundleUpdate, TaskResult};
 /// it lands.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
+const TAG_PIXEL_DATA: dicom_core::Tag = dicom_core::Tag(0x7FE0, 0x0010);
+const TAG_ROI_CONTOUR_SEQ: dicom_core::Tag = dicom_core::Tag(0x3006, 0x0039);
+
 /// Everything one RT bundle run needs. Assembled by `tree_actions`, which is
 /// the only place that knows about the browser tab.
 pub(in crate::app) struct RtBundleRequest {
@@ -67,7 +87,7 @@ pub(in crate::app) struct RtBundleRequest {
     /// Index of the `PatientOverview` viewer tab that asked, so a late reply
     /// lands on the tab that started the query rather than on whichever is
     /// active when it lands.
-    pub tab_idx: usize,
+    pub tab_id: TabId,
     /// Bumped per open; results from a superseded run are dropped by the UI.
     pub generation: u64,
     pub archive_key: String,
@@ -77,6 +97,28 @@ pub(in crate::app) struct RtBundleRequest {
     pub ignore_cache: bool,
     pub tx: mpsc::Sender<TaskResult>,
     pub ctx: egui::Context,
+    /// Stops the run between steps — above all the background preview pass,
+    /// which on a slow link can run for minutes after the sweep. Held by an
+    /// [`RtRunHandle`] on the tab.
+    pub cancel: QueryCancel,
+}
+
+/// Cancels its run when dropped: when the next run replaces it, or when the
+/// tab holding it closes. Not `Clone`, so exactly one owner decides.
+pub(in crate::app) struct RtRunHandle(QueryCancel);
+
+impl RtRunHandle {
+    /// A handle and the token the worker watches.
+    pub(in crate::app) fn new() -> (Self, QueryCancel) {
+        let cancel = QueryCancel::new();
+        (Self(cancel.clone()), cancel)
+    }
+}
+
+impl Drop for RtRunHandle {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 /// The infos gathered so far, in the deterministic order the UI shows them.
@@ -102,6 +144,15 @@ struct WorkingSet {
     /// Bundle keys that already have a dose preview this sweep — see
     /// [`WorkingSet::wants_dose_preview`].
     previewed_bundles: HashSet<String>,
+    /// Doses whose grid arrived but could not be drawn (a compressed grid,
+    /// say), remembered in the cache so the preview pass does not fetch them
+    /// again on every open. A Rescan forgets them with the other previews.
+    unrenderable: HashSet<String>,
+    /// Every RT Image the live query listed, by SOP UID — what lets a bundle
+    /// show the images its plan references. Kept apart from the RT instances
+    /// the sweep reads: none of these is ever retrieved, diffed or cached.
+    /// Empty until Phase A has run, so the cache-only paint shows no images.
+    image_locations: RtImageLocations,
 }
 
 impl WorkingSet {
@@ -138,6 +189,8 @@ impl WorkingSet {
             previews: HashMap::new(),
             outlines: HashMap::new(),
             previewed_bundles: HashSet::new(),
+            unrenderable: HashSet::new(),
+            image_locations: RtImageLocations::new(),
         }
     }
 
@@ -187,7 +240,13 @@ impl WorkingSet {
         });
         let struct_uids: Vec<String> = structs.iter().map(|s| s.sop_uid.clone()).collect();
 
-        assemble_bundles(&plans, &self.structs, &doses, &struct_uids)
+        assemble_bundles(
+            &plans,
+            &self.structs,
+            &doses,
+            &struct_uids,
+            &self.image_locations,
+        )
     }
 
     fn update(&self, generation: u64) -> RtBundleUpdate {
@@ -221,6 +280,10 @@ impl WorkingSet {
         let anchors = self.preview_anchors();
         let blobs = cache.previews(archive_key, &anchors);
         for (uid, blob) in blobs {
+            if blob.is_unrenderable_marker() {
+                self.unrenderable.insert(uid);
+                continue;
+            }
             match crate::app::series_overview::thumb::decode_cached_png(&blob.png, blob.w, blob.h) {
                 Ok(img) => {
                     self.previews.insert(uid, Arc::new(img));
@@ -296,7 +359,7 @@ pub(in crate::app) fn run_rt_bundle_worker(req: RtBundleRequest) {
 fn run(req: RtBundleRequest) {
     let RtBundleRequest {
         backend,
-        tab_idx,
+        tab_id,
         generation,
         archive_key,
         study_uids,
@@ -304,6 +367,7 @@ fn run(req: RtBundleRequest) {
         ignore_cache,
         tx,
         ctx,
+        cancel,
     } = req;
 
     let send = |msg: TaskResult| {
@@ -336,7 +400,7 @@ fn run(req: RtBundleRequest) {
             seed.doses.len()
         );
         send(TaskResult::RtBundlesCached {
-            tab_idx,
+            tab_id,
             update: seed.update(generation),
         });
     }
@@ -361,7 +425,7 @@ fn run(req: RtBundleRequest) {
     if series_by_study.is_empty() {
         // Anything painted from the cache stays on screen behind the banner.
         send(TaskResult::RtBundlesError {
-            tab_idx,
+            tab_id,
             generation,
             message: "No series could be queried for the selected scope.".to_owned(),
         });
@@ -374,8 +438,34 @@ fn run(req: RtBundleRequest) {
     // what to retrieve.
     let mut live: RtInstanceLookup = HashMap::new();
     let mut queried_series: HashSet<String> = HashSet::new();
+    // RT Images go into their own map, never into `live`: `diff_scope` would
+    // schedule them for retrieval and `mark_seen` would track them. This
+    // C-FIND is all the sweep ever does with them.
+    let mut image_locations = RtImageLocations::new();
     for (study_uid, series) in &series_by_study {
         for s in series {
+            if is_rtimage(&s.modality) {
+                match backend.query_instances(study_uid, &s.series_instance_uid, "RTIMAGE") {
+                    Ok(instances) => {
+                        for inst in instances {
+                            image_locations.insert(
+                                inst.sop_instance_uid,
+                                (
+                                    study_uid.clone(),
+                                    s.series_instance_uid.clone(),
+                                    inst.sop_class_uid,
+                                ),
+                            );
+                        }
+                    }
+                    // The bundles simply show no images from this series.
+                    Err(e) => warn!(
+                        "[rt_bundle_worker] query_instances failed for RT Image series {}: {e}",
+                        s.series_instance_uid
+                    ),
+                }
+                continue;
+            }
             // The canonical spelling, not the archive's: some backends pass the
             // modality straight into a C-FIND key, and an archive that reported
             // "rtplan" must not turn into a query that matches nothing.
@@ -424,6 +514,11 @@ fn run(req: RtBundleRequest) {
 
     let mut work = WorkingSet::from_cache(&cached, &usable);
     work.load_cached_previews(&cache, &archive_key);
+    debug!(
+        "[rt_bundle_worker] {} RT Image(s) listed (located only, never retrieved)",
+        image_locations.len()
+    );
+    work.image_locations = image_locations;
 
     // Partition the retrieval list by modality, keeping the sorted order.
     let by_modality = |pred: fn(&str) -> bool| -> Vec<String> {
@@ -448,7 +543,7 @@ fn run(req: RtBundleRequest) {
     let send_progress = |work: &WorkingSet, progress: RtFetchProgress| {
         last_sent.set(Instant::now());
         send(TaskResult::RtBundlesProgress {
-            tab_idx,
+            tab_id,
             update: RtBundleUpdate {
                 progress: Some(progress),
                 ..work.update(generation)
@@ -466,6 +561,29 @@ fn run(req: RtBundleRequest) {
         }
         let at = |done| RtFetchProgress { stage, done, total };
         send_progress(work, at(0));
+        // Bytes as they arrive, pushed from the download threads while this
+        // one is blocked in the batch: a few large doses over a slow link
+        // otherwise show no movement for minutes. Throttled by the meter.
+        let meter = {
+            let (tx, ctx) = (tx.clone(), ctx.clone());
+            TransferMeter::new(total, move |s| {
+                let transfer = RtTransferProgress {
+                    stage,
+                    fraction: s.fraction,
+                    bytes: s.bytes,
+                    bytes_per_sec: s.bytes_per_sec,
+                    indeterminate: s.indeterminate,
+                };
+                let msg = TaskResult::RtBundlesTransfer {
+                    tab_id,
+                    generation,
+                    transfer,
+                };
+                if tx.send(msg).is_ok() {
+                    ctx.request_repaint();
+                }
+            })
+        };
         retrieve(
             &*backend,
             &cache,
@@ -474,6 +592,7 @@ fn run(req: RtBundleRequest) {
             sop_uids,
             &live,
             stop_tag,
+            &meter,
             work,
             &mut |work, done| {
                 if done < total && last_sent.get().elapsed() >= PROGRESS_INTERVAL {
@@ -490,23 +609,39 @@ fn run(req: RtBundleRequest) {
         &by_modality(is_rtplan),
         TAG_STOP_RTPLAN,
     );
+    // Where the backend stops the transfer at the stop tag, structure sets
+    // and doses are read header-only: every bundle-level attribute sits before
+    // the contours and the grid, and those are megabytes (a dose grid 150 MB)
+    // that a slow link takes minutes over just to learn how the objects link
+    // up. The card previews, which do need them, follow in the background
+    // pass below. Elsewhere (C-MOVE) the whole object crosses the wire anyway,
+    // so it is parsed and drawn on the way past, as before.
+    let header_only = backend.stop_tag_bounds_transfer();
     fetch_stage(
         &mut work,
         RtFetchStage::Structures,
         RtKind::Struct,
         &by_modality(is_rtstruct),
-        TAG_STOP_RTSTRUCT,
+        if header_only {
+            TAG_STOP_RTSTRUCT_HEADER
+        } else {
+            TAG_STOP_RTSTRUCT
+        },
     );
     fetch_stage(
         &mut work,
         RtFetchStage::Doses,
         RtKind::Dose,
         &by_modality(is_rtdose),
-        TAG_STOP_RTDOSE,
+        if header_only {
+            TAG_STOP_RTDOSE_HEADER
+        } else {
+            TAG_STOP_RTDOSE
+        },
     );
 
     send(TaskResult::RtBundlesPhase2 {
-        tab_idx,
+        tab_id,
         update: work.update(generation),
     });
 
@@ -514,6 +649,23 @@ fn run(req: RtBundleRequest) {
     // deliberately left alone — see `RtBundleCache::mark_seen`.
     let live_uids: Vec<String> = live.keys().cloned().collect();
     cache.mark_seen(&archive_key, &live_uids);
+
+    // ------------------------------------------------------------------
+    // Phase 3: card previews, in the background
+    // ------------------------------------------------------------------
+    if header_only {
+        preview_pass::run(preview_pass::PreviewPass {
+            backend: &*backend,
+            cache: &cache,
+            archive_key: &archive_key,
+            tab_id,
+            generation,
+            tx: &tx,
+            ctx: &ctx,
+            cancel: &cancel,
+            work: &mut work,
+        });
+    }
 }
 
 /// File a rendered preview twice: as a blob for the cache, and as decoded RGBA
@@ -562,6 +714,7 @@ fn retrieve(
     sop_uids: &[String],
     live: &RtInstanceLookup,
     stop_tag: dicom_core::Tag,
+    meter: &TransferMeter,
     work: &mut WorkingSet,
     on_progress: &mut dyn FnMut(&WorkingSet, usize),
 ) {
@@ -587,7 +740,7 @@ fn retrieve(
     let mut previews: Vec<PreviewBlob> = Vec::new();
     let mut done = 0;
 
-    let batch = backend.get_instance_objects(&items, Some(stop_tag), &mut |out| {
+    let batch = backend.get_instance_objects_metered(&items, Some(stop_tag), meter, &mut |out| {
         let sop_uid = out.item.sop_uid.clone();
         match out.object {
             Ok(obj) => match kind {
@@ -598,26 +751,38 @@ fn retrieve(
                 }
                 RtKind::Struct => {
                     let info = extract::rtstruct_info(out.item, &obj);
-                    // The contours are in hand exactly here and nowhere else:
-                    // render the fallback preview and keep the outlines for
-                    // Phase 2's doses to draw over.
-                    let outlines = preview::outlines_from_rtstruct(&obj);
-                    if let Some(rendered) = preview::render_outline_preview(&outlines) {
-                        keep_preview(
-                            &mut previews,
-                            &mut work.previews,
-                            &info.sop_uid,
-                            &info.study_uid,
-                            rendered,
-                        );
+                    // When the contours were read, they are in hand exactly
+                    // here: render the fallback preview and keep the outlines
+                    // for Phase 2's doses to draw over. A header-only read
+                    // leaves both to the preview pass.
+                    let has_contours = obj
+                        .element_opt(TAG_ROI_CONTOUR_SEQ)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if has_contours {
+                        let outlines = preview::outlines_from_rtstruct(&obj);
+                        if let Some(rendered) = preview::render_outline_preview(&outlines) {
+                            keep_preview(
+                                &mut previews,
+                                &mut work.previews,
+                                &info.sop_uid,
+                                &info.study_uid,
+                                rendered,
+                            );
+                        }
+                        work.outlines.insert(sop_uid.clone(), outlines);
                     }
-                    work.outlines.insert(sop_uid.clone(), outlines);
                     work.structs.insert(sop_uid, info.clone());
                     structs.push(info);
                 }
                 RtKind::Dose => {
                     let info = extract::dose_info(out.item, &obj);
-                    if work.wants_dose_preview(&info) {
+                    // A header-only read has no grid to draw: the preview
+                    // pass fetches it later. Asked only when there is one,
+                    // since `wants_dose_preview` books the bundle as covered.
+                    let has_grid = obj.element_opt(TAG_PIXEL_DATA).ok().flatten().is_some();
+                    if has_grid && work.wants_dose_preview(&info) {
                         match preview::render_dose_preview(&obj, work.outlines_for_dose(&info)) {
                             Ok(rendered) => keep_preview(
                                 &mut previews,

@@ -218,6 +218,48 @@ impl FhirBackend {
             }
         }
     }
+
+    /// Batch retrieve, metered when `meter` is given. Every item in one batch
+    /// must resolve through the same study's DICOMweb endpoint; group by study
+    /// so a mixed batch still works. Grouping renumbers the items, so each
+    /// outcome is re-pointed at the caller's original slice — `item` and
+    /// `index` stay meaningful there.
+    fn retrieve_by_study(
+        &self,
+        items: &[crate::backend::RetrieveRef],
+        stop_tag: Option<dicom_core::Tag>,
+        meter: Option<&crate::backend::TransferMeter>,
+        on_instance: &mut dyn FnMut(crate::backend::RetrieveOutcome),
+    ) -> Result<(), BackendError> {
+        let mut by_study: BTreeMap<&str, Vec<(usize, crate::backend::RetrieveRef)>> =
+            BTreeMap::new();
+        for (index, item) in items.iter().enumerate() {
+            by_study
+                .entry(item.study_uid.as_str())
+                .or_default()
+                .push((index, item.clone()));
+        }
+        for (study_uid, group) in by_study {
+            let backend = self.dicomweb_for_study(study_uid)?;
+            let group_items: Vec<crate::backend::RetrieveRef> =
+                group.iter().map(|(_, item)| item.clone()).collect();
+            let mut forward = |out: crate::backend::RetrieveOutcome| {
+                let index = group[out.index].0;
+                on_instance(crate::backend::RetrieveOutcome {
+                    item: &items[index],
+                    index,
+                    object: out.object,
+                });
+            };
+            match meter {
+                Some(m) => {
+                    backend.get_instance_objects_metered(&group_items, stop_tag, m, &mut forward)
+                }
+                None => backend.get_instance_objects(&group_items, stop_tag, &mut forward),
+            }?;
+        }
+        Ok(())
+    }
 }
 
 impl DicomBackend for FhirBackend {
@@ -543,34 +585,22 @@ impl DicomBackend for FhirBackend {
         stop_tag: Option<dicom_core::Tag>,
         on_instance: &mut dyn FnMut(crate::backend::RetrieveOutcome),
     ) -> Result<(), BackendError> {
-        // Every item in one batch must resolve through the same study's
-        // DICOMweb endpoint; group by study so a mixed batch still works.
-        // Grouping renumbers the items, so each outcome is re-pointed at the
-        // caller's original slice — `item` and `index` stay meaningful there.
-        let mut by_study: std::collections::BTreeMap<
-            &str,
-            Vec<(usize, crate::backend::RetrieveRef)>,
-        > = std::collections::BTreeMap::new();
-        for (index, item) in items.iter().enumerate() {
-            by_study
-                .entry(item.study_uid.as_str())
-                .or_default()
-                .push((index, item.clone()));
-        }
-        for (study_uid, group) in by_study {
-            let backend = self.dicomweb_for_study(study_uid)?;
-            let group_items: Vec<crate::backend::RetrieveRef> =
-                group.iter().map(|(_, item)| item.clone()).collect();
-            backend.get_instance_objects(&group_items, stop_tag, &mut |out| {
-                let index = group[out.index].0;
-                on_instance(crate::backend::RetrieveOutcome {
-                    item: &items[index],
-                    index,
-                    object: out.object,
-                });
-            })?;
-        }
-        Ok(())
+        self.retrieve_by_study(items, stop_tag, None, on_instance)
+    }
+
+    fn get_instance_objects_metered(
+        &self,
+        items: &[crate::backend::RetrieveRef],
+        stop_tag: Option<dicom_core::Tag>,
+        meter: &crate::backend::TransferMeter,
+        on_instance: &mut dyn FnMut(crate::backend::RetrieveOutcome),
+    ) -> Result<(), BackendError> {
+        self.retrieve_by_study(items, stop_tag, Some(meter), on_instance)
+    }
+
+    /// Retrieval is the per-study DICOMweb backend's.
+    fn stop_tag_bounds_transfer(&self) -> bool {
+        true
     }
 
     fn retrieve_parallelism(&self) -> usize {
