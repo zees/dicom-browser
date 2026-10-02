@@ -1,250 +1,256 @@
-# Plan 52 — Registration overlay on an open RT Bundle (drag & drop)
+# Plan 52 — Registered image sets on an RT Bundle ("Images" pane)
 
 ## Goal
 
-An RT Bundle open in the MPR viewer (planning CT + RTSTRUCT/RTPLAN/RTDOSE)
-can get a second image set fused on top: the user drags a Spatial
-Registration (REG) instance from the Tree View onto the viewer. The viewer
-loads the registration's *other* image set as the amber overlay and brings up
-the **Overlay** pane — the same overlay a REG tab shows today. Structures, dose
-and the plan stay on the bundle's CT exactly as before.
+An RT Bundle open in the MPR viewer (planning CT + RTSTRUCT/RTPLAN/RTDOSE) can
+show any image set that is registered to its CT as the **background** of the
+MPR views: an MR, a PET, a CBCT, a re-planning CT. Structures, dose and the plan
+stay where they are, on the bundle's CT grid. Only the image underneath them
+changes.
 
-Which REG belongs to a bundle cannot be known reliably (a patient often has
-several: MR, PET, the CBCTs, re-planning CTs). So the user picks, and the app
-**checks** the pick: a REG that doesn't involve the bundle's frame of
-reference is refused with a clear message. It is never silently applied.
+The user does **not** work out which registration belongs to which bundle. The
+Patient Overview already does that work: its Series Overview scans the
+patient's REG objects and draws them as registration trees (plan-44). When a
+bundle opens, the app finds the tree that contains the bundle's CT and offers
+every other image set in that tree. A new **Images** info pane holds a drop-down
+with those image sets; the selected one becomes the background.
 
-## Evaluation of the drag & drop idea
+There is no amber fusion overlay on a bundle and no Overlay pane. The REG tab
+("View Registration") keeps both, unchanged.
 
-- **Fits the existing code well.** The bundle tab and the REG tab are the same
-  `MprViewer` (`TabContent::Mpr`). The overlay rendering
-  (`slice_extraction/registration.rs`), the Overlay pane, blending, the
-  secondary window/level and rigid edit mode are all already there and are
-  keyed only on `reg_secondary` / `reg_matrix_inv`. The new parts are a way in
-  (the drop), a worker entry point that does *not* load a primary, and the
-  matrix choice.
-- **The FoR check removes most of the guesswork.** A REG's matrices are per
-  frame of reference. The bundle's CT FoR has to appear in one of the REG's
-  items, or the REG cannot be placed on this bundle at all. This filters out
-  most wrong drops. It does not tell two valid registrations apart (an MR from
-  last week and one from today), which is why the choice stays with the user.
-- **The bundle CT is not always the REG's primary.** Today `reg_worker`
-  assumes the identity item is the base and the other item is the overlay. On
-  a bundle the CT may be the *secondary* (for example when the MR is the
-  identity item), or neither item may be the identity. The transform must be
-  composed from both item matrices (`for_graph.rs` already does this
-  composition), never taken as "invert the non-identity one".
-- **Drag & drop alone is not enough.** It doesn't work in MPR fullscreen or
-  with the browser hidden, and users don't discover it on their own. A
-  context-menu entry on the REG in the tree ("Overlay on active viewer") costs
-  little, uses the same code path, and can be built and tested first.
-- **Error handling has to differ from the REG tab.** `RegViewerError` sets
-  `viewer.error` and labels the tab "!". That is right for a REG tab, but on a
-  bundle it would replace the whole bundle view with an error. A failed overlay
-  load must only report the problem; the bundle must stay usable.
-- egui 0.35 has built-in drag-and-drop payloads (`dnd_set_drag_payload`,
-  `dnd_hover_payload`, `dnd_release_payload`), so no custom drag state is
-  needed. The Tree View (central panel) and the Viewer (right panel) are shown
-  side by side in the normal layout.
+This replaces the earlier drag-and-drop draft of this plan, in which the user
+dropped a REG on the viewer and the app checked whether it fit. That design left
+the matching to the user although the app already knows the answer.
+
+## Why this fits the existing code
+
+- **The registration trees exist.** `SeriesOverviewState::registrations`
+  (`RegistrationState`) holds the parsed REGs and resolved links of the
+  patient. `model::build_forest` lays them out as trees, one per connected
+  group of series. A bundle's CT appears in at most one tree. That tree's
+  other nodes are the candidates.
+- **Swapping the background exists.** The KOS viewer already does it:
+  `MprViewer::alt_bases: Vec<BaseImageSet>`, `selected_base`, `select_base()`
+  (which also swaps W/L), and `BaseOverrideParams` in slice extraction, which
+  reslices the alternate volume onto the reference grid through `to_ref_inv`.
+  Overlays and structures don't move. That is exactly the behaviour a bundle
+  needs.
+- **Finding the bundle's patient overview exists.**
+  `overview_rt_bundles(tab, group, browser_id)` and `set_rt_bundle_display_info`
+  already find the patient's `PatientOverview` tab from a bundle tab (same
+  `TabGroup`, same browser tab). The registration state sits next to the
+  `rt_bundles` state on the same tab.
+- **What's missing:**
+  1. The scan reads every REG item's matrix (`rigid_sides` calls
+     `read_item_matrix` to find the identity side) but throws it away.
+     `RegSide` needs to keep it, so the transform can be computed from the tree
+     with no extra fetch.
+  2. A pure function that turns "tree + anchor series" into a candidate list
+     with a transform per candidate.
+  3. Loading on demand: KOS loads every alternate eagerly. A tree can hold
+     thirty CBCTs, so a bundle loads an image set only when it is selected.
+  4. The Images pane itself.
+  5. The wiring: on bundle open, and again when the overview's registration
+     scan lands or refreshes.
 
 ## Decisions (proposed — confirm before implementing)
 
 | Question | Proposal |
 |---|---|
-| Matching a REG to the bundle | Match on the **frame of reference** first: the REG item whose FoR UID equals the bundle CT's FoR is the *anchor*. If the FoR is unknown, fall back to the referenced **series UID** (item references → bundle CT series). No match → refuse. |
-| Which series becomes the overlay | The anchor item's counterpart: the other item that references a loadable image series. If several qualify (REG with > 2 items), v1 refuses and names them. A picker can come later. |
-| Transform | `base→overlay = inv(M_other) · M_anchor`, where each `M` maps its item's FoR into the REG coordinate system. This covers base = primary, base = secondary and "neither is identity". Both items in the same FoR → identity, allowed. |
-| Deformable REG | Refused in v1 ("deformable registrations are not yet supported on bundles"). Can follow once plan-51 lands. |
-| Second drop | Replaces the current overlay (resets rigid edits and the secondary W/L). One overlay at a time. |
-| Eligible targets | MPR tabs that have a base volume and are **not** REG tabs (`reg_sop_uid == None`). Not supported: the radial viewer, dose-ref and MLC tabs. |
-| Patient check | The REG's patient must be the tab's patient (`TabGroup`/patient key). A REG from another patient is refused. |
-| Backend | The REG and its overlay series are fetched from the REG's own browser tab backend, carried in the payload. |
-| Failure | Status line message plus an inline notice in the Overlay pane. Never `viewer.error`. |
-| Removal | "Remove overlay" button in the Overlay pane clears `reg_*` state. The pane disappears again. |
-| Workspace | Saved and restored as part of the bundle tab (phase 3). |
+| Source of candidates | The `RegistrationState` of the patient's open Patient Overview (same `TabGroup` and `browser_id` as the bundle tab). The bundle tab never scans on its own. |
+| No Patient Overview open | No special handling: there are no candidates, so the pane shows the same empty state as a CT without registrations. Bundles are opened *from* the overview. |
+| Anchor (the bundle's image set) | The base volume's **series UID** as a tree node. If that series is not a node, fall back to its **frame of reference**: a node whose link side has that FoR UID. Dose-only bundles therefore anchor through the dose FoR. No match → "No registrations for this image set". |
+| Candidates | Every other node of the anchor's tree, in tree order and indented the way the Series Overview draws it, so the user sees the same structure in both places. The native CT comes first. Non-image nodes are skipped (the tree only links image series anyway). |
+| Transform | Walk the tree path anchor → candidate. Each edge contributes `inv(M_to) · M_from`, where `M` maps a side's FoR into the REG's registered FoR. This handles the anchor being the fixed or the moving side, and chains through intermediate series (CT ← CBCT ← MR). Same FoR on both sides → identity. The result is `BaseImageSet::to_ref_inv` (reference patient → set patient). |
+| Several REGs on one edge | Use the newest one (content date/time). The candidate's hover text names the REG(s) used along the path. Choosing among them can come later. |
+| Deformable edge on the path | Listed but disabled ("deformable registration — not yet supported", plan-51). The same applies to a singular matrix or a REG with no matrix. |
+| Cross links (circles) | Ignored for the transform. The spanning-tree path is the one the user sees in the overview. |
+| Loading | On selection only. The entry shows a spinner while loading; the view stays on the previous background until the volume is ready. At most **one** alternate volume is kept in memory per tab. Switching to a different set drops the old one, and switching back to native keeps it. |
+| Load failure | The entry is marked failed, with the reason as hover text and in the status line. The view stays on the native CT. Never `viewer.error`. |
+| Overview updates after open | The candidate list is rebuilt when the overview's registration state changes (scan landed, plan-43 refresh). The selection is kept by **series UID**. If the selected set has vanished, the view falls back to native. |
+| Images pane vs. KOS "Base Image" selector | One pane for both. The Images pane renders whatever `alt_bases` holds. The KOS sidebar combo becomes its compact sidebar renderer, so KOS tabs get the full pane too. |
+| REG tab | Unchanged: amber overlay, Overlay pane, rigid edit. No Images pane unless it has alternates. |
+| Workspace | The selected image set's series UID is stored on the bundle tab and re-selected once the candidate list is built (phase 3). |
 
 ## Design
 
-### Payload — `src/ui/tree_view.rs`
+### Model — `src/model/registration_graph.rs`
 
-```rust
-#[derive(Clone, Debug)]
-pub struct RegDragPayload {
-    pub browser_id: BrowserId,      // which browser tab / backend
-    pub patient_key: String,        // for the patient check
-    pub study_uid: String,
-    pub series_uid: String,
-    pub sop_uid: String,
-    pub sop_class_uid: String,
-    pub label: String,              // e.g. "REG 2026-09-12 MR→CT", for the hover hint
-}
-```
+- `RegSide` gets `matrix: Option<[[f32; 4]; 4]>`: the side's FoR → registered
+  FoR matrix. It is `None` for deformable REGs, frame-only fallbacks and
+  unreadable matrices. Serde default keeps old JSON readable. Bump `REG_GEN`
+  (`preview_cache/registrations.rs`) so cached entries without matrices are
+  re-scanned.
+- `rigid_sides` stores the matrix it already reads. `deformable_sides` leaves it
+  `None`.
+- New pure function:
 
-- **Drag sources:** instance rows whose SOP class is Spatial Registration
-  (the same condition as the "View Registration" entry, `instance_menu`).
-  Series rows of modality REG also qualify when exactly one instance is known
-  (reuse the `series_instance_entry` rule).
-- The rows are `selectable_label`s that only sense clicks. Use
-  `resp.interact(Sense::click_and_drag())` plus `dnd_set_drag_payload` only on
-  REG rows. egui keeps clicks working below the drag threshold. Check that
-  selection, multi-select and the context menu are unchanged.
-- While the drag is active, paint a small floating label next to the pointer
-  (`label`).
-- **Context-menu fallback:** add "Overlay on active viewer" to `instance_menu`
-  for REG instances. Enable it only when the active instance tab is eligible,
-  and show the reason in the tooltip otherwise. Emits
-  `TreeAction::OverlayRegistration(pi, si, ri, ii)`, which builds the same
-  payload.
+  ```rust
+  pub struct ImageSetCandidate {
+      pub series_uid: String,
+      pub depth: usize,               // indentation, relative to the tree root
+      pub path_regs: Vec<Arc<ParsedRegistration>>, // for the hover text
+      pub to_ref_inv: Result<[[f32; 4]; 4], Unplaceable>,
+  }
+  pub enum Unplaceable { Deformable, NoMatrix, Singular }
 
-### Drop target — `src/ui/mpr_viewer/`
+  pub fn registered_image_sets(
+      forest: &[RegTree],
+      anchor_series: &str,
+      anchor_for: Option<&str>,
+  ) -> Option<Vec<ImageSetCandidate>>   // None = anchor not in any tree
+  ```
 
-- In `MprViewer::show`, over the whole viewer rect: if
-  `dnd_hover_payload::<RegDragPayload>()` is set, draw a highlight frame and a
-  centred hint ("Drop to overlay *label*", or the refusal reason in red when
-  the tab is not eligible).
-- On `dnd_release_payload`, store it as `pending_reg_drop: Option<RegDragPayload>`.
-  The viewer cannot spawn workers. The app drains it after `viewer.show(ui)` in
-  `viewer_area.rs`, following the deferred-changes pattern.
-- Make sure the release doesn't also act as a viewport click or pan end. The
-  drag started in the tree, so no viewport drag gesture should be active.
-  Verify this, especially `reg_edit_drag` and `geometry_drag`.
+  The path is found through `RegTreeNode::parent` (lowest common ancestor of
+  anchor and candidate). Each edge picks its newest `RegLink`. The edge matrix
+  is oriented by which side of that link is the step's "from" series.
+- The 4×4 helpers it needs (`mat_mul`, `invert_4x4`, `identity4`) currently
+  live in `app/for_graph.rs` / `app/reg_worker.rs`. Move them to `model/` and
+  have both callers use them, so the conventions don't drift.
 
-### Viewer state — `src/ui/mpr_viewer/mod.rs`, `viewer_volume.rs`
+### Viewer — `src/ui/mpr_viewer/`
 
-- `base_for_uid: Option<String>`: FoR of the base volume. The rtstruct worker
-  already reads it (`rtstruct_worker.rs`, `frame_of_reference_uid`). Carry it
-  through to the viewer in the series/rtstruct/dose ready paths that build
-  bundle tabs. A dose-only tab uses the dose FoR.
-- `reg_overlay_source: Option<RegOverlaySource { sop_uid, label, state: Loading | Ready | Failed(String) }>`.
-  It holds the identity of the dropped REG, the token that guards stale
-  results, and what the Overlay pane header shows.
-- The Overlay pane's `is_visible` becomes
-  `reg_secondary.is_some() || reg_overlay_source.is_some()`, so the pane shows
-  a spinner while loading and the error if the load fails.
-- `apply_reg_overlay`: for a dropped overlay, always switch to the Overlay
-  pane. The user asked for it, unlike the REG-tab default that only replaces
-  3D/MLC.
-- New `clear_reg_overlay()`: resets `reg_secondary`, `reg_secondary_iop`,
-  `reg_matrix_*`, `reg_adjustment`, `reg_edit_mode`, `reg_overlay_source`,
-  and invalidates the viewports.
-- Alternate base sets (KOS) and the fusion overlay are already mutually
-  exclusive in `extract_slice_image`. Keep that, and show a note in the
-  Overlay pane while an alternate base is selected.
+- `BaseImageSet` gets a load state. `volume`, `iop`, `wc`, `ww` move into
+  `BaseSetState::{NotLoaded, Loading, Ready { … }, Failed(String)}`, plus
+  `series_uid` and `depth` (for indentation). KOS builds its sets directly as
+  `Ready`, so its behaviour doesn't change. `placeable` becomes the
+  `Unplaceable` reason (shown as the disabled-item hover text).
+- `MprViewer` gets `base_series_uid` and `base_for_uid`, the anchor inputs. The
+  rtstruct worker already reads the FoR (`frame_of_reference_uid`). Carry it
+  through the series/rtstruct/dose ready paths that build bundle tabs. A
+  dose-only tab uses the dose FoR.
+- `select_base(idx)` on a `NotLoaded` entry sets `Loading` and records
+  `pending_base_load = Some(series_uid)`. The viewer cannot spawn workers, so
+  the app drains this after `viewer.show(ui)` in `viewer_area.rs`, following
+  the deferred-changes pattern. The background switches only when the volume
+  is `Ready`. When another set is selected, the previously loaded alternate is
+  reset to `NotLoaded` (one alternate in memory).
+- `set_alt_base_sets` gets a sibling, `update_bundle_image_sets(candidates)`.
+  It rebuilds the list, keeps `Ready`/`Loading` state and the selection by
+  series UID, and falls back to `selected_base = 0` when the selected set is
+  gone. Only the selection is addressed by index into `alt_bases`. Workspace
+  state already keys it by label, and changes to series UID for bundle sets.
+- New `InfoPaneKind::Images`, in `info_pane/images.rs`:
+  - full pane: drop-down (indented tree order, spinner/failed/disabled
+    markers), then details for the selected set (modality, description, date
+    from the overview row, the REG chain, and whether it is native or
+    registered). If there are no candidates, it says "No registrations for
+    this image set".
+  - compact sidebar renderer: the existing `show_base_image_selector`, moved
+    here and extended with the load-state markers.
+  - The pane is visible when `!alt_bases.is_empty()` or the tab is a bundle
+    tab.
+- `reg_secondary` (fusion) and the base override are already mutually
+  exclusive in `extract_slice_image`. On a bundle there is no fusion, so
+  nothing changes there.
 
-### Worker — `src/app/reg_worker.rs`
+### Worker — `src/app/reg_worker.rs` (or a small `base_set_worker.rs`)
 
-New entry point next to `load_registration`:
+`load_base_image_set(backend, study_uid, series_uid, tab, tx, ctx)` calls the
+existing `build_series_volume` and sends
+`TaskResult::BaseImageSetLoaded { tab, series_uid, result: Result<(volume, iop, wc, ww), String> }`.
+The handler applies it only if the tab is still an MPR tab and its `alt_bases`
+entry for `series_uid` is still `Loading`. Otherwise the result is dropped
+(the tab was closed, or the user moved on). Address the tab by the stable tab
+id from plan-54 if that has landed, otherwise by `tab_idx` plus this
+series-UID guard.
 
-```rust
-pub(super) fn load_registration_overlay(
-    backend, reg: RegRef /* study/series/sop/sop_class */,
-    base_for_uid: Option<String>, base_series_uid: String,
-    patients: Vec<Patient>, tab_idx: usize, tx, ctx,
-)
-```
+The backend is the Patient Overview's `backend`. The candidates come from that
+overview's archive.
 
-1. Fetch the REG and parse **all** Registration Sequence items into
-   `{ for_uid, series_uids, matrix, kind: Rigid | Deformable }`. Extend
-   `parse_reg_seq_item` and share the matrix reader with `for_graph.rs` so
-   the two don't drift.
-2. Choose the anchor and the overlay item as described under *Decisions*. Pure
-   function `select_overlay(items, base_for, base_series) -> Result<(anchor, other), RefuseReason>`,
-   which gets unit tests.
-3. Compose `inv = inv(M_other) · M_anchor` (base patient → overlay patient,
-   the convention of `RegOverlayParams::matrix_inv`), and
-   `fwd = invert_4x4(inv)`. A singular matrix → refuse.
-4. Load the overlay series with the existing `decode_reg_series` +
-   `build_reg_volume_spatial`. Do **not** send `RegParsed`, because that would
-   start loading a primary series into the bundle tab.
-5. Send `RegSecondaryVolumeReady { …, reg_sop_uid }`, or the new
-   `RegOverlayFailed { tab_idx, reg_sop_uid, error }`.
+### App wiring — `src/app/tree_actions/` + `task_handler`
 
-### Task handling — `src/app/task_handler/rt.rs`
-
-- `on_reg_secondary_volume_ready` / `on_reg_overlay_failed`: apply only if
-  the tab at `tab_idx` is still an MPR tab whose `reg_overlay_source.sop_uid`
-  matches. Otherwise drop the result: the tab was closed or reordered, or a
-  newer drop replaced it. REG tabs keep their current behaviour (their token
-  is `TabContent::Mpr::reg_sop_uid`).
-- `on_reg_overlay_failed`: set the source state to `Failed`, update the status
-  line, and leave `viewer.error` alone.
-
-### App wiring — new `src/app/tree_actions/reg_overlay.rs`
-
-`overlay_registration_on_tab(tab_idx, payload, ctx)`:
-check eligibility and the patient, resolve the backend from
-`payload.browser_id`, set `reg_overlay_source = Loading`, spawn the worker.
-It is called from the drained `pending_reg_drop` and from
-`TreeAction::OverlayRegistration`.
+- `refresh_bundle_image_sets(group, browser_id)`: find the patient's overview,
+  build the forest from its `registrations.links` (same `order` as the Series
+  Overview: rows newest first), and call `update_bundle_image_sets` on every
+  MPR bundle tab of that group and browser tab with
+  `registered_image_sets(forest, viewer.base_series_uid, viewer.base_for_uid)`.
+  Labels come from the overview's `SeriesPreviewRow`s (modality · description ·
+  date).
+- It is called:
+  1. When a bundle tab's base volume is ready, which is the first point where
+     `base_for_uid` is known.
+  2. After `SeriesOverviewRegistrations` is applied, and after a plan-43
+     refresh changes the registration state.
 
 ### Workspace (phase 3) — `workspace_export.rs`, `workspace_restore.rs`
 
-Add an optional `reg_overlay { study, series, sop, sop_class }` to the MPR tab
-recipe. Store the rigid adjustment and the secondary W/L the same way the REG
-tab already does (`pending_reg_adjustment`, `pending_reg_secondary_wl`). On
-restore, re-run `load_registration_overlay` once the base volume is ready.
+Store `selected_base_series_uid` on the MPR tab recipe, next to the existing
+`selected_base_label`, which stays for KOS. On restore, hold it as
+`pending_base_selection`. Once `update_bundle_image_sets` delivers a list that
+contains it, select it, which triggers the load. The Patient Overview tab is
+itself restored by the workspace, so its scan supplies the list.
 
 ## Phases
 
-1. **Core, no drag yet.** Item parsing and `select_overlay` with tests, the
-   worker entry point, task handling with the stale guard, viewer state, the
-   Overlay pane loading/error/remove UI, and the "Overlay on active viewer"
-   context-menu entry. Usable and manually testable on its own.
-2. **Drag & drop.** Payload, drag sources on REG rows, the drop zone with
-   hover hint and refusal message, and draining `pending_reg_drop`.
+1. **Model.** Matrices on `RegSide` + `REG_GEN` bump, moving the matrix helpers,
+   and `registered_image_sets` with unit tests. No UI change.
+2. **Viewer + wiring.** The `BaseImageSet` load state, the Images pane (full and
+   compact, KOS included), `base_for_uid`/`base_series_uid`, the on-demand
+   worker with the stale guard, and `refresh_bundle_image_sets` on both
+   triggers. Manually testable end to end.
 3. **Workspace persistence.**
-4. *(Optional, later)* **Candidate list in the Overlay pane:** "Registrations
-   for this frame of reference", built from the patient's REG index (plan-44
-   registration graph). The user still picks, but no longer has to find the
-   REG in the tree. The FoR filter from phase 1 makes this cheap to add.
+4. *(Later)* Choosing among several REGs on one edge. Deformable edges once
+   plan-51 lands. Same-FoR series that no REG links (identity transform), taken
+   from `series_frames`.
 
 ## Tests (automated, machine-independent)
 
-`select_overlay` and the matrix composition, using in-memory REG objects:
+`registered_image_sets` on hand-built forests (no DICOM files):
 
-- base = identity item → overlay = other, `inv = inv(M_sec)` (same as today's
-  REG tab)
-- base = non-identity item → overlay = identity item, `inv = M_base`
-- neither item is identity → `inv(M_other)·M_anchor`, checked on a known point
-  round trip
-- both items in the same FoR → identity transform
-- no item matches the base FoR or series → `RefuseReason::NotThisFrame`
-- FoR unknown, series match → accepted through the fallback
-- > 2 eligible counterparts → `RefuseReason::Ambiguous`
-- deformable item → `RefuseReason::Deformable`
+- anchor is the fixed side, candidate is the moving side →
+  `to_ref_inv = inv(M_moving) · M_fixed`, checked by a known-point round trip
+- anchor is the moving side → the inverse direction, same round trip
+- chain CT ← CBCT ← MR: anchor CT, candidate MR → composed through CBCT
+- siblings: anchor is a leaf, candidate another leaf → path through the root
+- anchor not in any tree → `None`; anchor matched only by FoR → found
+- deformable edge on the path → `Err(Deformable)`; nodes beyond a rigid edge
+  are still placeable
+- two REGs on one edge → the newer one is used
+- same FoR on both sides → identity
+
+Plus a parse test that `rigid_sides` keeps both matrices (the identity one and
+the other one) and that a deformable REG leaves them `None`.
 
 ## Manual test checklist
 
-1. Open an RT Bundle (CT + RTSTRUCT + dose). Drag a REG whose primary is that
-   CT onto the viewer. Hover shows the hint. On drop, the Overlay pane appears
-   with a spinner, then the amber overlay matches the anatomy in all three
-   planes. Contours and dose stay correct.
-2. Same with a REG where the bundle CT is the *secondary*. The overlay is
-   still aligned (this checks the matrix direction).
-3. Drag a REG from another plan or CT (other FoR). Hover shows the refusal,
-   the drop does nothing, and the bundle is untouched.
-4. Drag a REG from another patient. Refused.
-5. Drop a second valid REG. The overlay is replaced and rigid edits are reset.
-6. "Remove overlay": the pane goes away and the image is back to the plain CT.
-7. Close the tab while the overlay is loading. No panic, and no overlay
-   appears in another tab.
-8. Clicking, multi-selecting and opening the context menu on REG rows in the
-   tree all work as before.
-9. Context-menu "Overlay on active viewer" in MPR fullscreen or with the browser
-   hidden gives the same result as dropping.
-10. Opening a REG tab ("View Registration") works as before.
-11. (Phase 3) Save the workspace with the bundle and overlay, reload it. The
-    overlay, its W/L and its rigid edit come back.
+1. Open a patient's Patient Overview. Wait for the registration tree that
+   includes the planning CT (MR and CBCTs, for example). Open the bundle from
+   the RT Bundles panel. The Images pane lists the CT (native) and the tree's
+   other image sets, indented as in the overview.
+2. Select the MR. A spinner appears, then the MR is the background in all three
+   planes. Contours and dose stay in place and line up with the anatomy. W/L
+   switches to the MR's.
+3. Select a CBCT. The MR is replaced. Back to native: the CT's own W/L returns.
+4. A set reached through a chain (CT ← CBCT ← MR, if available) is aligned too.
+   This checks the composition direction.
+5. A tree with a deformable REG: that set is greyed out with the reason as
+   hover text.
+6. Open the bundle **before** the overview's scan finishes. The pane fills in
+   when the scan lands, without the user doing anything.
+7. A bundle whose CT has no registrations: the pane says so.
+8. Close the bundle tab while a set is loading. No panic, and nothing appears
+   in another tab.
+9. KOS tab with alternate bases: the Images pane and the sidebar selector work
+   as the old "Base Image" combo did.
+10. "View Registration" (REG tab): overlay and Overlay pane as before.
+11. (Phase 3) Save the workspace with an MR selected on a bundle and reload it.
+    The MR comes back as the background.
 
 ## Risks
 
-- **Tree row drag sensing** could change click or selection behaviour. It is
-  limited to REG rows, and checklist item 8 covers it.
-- **FoR not known** on some bundle tabs (for example data missing (0020,0052)).
-  The series-UID fallback covers the common case. Otherwise the drop is
-  refused, never guessed.
-- **Memory:** a second full volume per bundle tab. Same cost as a REG tab, and
-  freed on "Remove overlay".
-- **`tab_idx` drift:** existing workers address tabs by index. The SOP-UID
-  token makes this feature safe against it but does not fix the general
-  pattern.
+- **Matrix direction.** The transform is now composed from stored per-side
+  matrices instead of the REG tab's "invert the non-identity one". Checklist
+  items 2 and 4 and the round-trip tests cover it.
+- **Wrong tree through a FoR fallback.** Frame-only links can attach the CT to a
+  tree through a shared FoR. The overview shows the same link, so the user
+  sees what the app sees, and the hover text names the REGs used.
+- **Readouts.** The HU readout and the Geometry pane must not report the
+  native CT's value while another set is shown. Check what they read when
+  `selected_base > 0`, and label them with the displayed set or keep them
+  native.
+- **Memory.** One extra volume per bundle tab, at most. Freed on switching to
+  another set or when the tab closes.
+- **Overview and bundle from different browser tabs** (the same patient in two
+  archives) do not see each other. That is intended, because the overview's
+  series live in its own backend.
