@@ -1,4 +1,5 @@
 pub mod cursor;
+pub mod deformation_field;
 pub mod extract_data;
 pub mod fluence;
 pub mod image_volume;
@@ -24,6 +25,9 @@ pub mod windowing;
 
 // Convenient re-exports used throughout the crate.
 pub use cursor::Cursor3D;
+pub use deformation_field::{
+    DeformableInfo, DeformableMapping, DeformationField, DeformationGrid, FieldStats, RegMapping,
+};
 pub use fluence::{
     FluenceGrid, FluenceMap, FluenceOptions, FluenceStats, compute_fluence, empty_map,
 };

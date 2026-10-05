@@ -11,9 +11,12 @@ use dicom_pixeldata::PixelDecoder;
 
 use crate::backend::{DicomBackend, Patient};
 use crate::model::matrix4::{invert_4x4, is_identity};
-use crate::model::{ImageVolume, RawFrame};
+use crate::model::{ImageVolume, RawFrame, RegMapping};
 
+use super::deformable_reg::{parse_deformable, series_outside};
 use super::types::TaskResult;
+
+const SOP_REG_DEFORMABLE: &str = "1.2.840.10008.5.1.4.1.1.66.3";
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -94,6 +97,14 @@ fn do_load(
         .get_instance_object(study_uid, series_uid, sop_uid, sop_class_uid)
         .map_err(|e| format!("Failed to retrieve REG instance: {e}"))?;
 
+    let class = match read_uid(&reg_obj, Tag(0x0008, 0x0016)) {
+        Some(c) => c,
+        None => sop_class_uid.to_owned(),
+    };
+    if class == SOP_REG_DEFORMABLE {
+        return do_load_deformable(backend, reg_obj, study_uid, patients, tab_id, tx, ctx);
+    }
+
     // 2 – Parse the Registration Sequence.
     let (primary_item, secondary_item, series_to_study) =
         parse_registration_sequence(&reg_obj, study_uid)?;
@@ -111,43 +122,148 @@ fn do_load(
     let reg_matrix_inv = invert_4x4(&reg_matrix)
         .ok_or_else(|| "Registration matrix is singular; cannot invert".to_owned())?;
 
-    // 5 – Report that parsing is done; primary series loading is now possible.
+    drop(reg_obj);
+
+    // 5–8 – Primary via the MPR pipeline, secondary here.
+    load_both_sides(
+        backend,
+        primary_item.series_uid,
+        primary_study_uid,
+        "secondary",
+        &secondary_item.series_uid,
+        &secondary_study_uid,
+        RegMapping::Rigid {
+            fwd: reg_matrix,
+            inv: reg_matrix_inv,
+        },
+        tab_id,
+        tx,
+        ctx,
+    )
+}
+
+/// Deformable Spatial Registration (…66.3, plan-51): the *Registered* image
+/// set is the primary, the *Source* set the secondary, mapped through the
+/// deformation field instead of a matrix.
+#[allow(clippy::too_many_arguments)]
+fn do_load_deformable(
+    backend: Arc<dyn DicomBackend>,
+    reg_obj: DefaultDicomObject,
+    study_uid: &str,
+    patients: &[Patient],
+    tab_id: TabId,
+    tx: &mpsc::Sender<TaskResult>,
+    ctx: &egui::Context,
+) -> Result<(), String> {
+    let parsed = parse_deformable(&reg_obj)?;
+    let (sop_to_series, series_to_study) = build_reference_maps(&reg_obj, study_uid);
+    // The field is parsed; the object (and its copy of the vectors) can go.
+    drop(reg_obj);
+
+    let first_series = |sops: &[String]| sops.iter().find_map(|s| sop_to_series.get(s)).cloned();
+    let outside = |other: Option<&String>| {
+        series_outside(&sop_to_series, other.map(std::slice::from_ref).unwrap_or_default())
+            .and_then(|v| v.into_iter().next())
+    };
+    let mut registered = first_series(&parsed.registered.sop_uids);
+    let mut source = first_series(&parsed.source.sop_uids);
+    // An item without image references (DRRO allows it): the series the REG
+    // references outside the other side.
+    if source.is_none() {
+        source = outside(registered.as_ref());
+    }
+    if registered.is_none() {
+        registered = outside(source.as_ref());
+    }
+    let Some(source) = source else {
+        return Err(
+            "The Source side of this deformable registration references no loadable \
+             images (frame-only Source, e.g. an atlas); nothing can be warped"
+                .to_owned(),
+        );
+    };
+    let Some(registered) = registered else {
+        return Err(
+            "The Registered side of this deformable registration references no \
+             loadable images"
+                .to_owned(),
+        );
+    };
+    let study_of = |series: &str| {
+        find_study_uid_for_series(series, patients)
+            .or_else(|| series_to_study.get(series).cloned())
+            .unwrap_or_else(|| study_uid.to_owned())
+    };
+    let registered_study = study_of(&registered);
+    let source_study = study_of(&source);
+
+    let info = parsed.info;
+    log::info!(
+        "[reg_worker] deformable REG: registered {registered}, source {source}, grid {:?}, \
+         |Δ| max {:.2} mm, {} warning(s)",
+        info.grid.dims,
+        info.stats.max_mm,
+        info.warnings.len()
+    );
+    load_both_sides(
+        backend,
+        registered,
+        registered_study,
+        "Source",
+        &source,
+        &source_study,
+        RegMapping::Deformable(Arc::new(parsed.mapping), Arc::new(info)),
+        tab_id,
+        tx,
+        ctx,
+    )
+}
+
+/// Hand the primary series to the MPR pipeline (`RegParsed`), then load the
+/// secondary here and send it with the mapping.
+#[allow(clippy::too_many_arguments)]
+fn load_both_sides(
+    backend: Arc<dyn DicomBackend>,
+    primary_series_uid: String,
+    primary_study_uid: String,
+    secondary_label: &str,
+    secondary_series_uid: &str,
+    secondary_study_uid: &str,
+    mapping: RegMapping,
+    tab_id: TabId,
+    tx: &mpsc::Sender<TaskResult>,
+    ctx: &egui::Context,
+) -> Result<(), String> {
+    // Report that parsing is done; primary series loading is now possible.
     let _ = tx.send(TaskResult::RegParsed {
         tab_id,
         backend: Arc::clone(&backend),
-        primary_series_uid: primary_item.series_uid.clone(),
-        primary_study_uid: primary_study_uid.clone(),
-        reg_matrix,
-        reg_matrix_inv,
+        primary_series_uid,
+        primary_study_uid,
     });
     ctx.request_repaint();
 
-    // 6 – Load the secondary series (while primary series loads in parallel via the MPR pipeline).
+    // Load the secondary series (while the primary loads in parallel via the MPR pipeline).
     let _ = tx.send(TaskResult::RegViewerStatus {
         tab_id,
-        message: "Loading secondary series…".to_owned(),
+        message: format!("Loading {} series…", secondary_label.to_lowercase()),
     });
     ctx.request_repaint();
 
-    let secondary_instances = decode_reg_series(
-        Arc::clone(&backend),
-        &secondary_study_uid,
-        &secondary_item.series_uid,
-    )?;
+    let secondary_instances =
+        decode_reg_series(Arc::clone(&backend), secondary_study_uid, secondary_series_uid)?;
 
-    // 7 – Build secondary volume with correct spatial sorting.
+    // Build the secondary volume with correct spatial sorting.
     let (secondary_volume, secondary_iop) =
-        build_reg_volume_spatial("secondary", secondary_instances)?;
+        build_reg_volume_spatial(secondary_label, secondary_instances)?;
 
     let (wc, ww) = auto_window_from_volume(&secondary_volume);
 
-    // 8 – Send secondary volume.
     let _ = tx.send(TaskResult::RegSecondaryVolumeReady {
         tab_id,
         volume: secondary_volume,
         iop: secondary_iop,
-        reg_matrix,
-        reg_matrix_inv,
+        mapping,
         wc,
         ww,
     });

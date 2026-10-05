@@ -1017,8 +1017,11 @@ pub fn instance_menu(
     has_ref_backend: bool,
     has_delete_backend: bool,
 ) {
-    // "View Registration" only for Spatial Registration Storage.
-    if instance.sop_class_uid == "1.2.840.10008.5.1.4.1.1.66.1" {
+    // "View Registration" only for (Deformable) Spatial Registration Storage.
+    if matches!(
+        instance.sop_class_uid.as_str(),
+        "1.2.840.10008.5.1.4.1.1.66.1" | "1.2.840.10008.5.1.4.1.1.66.3"
+    ) {
         if ui.button("View Registration").clicked() {
             actions.push(TreeAction::ViewRegistration(pi, si, ri, ii));
             ui.close();

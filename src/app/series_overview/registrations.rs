@@ -24,6 +24,7 @@ use crate::backend::{DicomBackend, QueryCancel};
 use crate::model::{ParsedRegistration, RegKind, RegSide, RegistrationBatch};
 use crate::preview_cache::{CachedRegistration, PreviewCache};
 
+use crate::app::deformable_reg::{series_outside, split_items};
 use crate::app::for_graph::read_item_matrix;
 use crate::app::reg_worker::build_reference_maps;
 use crate::model::matrix4::is_identity;
@@ -348,45 +349,31 @@ fn rigid_sides(
     })
 }
 
-/// `(fixed, moving)` of a Deformable Spatial Registration. The fixed set is
-/// the one in the REG's own (registered) frame of reference, so an item whose
-/// source frame is that frame describes it and every other item is a moving
-/// set. When no item carries the fixed set's images, the images the REG
-/// references outside the moving set are taken as the fixed set's.
+/// `(fixed, moving)` of a Deformable Spatial Registration: the Registered and
+/// Source items as `deformable_reg::split_items` tells them apart (the grid
+/// first, frames second). When no item carries the fixed set's images, the
+/// images the REG references outside the moving set are taken as the fixed
+/// set's.
 fn deformable_sides(
     obj: &InMemDicomObject,
     own_frame: &str,
     sop_to_series: &HashMap<String, String>,
 ) -> Result<(RegSide, RegSide), String> {
-    let (fixed_items, moving_items): (Vec<RegSide>, Vec<RegSide>) =
-        sequence_items(obj, TAG_DEFORMABLE_REGISTRATION_SEQ)
-            .iter()
-            .map(|it| side_of(it, TAG_SOURCE_FRAME_OF_REFERENCE_UID, sop_to_series))
-            .partition(|s| !own_frame.is_empty() && s.for_uid == own_frame);
-    let moving = match <[RegSide; 1]>::try_from(moving_items) {
-        Ok([m]) => m,
-        Err(v) => {
-            return Err(format!(
-                "{} source item(s) in the Deformable Registration Sequence; only a \
-                 two-sided registration is linked",
-                v.len()
-            ));
-        }
-    };
-    let fixed = match fixed_items.into_iter().next() {
+    let items = split_items(obj, own_frame)?;
+    let moving = side_of(items.source, TAG_SOURCE_FRAME_OF_REFERENCE_UID, sop_to_series);
+    let fixed = items
+        .registered
+        .map(|it| side_of(it, TAG_SOURCE_FRAME_OF_REFERENCE_UID, sop_to_series));
+    let fixed = match fixed {
         Some(f) if !f.series_uids.is_empty() => f,
-        _ => {
-            let mut series_uids: Vec<String> = Vec::new();
-            if !moving.series_uids.is_empty() {
-                for s in sop_to_series.values() {
-                    if !moving.series_uids.contains(s) && !series_uids.contains(s) {
-                        series_uids.push(s.clone());
-                    }
-                }
-                series_uids.sort();
-            }
+        f => {
+            let series_uids =
+                series_outside(sop_to_series, &moving.series_uids).unwrap_or_default();
             RegSide {
-                for_uid: own_frame.to_owned(),
+                for_uid: f
+                    .map(|f| f.for_uid)
+                    .filter(|f| !f.is_empty())
+                    .unwrap_or_else(|| own_frame.to_owned()),
                 series_uids,
                 matrix: None,
             }
@@ -611,6 +598,25 @@ mod tests {
         assert_eq!(p.fixed.series_uids, vec!["CT"]);
         assert_eq!(p.fixed.for_uid, "FOR-CT");
         assert!(p.fixed.matrix.is_none() && p.moving.matrix.is_none());
+    }
+
+    #[test]
+    fn deformable_sides_by_grid_when_both_items_share_the_frame() {
+        use crate::app::deformable_reg::tests::{registered_item, source_item};
+        // Distortion correction style: both items in the REG's own frame, the
+        // Source listed first. Frames alone cannot tell them apart.
+        let mut obj = reg_object(SOP_REG_DEFORMABLE, "FOR-CT");
+        put_seq(
+            &mut obj,
+            TAG_DEFORMABLE_REGISTRATION_SEQ,
+            vec![
+                source_item("FOR-CT", &["mr1"], 0.0),
+                registered_item("FOR-CT", &["ct1"]),
+            ],
+        );
+        let p = parse(&obj).unwrap();
+        assert_eq!(p.moving.series_uids, vec!["MR"]);
+        assert_eq!(p.fixed.series_uids, vec!["CT"]);
     }
 
     #[test]

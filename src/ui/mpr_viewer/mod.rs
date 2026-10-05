@@ -41,7 +41,9 @@ pub fn three_d_ensure_renderer(render_state: &eframe::egui_wgpu::RenderState) {
 }
 
 use info_pane::{ensure_active_info_pane, show_info_content, show_info_sidebar};
-use slice_extraction::{BaseOverrideParams, RegOverlayParams, extract_slice_image};
+use slice_extraction::{
+    BaseOverrideParams, RegMappingParams, RegOverlayParams, extract_slice_image,
+};
 use types::{
     BevState, HoveredVertex, InfoPaneKind, MaximizedQuadrant, Plane, RegEditGesture,
     StructureBuildMsg, StructureMaskCache, ViewportState,
@@ -284,6 +286,13 @@ pub struct MprViewer {
     /// object. `reg_matrix_fwd`/`reg_matrix_inv` are these with
     /// `reg_adjustment` applied; the loaded pair itself is never modified.
     reg_matrix_loaded: Option<RegMatrixPair>,
+    /// Deformable registration (plan-51): the Registered → Source mapping and
+    /// what the Overlay pane shows about it. Exclusive with the rigid
+    /// matrices above, which stay `None` while this is set.
+    pub reg_deformable: Option<(
+        Arc<crate::model::DeformableMapping>,
+        Arc<crate::model::DeformableInfo>,
+    )>,
     /// The user's rigid adjustment of the secondary image set (edit mode).
     reg_adjustment: crate::model::RigidAdjustment,
     /// Edit mode (Overlay pane): left-drag in the viewports moves the
@@ -511,6 +520,7 @@ impl MprViewer {
             reg_secondary_ww: 256.0,
             reg_drag_secondary: false,
             reg_matrix_loaded: None,
+            reg_deformable: None,
             reg_adjustment: crate::model::RigidAdjustment::IDENTITY,
             reg_edit_mode: false,
             reg_show_original: false,
@@ -714,15 +724,16 @@ impl MprViewer {
 
             let primary_iop: [f32; 6] = self.iop_or_identity();
             let overlay_snapshot: Option<RegOverlayParams> = {
-                match (
-                    &self.reg_secondary,
-                    self.reg_secondary_iop,
-                    self.reg_matrix_inv,
-                ) {
-                    (Some(sec), Some(sec_iop), Some(matrix_inv)) => Some(RegOverlayParams {
+                let mapping = match (&self.reg_deformable, self.reg_matrix_inv) {
+                    (Some((d, _)), _) => Some(RegMappingParams::Deformable(Arc::clone(d))),
+                    (None, Some(m)) => Some(RegMappingParams::Rigid(m)),
+                    (None, None) => None,
+                };
+                match (&self.reg_secondary, self.reg_secondary_iop, mapping) {
+                    (Some(sec), Some(sec_iop), Some(mapping)) => Some(RegOverlayParams {
                         secondary_vol: Arc::clone(sec),
                         secondary_iop: sec_iop,
-                        matrix_inv,
+                        mapping,
                         secondary_wc: self.reg_secondary_wc,
                         secondary_ww: self.reg_secondary_ww,
                         blend: self.reg_blend,

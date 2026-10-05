@@ -36,7 +36,8 @@ pub(super) fn reg_sample_bilinear(vol: &ImageVolume, z: usize, c: f32, r: f32) -
 ///
 /// For every pixel the function:
 /// 1. Maps screen coords → primary voxel → patient coords (via primary IOP + origin)
-/// 2. Applies `ov.matrix_inv` → secondary patient coords
+/// 2. Applies `ov.mapping` (rigid `M_inv` or the deformation field) →
+///    secondary patient coords; no mapping = no secondary data
 /// 3. Looks up the secondary voxel via bilinear interpolation
 /// 4. Composites blue (primary) and amber (secondary) using the blend weight
 pub(super) fn extract_slice_image_overlay(
@@ -88,8 +89,6 @@ pub(super) fn extract_slice_image_overlay(
     let s_lower = ov.secondary_wc - ov.secondary_ww / 2.0;
     let s_range = ov.secondary_ww.max(1.0);
 
-    let m = ov.matrix_inv;
-
     let pixels: Vec<egui::epaint::Color32> = (0..(rows * cols))
         .into_par_iter()
         .map(|idx| {
@@ -121,19 +120,17 @@ pub(super) fn extract_slice_image_overlay(
                 + yv as f32 * dy * row_dir[2]
                 + zv as f32 * dz * normal[2];
 
-            // Apply M_inv: primary patient → secondary patient space.
-            let sx = m[0][0] * px + m[0][1] * py + m[0][2] * pz + m[0][3];
-            let sy = m[1][0] * px + m[1][1] * py + m[1][2] * pz + m[1][3];
-            let sz = m[2][0] * px + m[2][1] * py + m[2][2] * pz + m[2][3];
-
-            // Secondary patient → voxel index.
-            let sec_off = [sx - sec_origin[0], sy - sec_origin[1], sz - sec_origin[2]];
-            let sec_z_f = dot3(sec_off, sec_normal) / sec_dz;
-            let sec_z = sec_z_f.round() as isize;
-
-            let s_norm: f64 = if sec_z < 0 || sec_z as usize >= sec_nz {
-                0.0
-            } else {
+            // Primary patient → secondary patient space (rigid M_inv, or
+            // the deformation field). Both sides are patient mm: no
+            // MPR-local shift is involved. `None` = no secondary data here.
+            let s_norm: f64 = (|| {
+                let [sx, sy, sz] = ov.mapping.map([px, py, pz])?;
+                // Secondary patient → voxel index.
+                let sec_off = [sx - sec_origin[0], sy - sec_origin[1], sz - sec_origin[2]];
+                let sec_z = (dot3(sec_off, sec_normal) / sec_dz).round() as isize;
+                if sec_z < 0 || sec_z as usize >= sec_nz {
+                    return None;
+                }
                 let sec_z_us = sec_z as usize;
                 // IPP of this secondary slice (uniformly spaced from origin).
                 let sz_ipp = [
@@ -145,8 +142,9 @@ pub(super) fn extract_slice_image_overlay(
                 let sec_c = dot3(off2, sec_col_dir) / sec_dx;
                 let sec_r = dot3(off2, sec_row_dir) / sec_dy;
                 let hu = reg_sample_bilinear(&ov.secondary_vol, sec_z_us, sec_c, sec_r);
-                ((hu - s_lower) / s_range).clamp(0.0, 1.0)
-            };
+                Some(((hu - s_lower) / s_range).clamp(0.0, 1.0))
+            })()
+            .unwrap_or(0.0);
 
             // Blend weights.
             let (fw, sw) = match (ov.show_primary, ov.show_secondary) {

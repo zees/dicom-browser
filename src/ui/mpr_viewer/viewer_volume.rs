@@ -4,7 +4,7 @@ use crate::config::{
     ContourCapture, ContourDisplay, DoseInterpolation, ImageInterpolation, IsoSurfaceSmoothing,
     OrientationMarker,
 };
-use crate::model::{Cursor3D, ImageVolume, MrAcquisition, RawFrame, RigidAdjustment};
+use crate::model::{Cursor3D, ImageVolume, MrAcquisition, RawFrame, RegMapping, RigidAdjustment};
 
 use super::{InfoPaneKind, MaximizedQuadrant, MprViewer};
 
@@ -206,25 +206,37 @@ impl MprViewer {
         &mut self,
         secondary: ImageVolume,
         iop: [f32; 6],
-        reg_matrix_fwd: [[f32; 4]; 4],
-        reg_matrix_inv: [[f32; 4]; 4],
+        mapping: RegMapping,
         wc: f64,
         ww: f64,
     ) {
         self.reg_secondary = Some(Arc::new(secondary));
         self.reg_secondary_iop = Some(iop);
-        self.reg_matrix_fwd = Some(reg_matrix_fwd);
-        self.reg_matrix_inv = Some(reg_matrix_inv);
-        self.reg_matrix_loaded = Some((reg_matrix_fwd, reg_matrix_inv));
         // A workspace restore may have run before the REG arrived; its edit is
-        // applied here rather than dropped.
+        // applied here rather than dropped. Deformable registrations cannot be
+        // edited (plan-51), so a saved edit does not apply to them.
         let (adjustment, show_original) = self
             .pending_reg_adjustment
             .take()
             .unwrap_or((RigidAdjustment::IDENTITY, false));
-        self.reg_adjustment = adjustment;
-        self.reg_show_original = show_original;
-        self.refresh_reg_matrices();
+        match mapping {
+            RegMapping::Rigid { fwd, inv } => {
+                self.reg_deformable = None;
+                self.reg_matrix_loaded = Some((fwd, inv));
+                self.reg_adjustment = adjustment;
+                self.reg_show_original = show_original;
+                self.refresh_reg_matrices();
+            }
+            RegMapping::Deformable(mapping, info) => {
+                self.reg_deformable = Some((mapping, info));
+                self.reg_matrix_loaded = None;
+                self.reg_matrix_fwd = None;
+                self.reg_matrix_inv = None;
+                self.reg_adjustment = RigidAdjustment::IDENTITY;
+                self.reg_show_original = false;
+                self.reg_edit_mode = false;
+            }
+        }
         let (wc, ww) = self.pending_reg_secondary_wl.take().unwrap_or((wc, ww));
         self.reg_secondary_wc = wc;
         self.reg_secondary_ww = ww;

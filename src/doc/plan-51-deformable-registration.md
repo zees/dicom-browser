@@ -14,6 +14,22 @@ In DRRO terms this plan implements the **Deformable Displayer** (phase 1–2), t
 display half of the **Dose Deformer** (phase 3) and of the **Contour Deformer**
 (phase 4). Storing deformed objects is out of scope (see *Later*).
 
+## Status
+
+**Phase 1 implemented** (pending the manual GUI test). Deviations from the
+design below:
+
+- The DICOM parser lives in `src/app/deformable_reg.rs`, not `src/model/` —
+  `model` has no DICOM dependency and both consumers are in `app`.
+  `split_items` (side detection) is shared with the Series Overview scan;
+  `parse_deformable` adds the field for the viewer.
+- `RegMapping` / `DeformableInfo` live in `model/deformation_field.rs` (the
+  MPR viewer does not import `app`).
+- `MprViewer` keeps the rigid `reg_matrix_*` fields and gains
+  `reg_deformable`; the two are exclusive. `RegParsed` no longer carries a
+  matrix (nothing read it before the secondary arrived).
+- Test data: `examples/make_drro.rs` exists as planned.
+
 ## DRRO semantics (the parts that matter for code)
 
 - `DeformableRegistrationSequence` (0064,0002) has **exactly two items**:
