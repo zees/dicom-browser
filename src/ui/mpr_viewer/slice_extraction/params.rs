@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use crate::config::DoseInterpolation;
+use crate::model::matrix4::transform_point;
 use crate::model::overlay::Colormap;
-use crate::model::{DoseColorStop, ImageVolume};
+use crate::model::{DeformableMapping, DoseColorStop, ImageVolume};
 
 // ── Dose overlay parameters ───────────────────────────────────────────────────
 
@@ -25,13 +26,31 @@ pub(in crate::ui::mpr_viewer) struct DoseOverlayParams {
 
 // ── Registration overlay parameters ─────────────────────────────────────────
 
+/// Primary (Registered) patient mm → secondary (Source) patient mm.
+pub(in crate::ui::mpr_viewer) enum RegMappingParams {
+    /// Inverse of the REG matrix.
+    Rigid([[f32; 4]; 4]),
+    /// DRRO pull-back through the deformation field (plan-51); `None` from
+    /// `map` (outside the grid, NaN) means the secondary has no data there.
+    Deformable(Arc<DeformableMapping>),
+}
+
+impl RegMappingParams {
+    #[inline]
+    pub(in crate::ui::mpr_viewer) fn map(&self, p: [f32; 3]) -> Option<[f32; 3]> {
+        match self {
+            Self::Rigid(m) => Some(transform_point(m, p)),
+            Self::Deformable(d) => d.map(p),
+        }
+    }
+}
+
 /// Parameters for the per-pixel registration overlay compositing.
 /// All fields must be `Send` so they can be moved into the rayon closure.
 pub(in crate::ui::mpr_viewer) struct RegOverlayParams {
     pub(in crate::ui::mpr_viewer) secondary_vol: Arc<ImageVolume>,
     pub(in crate::ui::mpr_viewer) secondary_iop: [f32; 6],
-    /// Primary-space → secondary-space transform (inverse of the REG matrix).
-    pub(in crate::ui::mpr_viewer) matrix_inv: [[f32; 4]; 4],
+    pub(in crate::ui::mpr_viewer) mapping: RegMappingParams,
     pub(in crate::ui::mpr_viewer) secondary_wc: f64,
     pub(in crate::ui::mpr_viewer) secondary_ww: f64,
     pub(in crate::ui::mpr_viewer) blend: f32,

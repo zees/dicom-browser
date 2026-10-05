@@ -391,9 +391,10 @@ pub(super) enum TaskResult {
         tab_id: TabId,
         result: Box<Result<(String, DefaultDicomObject, String, DefaultDicomObject), String>>,
     },
-    /// REG DICOM parsed: primary + secondary series UIDs and matrix extracted.
-    /// The primary series is loaded via the standard MPR pipeline; the secondary
-    /// is loaded in the same background thread and arrives as RegSecondaryVolumeReady.
+    /// REG DICOM parsed: the primary (rigid) / Registered (deformable) series
+    /// is known. It is loaded via the standard MPR pipeline; the secondary is
+    /// loaded in the same background thread and arrives as
+    /// RegSecondaryVolumeReady together with the mapping.
     RegParsed {
         tab_id: TabId,
         /// Backend the REG instance came from; the primary series is loaded
@@ -401,20 +402,16 @@ pub(super) enum TaskResult {
         backend:              std::sync::Arc<dyn crate::backend::DicomBackend>,
         primary_series_uid:   String,
         primary_study_uid:    String,
-        /// Secondary-space → primary-space 4×4 matrix (forward).
-        reg_matrix:     [[f32; 4]; 4],
-        /// Pre-computed inverse: primary-space → secondary-space.
-        reg_matrix_inv: [[f32; 4]; 4],
     },
     /// Secondary series volume built and ready to attach as MPR registration overlay.
     RegSecondaryVolumeReady {
         tab_id: TabId,
-        volume:         ImageVolume,
-        iop:            [f32; 6],
-        reg_matrix:     [[f32; 4]; 4],
-        reg_matrix_inv: [[f32; 4]; 4],
-        wc:             f64,
-        ww:             f64,
+        volume:  ImageVolume,
+        iop:     [f32; 6],
+        /// Primary → secondary mapping, rigid or deformable (plan-51).
+        mapping: crate::model::RegMapping,
+        wc:      f64,
+        ww:      f64,
     },
     /// Loading failed.
     RegViewerError {
@@ -743,6 +740,7 @@ impl SpecializedViewAction {
     pub fn for_instance(modality: &str, sop_class_uid: &str) -> Option<Self> {
         if crate::backend::is_spatial_reg(modality)
             || sop_class_uid == "1.2.840.10008.5.1.4.1.1.66.1"
+            || sop_class_uid == "1.2.840.10008.5.1.4.1.1.66.3"
         {
             Some(Self::Registration)
         } else if crate::backend::is_structured_report(modality)
