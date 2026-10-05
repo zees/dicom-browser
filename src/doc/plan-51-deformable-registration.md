@@ -14,6 +14,34 @@ In DRRO terms this plan implements the **Deformable Displayer** (phase 1–2), t
 display half of the **Dose Deformer** (phase 3) and of the **Contour Deformer**
 (phase 4). Storing deformed objects is out of scope (see *Later*).
 
+## Status
+
+**Phase 1 implemented** (pending the manual GUI test). Deviations from the
+design below:
+
+- The DICOM parser lives in `src/app/deformable_reg.rs`, not `src/model/` —
+  `model` has no DICOM dependency and both consumers are in `app`.
+  `split_items` (side detection) is shared with the Series Overview scan;
+  `parse_deformable` adds the field for the viewer.
+- `RegMapping` / `DeformableInfo` live in `model/deformation_field.rs` (the
+  MPR viewer does not import `app`).
+- `MprViewer` keeps the rigid `reg_matrix_*` fields and gains
+  `reg_deformable`; the two are exclusive. `RegParsed` no longer carries a
+  matrix (nothing read it before the secondary arrived).
+- Test data: `examples/make_drro.rs` exists as planned.
+
+**Phase 2 partly implemented** (pending the manual GUI test):
+
+- Overlay pane "⇄ Undeformed" switch: the Source through `M_post · M_pre`
+  alone (`DeformableMapping::undeformed_matrix`).
+- Arrows and a deformed grid (`field_layer.rs`) on one screen lattice
+  (shared spacing slider and length gain), drawn with the painter. Both show
+  Δ as stored: arrow from x to x + Δ(x), grid points moved to x + Δ(x). The
+  image content moves the other way (−Δ); kept deliberately.
+- A per-pixel direction-colour wash (hue = in-plane direction) was tried and
+  removed again: hard to read.
+- Still open: the |Δ| wash and the Jacobian map.
+
 ## DRRO semantics (the parts that matter for code)
 
 - `DeformableRegistrationSequence` (0064,0002) has **exactly two items**:

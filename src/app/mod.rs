@@ -8,6 +8,7 @@ mod app_ui;
 mod browser_tab;
 mod bundle_image_sets;
 pub(crate) mod change_poll;
+mod deformable_reg;
 mod delete_worker;
 mod diff;
 mod dose_worker;

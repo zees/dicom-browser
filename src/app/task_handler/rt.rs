@@ -143,24 +143,16 @@ impl DicomBrowserApp {
         self.status = "Dose references ready".to_owned();
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn on_reg_parsed(
         &mut self,
         tab_id: TabId,
         backend: Arc<dyn crate::backend::DicomBackend>,
         primary_series_uid: String,
         primary_study_uid: String,
-        reg_matrix: [[f32; 4]; 4],
-        reg_matrix_inv: [[f32; 4]; 4],
         ui: &mut egui::Ui,
     ) {
-        // Store the matrix in the MPR viewer so it's available when the
-        // secondary volume arrives later.
-        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
-            && let TabContent::Mpr { viewer, .. } = &mut tab.content
-        {
-            viewer.reg_matrix_fwd = Some(reg_matrix);
-            viewer.reg_matrix_inv = Some(reg_matrix_inv);
+        if tab_mut(&mut self.instance_tabs, tab_id).is_none() {
+            return;
         }
         // Kick off primary series loading through the normal MPR
         // pipeline, on the backend the REG instance came from.
@@ -179,21 +171,19 @@ impl DicomBrowserApp {
         self.status = "REG parsed — loading primary series…".to_owned();
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn on_reg_secondary_volume_ready(
         &mut self,
         tab_id: TabId,
         volume: ImageVolume,
         iop: [f32; 6],
-        reg_matrix: [[f32; 4]; 4],
-        reg_matrix_inv: [[f32; 4]; 4],
+        mapping: crate::model::RegMapping,
         wc: f64,
         ww: f64,
     ) {
         if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
-            viewer.apply_reg_overlay(volume, iop, reg_matrix, reg_matrix_inv, wc, ww);
+            viewer.apply_reg_overlay(volume, iop, mapping, wc, ww);
         }
         self.status = "Registration overlay ready".to_owned();
     }

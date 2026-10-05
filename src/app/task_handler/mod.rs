@@ -320,34 +320,21 @@ impl DicomBrowserApp {
                     backend,
                     primary_series_uid,
                     primary_study_uid,
-                    reg_matrix,
-                    reg_matrix_inv,
                 } => self.on_reg_parsed(
                     tab_id,
                     backend,
                     primary_series_uid,
                     primary_study_uid,
-                    reg_matrix,
-                    reg_matrix_inv,
                     ui,
                 ),
                 TaskResult::RegSecondaryVolumeReady {
                     tab_id,
                     volume,
                     iop,
-                    reg_matrix,
-                    reg_matrix_inv,
+                    mapping,
                     wc,
                     ww,
-                } => self.on_reg_secondary_volume_ready(
-                    tab_id,
-                    volume,
-                    iop,
-                    reg_matrix,
-                    reg_matrix_inv,
-                    wc,
-                    ww,
-                ),
+                } => self.on_reg_secondary_volume_ready(tab_id, volume, iop, mapping, wc, ww),
                 TaskResult::BaseImageSetsReady { tab_id, sets } => {
                     self.on_base_image_sets_ready(tab_id, sets)
                 }

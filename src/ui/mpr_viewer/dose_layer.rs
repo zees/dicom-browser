@@ -91,8 +91,9 @@ impl MprViewer {
 
 /// How display-mm on one viewport relates to patient space: the in-plane
 /// axes, the fixed slice and the flip, per the slice image's transform.
+/// Shared with the deformation-field overlay (`field_layer`).
 #[derive(Clone, Copy)]
-struct PlaneFrame {
+pub(super) struct PlaneFrame {
     plane: Plane,
     origin: [f32; 3],
     /// Unit column, row and normal directions of the primary volume.
@@ -103,8 +104,49 @@ struct PlaneFrame {
 }
 
 impl PlaneFrame {
+    /// The frame of viewport `vp_idx` under the slice image's transform `t`;
+    /// `None` without a volume.
+    pub(super) fn of_viewport(
+        viewer: &MprViewer,
+        vp_idx: usize,
+        t: ViewportTransform,
+    ) -> Option<Self> {
+        let plane = viewer.viewports[vp_idx].plane;
+        let volume = viewer.volume.as_ref()?;
+        let iop = viewer.iop_or_identity();
+        // The slice image shows the rounded cursor index, so overlays are
+        // taken on exactly that plane.
+        let (dz, dy, dx) = volume.spacing;
+        let fixed_mm = match plane {
+            Plane::Axial => viewer.cursor.axial_index() as f32 * dz,
+            Plane::Coronal => viewer.cursor.coronal_index() as f32 * dy,
+            Plane::Sagittal => viewer.cursor.sagittal_index() as f32 * dx,
+        };
+        let col = [iop[0], iop[1], iop[2]];
+        let row = [iop[3], iop[4], iop[5]];
+        Some(Self {
+            plane,
+            origin: volume.origin,
+            dirs: [col, row, cross3(col, row)],
+            fixed_mm,
+            v_flip: t.v_flip,
+            phys_h: t.phys_h,
+        })
+    }
+
+    /// Unit patient-space directions of screen-right and screen-down.
+    pub(super) fn screen_axes(&self) -> ([f32; 3], [f32; 3]) {
+        let (u, v) = match self.plane {
+            Plane::Axial => (self.dirs[0], self.dirs[1]),
+            Plane::Coronal => (self.dirs[0], self.dirs[2]),
+            Plane::Sagittal => (self.dirs[1], self.dirs[2]),
+        };
+        let down = if self.v_flip { v.map(|x| -x) } else { v };
+        (u, down)
+    }
+
     /// Display-mm `(u, v down)` → patient mm.
-    fn display_to_patient(&self, u: f32, v_raw: f32) -> [f32; 3] {
+    pub(super) fn display_to_patient(&self, u: f32, v_raw: f32) -> [f32; 3] {
         let v = if self.v_flip {
             self.phys_h - v_raw
         } else {
@@ -140,10 +182,11 @@ impl PlaneFrame {
         (u, v_raw, s - self.fixed_mm)
     }
 
-    /// Display-mm bounding rectangle of the dose grid's footprint cut by this
-    /// plane, or `None` when the plane misses the grid.
-    fn dose_footprint(&self, grid: &DoseGridMap) -> Option<Rect> {
-        let corners = grid.footprint_corners().map(|p| self.patient_to_display(p));
+    /// Display-mm bounding rectangle of the box with patient-mm `corners`
+    /// (corner `c` at the high end of axis `k` when bit `k` is set) cut by
+    /// this plane, or `None` when the plane misses the box.
+    pub(super) fn footprint(&self, corners: [[f32; 3]; 8]) -> Option<Rect> {
+        let corners = corners.map(|p| self.patient_to_display(p));
         let mut bounds: Option<Rect> = None;
         let mut add = |u: f32, v: f32| {
             let p = Pos2::new(u, v);
@@ -188,30 +231,14 @@ pub(super) fn update_and_draw_dose_layer(
     transform: Option<ViewportTransform>,
     dose: Option<&DoseOverlayParams>,
 ) {
-    let plane = viewer.viewports[vp_idx].plane;
     let (Some(dose), Some(t), Some(volume)) = (dose, transform, viewer.volume.as_ref()) else {
         viewer.viewports[vp_idx].dose_layer = DoseLayerState::default();
         return;
     };
     let volume = Arc::clone(volume);
     let iop = viewer.iop_or_identity();
-    // The slice image shows the rounded cursor index, so the wash is taken on
-    // exactly that plane.
-    let (dz, dy, dx) = volume.spacing;
-    let fixed_mm = match plane {
-        Plane::Axial => viewer.cursor.axial_index() as f32 * dz,
-        Plane::Coronal => viewer.cursor.coronal_index() as f32 * dy,
-        Plane::Sagittal => viewer.cursor.sagittal_index() as f32 * dx,
-    };
-    let col = [iop[0], iop[1], iop[2]];
-    let row = [iop[3], iop[4], iop[5]];
-    let frame = PlaneFrame {
-        plane,
-        origin: volume.origin,
-        dirs: [col, row, cross3(col, row)],
-        fixed_mm,
-        v_flip: t.v_flip,
-        phys_h: t.phys_h,
+    let Some(frame) = PlaneFrame::of_viewport(viewer, vp_idx, t) else {
+        return;
     };
     let ppp = ctx.pixels_per_point();
     let key = content_key(dose, &volume, iop, &frame, t.scale, ppp);
@@ -251,7 +278,7 @@ pub(super) fn update_and_draw_dose_layer(
     // Screen ↔ display-mm: screen = origin + mm · scale.
     let to_mm = |p: Pos2| ((p - t.origin) / t.scale).to_pos2();
     let limit = frame
-        .dose_footprint(&DoseGridMap::new(dose))
+        .footprint(DoseGridMap::new(dose).footprint_corners())
         .map(|f| f.intersect(t.image_mm))
         .filter(|r| r.is_positive());
     let view_mm = Rect::from_min_max(to_mm(rect.min), to_mm(rect.max));
