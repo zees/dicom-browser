@@ -123,6 +123,28 @@ pub(super) fn render_registration_overlay(
     });
 
     ui.separator();
+    if deformable.is_some() {
+        ui.horizontal(|ui| {
+            if ui
+                .toggle_value(&mut viewer.reg_show_undeformed, "⇄ Undeformed")
+                .on_hover_text(
+                    "Switch between the deformed Source image set and the \
+                     undeformed one, mapped through the rigid pre-deformation \
+                     matrix alone (deformation vector field off).",
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            let (text, col) = if viewer.reg_show_undeformed {
+                ("undeformed", TEXT_SECONDARY)
+            } else {
+                ("deformed", AMBER_COL)
+            };
+            ui.label(RichText::new(text).small().color(col));
+        });
+        render_field_controls(viewer, ui);
+    }
     if viewer.reg_matrix_loaded.is_some() {
         ui.horizontal(|ui| {
             ui.toggle_value(&mut viewer.reg_edit_mode, "✏ Edit")
@@ -177,6 +199,52 @@ pub(super) fn render_registration_overlay(
     } else if let Some(m) = viewer.reg_matrix_fwd.as_ref() {
         render_rigid_components(ui, &decompose_rigid(m));
     }
+}
+
+/// Deformation-field display controls (plan-51 phase 2): arrows and grid,
+/// sharing one spacing and one length factor. They draw over the viewports,
+/// independent of the fusion and of the deformed/undeformed switch.
+fn render_field_controls(viewer: &mut MprViewer, ui: &mut Ui) {
+    const ARROW_TIP: &str = "Draw the in-plane part of the deformation vector Δ \
+        as arrows on a regular screen lattice. An arrow starts at a Registered \
+        point and points to where the Source is sampled for it. A dot: less than \
+        2 px in-plane, e.g. motion through the plane. No mark: outside the grid \
+        or no vector (NaN).";
+    const GRID_TIP: &str = "Draw the lattice as a grid whose every point is moved \
+        by its in-plane Δ, i.e. the arrow tips joined up: straight lines where \
+        nothing deforms, bent ones where it does. Lines break where there is no \
+        vector.";
+    let f = &mut viewer.reg_field;
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Field").small().color(TEXT_SECONDARY));
+        ui.checkbox(&mut f.arrows, RichText::new("Arrows").small())
+            .on_hover_text(ARROW_TIP);
+        ui.checkbox(&mut f.grid, RichText::new("Grid").small())
+            .on_hover_text(GRID_TIP);
+    });
+    let on = f.arrows || f.grid;
+    ui.horizontal(|ui| {
+        ui.add_enabled(
+            on,
+            egui::Slider::new(&mut f.spacing, super::super::field_layer::SPACING_RANGE)
+                .clamping(egui::SliderClamping::Always)
+                .step_by(1.0)
+                .suffix(" px"),
+        )
+        .on_hover_text("Distance between the arrows and between the grid lines on screen");
+        ui.add_enabled(
+            on,
+            egui::DragValue::new(&mut f.gain)
+                .speed(0.05)
+                .range(0.1..=50.0)
+                .prefix("×"),
+        )
+        .on_hover_text(
+            "Displacement drawn relative to the image: ×1 = true length, larger \
+             values exaggerate small deformations",
+        );
+    });
 }
 
 /// Read-only description of a deformable registration (plan-51): content,

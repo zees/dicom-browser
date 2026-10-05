@@ -13,6 +13,7 @@ mod body_region;
 mod conformity;
 mod dose_layer;
 mod dvh;
+mod field_layer;
 mod geometry;
 mod image_sets;
 mod info_pane;
@@ -293,6 +294,11 @@ pub struct MprViewer {
         Arc<crate::model::DeformableMapping>,
         Arc<crate::model::DeformableInfo>,
     )>,
+    /// Overlay pane toggle: show the Source with the deformation switched off,
+    /// i.e. through the rigid pre-/post-deformation matrices alone.
+    reg_show_undeformed: bool,
+    /// Overlay pane: the deformation-field arrows and grid.
+    reg_field: field_layer::FieldOverlay,
     /// The user's rigid adjustment of the secondary image set (edit mode).
     reg_adjustment: crate::model::RigidAdjustment,
     /// Edit mode (Overlay pane): left-drag in the viewports moves the
@@ -521,6 +527,8 @@ impl MprViewer {
             reg_drag_secondary: false,
             reg_matrix_loaded: None,
             reg_deformable: None,
+            reg_show_undeformed: false,
+            reg_field: field_layer::FieldOverlay::default(),
             reg_adjustment: crate::model::RigidAdjustment::IDENTITY,
             reg_edit_mode: false,
             reg_show_original: false,
@@ -725,6 +733,9 @@ impl MprViewer {
             let primary_iop: [f32; 6] = self.iop_or_identity();
             let overlay_snapshot: Option<RegOverlayParams> = {
                 let mapping = match (&self.reg_deformable, self.reg_matrix_inv) {
+                    (Some((d, _)), _) if self.reg_show_undeformed => {
+                        Some(RegMappingParams::Rigid(d.undeformed_matrix()))
+                    }
                     (Some((d, _)), _) => Some(RegMappingParams::Deformable(Arc::clone(d))),
                     (None, Some(m)) => Some(RegMappingParams::Rigid(m)),
                     (None, None) => None,

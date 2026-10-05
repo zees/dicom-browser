@@ -30,6 +30,18 @@ design below:
   matrix (nothing read it before the secondary arrived).
 - Test data: `examples/make_drro.rs` exists as planned.
 
+**Phase 2 partly implemented** (pending the manual GUI test):
+
+- Overlay pane "⇄ Undeformed" switch: the Source through `M_post · M_pre`
+  alone (`DeformableMapping::undeformed_matrix`).
+- Arrows and a deformed grid (`field_layer.rs`) on one screen lattice
+  (shared spacing slider and length gain), drawn with the painter. Both show
+  Δ as stored: arrow from x to x + Δ(x), grid points moved to x + Δ(x). The
+  image content moves the other way (−Δ); kept deliberately.
+- A per-pixel direction-colour wash (hue = in-plane direction) was tried and
+  removed again: hard to read.
+- Still open: the |Δ| wash and the Jacobian map.
+
 ## DRRO semantics (the parts that matter for code)
 
 - `DeformableRegistrationSequence` (0064,0002) has **exactly two items**:

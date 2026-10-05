@@ -228,7 +228,9 @@ impl MprViewer {
                 self.refresh_reg_matrices();
             }
             RegMapping::Deformable(mapping, info) => {
+                self.reg_field = super::field_layer::FieldOverlay::default();
                 self.reg_deformable = Some((mapping, info));
+                self.reg_show_undeformed = false;
                 self.reg_matrix_loaded = None;
                 self.reg_matrix_fwd = None;
                 self.reg_matrix_inv = None;

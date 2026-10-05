@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use super::matrix4::{Mat4, transform_point};
+use super::matrix4::{Mat4, mat_mul, transform_point};
 
 /// Geometry of a `DeformableRegistrationGridSequence` item.
 ///
@@ -92,6 +92,15 @@ impl DeformationGrid {
     /// The opposite corner, grid point `(nx-1, ny-1, nz-1)`.
     pub fn far_corner(&self) -> [f32; 3] {
         self.point(self.dims[0] - 1, self.dims[1] - 1, self.dims[2] - 1)
+    }
+
+    /// The eight corner grid points — the box Δ is defined in. Corner `c` is
+    /// at the far end of axis `k` when bit `k` of `c` is set.
+    pub fn corners(&self) -> [[f32; 3]; 8] {
+        std::array::from_fn(|c| {
+            let at = |k: usize| if c & (1 << k) != 0 { self.dims[k] - 1 } else { 0 };
+            self.point(at(0), at(1), at(2))
+        })
     }
 }
 
@@ -226,6 +235,16 @@ impl DeformableMapping {
             Some(m) => transform_point(m, s),
             None => s,
         })
+    }
+
+    /// The mapping with the deformation switched off, `M_post · M_pre`
+    /// (Registered → Source): the rigid part alone, defined everywhere, not
+    /// only inside the grid.
+    pub fn undeformed_matrix(&self) -> Mat4 {
+        match &self.post {
+            Some(m) => mat_mul(m, &self.pre),
+            None => self.pre,
+        }
     }
 }
 
@@ -402,6 +421,40 @@ mod tests {
             field: Arc::new(field_with(g, |_| [1.0, 0.0, 0.0])),
         };
         assert!(close(m.map([1.0, 2.0, 3.0]).unwrap(), [2.0, 2.0, -2.0]));
+    }
+
+    #[test]
+    fn undeformed_matrix_drops_only_the_field() {
+        let mut pre = identity4();
+        pre[0][3] = 40.0;
+        let mut post = identity4();
+        post[2][3] = -5.0;
+        let g = grid([0.0; 3], AXIAL, [2, 2, 2], [10.0; 3]);
+        let m = DeformableMapping {
+            pre,
+            post: Some(post),
+            field: Arc::new(field_with(g, |_| [1.0, 0.0, 0.0])),
+        };
+        let u = m.undeformed_matrix();
+        assert!(close(transform_point(&u, [1.0, 2.0, 3.0]), [41.0, 2.0, -2.0]));
+        // Defined outside the grid too.
+        assert!(close(transform_point(&u, [-100.0, 0.0, 0.0]), [-60.0, 0.0, -5.0]));
+    }
+
+    #[test]
+    fn corners_follow_the_bit_convention_and_the_iop() {
+        let g = grid(
+            [100.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [3, 2, 2],
+            [5.0, 4.0, 2.0],
+        );
+        let c = g.corners();
+        assert!(close(c[0], [100.0, 0.0, 0.0]));
+        assert!(close(c[1], [90.0, 0.0, 0.0]), "bit 0 = far end of i, towards −x");
+        assert!(close(c[2], [100.0, 4.0, 0.0]));
+        assert!(close(c[4], [100.0, 0.0, -2.0]), "normal = (−x) × y = −z");
+        assert!(close(c[7], g.far_corner()));
     }
 
     #[test]
