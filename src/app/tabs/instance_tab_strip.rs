@@ -43,6 +43,12 @@ pub(in crate::app) enum TabAction {
         tab_idx: usize,
         request: Box<crate::ui::anonymize_tab::AnonymizeRequest>,
     },
+    /// A *Modify / Anonymize* tab asks for a preview, a reference check or a
+    /// wider scope (plan-56).
+    ModifyTool {
+        tab_idx: usize,
+        request: Box<crate::ui::anonymize_tab::TabRequest>,
+    },
     /// Open an attribute-viewer tab for an instance identified by its UIDs.
     /// Emitted when the user clicks "View" in the MPR sidebar's Loaded Instances
     /// section; `tab_idx` is the viewer it was clicked in, whose patient the new

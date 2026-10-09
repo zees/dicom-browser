@@ -1,31 +1,129 @@
-//! "Anonymize…" tab (plan-33 §9).
+//! "Modify / Anonymize…" tab (plan-33 §9, plan-56).
 //!
 //! Opened from the tree-view context menu on any level of the DICOM hierarchy.
 //! Like *Create Zip file…* it shows the scope as a checkbox tree filled by
 //! [`crate::app::scope_fetch_worker`] while the instances are retrieved into a
-//! temporary folder; unlike it, the settings above the tree describe a
-//! de-identification job ([`DeidConfig`]) rather than an archive layout.
+//! temporary folder; unlike it, the settings above the tree describe a job
+//! ([`DeidConfig`]) — a bulk modification or a de-identification — rather
+//! than an archive layout.
 //!
 //! What lives here is the settings surface, the destination choice and the
 //! progress display. The transform itself is
 //! [`crate::dicomhelper::deident::Deidentifier`], and the job that drives it is
-//! `app::anonymize_worker` — the tab hands the app an [`AnonymizeRequest`] and
-//! never touches a DICOM file itself.
+//! `app::anonymize_worker` — the tab hands the app a [`TabRequest`] and never
+//! touches a DICOM file itself.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 
+use dicom_core::Tag;
 use egui::{Color32, RichText, Ui};
 
 use crate::app::TempDirGuard;
 use crate::backend::scope_fetch::ScopeFetchMsg;
 use crate::dicomhelper::deident::{
-    BirthDateMode, DateMode, DeidConfig, DeidProfiles, Preset, PrivateMode, ReplaceMode, RunReport,
-    UidMode, rules,
+    BirthDateMode, ChangeAction, ChangeRow, DateMode, DeidConfig, DeidProfiles, JobMode, Preset,
+    PrivateMode, ReplaceMode, RunReport, UidMode, parse_job_rules, rules,
 };
 use crate::ui::scope_tree::ScopeTree;
+
+/// The hierarchy level the tab was opened on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ScopeLevel {
+    Instance,
+    Series,
+    Study,
+    Patient,
+}
+
+impl ScopeLevel {
+    fn label(self) -> &'static str {
+        match self {
+            ScopeLevel::Instance => "instance",
+            ScopeLevel::Series => "series",
+            ScopeLevel::Study => "study",
+            ScopeLevel::Patient => "patient",
+        }
+    }
+}
+
+/// Study-level attributes (plan-56 §4): changing one below study scope leaves
+/// the study's other series disagreeing with it.
+const STUDY_LEVEL_TAGS: &[Tag] = &[
+    Tag(0x0020, 0x000D), // StudyInstanceUID
+    Tag(0x0008, 0x0020), // StudyDate
+    Tag(0x0008, 0x0030), // StudyTime
+    Tag(0x0008, 0x1030), // StudyDescription
+    Tag(0x0008, 0x0050), // AccessionNumber
+    Tag(0x0020, 0x0010), // StudyID
+    Tag(0x0008, 0x0090), // ReferringPhysicianName
+];
+
+/// What the tab asks the app to do this frame.
+pub enum TabRequest {
+    /// Start the job.
+    Run(AnonymizeRequest),
+    /// Run the engine on one instance and report what it would change.
+    Preview(PreviewRequest),
+    /// List objects outside the scope that reference instances in it.
+    CheckReferences(RefCheckRequest),
+    /// Open a new tab on a wider scope, carrying these settings.
+    Widen(WidenRequest),
+}
+
+/// A preview of the job on one retrieved instance (plan-56 §5).
+pub struct PreviewRequest {
+    pub config: DeidConfig,
+    pub item: AnonymizeItem,
+    pub earliest_study_date: Option<String>,
+    pub patient_id: String,
+    pub tx: Sender<PreviewResult>,
+    /// Keeps the retrieved copy alive while the preview reads it.
+    pub temp_guard: Arc<TempDirGuard>,
+}
+
+pub type PreviewResult = Result<PreviewOutcome, String>;
+
+pub struct PreviewOutcome {
+    /// One line per changed attribute, with values.
+    pub lines: Vec<String>,
+    /// What the engine would not guess at.
+    pub notes: Vec<String>,
+}
+
+/// Which instances outside the scope reference instances in it (plan-56 §4).
+pub struct RefCheckRequest {
+    /// Every SOP Instance UID in the scope.
+    pub sops: Vec<String>,
+    pub tx: Sender<RefCheckResult>,
+}
+
+/// `(referring SOP Instance UID, modality, via which sequence)`.
+pub type RefCheckResult = Result<Vec<(String, String, String)>, String>;
+
+/// Open the tool again on a wider scope with these settings.
+pub struct WidenRequest {
+    pub to: ScopeLevel,
+    pub patient_id: String,
+    /// The study to widen to (`to == Study`).
+    pub study_uid: Option<String>,
+    pub config: DeidConfig,
+}
+
+enum PreviewState {
+    Idle,
+    Running(Receiver<PreviewResult>),
+    Done(PreviewResult),
+}
+
+enum RefCheckState {
+    Idle,
+    Running(Receiver<RefCheckResult>),
+    Done(RefCheckResult),
+}
 
 /// Row-id prefix for this tab's scope tree.
 pub const SCOPE_TREE_SALT: &str = "anonymize";
@@ -165,6 +263,13 @@ pub struct AnonymizeTab {
     /// The scope, its selection, and the progress of the fetch filling it.
     tree: ScopeTree,
     source: SourceKind,
+    /// The hierarchy level the tab was opened on (plan-56 §4).
+    level: ScopeLevel,
+    /// The connection keeps a reference index (folder sources), so references
+    /// from outside the scope can be listed.
+    references_available: bool,
+    preview: PreviewState,
+    ref_check: RefCheckState,
     /// Archive root of a folder connection, so *another folder* can refuse to
     /// target it: writing anonymized copies beside the originals leaves the
     /// same patient in the tree twice, once identified and once not, and the
@@ -192,6 +297,10 @@ pub struct AnonymizeTab {
     save_open: bool,
     save_name: String,
     save_seed: bool,
+    /// The export row, shown when the settings carry a UID seed: whether the
+    /// seed goes into the file is the operator's choice, as for saving.
+    export_open: bool,
+    export_seed: bool,
     /// Outcome of the last save or delete, shown under the row.
     profile_status: Option<String>,
 
@@ -224,20 +333,29 @@ pub struct AnonymizeTab {
 }
 
 impl AnonymizeTab {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         context_label: String,
         tree: ScopeTree,
         source: SourceKind,
+        level: ScopeLevel,
+        references_available: bool,
         archive_root: Option<PathBuf>,
         temp_guard: Arc<TempDirGuard>,
         cancel: Arc<AtomicBool>,
         rx: Receiver<ScopeFetchMsg>,
     ) -> Self {
-        let config = DeidConfig::default();
+        // A bulk *modification* is the common case; de-identification is one
+        // click away (plan-56 decision 1).
+        let config = DeidConfig::preset(Preset::Modify);
         Self {
             context_label,
             tree,
             source,
+            level,
+            references_available,
+            preview: PreviewState::Idle,
+            ref_check: RefCheckState::Idle,
             archive_root,
             folder_refused: None,
             rules_text: String::new(),
@@ -248,6 +366,8 @@ impl AnonymizeTab {
             save_open: false,
             save_name: String::new(),
             save_seed: true,
+            export_open: false,
+            export_seed: false,
             profile_status: None,
             destination: None,
             replace_confirmed: false,
@@ -345,6 +465,25 @@ impl AnonymizeTab {
             self.replace_confirmed = false;
         }
 
+        if let PreviewState::Running(rx) = &self.preview {
+            match rx.try_recv() {
+                Ok(result) => self.preview = PreviewState::Done(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.preview = PreviewState::Done(Err("the preview stopped".to_owned()))
+                }
+            }
+        }
+        if let RefCheckState::Running(rx) = &self.ref_check {
+            match rx.try_recv() {
+                Ok(result) => self.ref_check = RefCheckState::Done(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ref_check = RefCheckState::Done(Err("the check stopped".to_owned()))
+                }
+            }
+        }
+
         if !self.tree.retrieve_done() || matches!(self.status, RunStatus::Running { .. }) {
             ctx.request_repaint();
         }
@@ -379,9 +518,16 @@ impl AnonymizeTab {
         }
         if !self.rule_errors.is_empty() {
             return Some(format!(
-                "{} rule line(s) do not parse.",
+                "{} change(s) or rule line(s) do not parse.",
                 self.rule_errors.len()
             ));
+        }
+        if self.mode() == JobMode::Modify && !self.modifies_anything() {
+            return Some(
+                "Nothing to change yet: set an identity, UID, date or private-attribute \
+                 option, or add a change."
+                    .to_owned(),
+            );
         }
         let Some(dest) = &self.destination else {
             return Some(
@@ -398,6 +544,25 @@ impl AnonymizeTab {
             );
         }
         None
+    }
+
+    /// Whether a Modify run would change anything at all. A run that changes
+    /// nothing would still rewrite every file (and, replacing, fill the
+    /// recycle bin), so it is not offered.
+    fn modifies_anything(&self) -> bool {
+        let c = &self.config;
+        !matches!(c.patient_name, ReplaceMode::Keep)
+            || !matches!(c.patient_id, ReplaceMode::Keep)
+            || c.other_ids
+            || c.birth_date != BirthDateMode::Keep
+            || matches!(c.uids, UidMode::Remap { .. })
+            || !matches!(c.dates, DateMode::Keep)
+            || c.private != PrivateMode::Retain
+            || !c.changes.is_empty()
+            || c.rules.iter().any(|l| {
+                let l = l.split('#').next().unwrap_or("").trim();
+                !l.is_empty()
+            })
     }
 
     fn collect_items(&self) -> Vec<AnonymizeItem> {
@@ -450,13 +615,22 @@ impl AnonymizeTab {
 
     // ── Rendering ─────────────────────────────────────────────────────────
 
-    /// Returns the request when the operator starts a job this frame.
-    pub fn show_inline(&mut self, ui: &mut Ui) -> Option<AnonymizeRequest> {
+    /// Take over the settings of the tab this one was widened from.
+    pub fn adopt_config(&mut self, config: DeidConfig) {
+        self.apply_config(config, None);
+    }
+
+    fn mode(&self) -> JobMode {
+        self.config.mode
+    }
+
+    /// Returns what the app should do for the tab this frame.
+    pub fn show_inline(&mut self, ui: &mut Ui) -> Option<TabRequest> {
         self.poll(ui.ctx());
         let mut request = None;
 
         ui.horizontal(|ui| {
-            ui.strong("Anonymize");
+            ui.strong("Modify / Anonymize");
             ui.weak(&self.context_label);
         });
         ui.add_space(2.0);
@@ -468,11 +642,22 @@ impl AnonymizeTab {
             .id_salt("anonymize_body")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                self.show_mode_row(ui);
+                ui.add_space(4.0);
                 self.show_settings(ui);
+                if let Some(r) = self.show_scope_warnings(ui) {
+                    request = Some(r);
+                }
+                ui.separator();
+                if let Some(r) = self.show_preview(ui) {
+                    request = Some(r);
+                }
                 ui.separator();
                 self.show_destination(ui);
                 ui.separator();
-                request = self.show_run_row(ui);
+                if let Some(r) = self.show_run_row(ui) {
+                    request = Some(TabRequest::Run(r));
+                }
                 self.show_status(ui);
                 ui.separator();
                 ui.label(RichText::new("Scope").strong());
@@ -535,6 +720,44 @@ impl AnonymizeTab {
         }
     }
 
+    // ── Mode ──────────────────────────────────────────────────────────────
+
+    /// Modify or de-identify. Switching applies the mode's default preset and
+    /// keeps the change table and the rule text (plan-56 §3).
+    fn show_mode_row(&mut self, ui: &mut Ui) {
+        let mut switch_to = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Mode").strong());
+            for mode in [JobMode::Modify, JobMode::Deidentify] {
+                if ui
+                    .radio(self.mode() == mode, mode.label())
+                    .on_hover_text(match mode {
+                        JobMode::Modify => {
+                            "Change what you configure here and nothing else. No \
+                             confidentiality profile, nothing stamped into the data."
+                        }
+                        JobMode::Deidentify => {
+                            "PS3.15 Annex E de-identification: the Basic Profile with \
+                             the options you choose, stamped into every object."
+                        }
+                    })
+                    .clicked()
+                    && self.mode() != mode
+                {
+                    switch_to = Some(mode);
+                }
+            }
+        });
+        if let Some(mode) = switch_to {
+            let preset = Preset::offered(mode)[0];
+            let mut config = DeidConfig::preset(preset);
+            config.changes = std::mem::take(&mut self.config.changes);
+            config.rules = std::mem::take(&mut self.config.rules);
+            self.apply_config(config, None);
+            self.preview = PreviewState::Idle;
+        }
+    }
+
     // ── Settings ──────────────────────────────────────────────────────────
 
     /// Preset / saved-profile picker plus the save and delete controls.
@@ -558,7 +781,7 @@ impl AnonymizeTab {
                 .width(280.0)
                 .show_ui(ui, |ui| {
                     ui.weak("Presets");
-                    for preset in Preset::OFFERED {
+                    for &preset in Preset::offered(self.config.mode) {
                         let selected =
                             self.active_profile.is_none() && self.config.preset == preset;
                         if ui
@@ -578,10 +801,11 @@ impl AnonymizeTab {
                         for profile in &self.profiles.profiles {
                             let selected =
                                 self.active_profile.as_deref() == Some(profile.name.as_str());
-                            let label = if profile.has_seed() {
-                                format!("{} 🔑", profile.name)
-                            } else {
-                                profile.name.clone()
+                            let label = match (profile.has_seed(), profile.config.mode) {
+                                (true, JobMode::Modify) => format!("{} 🔑 (modify)", profile.name),
+                                (false, JobMode::Modify) => format!("{} (modify)", profile.name),
+                                (true, JobMode::Deidentify) => format!("{} 🔑", profile.name),
+                                (false, JobMode::Deidentify) => profile.name.clone(),
                             };
                             let hover = if profile.has_seed() {
                                 "Carries a UID seed: runs from this profile map the same \
@@ -620,6 +844,30 @@ impl AnonymizeTab {
                 });
                 self.active_profile = None;
             }
+            ui.separator();
+            if ui
+                .button("Import…")
+                .on_hover_text("Load a profile file exported from this tool, and keep it.")
+                .clicked()
+            {
+                self.import_profile();
+            }
+            if ui
+                .button("Export…")
+                .on_hover_text(
+                    "Write the current settings — mode, options, change table and \
+                     rules — to a file another installation can import.",
+                )
+                .clicked()
+            {
+                if self.config.seed().is_some() {
+                    // The seed is linkage material: ask before it leaves.
+                    self.export_open = !self.export_open;
+                    self.export_seed = false;
+                } else {
+                    self.export_profile(false);
+                }
+            }
 
             if self.config.preset == Preset::Pseudonymize && self.active_profile.is_none() {
                 ui.label(RichText::new("⚠ not a PS3.15 profile").color(WARN_COLOR))
@@ -640,6 +888,24 @@ impl AnonymizeTab {
         if self.save_open {
             self.show_save_row(ui);
         }
+        if self.export_open {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.export_seed, "Include the UID seed")
+                    .on_hover_text(
+                        "With the seed, runs from the imported profile map the same \
+                         original UIDs to the same new ones. Anyone holding the file and \
+                         the source data can recompute the mapping.",
+                    );
+                if ui.button("Export…").clicked() {
+                    let include = self.export_seed;
+                    self.export_open = false;
+                    self.export_profile(include);
+                }
+                if ui.button("Cancel").clicked() {
+                    self.export_open = false;
+                }
+            });
+        }
         if let Some(status) = &self.profile_status {
             ui.label(RichText::new(status).weak());
         }
@@ -650,11 +916,123 @@ impl AnonymizeTab {
     fn apply_config(&mut self, config: DeidConfig, profile: Option<String>) {
         self.rules_text = config.rules.join("\n");
         self.config = config;
-        let lines: Vec<String> = self.rules_text.lines().map(|l| l.to_owned()).collect();
-        let (_, errors) = rules::parse_all(&lines);
-        self.rule_errors = errors;
+        self.reparse_rules();
         self.active_profile = profile;
         self.profile_status = None;
+    }
+
+    /// Parse the change table and the rule text together, as the engine will.
+    fn reparse_rules(&mut self) {
+        let (_, errors) = parse_job_rules(&self.config);
+        self.rule_errors = errors;
+    }
+
+    /// Write the current settings to a profile file.
+    fn export_profile(&mut self, include_seed: bool) {
+        let name = self
+            .active_profile
+            .clone()
+            .unwrap_or_else(|| self.config.preset.label().to_owned());
+        let profile = crate::dicomhelper::deident::DeidProfile {
+            name: name.clone(),
+            config: self.config.clone(),
+        };
+        let text = match profile.to_export_json(include_seed) {
+            Ok(text) => text,
+            Err(e) => {
+                self.profile_status = Some(format!("Could not export: {e}"));
+                return;
+            }
+        };
+        let file_name: String = name
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export profile")
+            .set_file_name(format!("{file_name}.json"))
+            .add_filter("Profile", &["json"])
+            .save_file()
+        else {
+            return;
+        };
+        self.profile_status = Some(match std::fs::write(&path, text) {
+            Ok(()) if include_seed => {
+                format!("Exported {name} with its UID seed to {}.", path.display())
+            }
+            Ok(()) => format!("Exported {name} to {}.", path.display()),
+            Err(e) => format!("Could not write {}: {e}", path.display()),
+        });
+    }
+
+    /// Read a profile file, keep it among the saved profiles and load it. A
+    /// name already taken by a different profile gets a suffix rather than
+    /// overwriting it.
+    fn import_profile(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Import profile")
+            .add_filter("Profile", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) => {
+                self.profile_status = Some(format!("Could not read {}: {e}", path.display()));
+                return;
+            }
+        };
+        let fallback = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Imported".to_owned());
+        let mut profile =
+            match crate::dicomhelper::deident::DeidProfile::from_export_json(&text, &fallback) {
+                Ok(profile) => profile,
+                Err(e) => {
+                    self.profile_status = Some(format!("Could not import: {e}"));
+                    return;
+                }
+            };
+        if profile.name.trim().is_empty() {
+            profile.name = fallback;
+        }
+        let mut name = profile.name.trim().to_owned();
+        if self
+            .profiles
+            .get(&name)
+            .is_some_and(|existing| existing.config != profile.config)
+        {
+            let mut n = 1;
+            name = loop {
+                let candidate = if n == 1 {
+                    format!("{name} (imported)")
+                } else {
+                    format!("{name} (imported {n})")
+                };
+                if self.profiles.get(&candidate).is_none() {
+                    break candidate;
+                }
+                n += 1;
+            };
+        }
+        self.profiles.insert(name.clone(), profile.config.clone());
+        let saved = self.profiles.save();
+        self.apply_config(profile.config, Some(name.clone()));
+        self.profile_status = Some(match saved {
+            Ok(()) => format!(
+                "Imported profile {name} ({}).",
+                profile_mode_label(&self.config)
+            ),
+            Err(e) => format!("Imported {name}, but the profile list could not be saved: {e}"),
+        });
     }
 
     fn show_save_row(&mut self, ui: &mut Ui) {
@@ -706,6 +1084,7 @@ impl AnonymizeTab {
         self.show_profile_row(ui);
 
         ui.add_space(4.0);
+        let deidentify = self.mode() == JobMode::Deidentify;
         egui::Grid::new("anon_settings")
             .num_columns(2)
             .spacing([12.0, 6.0])
@@ -715,11 +1094,15 @@ impl AnonymizeTab {
                 self.row_uids(ui);
                 self.row_dates(ui);
                 self.row_private(ui);
-                self.row_other(ui);
+                // Device / institution identity and descriptor cleaning are
+                // options of the PS3.15 profile, which Modify does not apply.
+                if deidentify {
+                    self.row_other(ui);
+                }
             });
 
         let deviations = self.config.profile_deviations();
-        if !deviations.is_empty() {
+        if deidentify && !deviations.is_empty() {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
@@ -738,6 +1121,8 @@ impl AnonymizeTab {
             );
         }
 
+        ui.add_space(6.0);
+        self.show_change_table(ui);
         ui.add_space(4.0);
         self.show_rules(ui);
     }
@@ -752,25 +1137,32 @@ impl AnonymizeTab {
 
     fn row_identity(&mut self, ui: &mut Ui) {
         ui.label("Identity");
+        let offer_keep = self.mode() == JobMode::Modify;
         ui.vertical(|ui| {
             let mut name = self.config.patient_name.clone();
-            if replace_mode_row(ui, "Patient Name", "anon_pn", &mut name, "ANONYMOUS") {
+            if replace_mode_row(
+                ui,
+                "Patient Name",
+                "anon_pn",
+                &mut name,
+                "ANONYMOUS",
+                offer_keep,
+            ) {
                 self.config.patient_name = name;
                 self.touched();
             }
             let mut id = self.config.patient_id.clone();
-            if replace_mode_row(ui, "Patient ID", "anon_pid", &mut id, "ANON001") {
+            if replace_mode_row(ui, "Patient ID", "anon_pid", &mut id, "ANON001", offer_keep) {
                 self.config.patient_id = id;
                 self.touched();
             }
             let mut other = self.config.other_ids;
-            if ui
-                .checkbox(
-                    &mut other,
-                    "Replace Accession Number / Study ID / other IDs",
-                )
-                .changed()
-            {
+            let label = if offer_keep {
+                "Empty Accession Number / Study ID / other patient IDs"
+            } else {
+                "Replace Accession Number / Study ID / other IDs"
+            };
+            if ui.checkbox(&mut other, label).changed() {
                 self.config.other_ids = other;
                 self.touched();
             }
@@ -780,14 +1172,17 @@ impl AnonymizeTab {
 
     fn row_patient(&mut self, ui: &mut Ui) {
         ui.label("Patient");
+        let deidentify = self.mode() == JobMode::Deidentify;
         ui.vertical(|ui| {
             let mut retain = self.config.retain_patient_characteristics;
-            if ui
-                .checkbox(
-                    &mut retain,
-                    "Retain patient characteristics (sex, age, size, weight, …)",
-                )
-                .changed()
+            // A profile option: Modify applies no profile, so nothing to retain.
+            if deidentify
+                && ui
+                    .checkbox(
+                        &mut retain,
+                        "Retain patient characteristics (sex, age, size, weight, …)",
+                    )
+                    .changed()
             {
                 self.config.retain_patient_characteristics = retain;
                 self.touched();
@@ -868,10 +1263,14 @@ impl AnonymizeTab {
         ui.vertical(|ui| {
             let mut mode = self.config.dates;
             let mut changed = false;
+            // *Remove* means "as the profile says", which Modify does not apply.
+            let deidentify = self.config.mode == JobMode::Deidentify;
             ui.horizontal(|ui| {
-                changed |= ui
-                    .radio_value(&mut mode, DateMode::Remove, "Remove")
-                    .changed();
+                if deidentify {
+                    changed |= ui
+                        .radio_value(&mut mode, DateMode::Remove, "Remove")
+                        .changed();
+                }
                 changed |= ui
                     .radio_value(&mut mode, DateMode::Keep, "Keep (full dates)")
                     .changed();
@@ -970,7 +1369,7 @@ impl AnonymizeTab {
             changed |= ui
                 .radio_value(&mut mode, PrivateMode::Retain, "Retain all")
                 .changed();
-            if mode == PrivateMode::Retain {
+            if mode == PrivateMode::Retain && self.config.mode == JobMode::Deidentify {
                 ui.label(RichText::new("⚠ not a PS3.15 profile").color(WARN_COLOR));
             }
             if changed {
@@ -1013,13 +1412,148 @@ impl AnonymizeTab {
         ui.end_row();
     }
 
+    /// The change table (plan-56 §1.3): one row per change, compiled to the
+    /// rule language. Runs before the rule text.
+    fn show_change_table(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("Changes").strong());
+        ui.label(
+            RichText::new(
+                "Applied after the settings above, before the rule text. Where: \
+                 sequence steps like (3006,0020)-> — empty for the top level; every \
+                 item of a sequence unless written :n.",
+            )
+            .weak()
+            .small(),
+        );
+
+        let row_errors: Vec<(usize, String)> = self
+            .rule_errors
+            .iter()
+            .filter(|e| e.origin == rules::RuleOrigin::Table)
+            .map(|e| (e.line, e.message.clone()))
+            .collect();
+        let mut changed = false;
+        let mut remove: Option<usize> = None;
+        egui::Grid::new("anon_change_table")
+            .num_columns(7)
+            .spacing([6.0, 4.0])
+            .striped(true)
+            .show(ui, |ui| {
+                for header in ["Where", "Attribute", "", "VR", "Action", "Value", ""] {
+                    ui.label(RichText::new(header).small().strong());
+                }
+                ui.end_row();
+                for (idx, row) in self.config.changes.iter_mut().enumerate() {
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut row.path)
+                                .id_salt(("chg_path", idx))
+                                .desired_width(150.0)
+                                .hint_text("(top level)")
+                                .code_editor(),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut row.tag)
+                                .id_salt(("chg_tag", idx))
+                                .desired_width(150.0)
+                                .hint_text("PatientName or (0010,0010)"),
+                        )
+                        .changed();
+                    // What the attribute field resolved to, so a typo shows.
+                    match crate::dicomhelper::dicom_edit::parse_tag(&row.tag) {
+                        Ok(tag) => {
+                            let keyword = crate::dicomhelper::dicom_edit::dictionary_keyword(tag)
+                                .unwrap_or("private / unknown");
+                            ui.label(
+                                RichText::new(format!(
+                                    "({:04X},{:04X}) {keyword}",
+                                    tag.group(),
+                                    tag.element()
+                                ))
+                                .small()
+                                .weak(),
+                            );
+                        }
+                        Err(_) => {
+                            ui.label("");
+                        }
+                    }
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut row.vr)
+                                .id_salt(("chg_vr", idx))
+                                .desired_width(32.0)
+                                .hint_text("auto"),
+                        )
+                        .on_hover_text(
+                            "Leave empty to use the attribute's own VR, or the \
+                             dictionary's. Needed for private tags (e.g. LO).",
+                        )
+                        .changed();
+                    egui::ComboBox::from_id_salt(("chg_action", idx))
+                        .selected_text(row.action.label())
+                        .width(130.0)
+                        .show_ui(ui, |ui| {
+                            for action in ChangeAction::ALL {
+                                changed |= ui
+                                    .selectable_value(&mut row.action, action, action.label())
+                                    .changed();
+                            }
+                        });
+                    ui.add_enabled_ui(row.action.takes_value(), |ui| {
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut row.value)
+                                    .id_salt(("chg_value", idx))
+                                    .desired_width(180.0),
+                            )
+                            .changed();
+                    });
+                    if ui
+                        .small_button("✕")
+                        .on_hover_text("Remove this change")
+                        .clicked()
+                    {
+                        remove = Some(idx);
+                    }
+                    ui.end_row();
+                    if let Some((_, msg)) = row_errors.iter().find(|(line, _)| *line == idx + 1) {
+                        ui.label("");
+                        ui.label(
+                            RichText::new(format!("⚠ {msg}"))
+                                .color(Color32::RED)
+                                .small(),
+                        );
+                        ui.end_row();
+                    }
+                }
+            });
+        if let Some(idx) = remove {
+            self.config.changes.remove(idx);
+            changed = true;
+        }
+        if ui.button("+ Add change").clicked() {
+            self.config.changes.push(ChangeRow::default());
+            changed = true;
+        }
+        if changed {
+            self.reparse_rules();
+            self.touched();
+        }
+    }
+
     fn show_rules(&mut self, ui: &mut Ui) {
-        ui.collapsing("Custom attribute rules", |ui| {
+        ui.collapsing("Advanced: rule text", |ui| {
             ui.label(
                 RichText::new(
-                    "One rule per line, applied after the profile so a rule always wins. \
-                     `(gggg,eeee)->(gggg,eeee)=value` to add or modify, `-(gggg,eeee)` to \
-                     delete; `:n` after a sequence step picks item n, otherwise every item.",
+                    "One rule per line, applied after the change table, so a rule always \
+                     wins. `path=value` set, `path?=value` replace if present, \
+                     `path+=value` add if absent, `-path` delete. A path is \
+                     `(gggg,eeee)->(gggg,eeee)`, with `:n` after a sequence step for item \
+                     n (otherwise every item) and `[VR]` after the last tag when the VR \
+                     is not known.",
                 )
                 .weak(),
             );
@@ -1028,19 +1562,261 @@ impl AnonymizeTab {
                     .desired_rows(4)
                     .desired_width(f32::INFINITY)
                     .code_editor()
-                    .hint_text("(0008,1030)=Anonymized Study"),
+                    .hint_text("(0008,1030)=Study description"),
             );
             if resp.changed() {
-                let lines: Vec<String> = self.rules_text.lines().map(|l| l.to_owned()).collect();
-                let (_, errors) = rules::parse_all(&lines);
-                self.rule_errors = errors;
-                self.config.rules = lines;
+                self.config.rules = self.rules_text.lines().map(|l| l.to_owned()).collect();
+                self.reparse_rules();
                 self.touched();
             }
-            for err in &self.rule_errors {
+            for err in self
+                .rule_errors
+                .iter()
+                .filter(|e| e.origin == rules::RuleOrigin::Text)
+            {
                 ui.label(RichText::new(format!("⚠ {err}")).color(Color32::RED));
             }
         });
+    }
+
+    // ── Scope warnings (plan-56 §4) ───────────────────────────────────────
+
+    /// Tags the job writes at the top level of every object: identity
+    /// settings, other IDs, date shifts, and root-level table rows and rules.
+    fn root_tags_written(&self) -> HashSet<Tag> {
+        let mut out = HashSet::new();
+        let (rules, _) = parse_job_rules(&self.config);
+        for rule in rules.iter().filter(|r| r.path.steps.is_empty()) {
+            out.insert(rule.path.leaf);
+        }
+        if !matches!(self.config.patient_name, ReplaceMode::Keep) {
+            out.insert(Tag(0x0010, 0x0010));
+        }
+        if !matches!(self.config.patient_id, ReplaceMode::Keep) {
+            out.insert(Tag(0x0010, 0x0020));
+        }
+        if self.config.birth_date != BirthDateMode::Keep {
+            out.insert(Tag(0x0010, 0x0030));
+        }
+        if self.config.other_ids {
+            out.insert(Tag(0x0008, 0x0050));
+            out.insert(Tag(0x0020, 0x0010));
+        }
+        if !matches!(self.config.dates, DateMode::Keep) {
+            out.insert(Tag(0x0008, 0x0020));
+        }
+        out
+    }
+
+    fn show_scope_warnings(&mut self, ui: &mut Ui) -> Option<TabRequest> {
+        if self.level == ScopeLevel::Patient {
+            return None;
+        }
+        let written = self.root_tags_written();
+        let patient_level = written.iter().any(|t| t.group() == 0x0010);
+        let study_level = written.iter().any(|t| STUDY_LEVEL_TAGS.contains(t));
+        let remaps_uids = matches!(self.config.uids, UidMode::Remap { .. });
+        if !(patient_level || (study_level && self.level < ScopeLevel::Study) || remaps_uids) {
+            return None;
+        }
+
+        let mut request = None;
+        ui.add_space(4.0);
+        let scope = self.level.label();
+        if patient_level {
+            ui.label(
+                RichText::new(format!(
+                    "⚠ Patient attributes change, but only in this {scope}: the patient's \
+                     other studies keep their old values."
+                ))
+                .color(WARN_COLOR),
+            );
+        }
+        if study_level && self.level < ScopeLevel::Study {
+            ui.label(
+                RichText::new(format!(
+                    "⚠ Study attributes change, but only in this {scope}: the study's other \
+                     series keep their old values."
+                ))
+                .color(WARN_COLOR),
+            );
+        }
+        if remaps_uids {
+            ui.label(
+                RichText::new(format!(
+                    "⚠ UIDs are replaced in this {scope} only: objects outside it that \
+                     reference these instances keep pointing at the old UIDs."
+                ))
+                .color(WARN_COLOR),
+            );
+            if self.references_available {
+                ui.horizontal(|ui| {
+                    let running = matches!(self.ref_check, RefCheckState::Running(_));
+                    if ui
+                        .add_enabled(
+                            !running && self.tree.retrieve_done(),
+                            egui::Button::new("Check references from outside the scope"),
+                        )
+                        .clicked()
+                    {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let mut sops = Vec::new();
+                        self.tree
+                            .for_each_selected(|s| sops.push(s.sop_uid.to_owned()));
+                        self.ref_check = RefCheckState::Running(rx);
+                        request = Some(TabRequest::CheckReferences(RefCheckRequest { sops, tx }));
+                    }
+                    if running {
+                        ui.spinner();
+                    }
+                });
+                match &self.ref_check {
+                    RefCheckState::Done(Ok(refs)) if refs.is_empty() => {
+                        ui.label(
+                            RichText::new("No object outside the scope references it.")
+                                .color(OK_COLOR),
+                        );
+                    }
+                    RefCheckState::Done(Ok(refs)) => {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} object(s) outside the scope reference it — widen the \
+                                 scope to the patient to rewrite them with the same UIDs:",
+                                refs.len()
+                            ))
+                            .color(WARN_COLOR),
+                        );
+                        for (sop, modality, via) in refs.iter().take(12) {
+                            ui.label(RichText::new(format!("  {modality} {sop} — {via}")).small());
+                        }
+                        if refs.len() > 12 {
+                            ui.weak(format!("  … and {} more", refs.len() - 12));
+                        }
+                    }
+                    RefCheckState::Done(Err(e)) => {
+                        ui.label(
+                            RichText::new(format!("Reference check failed: {e}"))
+                                .color(Color32::RED),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        ui.horizontal(|ui| {
+            if ui
+                .button("Widen scope to the patient")
+                .on_hover_text("Open this tool on the whole patient with these settings.")
+                .clicked()
+            {
+                request = Some(self.widen(ScopeLevel::Patient));
+            }
+            if self.level < ScopeLevel::Study
+                && study_level
+                && ui
+                    .button("Widen scope to the study")
+                    .on_hover_text("Open this tool on the whole study with these settings.")
+                    .clicked()
+            {
+                request = Some(self.widen(ScopeLevel::Study));
+            }
+        });
+        request
+    }
+
+    fn widen(&self, to: ScopeLevel) -> TabRequest {
+        let mut study_uid = None;
+        self.tree.for_each_selected(|s| {
+            if study_uid.is_none() {
+                study_uid = Some(s.study_uid.to_owned());
+            }
+        });
+        TabRequest::Widen(WidenRequest {
+            to,
+            patient_id: self.tree.patient_id().to_owned(),
+            study_uid,
+            config: self.config.clone(),
+        })
+    }
+
+    // ── Preview (plan-56 §5) ──────────────────────────────────────────────
+
+    fn show_preview(&mut self, ui: &mut Ui) -> Option<TabRequest> {
+        let mut request = None;
+        ui.horizontal(|ui| {
+            let running = matches!(self.preview, PreviewState::Running(_));
+            let mut first = None;
+            self.tree.for_each_selected(|s| {
+                if first.is_none() {
+                    first = Some(AnonymizeItem {
+                        study_uid: s.study_uid.to_owned(),
+                        series_uid: s.series_uid.to_owned(),
+                        modality: s.modality.to_owned(),
+                        sop_uid: s.sop_uid.to_owned(),
+                        path: s.path.to_owned(),
+                    });
+                }
+            });
+            let enabled = !running && first.is_some() && self.rule_errors.is_empty();
+            if ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new("👁 Preview first selected instance"),
+                )
+                .on_hover_text(
+                    "Run the settings on one retrieved instance and list what would \
+                     change, with values. Writes nothing.",
+                )
+                .on_disabled_hover_text(
+                    "Needs a retrieved instance in the selection and rules that parse.",
+                )
+                .clicked()
+                && let Some(item) = first
+            {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.preview = PreviewState::Running(rx);
+                request = Some(TabRequest::Preview(PreviewRequest {
+                    config: self.config.clone(),
+                    item,
+                    earliest_study_date: self.earliest_study_date(),
+                    patient_id: self.tree.patient_id().to_owned(),
+                    tx,
+                    temp_guard: Arc::clone(&self.temp_guard),
+                }));
+            }
+            if running {
+                ui.spinner();
+            }
+        });
+        match &self.preview {
+            PreviewState::Done(Ok(outcome)) => {
+                egui::CollapsingHeader::new(format!("Preview: {} change(s)", outcome.lines.len()))
+                    .id_salt("anon_preview")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("anon_preview_scroll")
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                if outcome.lines.is_empty() {
+                                    ui.weak("Nothing would change.");
+                                }
+                                for line in &outcome.lines {
+                                    ui.label(RichText::new(line).monospace().small());
+                                }
+                                for note in &outcome.notes {
+                                    ui.label(RichText::new(format!("note: {note}")).weak().small());
+                                }
+                            });
+                    });
+            }
+            PreviewState::Done(Err(e)) => {
+                ui.label(RichText::new(format!("Preview failed: {e}")).color(Color32::RED));
+            }
+            _ => {}
+        }
+        request
     }
 
     // ── Destination ───────────────────────────────────────────────────────
@@ -1061,8 +1837,8 @@ impl AnonymizeTab {
             if ui
                 .radio(selected, "Replace the originals in this folder")
                 .on_hover_text(
-                    "Overwrites the files this job reads. The originals cannot be \
-                     recovered, so it needs the whole scope and an explicit confirmation.",
+                    "Replaces the files this job reads; the originals go to the recycle \
+                     bin. It needs the whole scope and an explicit confirmation.",
                 )
                 .clicked()
                 && !selected
@@ -1122,7 +1898,9 @@ impl AnonymizeTab {
         let root = self.archive_root.as_ref()?;
         let (a, b) = (dir.canonicalize().ok()?, root.canonicalize().ok()?);
         (a == b).then(|| {
-            "that is the folder this job reads from — writing anonymized copies              beside the originals leaves the same patient in the tree twice. Use              \"Replace the originals\" or pick a different folder."
+            "that is the folder this job reads from — writing changed copies beside \
+             the originals leaves the same instances in the tree twice. Use \
+             \"Replace the originals\" or pick a different folder."
                 .to_owned()
         })
     }
@@ -1134,10 +1912,14 @@ impl AnonymizeTab {
         let blocked = self.blocked_reason();
         let (checked, ready) = self.tree.selection_counts();
 
+        let run_label = match self.mode() {
+            JobMode::Modify => "✏ Modify",
+            JobMode::Deidentify => "🕶 Anonymize",
+        };
         ui.horizontal(|ui| {
             let resp = ui.add_enabled(
                 blocked.is_none(),
-                egui::Button::new(RichText::new("🕶 Anonymize").strong()),
+                egui::Button::new(RichText::new(run_label).strong()),
             );
             let resp = match &blocked {
                 Some(reason) => resp.on_disabled_hover_text(reason),
@@ -1194,18 +1976,22 @@ impl AnonymizeTab {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ui.ctx(), |ui| {
+                let what = match self.config.mode {
+                    JobMode::Modify => "modified",
+                    JobMode::Deidentify => "de-identified",
+                };
                 ui.label(
                     RichText::new(format!(
-                        "{checked} file(s) in this folder connection will be overwritten \
-                         with their de-identified versions."
+                        "{checked} file(s) in this folder connection will be replaced \
+                         with their {what} versions."
                     ))
                     .strong(),
                 );
                 ui.label(
                     RichText::new(
-                        "The originals cannot be recovered afterwards, and the output can \
-                         no longer be compared against them. Make sure you have a copy if \
-                         you need one.",
+                        "The originals are moved to the recycle bin, from where they can \
+                         be restored. Files whose SOP Instance UID changes are renamed \
+                         after the new UID.",
                     )
                     .color(WARN_COLOR),
                 );
@@ -1234,17 +2020,26 @@ impl AnonymizeTab {
             return;
         };
         let mut save_to = None;
+        let (file_name, hover) = match report.mode {
+            JobMode::Modify => (
+                "modification-report.md",
+                "What the job did: per attribute, the action taken, how many instances \
+                 it affected, and examples of the values before and after.",
+            ),
+            JobMode::Deidentify => (
+                "deidentification-report.md",
+                "What the job did: per attribute, the action taken and how many \
+                 instances it affected, plus the PS3.15 option codes the written \
+                 objects claim. Records no attribute values.",
+            ),
+        };
         ui.horizontal(|ui| {
             if ui
                 .button("💾 Save run report…")
-                .on_hover_text(
-                    "What the job did: per attribute, the action taken and how many \
-                     instances it affected, plus the PS3.15 option codes the written \
-                     objects claim. Records no attribute values.",
-                )
+                .on_hover_text(hover)
                 .clicked()
                 && let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("deidentification-report.md")
+                    .set_file_name(file_name)
                     .add_filter("Markdown", &["md"])
                     .add_filter("Text", &["txt"])
                     .save_file()
@@ -1278,9 +2073,13 @@ impl AnonymizeTab {
                 } else {
                     *done as f32 / *total as f32
                 };
+                let verb = match self.config.mode {
+                    JobMode::Modify => "Modifying",
+                    JobMode::Deidentify => "De-identifying",
+                };
                 ui.add(
                     egui::ProgressBar::new(frac)
-                        .text(format!("De-identifying: {done} / {total}"))
+                        .text(format!("{verb}: {done} / {total}"))
                         .animate(true),
                 );
             }
@@ -1292,11 +2091,13 @@ impl AnonymizeTab {
                 let changed = self.attrs_changed;
                 let text = if *failed == 0 {
                     format!(
-                        "✔ {written} instance(s) written to {destination} —                          {changed} attribute(s) changed"
+                        "✔ {written} instance(s) written to {destination} — \
+                         {changed} attribute(s) changed"
                     )
                 } else {
                     format!(
-                        "{written} instance(s) written to {destination}                          ({changed} attribute(s) changed); {failed} failed"
+                        "{written} instance(s) written to {destination} \
+                         ({changed} attribute(s) changed); {failed} failed"
                     )
                 };
                 let color = if *failed == 0 { OK_COLOR } else { WARN_COLOR };
@@ -1304,7 +2105,7 @@ impl AnonymizeTab {
                 self.show_report_row(ui);
             }
             RunStatus::Error(e) => {
-                ui.label(RichText::new(format!("Anonymization failed: {e}")).color(Color32::RED));
+                ui.label(RichText::new(format!("The run failed: {e}")).color(Color32::RED));
             }
         }
         if !self.notes.is_empty() {
@@ -1337,6 +2138,13 @@ impl Drop for AnonymizeTab {
 // Helpers
 // ---------------------------------------------------------------------------
 
+fn profile_mode_label(config: &DeidConfig) -> &'static str {
+    match config.mode {
+        JobMode::Modify => "modify",
+        JobMode::Deidentify => "de-identify",
+    }
+}
+
 fn to_anchor(text: &str) -> DateMode {
     let mut anchor = [b'0'; 8];
     for (slot, byte) in anchor.iter_mut().zip(text.bytes()) {
@@ -1345,31 +2153,43 @@ fn to_anchor(text: &str) -> DateMode {
     DateMode::ShiftToAnchor { anchor }
 }
 
-/// One `Remove` / `Fixed(…)` row. Returns true when the value changed.
+/// One `Keep` / `Remove` / `Fixed(…)` row; `Keep` only when `offer_keep`
+/// (Modify mode). Returns true when the value changed.
 fn replace_mode_row(
     ui: &mut Ui,
     label: &str,
     id_salt: &str,
     mode: &mut ReplaceMode,
     hint: &str,
+    offer_keep: bool,
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.label(format!("{label}:"));
+        let is_keep = matches!(mode, ReplaceMode::Keep);
+        if offer_keep && ui.radio(is_keep, "Keep").clicked() && !is_keep {
+            *mode = ReplaceMode::Keep;
+            changed = true;
+        }
         let is_remove = matches!(mode, ReplaceMode::Remove);
         if ui.radio(is_remove, "Remove").clicked() && !is_remove {
             *mode = ReplaceMode::Remove;
             changed = true;
         }
+        let is_fixed = matches!(mode, ReplaceMode::Fixed(_));
         let mut text = match mode {
             ReplaceMode::Fixed(v) => v.clone(),
-            ReplaceMode::Remove => String::new(),
+            ReplaceMode::Remove | ReplaceMode::Keep => String::new(),
         };
-        if ui.radio(!is_remove, "Replace with").clicked() && is_remove {
-            *mode = ReplaceMode::Fixed(hint.to_owned());
+        if ui.radio(is_fixed, "Replace with").clicked() && !is_fixed {
+            *mode = ReplaceMode::Fixed(if offer_keep {
+                String::new()
+            } else {
+                hint.to_owned()
+            });
             changed = true;
         }
-        if !is_remove
+        if matches!(mode, ReplaceMode::Fixed(_))
             && ui
                 .add(
                     egui::TextEdit::singleline(&mut text)

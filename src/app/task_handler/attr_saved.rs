@@ -119,7 +119,34 @@ impl DicomBrowserApp {
             return;
         }
 
-        // ── Browser trees ───────────────────────────────────────────────
+        let changed_sops: HashSet<String> = [old_sop, new_sop]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        let marked = self.apply_rewrite(updates, &touched, &changed_sops, Some(tab_id), ctx);
+        if marked > 0 {
+            self.status.push_str(&format!(
+                " {marked} other tab(s) show data from before the change."
+            ));
+        }
+    }
+
+    /// Bring everything that depends on rewritten files up to date (plan-55
+    /// §7.3, plan-56 §2): every browser tree on the folder, the instance rows
+    /// of its loaded series, the persistent caches of the archive, and the
+    /// other open tabs. Returns how many tabs were marked as showing old data.
+    ///
+    /// `touched` names every series a rewrite affected — where the instances
+    /// were as well as where they are now; `changed_sops` the SOP Instance
+    /// UIDs, old and new. `skip_tab` is the tab that did the writing.
+    pub(super) fn apply_rewrite(
+        &mut self,
+        updates: Vec<(u64, crate::app::types::FolderUpdate)>,
+        touched: &[crate::backend::watch::TouchedSeries],
+        changed_sops: &HashSet<String>,
+        skip_tab: Option<TabId>,
+        ctx: &egui::Context,
+    ) -> usize {
         let touched_studies: Vec<String> = {
             let mut v: Vec<String> = touched
                 .iter()
@@ -206,29 +233,26 @@ impl DicomBrowserApp {
         }
 
         // ── Other open tabs ─────────────────────────────────────────────
-        let sops: [&str; 2] = [old_sop.as_str(), new_sop.as_str()];
+        let hit = |sop: &str| !sop.is_empty() && changed_sops.contains(sop);
         let mut stale_overviews: Vec<TabId> = Vec::new();
         let mut marked = 0usize;
         for tab in &mut self.instance_tabs {
-            if tab.id == tab_id {
+            if Some(tab.id) == skip_tab {
                 continue;
             }
             let affected = match &tab.content {
                 TabContent::Mpr { series_uid, .. } | TabContent::Radial { series_uid, .. } => {
                     touched_series.contains(series_uid.as_str())
                 }
-                TabContent::StructuredReport { sop_uid, .. }
+                TabContent::Attribute { sop_uid, .. }
+                | TabContent::StructuredReport { sop_uid, .. }
                 | TabContent::MlcLeaves { sop_uid, .. }
-                | TabContent::DoseReference { sop_uid, .. } => {
-                    sops.contains(&sop_uid.as_str()) && !sop_uid.is_empty()
-                }
+                | TabContent::DoseReference { sop_uid, .. } => hit(sop_uid),
                 TabContent::Diff {
                     left_sop_uid,
                     right_sop_uid,
                     ..
-                } => [left_sop_uid, right_sop_uid]
-                    .iter()
-                    .any(|s| !s.is_empty() && sops.contains(&s.as_str())),
+                } => hit(left_sop_uid) || hit(right_sop_uid),
                 TabContent::PatientOverview { .. } => {
                     if tab
                         .group
@@ -250,10 +274,6 @@ impl DicomBrowserApp {
             self.flag_overview_stale(id);
             marked += 1;
         }
-        if marked > 0 {
-            self.status.push_str(&format!(
-                " {marked} other tab(s) show data from before the change."
-            ));
-        }
+        marked
     }
 }

@@ -28,6 +28,7 @@
 //! 9. **File meta**
 //! 10. **Report**
 
+pub mod changes;
 pub mod config;
 pub mod dates;
 pub mod private;
@@ -44,8 +45,9 @@ use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_object::mem::{InMemDicomObject, InMemFragment};
 use dicom_object::{DefaultDicomObject, FileMetaTable};
 
+pub use changes::{ChangeAction, ChangeRow};
 pub use config::{
-    BirthDateMode, DateMode, DeidConfig, DeidProfile, DeidProfiles, Preset, PrivateMode,
+    BirthDateMode, DateMode, DeidConfig, DeidProfile, DeidProfiles, JobMode, Preset, PrivateMode,
     ReplaceMode, UidMode,
 };
 pub use dates::DatePolicy;
@@ -151,6 +153,9 @@ impl Snapshot {
 
 pub struct Deidentifier {
     config: DeidConfig,
+    /// Modify skips the profile table and the provenance stamp, and records
+    /// values in the report (plan-56).
+    mode: JobMode,
     options: ProfileOptions,
     dates: DatePolicy,
     table: &'static ProfileTable,
@@ -178,10 +183,11 @@ impl Deidentifier {
         uids: Arc<dyn UidSource>,
         dates: DatePolicy,
     ) -> Result<Self, Vec<RuleError>> {
-        let (rules, rule_errors) = rules::parse_all(&config.rules);
+        let (rules, rule_errors) = parse_job_rules(&config);
         if !rule_errors.is_empty() {
             return Err(rule_errors);
         }
+        let mode = config.mode;
         let remap_uids = !matches!(config.uids, UidMode::Retain);
         let mut options = config.profile_options();
 
@@ -195,6 +201,7 @@ impl Deidentifier {
 
         Ok(Self {
             config,
+            mode,
             options,
             dates,
             table: ProfileTable::shipped(),
@@ -242,8 +249,11 @@ impl Deidentifier {
         // Step 2 — private attributes.
         self.remove_private(obj, 0, &mut report);
 
-        // Step 3 — profile actions.
-        self.apply_profile(obj, 0, &mut report);
+        // Step 3 — profile actions. Modify mode applies no profile: nothing
+        // changes that the user did not configure (plan-56 §1.1).
+        if self.mode == JobMode::Deidentify {
+            self.apply_profile(obj, 0, &mut report);
+        }
 
         // Step 4 — UID sweep: anything with VR `UI` the table did not list.
         if self.remap_uids {
@@ -261,14 +271,33 @@ impl Deidentifier {
         // Step 7 — custom rules, last, so a rule always wins.
         self.apply_rules(obj, &mut report);
 
-        // Step 8 — provenance.
-        self.stamp_provenance(obj);
-
-        // Step 9 — file meta follows the (possibly new) SOP Instance UID.
         report.new_sop_uid = string_at(obj, TAG_SOP_INSTANCE_UID);
-        update_file_meta(obj.meta_mut(), &report.new_sop_uid);
+        match self.mode {
+            JobMode::Deidentify => {
+                // Step 8 — provenance.
+                self.stamp_provenance(obj);
+                // Step 9 — file meta follows the (possibly new) SOP Instance
+                // UID, and the fields that can carry site information go.
+                update_file_meta(obj.meta_mut(), &report.new_sop_uid);
+            }
+            JobMode::Modify => {
+                // No stamp: a modification claims nothing about identity. The
+                // file meta follows a SOP Instance UID the run replaced — the
+                // file is then a new instance — and is otherwise left as read.
+                if report.new_sop_uid != snapshot.sop_uid && !report.new_sop_uid.is_empty() {
+                    let meta = obj.meta_mut();
+                    meta.media_storage_sop_instance_uid = report.new_sop_uid.clone();
+                    meta.update_information_group_length();
+                }
+            }
+        }
 
         report
+    }
+
+    /// Modify or de-identify.
+    pub fn mode(&self) -> JobMode {
+        self.mode
     }
 
     // ── Step 2 ────────────────────────────────────────────────────────────
@@ -544,9 +573,33 @@ impl Deidentifier {
             ds.put(DataElement::new(
                 tag,
                 vr,
-                DicomValue::from(PrimitiveValue::from(shifted)),
+                DicomValue::from(PrimitiveValue::from(shifted.clone())),
             ));
-            report.record(tag, depth, Action::Shifted, before_len, after_len);
+            self.record(
+                report,
+                tag,
+                depth,
+                Action::Shifted,
+                (before_len, after_len),
+                (&current, &shifted),
+            );
+        }
+    }
+
+    /// Record a change, with its values in Modify mode (plan-56 §1.4).
+    fn record(
+        &self,
+        report: &mut DeidReport,
+        tag: Tag,
+        depth: u8,
+        action: Action,
+        lens: (usize, usize),
+        values: (&str, &str),
+    ) {
+        if self.mode == JobMode::Modify {
+            report.record_values(tag, depth, action, values.0.to_owned(), values.1.to_owned());
+        } else {
+            report.record(tag, depth, action, lens.0, lens.1);
         }
     }
 
@@ -567,6 +620,7 @@ impl Deidentifier {
             report,
         );
         self.replace_identity_value(obj, TAG_PATIENT_ID, VR::LO, &self.config.patient_id, report);
+        let current_birth = string_at(obj, TAG_PATIENT_BIRTH_DATE);
 
         // The birth date participates in the job's shift like every other date,
         // so an age computed from it stays correct; the mode controls only how
@@ -581,7 +635,11 @@ impl Deidentifier {
             BirthDateMode::Keep => effective_birth,
             BirthDateMode::YearOnly => dates::year_only(&effective_birth).unwrap_or_default(),
         };
-        if !snapshot.birth_date.is_empty() || !birth.is_empty() {
+        // A birth date that already reads what it should is left alone: in
+        // Modify mode with *Keep* nothing touched it, and rewriting it would
+        // report a change that did not happen.
+        let unchanged = self.mode == JobMode::Modify && birth == current_birth;
+        if (!snapshot.birth_date.is_empty() || !birth.is_empty()) && !unchanged {
             let before_len = obj
                 .element_opt(TAG_PATIENT_BIRTH_DATE)
                 .ok()
@@ -597,9 +655,16 @@ impl Deidentifier {
             obj.put(DataElement::new(
                 TAG_PATIENT_BIRTH_DATE,
                 VR::DA,
-                PrimitiveValue::from(birth),
+                PrimitiveValue::from(birth.clone()),
             ));
-            report.record(TAG_PATIENT_BIRTH_DATE, 0, action, before_len, after_len);
+            self.record(
+                report,
+                TAG_PATIENT_BIRTH_DATE,
+                0,
+                action,
+                (before_len, after_len),
+                (&current_birth, &birth),
+            );
         }
 
         if self.config.other_ids {
@@ -617,8 +682,9 @@ impl Deidentifier {
                     if before_len == 0 {
                         continue;
                     }
+                    let before = string_at(obj, tag);
                     obj.put(DataElement::new(tag, vr, PrimitiveValue::Empty));
-                    report.record(tag, 0, Action::Zero, before_len, 0);
+                    self.record(report, tag, 0, Action::Zero, (before_len, 0), (&before, ""));
                 }
             }
             if obj
@@ -648,12 +714,25 @@ impl Deidentifier {
             .map(|e| value_len(e.value()))
             .unwrap_or(0);
         let (value, action) = match mode {
+            ReplaceMode::Keep => return,
             ReplaceMode::Remove => (String::new(), Action::Zero),
             ReplaceMode::Fixed(text) => (text.clone(), Action::Dummy),
         };
+        let before = string_at(obj, tag);
         let after_len = value.len();
-        obj.put(DataElement::new(tag, vr, PrimitiveValue::from(value)));
-        report.record(tag, 0, action, before_len, after_len);
+        obj.put(DataElement::new(
+            tag,
+            vr,
+            PrimitiveValue::from(value.clone()),
+        ));
+        self.record(
+            report,
+            tag,
+            0,
+            action,
+            (before_len, after_len),
+            (&before, &value),
+        );
     }
 
     // ── Step 7 ────────────────────────────────────────────────────────────
@@ -682,8 +761,13 @@ impl Deidentifier {
         if depth > MAX_SEQUENCE_DEPTH {
             return;
         }
-        let creating = matches!(rule.action, rules::RuleAction::Assign(_));
-        let line = rule.line;
+        // Only these can create something: `?=` replaces what is there and a
+        // delete removes it, so neither materializes a missing sequence.
+        let creating = matches!(
+            rule.action,
+            rules::RuleAction::Assign(_) | rules::RuleAction::AddIfAbsent(_)
+        );
+        let label = rule.label();
         let name = tag_text(step.tag);
 
         if ds.get(step.tag).is_none() {
@@ -700,8 +784,8 @@ impl Deidentifier {
                 ));
             } else if creating {
                 report.note(format!(
-                    "rule on line {line}: sequence {name} is missing; only a step \
-                     written `:1` creates one, so nothing was added"
+                    "{label}: sequence {name} is missing; only a step written `:1` \
+                     creates one, so nothing was added"
                 ));
                 return;
             } else {
@@ -714,8 +798,7 @@ impl Deidentifier {
             .is_some_and(|e| matches!(e.value(), DicomValue::Sequence(_)));
         if !is_sequence {
             report.note(format!(
-                "rule on line {line}: {name} is not a sequence and cannot be \
-                 descended into"
+                "{label}: {name} is not a sequence and cannot be descended into"
             ));
             return;
         }
@@ -728,13 +811,12 @@ impl Deidentifier {
         match step.index {
             rules::Index::Item(n) if n > item_count => {
                 report.note(format!(
-                    "rule on line {line}: {name} has {item_count} item(s), so item \
-                     {n} does not exist"
+                    "{label}: {name} has {item_count} item(s), so item {n} does not exist"
                 ));
                 return;
             }
             rules::Index::All if item_count == 0 => {
-                report.note(format!("rule on line {line}: {name} has no items to walk"));
+                report.note(format!("{label}: {name} has no items to walk"));
                 return;
             }
             _ => {}
@@ -770,60 +852,79 @@ impl Deidentifier {
         let existing = ds.get(tag);
         let before_len = existing.map(|e| value_len(e.value())).unwrap_or(0);
 
-        match &rule.action {
+        let current = existing
+            .and_then(|e| e.value().to_str().ok())
+            .map(|s| s.into_owned())
+            .unwrap_or_default();
+        let value = match &rule.action {
             rules::RuleAction::Delete => {
                 // Deleting an attribute that is not there is a successful no-op,
                 // not something worth a note on every instance of a job.
                 if existing.is_some() {
                     ds.remove_element(tag);
-                    report.record(tag, depth, Action::Remove, before_len, 0);
+                    self.record(
+                        report,
+                        tag,
+                        depth,
+                        Action::Remove,
+                        (before_len, 0),
+                        (&current, ""),
+                    );
                 }
+                return;
             }
-            rules::RuleAction::Assign(value) => {
-                let current = existing
-                    .and_then(|e| e.value().to_str().ok())
-                    .map(|s| s.into_owned())
-                    .unwrap_or_default();
-                // An attribute already in the data set knows its own VR better
-                // than the dictionary does; the dictionary is only needed when
-                // the rule is creating the attribute.
-                let vr = existing
-                    .map(|e| e.header().vr())
-                    .or_else(|| dictionary_vr(tag));
-                let Some(vr) = vr else {
-                    report.note(format!(
-                        "rule on line {}: no VR is known for {}, so it cannot be \
-                         created; add it to an object that already has it",
-                        rule.line,
-                        tag_text(tag)
-                    ));
-                    return;
-                };
+            // `?=` only where the attribute is, `+=` only where it is not.
+            rules::RuleAction::Replace(_) if existing.is_none() => return,
+            rules::RuleAction::AddIfAbsent(_) if existing.is_some() => return,
+            rules::RuleAction::Assign(value)
+            | rules::RuleAction::Replace(value)
+            | rules::RuleAction::AddIfAbsent(value) => value,
+        };
 
-                let expanded = rules::expand(value, &current, &self.macro_context(), &|uid| {
-                    self.uids.map_uid(uid)
-                });
-                let encoded = match encode_value(vr, &expanded) {
-                    Ok(encoded) => encoded,
-                    Err(why) => {
-                        report.note(format!(
-                            "rule on line {}: {} — {why}",
-                            rule.line,
-                            tag_text(tag)
-                        ));
-                        return;
-                    }
-                };
-                let after_len = value_len(&encoded);
-                let action = if after_len == 0 {
-                    Action::Zero
-                } else {
-                    Action::Dummy
-                };
-                ds.put(DataElement::new(tag, vr, encoded));
-                report.record(tag, depth, action, before_len, after_len);
+        // A VR written in the rule wins; then the one the attribute already
+        // has, which knows itself better than the dictionary does; the
+        // dictionary only when the rule is creating the attribute.
+        let vr = rule
+            .path
+            .vr
+            .or_else(|| existing.map(|e| e.header().vr()))
+            .or_else(|| dictionary_vr(tag));
+        let Some(vr) = vr else {
+            report.note(format!(
+                "{}: no VR is known for {}, so it cannot be created; write it as \
+                 {}[VR] (e.g. [LO])",
+                rule.label(),
+                tag_text(tag),
+                tag_text(tag)
+            ));
+            return;
+        };
+
+        let expanded = rules::expand(value, &current, &self.macro_context(), &|uid| {
+            self.uids.map_uid(uid)
+        });
+        let encoded = match encode_value(vr, &expanded) {
+            Ok(encoded) => encoded,
+            Err(why) => {
+                report.note(format!("{}: {} — {why}", rule.label(), tag_text(tag)));
+                return;
             }
-        }
+        };
+        let after_len = value_len(&encoded);
+        let action = if after_len == 0 {
+            Action::Zero
+        } else {
+            Action::Dummy
+        };
+        ds.put(DataElement::new(tag, vr, encoded));
+        self.record(
+            report,
+            tag,
+            depth,
+            action,
+            (before_len, after_len),
+            (&current, &expanded),
+        );
     }
 
     fn macro_context(&self) -> rules::MacroContext<'_> {
@@ -928,7 +1029,7 @@ impl Deidentifier {
     /// options *of* the Basic Profile, so without it there is nothing truthful
     /// to claim.
     pub fn method_codes(&self) -> Vec<(&'static str, &'static str)> {
-        if !self.config.claims_basic_profile() {
+        if self.mode == JobMode::Modify || !self.config.claims_basic_profile() {
             return Vec::new();
         }
         let mut codes = vec![CODE_BASIC];
@@ -998,11 +1099,23 @@ fn tag_text(tag: Tag) -> String {
 }
 
 /// The replacement identity a `${patient_name}` / `${patient_id}` macro yields.
+/// With *Keep* there is no replacement, so the macro is empty — use
+/// `${keep}` on the attribute itself to reuse its value.
 fn replacement_text(mode: &ReplaceMode) -> &str {
     match mode {
-        ReplaceMode::Remove => "",
+        ReplaceMode::Remove | ReplaceMode::Keep => "",
         ReplaceMode::Fixed(text) => text,
     }
+}
+
+/// The job's rules: the change table first, then the rule text (plan-56
+/// §1.3). Errors of both, the table's named *change n*.
+pub fn parse_job_rules(config: &DeidConfig) -> (Vec<Rule>, Vec<RuleError>) {
+    let (mut rules, mut errors) = rules::parse_table_lines(&changes::compile(&config.changes));
+    let (text_rules, text_errors) = rules::parse_all(&config.rules);
+    rules.extend(text_rules);
+    errors.extend(text_errors);
+    (rules, errors)
 }
 
 /// The VR the standard dictionary gives `tag`, when it gives one unambiguously.

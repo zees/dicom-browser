@@ -252,10 +252,17 @@ pub(super) fn show_active_tab_content(
                 viewer.show_inline(ui);
             }
             TabContent::Anonymize { viewer, .. } => {
+                use crate::ui::anonymize_tab::TabRequest;
                 if let Some(request) = viewer.show_inline(ui) {
-                    actions.push(TabAction::StartAnonymize {
-                        tab_idx: active,
-                        request: Box::new(request),
+                    actions.push(match request {
+                        TabRequest::Run(request) => TabAction::StartAnonymize {
+                            tab_idx: active,
+                            request: Box::new(request),
+                        },
+                        request => TabAction::ModifyTool {
+                            tab_idx: active,
+                            request: Box::new(request),
+                        },
                     });
                 }
             }

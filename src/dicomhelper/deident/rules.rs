@@ -6,12 +6,17 @@
 //! ```text
 //! rule    := delete | assign
 //! delete  := "-" path
-//! assign  := path "=" value
+//! assign  := path op value
+//! op      := "=" | "?=" | "+="     # set | replace if present | add if absent
 //! path    := ( seq "->" )* leaf
 //! seq     := "(" hex4 "," hex4 ")" [ ":" index ]   # descended into
-//! leaf    := "(" hex4 "," hex4 ")"                 # acted on — never indexed
+//! leaf    := "(" hex4 "," hex4 ")" [ "[" VR "]" ]  # acted on — never indexed
 //! index   := digits | "*"
 //! ```
+//!
+//! The optional `[VR]` on the leaf (plan-56) names the VR for an attribute the
+//! dictionary does not know — a private tag — or overrides the one an existing
+//! element has.
 //!
 //! # `:n` binds to its own step
 //!
@@ -38,7 +43,7 @@
 //!
 //! Rules run after every profile action, so a rule always wins.
 
-use dicom_core::Tag;
+use dicom_core::{Tag, VR};
 
 /// Which items of a sequence step a path walks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,35 +66,77 @@ pub struct PathStep {
 pub struct RulePath {
     pub steps: Vec<PathStep>,
     pub leaf: Tag,
+    /// `[VR]` written on the leaf, if any.
+    pub vr: Option<VR>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleAction {
     /// `-path` — remove the attribute (`X`).
     Delete,
-    /// `path=value` — set the value; an empty value is a zero-length value
-    /// (`Z`), which is distinct from deleting the attribute.
+    /// `path=value` — set the value, creating the attribute when missing; an
+    /// empty value is a zero-length value (`Z`), which is distinct from
+    /// deleting the attribute.
     Assign(String),
+    /// `path?=value` — set the value only where the attribute already exists.
+    Replace(String),
+    /// `path+=value` — create the attribute only where it does not exist yet.
+    AddIfAbsent(String),
+}
+
+impl RuleAction {
+    /// The value an assigning action writes.
+    pub fn value(&self) -> Option<&str> {
+        match self {
+            RuleAction::Delete => None,
+            RuleAction::Assign(v) | RuleAction::Replace(v) | RuleAction::AddIfAbsent(v) => Some(v),
+        }
+    }
+}
+
+/// Where a rule came from: the change table or the rule text (plan-56). Only
+/// affects how messages name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RuleOrigin {
+    Table,
+    #[default]
+    Text,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
-    /// 1-based line number in the rule text, for error reporting.
+    /// 1-based line number in the rule text, or row number in the change
+    /// table, for error reporting.
     pub line: usize,
+    pub origin: RuleOrigin,
     pub path: RulePath,
     pub action: RuleAction,
+}
+
+impl Rule {
+    /// "rule on line 3" / "change 3", for notes.
+    pub fn label(&self) -> String {
+        match self.origin {
+            RuleOrigin::Text => format!("rule on line {}", self.line),
+            RuleOrigin::Table => format!("change {}", self.line),
+        }
+    }
 }
 
 /// A rule line that did not parse, with the line number the editor marks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleError {
     pub line: usize,
+    pub origin: RuleOrigin,
     pub message: String,
 }
 
 impl std::fmt::Display for RuleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "line {}: {}", self.line, self.message)
+        match self.origin {
+            RuleOrigin::Text => write!(f, "line {}: {}", self.line, self.message),
+            RuleOrigin::Table => write!(f, "change {}: {}", self.line, self.message),
+        }
     }
 }
 
@@ -123,13 +170,46 @@ pub fn parse_all(lines: &[String]) -> (Vec<Rule>, Vec<RuleError>) {
     parse_rules(&lines.join("\n"))
 }
 
+/// Parse the change table's compiled lines (plan-56 §1.3): one line per row,
+/// row `n` reported as *change n*. A row has no comment syntax, so `#` is part
+/// of its value.
+pub fn parse_table_lines(lines: &[String]) -> (Vec<Rule>, Vec<RuleError>) {
+    let mut rules = Vec::new();
+    let mut errors = Vec::new();
+    for (idx, text) in lines.iter().enumerate() {
+        // `changes::compile` marks a row that could not become a rule with a
+        // leading `!` and the reason.
+        if let Some(reason) = text.strip_prefix('!') {
+            errors.push(RuleError {
+                line: idx + 1,
+                origin: RuleOrigin::Table,
+                message: reason.to_owned(),
+            });
+            continue;
+        }
+        match parse_rule_text(idx + 1, RuleOrigin::Table, text.trim()) {
+            Ok(Some(rule)) => rules.push(rule),
+            Ok(None) => {}
+            Err(e) => errors.push(e),
+        }
+    }
+    (rules, errors)
+}
+
 /// `Ok(None)` for a blank or comment line.
 fn parse_line(line: usize, raw: &str) -> Result<Option<Rule>, RuleError> {
-    let err = |message: String| RuleError { line, message };
-
     // A `#` anywhere starts a comment. Values that need a literal `#` are not
     // supported; that is a deliberate trade for a comment syntax that works.
     let text = raw.split('#').next().unwrap_or("").trim();
+    parse_rule_text(line, RuleOrigin::Text, text)
+}
+
+fn parse_rule_text(line: usize, origin: RuleOrigin, text: &str) -> Result<Option<Rule>, RuleError> {
+    let err = |message: String| RuleError {
+        line,
+        origin,
+        message,
+    };
     if text.is_empty() {
         return Ok(None);
     }
@@ -144,15 +224,32 @@ fn parse_line(line: usize, raw: &str) -> Result<Option<Rule>, RuleError> {
     } else if let Some((path_text, value)) = text.split_once('=') {
         let value = value.trim();
         validate_macros(value).map_err(err)?;
-        (RuleAction::Assign(value.to_owned()), path_text.trim())
+        let path_text = path_text.trim_end();
+        if let Some(path) = path_text.strip_suffix('?') {
+            (RuleAction::Replace(value.to_owned()), path.trim())
+        } else if let Some(path) = path_text.strip_suffix('+') {
+            (RuleAction::AddIfAbsent(value.to_owned()), path.trim())
+        } else {
+            (RuleAction::Assign(value.to_owned()), path_text.trim())
+        }
     } else {
         return Err(err(
-            "a rule is either `-path` (delete) or `path=value` (assign)".to_owned(),
+            "a rule is either `-path` (delete) or `path=value`, `path?=value`, \
+             `path+=value` (assign)"
+                .to_owned(),
         ));
     };
 
     let path = parse_path(path_text).map_err(err)?;
-    Ok(Some(Rule { line, path, action }))
+    if path.vr.is_some() && action == RuleAction::Delete {
+        return Err(err("a delete rule takes no VR".to_owned()));
+    }
+    Ok(Some(Rule {
+        line,
+        origin,
+        path,
+        action,
+    }))
 }
 
 fn parse_path(text: &str) -> Result<RulePath, String> {
@@ -171,6 +268,24 @@ fn parse_path(text: &str) -> Result<RulePath, String> {
         });
     }
 
+    // `(gggg,eeee)[VR]` — the VR, if written, closes the leaf.
+    let (last, vr) = match last.trim().strip_suffix(']') {
+        Some(head) => {
+            let open = head
+                .rfind('[')
+                .ok_or_else(|| format!("{last:?} has a `]` without a `[`"))?;
+            let name = head[open + 1..].trim();
+            let vr: VR = name
+                .to_ascii_uppercase()
+                .parse()
+                .map_err(|_| format!("{name:?} is not a VR (write e.g. `[LO]`)"))?;
+            if vr == VR::SQ {
+                return Err("`[SQ]` cannot be assigned a value; descend with `->`".to_owned());
+            }
+            (&head[..open], Some(vr))
+        }
+        None => (*last, None),
+    };
     let (leaf, leaf_index) = parse_step(last)?;
     if leaf_index.is_some() {
         return Err(format!(
@@ -179,7 +294,7 @@ fn parse_path(text: &str) -> Result<RulePath, String> {
             tag_text(leaf)
         ));
     }
-    Ok(RulePath { steps, leaf })
+    Ok(RulePath { steps, leaf, vr })
 }
 
 /// `(gggg,eeee)` or `(gggg,eeee):n` / `:*`.
@@ -521,5 +636,33 @@ mod tests {
         assert!(errors.is_empty());
         assert_eq!(rules.len(), 2);
         assert_eq!(rules[1].line, 2);
+    }
+
+    #[test]
+    fn replace_and_add_operators() {
+        assert_eq!(
+            one("(0008,1030)?=x").action,
+            RuleAction::Replace("x".to_owned())
+        );
+        assert_eq!(
+            one("(0008,1030) += x").action,
+            RuleAction::AddIfAbsent("x".to_owned())
+        );
+        // A value may itself contain `=`; only the first one is the operator.
+        assert_eq!(
+            one("(0008,1030)=a=b").action,
+            RuleAction::Assign("a=b".to_owned())
+        );
+    }
+
+    #[test]
+    fn explicit_vr_on_the_leaf() {
+        let rule = one("(3006,0020)->(0071,1001)[lo]=x");
+        assert_eq!(rule.path.vr, Some(VR::LO));
+        assert_eq!(rule.path.leaf, Tag(0x0071, 0x1001));
+        assert_eq!(rule.path.steps.len(), 1);
+        assert!(error("(0071,1001)[XX]=x").message.contains("is not a VR"));
+        assert!(error("(0071,1001)[SQ]=x").message.contains("descend"));
+        assert!(error("-(0071,1001)[LO]").message.contains("takes no VR"));
     }
 }

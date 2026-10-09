@@ -1471,3 +1471,241 @@ fn unparsable_rules_refuse_to_build_an_engine() {
     assert_eq!(errors[0].line, 2);
     assert_eq!(errors[1].line, 3);
 }
+
+// ---------------------------------------------------------------------------
+// Modify mode (plan-56)
+// ---------------------------------------------------------------------------
+
+fn modify(changes: Vec<ChangeRow>, rules: &[&str]) -> DeidConfig {
+    DeidConfig {
+        changes,
+        rules: rules.iter().map(|r| (*r).to_owned()).collect(),
+        ..DeidConfig::preset(Preset::Modify)
+    }
+}
+
+fn change(tag: &str, action: ChangeAction, value: &str) -> ChangeRow {
+    ChangeRow {
+        tag: tag.to_owned(),
+        action,
+        value: value.to_owned(),
+        ..Default::default()
+    }
+}
+
+/// Serialized bytes of a file object, meta included.
+fn file_bytes(obj: &DefaultDicomObject) -> Vec<u8> {
+    let mut out = Vec::new();
+    obj.write_all(&mut out).expect("write");
+    out
+}
+
+/// *Modify only* with nothing configured changes nothing at all: no profile,
+/// no stamp, no meta rewrite — the written file is byte-identical.
+#[test]
+fn modify_with_nothing_configured_is_a_no_op() {
+    let original = phi_object();
+    let mut obj = phi_object();
+    let report = engine(modify(vec![], &[])).apply(&mut obj);
+    assert!(report.is_empty(), "{:?}", report.changes);
+    assert_eq!(file_bytes(&obj), file_bytes(&original));
+}
+
+/// A rename touches the patient name and nothing else, and claims nothing.
+#[test]
+fn modify_renames_only_what_was_asked() {
+    let mut config = modify(vec![], &[]);
+    config.patient_name = ReplaceMode::Fixed("TEST^RENAMED".to_owned());
+    let mut obj = phi_object();
+    let report = engine(config).apply(&mut obj);
+
+    assert_eq!(
+        text_at(&obj, Tag(0x0010, 0x0010)).as_deref(),
+        Some("TEST^RENAMED")
+    );
+    // The profile would have removed all of these.
+    assert_eq!(text_at(&obj, Tag(0x0010, 0x0020)).as_deref(), Some(PHI_ID));
+    assert_eq!(
+        text_at(&obj, Tag(0x0008, 0x0080)).as_deref(),
+        Some(PHI_INSTITUTION)
+    );
+    assert_eq!(
+        text_at(&obj, Tag(0x0008, 0x1030)).as_deref(),
+        Some(PHI_STUDY_DESC)
+    );
+    assert_eq!(
+        text_at(&obj, Tag(0x0019, 0x10FE)).as_deref(),
+        Some(PHI_PRIVATE)
+    );
+    assert!(has(&obj, Tag(0x0400, 0x0561)), "nothing removed for us");
+    // No provenance stamp, and the meta keeps its site fields.
+    assert!(!has(&obj, Tag(0x0012, 0x0062)));
+    assert!(!has(&obj, Tag(0x0012, 0x0063)));
+    assert!(obj.meta().source_application_entity_title.is_some());
+    // Exactly one change, with its values.
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(
+        report.changes[0].values,
+        Some((PHI_NAME.to_owned(), "TEST^RENAMED".to_owned()))
+    );
+}
+
+/// The change table: set, replace-if-present, add-if-absent, empty, delete.
+#[test]
+fn modify_change_table_actions() {
+    let config = modify(
+        vec![
+            change("StudyDescription", ChangeAction::Set, "Fixed"),
+            change(
+                "SeriesDescription",
+                ChangeAction::ReplaceIfPresent,
+                "absent stays absent",
+            ),
+            change(
+                "InstitutionName",
+                ChangeAction::AddIfAbsent,
+                "present stays",
+            ),
+            change(
+                "ReferringPhysicianName",
+                ChangeAction::AddIfAbsent,
+                "not reached",
+            ),
+            change("AccessionNumber", ChangeAction::Empty, ""),
+            change("DeviceSerialNumber", ChangeAction::Delete, ""),
+            change("StationName", ChangeAction::AddIfAbsent, "NEW STATION"),
+        ],
+        &[],
+    );
+    let mut obj = phi_object();
+    let report = engine(config).apply(&mut obj);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+
+    assert_eq!(text_at(&obj, Tag(0x0008, 0x1030)).as_deref(), Some("Fixed"));
+    assert!(!has(&obj, Tag(0x0008, 0x103E)), "?= creates nothing");
+    assert_eq!(
+        text_at(&obj, Tag(0x0008, 0x0080)).as_deref(),
+        Some(PHI_INSTITUTION)
+    );
+    assert_eq!(
+        text_at(&obj, Tag(0x0008, 0x0090)).as_deref(),
+        Some(PHI_PHYSICIAN)
+    );
+    assert_eq!(text_at(&obj, Tag(0x0008, 0x0050)).as_deref(), Some(""));
+    assert!(!has(&obj, Tag(0x0018, 0x1000)));
+    assert_eq!(
+        text_at(&obj, Tag(0x0008, 0x1010)).as_deref(),
+        Some("NEW STATION")
+    );
+}
+
+/// `?=` changes only where the attribute exists — here inside a sequence, in
+/// the one item that has it.
+#[test]
+fn replace_if_present_inside_a_sequence() {
+    let mut obj = phi_object();
+    engine(modify(
+        vec![],
+        &["(0008,1115)->(0008,1140)->(0010,1001)?=OTHER^NAME"],
+    ))
+    .apply(&mut obj);
+    let deep = deep_item_of(&obj);
+    assert_eq!(
+        deep.get(Tag(0x0010, 0x1001))
+            .and_then(|e| e.value().to_str().ok())
+            .map(|s| s.trim().to_owned())
+            .as_deref(),
+        Some("OTHER^NAME")
+    );
+}
+
+/// A private tag the dictionary cannot type is created with the VR the rule
+/// names — what plan-33 had to refuse.
+#[test]
+fn explicit_vr_creates_a_private_tag() {
+    let mut obj = phi_object();
+    let report = engine(modify(vec![], &["(0009,1055)[LO]=ACME"])).apply(&mut obj);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    let element = obj.element(Tag(0x0009, 0x1055)).expect("created");
+    assert_eq!(element.vr(), VR::LO);
+    assert_eq!(text_at(&obj, Tag(0x0009, 0x1055)).as_deref(), Some("ACME"));
+}
+
+/// UID remapping in Modify mode: the file meta follows the new SOP UID, and
+/// nothing else in the meta changes.
+#[test]
+fn modify_with_new_uids_moves_the_meta_with_the_sop_uid() {
+    let mut config = modify(vec![], &[]);
+    config.uids = UidMode::Remap {
+        seed: Some("s".to_owned()),
+    };
+    let mut obj = phi_object();
+    let report = engine_with_mapper(config, Arc::new(UidMapper::new("s"))).apply(&mut obj);
+    let new_sop = text_at(&obj, Tag(0x0008, 0x0018)).unwrap();
+    assert_ne!(new_sop, ORIGINAL_SOP);
+    assert_eq!(report.new_sop_uid, new_sop);
+    assert_eq!(
+        obj.meta()
+            .media_storage_sop_instance_uid()
+            .trim_end_matches('\0'),
+        new_sop
+    );
+    assert!(obj.meta().source_application_entity_title.is_some());
+    assert!(!has(&obj, Tag(0x0012, 0x0062)), "still no stamp");
+}
+
+/// The Modify report carries values; the de-identification one never does.
+#[test]
+fn only_the_modify_report_carries_values() {
+    let mut config = modify(
+        vec![change("StudyDescription", ChangeAction::Set, "X")],
+        &[],
+    );
+    config.dates = DateMode::ShiftFixed { days: 1 };
+    let mut obj = phi_object();
+    let report = engine(config).apply(&mut obj);
+    assert!(report.changes.iter().all(|c| c.values.is_some()));
+    let mut run = RunReport::new("now".into(), "Modify only".into(), vec![]);
+    run.mode = JobMode::Modify;
+    run.add(&report);
+    let md = run.to_markdown();
+    assert!(md.contains("# Modification run report"));
+    assert!(md.contains(PHI_STUDY_DESC), "{md}");
+    assert!(
+        md.contains("20240116"),
+        "the shifted study date is quoted: {md}"
+    );
+
+    let mut obj = phi_object();
+    let report = engine(DeidConfig::preset(Preset::Full)).apply(&mut obj);
+    assert!(report.changes.iter().all(|c| c.values.is_none()));
+}
+
+/// Changing modes does not change de-identification: a saved profile without
+/// a mode is a de-identification profile.
+#[test]
+fn profiles_saved_before_modes_are_deidentification() {
+    let json = serde_json::to_string(&DeidConfig::preset(Preset::Research)).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let obj = value.as_object_mut().unwrap();
+    obj.remove("mode");
+    obj.remove("changes");
+    let back: DeidConfig = serde_json::from_value(value).unwrap();
+    assert_eq!(back.mode, JobMode::Deidentify);
+    assert!(back.changes.is_empty());
+}
+
+/// The table runs before the rule text, so a rule can refine a row.
+#[test]
+fn rule_text_runs_after_the_table() {
+    let config = modify(
+        vec![change("StudyDescription", ChangeAction::Set, "from table")],
+        &["(0008,1030)=from text"],
+    );
+    let mut obj = phi_object();
+    engine(config).apply(&mut obj);
+    assert_eq!(
+        text_at(&obj, Tag(0x0008, 0x1030)).as_deref(),
+        Some("from text")
+    );
+}

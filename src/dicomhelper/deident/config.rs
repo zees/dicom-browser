@@ -8,7 +8,28 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::changes::ChangeRow;
 use super::profile::ProfileOptions;
+
+/// What kind of job this is (plan-56 §1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum JobMode {
+    /// Change what the user configured and nothing else: no PS3.15 profile
+    /// table, no provenance stamp, and nothing claimed about identity.
+    Modify,
+    /// PS3.15 Annex E de-identification (plan 33).
+    #[default]
+    Deidentify,
+}
+
+impl JobMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            JobMode::Modify => "Modify",
+            JobMode::Deidentify => "De-identify (PS3.15)",
+        }
+    }
+}
 
 /// How to replace an identifying string attribute.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +38,9 @@ pub enum ReplaceMode {
     Remove,
     /// A fixed replacement value used for the whole job.
     Fixed(String),
+    /// Leave the attribute as it is. Offered in Modify mode (plan-56): in a
+    /// de-identification the profile has already zeroed it by then.
+    Keep,
 }
 
 /// Patient birth date is handled apart from the general date policy, because
@@ -86,6 +110,9 @@ pub enum PrivateMode {
 /// The quick settings of the tab. Editing any field switches to `Custom`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Preset {
+    /// Modify mode: everything kept, so only the change table, the rules and
+    /// the switches the user flips change anything (plan-56).
+    Modify,
     /// Basic Profile, everything on.
     Full,
     /// Basic + Retain Longitudinal (Modified Dates) + Patient Characteristics
@@ -103,8 +130,17 @@ impl Preset {
     /// never something the operator picks.
     pub const OFFERED: [Preset; 3] = [Preset::Full, Preset::Research, Preset::Pseudonymize];
 
+    /// The presets offered for a job mode, in the order they are shown.
+    pub fn offered(mode: JobMode) -> &'static [Preset] {
+        match mode {
+            JobMode::Modify => &[Preset::Modify],
+            JobMode::Deidentify => &Self::OFFERED,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
+            Preset::Modify => "Modify only",
             Preset::Full => "Full de-identification",
             Preset::Research => "Research (retain dates & characteristics)",
             Preset::Pseudonymize => "Pseudonymize only (not a PS3.15 profile)",
@@ -115,6 +151,11 @@ impl Preset {
     /// One line explaining what the preset does, for the combo's hover text.
     pub fn description(self) -> &'static str {
         match self {
+            Preset::Modify => {
+                "Keeps everything: identity, UIDs, dates and private attributes. Only \
+                 the change table, the rules and the switches you set change the data. \
+                 No PS3.15 profile is applied and nothing is stamped."
+            }
             Preset::Full => {
                 "PS3.15 Basic Application Level Confidentiality Profile with no retain \
                  options: identity replaced, patient characteristics removed, UIDs \
@@ -137,6 +178,10 @@ impl Preset {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeidConfig {
+    /// Modify or de-identify (plan-56). Absent in profiles saved before it
+    /// existed, which were all de-identification.
+    #[serde(default)]
+    pub mode: JobMode,
     pub preset: Preset,
     // 1 — identity
     pub patient_name: ReplaceMode,
@@ -164,6 +209,9 @@ pub struct DeidConfig {
     /// provenance stamp can state whether the operator asked for it.
     pub clean_descriptors: bool,
     // custom
+    /// The change table (plan-56 §1.3). Runs before `rules`.
+    #[serde(default)]
+    pub changes: Vec<ChangeRow>,
     pub rules: Vec<String>,
 }
 
@@ -176,6 +224,7 @@ impl Default for DeidConfig {
 impl DeidConfig {
     pub fn preset(preset: Preset) -> Self {
         let base = Self {
+            mode: JobMode::Deidentify,
             preset,
             patient_name: ReplaceMode::Fixed("ANONYMOUS".to_owned()),
             patient_id: ReplaceMode::Fixed("ANON001".to_owned()),
@@ -188,9 +237,25 @@ impl DeidConfig {
             retain_device_identity: false,
             retain_institution_identity: false,
             clean_descriptors: true,
+            changes: Vec::new(),
             rules: Vec::new(),
         };
         match preset {
+            Preset::Modify => Self {
+                mode: JobMode::Modify,
+                patient_name: ReplaceMode::Keep,
+                patient_id: ReplaceMode::Keep,
+                other_ids: false,
+                retain_patient_characteristics: true,
+                birth_date: BirthDateMode::Keep,
+                uids: UidMode::Retain,
+                dates: DateMode::Keep,
+                private: PrivateMode::Retain,
+                retain_device_identity: true,
+                retain_institution_identity: true,
+                clean_descriptors: false,
+                ..base
+            },
             Preset::Full | Preset::Custom => base,
             Preset::Research => Self {
                 retain_patient_characteristics: true,
@@ -305,6 +370,74 @@ impl DeidProfile {
     /// one.
     pub fn has_seed(&self) -> bool {
         self.config.seed().is_some()
+    }
+}
+
+/// Marks an exported profile file, so an unrelated JSON file is not mistaken
+/// for one.
+const EXPORT_FORMAT: &str = "dicom-browser-modify-profile";
+const EXPORT_VERSION: u32 = 1;
+
+/// The file *Export…* writes: one profile, self-describing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ExportedProfile {
+    format: String,
+    version: u32,
+    name: String,
+    config: DeidConfig,
+}
+
+impl DeidProfile {
+    /// The profile as an export file. The UID seed travels only when
+    /// `include_seed` — it is linkage material (see [`Self::has_seed`]).
+    pub fn to_export_json(&self, include_seed: bool) -> Result<String, String> {
+        let mut config = self.config.clone();
+        if !include_seed {
+            config.clear_seed();
+        }
+        serde_json::to_string_pretty(&ExportedProfile {
+            format: EXPORT_FORMAT.to_owned(),
+            version: EXPORT_VERSION,
+            name: self.name.clone(),
+            config,
+        })
+        .map_err(|e| format!("serializing the profile: {e}"))
+    }
+
+    /// Read an export file. Also accepts a bare profile or a bare config (the
+    /// shapes inside `deident_profiles.json`), named `fallback_name` when the
+    /// file carries no name. A newer export version is refused rather than
+    /// half-read.
+    pub fn from_export_json(text: &str, fallback_name: &str) -> Result<Self, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| format!("not a JSON file: {e}"))?;
+        if let Some(format) = value.get("format").and_then(|f| f.as_str()) {
+            if format != EXPORT_FORMAT {
+                return Err(format!("not a profile file (format `{format}`)"));
+            }
+            let exported: ExportedProfile = serde_json::from_value(value)
+                .map_err(|e| format!("the profile file is damaged: {e}"))?;
+            if exported.version > EXPORT_VERSION {
+                return Err(format!(
+                    "the profile was written by a newer version (format version {}); \
+                     update the application to import it",
+                    exported.version
+                ));
+            }
+            return Ok(Self {
+                name: exported.name,
+                config: exported.config,
+            });
+        }
+        if let Ok(profile) = serde_json::from_value::<DeidProfile>(value.clone()) {
+            return Ok(profile);
+        }
+        serde_json::from_value::<DeidConfig>(value)
+            .map(|config| Self {
+                name: fallback_name.to_owned(),
+                config,
+            })
+            .map_err(|e| format!("not a modification / anonymization profile: {e}"))
     }
 }
 
@@ -515,6 +648,70 @@ mod tests {
         for text in config.profile_deviations() {
             assert!(text.len() <= 64, "{text:?} exceeds VR LO");
         }
+    }
+
+    fn modify_profile() -> DeidProfile {
+        let mut config = DeidConfig::preset(Preset::Modify);
+        config.patient_name = ReplaceMode::Fixed("TEST^RENAMED".to_owned());
+        config.uids = UidMode::Remap {
+            seed: Some("secret-seed".to_owned()),
+        };
+        config.changes = vec![super::super::changes::ChangeRow {
+            tag: "StudyDescription".to_owned(),
+            value: "Fixed".to_owned(),
+            ..Default::default()
+        }];
+        config.rules = vec!["(0071,1001)[LO]=x".to_owned()];
+        DeidProfile {
+            name: "Rename trial".to_owned(),
+            config,
+        }
+    }
+
+    #[test]
+    fn export_roundtrips_mode_table_rules_and_seed() {
+        let profile = modify_profile();
+        let text = profile.to_export_json(true).unwrap();
+        assert!(text.contains("dicom-browser-modify-profile"));
+        let back = DeidProfile::from_export_json(&text, "unused").unwrap();
+        assert_eq!(back, profile);
+        assert_eq!(back.config.mode, JobMode::Modify);
+    }
+
+    #[test]
+    fn export_without_the_seed_keeps_uid_replacement() {
+        let text = modify_profile().to_export_json(false).unwrap();
+        assert!(!text.contains("secret-seed"));
+        let back = DeidProfile::from_export_json(&text, "unused").unwrap();
+        assert_eq!(back.config.seed(), None);
+        assert!(matches!(back.config.uids, UidMode::Remap { .. }));
+    }
+
+    #[test]
+    fn import_accepts_bare_profiles_and_configs() {
+        let profile = modify_profile();
+        let bare_profile = serde_json::to_string(&profile).unwrap();
+        assert_eq!(
+            DeidProfile::from_export_json(&bare_profile, "x").unwrap(),
+            profile
+        );
+        let bare_config = serde_json::to_string(&profile.config).unwrap();
+        let back = DeidProfile::from_export_json(&bare_config, "from file").unwrap();
+        assert_eq!(back.name, "from file");
+        assert_eq!(back.config, profile.config);
+    }
+
+    #[test]
+    fn import_refuses_what_it_cannot_read() {
+        assert!(DeidProfile::from_export_json("not json", "x").is_err());
+        assert!(DeidProfile::from_export_json(r#"{"format":"other"}"#, "x").is_err());
+        assert!(DeidProfile::from_export_json(r#"{"hello":1}"#, "x").is_err());
+        let newer = modify_profile()
+            .to_export_json(true)
+            .unwrap()
+            .replace("\"version\": 1", "\"version\": 99");
+        let e = DeidProfile::from_export_json(&newer, "x").unwrap_err();
+        assert!(e.contains("newer version"), "{e}");
     }
 
     /// Full and Modified dates are mutually exclusive options.

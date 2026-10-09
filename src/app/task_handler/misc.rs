@@ -120,18 +120,43 @@ impl DicomBrowserApp {
         }
     }
 
-    /// A *replace the originals* anonymization rewrote files in a folder
-    /// connection. The refresh is not cosmetic: until the archive is
-    /// re-scanned the index still describes the identified data that was
-    /// overwritten (plan-33 §9.3).
-    pub(super) fn on_anonymize_done(&mut self, browser_id: u64, written: usize, failed: usize) {
-        self.status = if failed == 0 {
-            format!("Anonymized {written} instance(s) in place.")
+    /// A *replace the originals* run rewrote files in a folder connection.
+    /// The update is not cosmetic: until the index learns of the rewrite it
+    /// still describes the data that was replaced (plan-33 §9.3). The run
+    /// re-indexed exactly the files it touched (plan-56 §2); only when that
+    /// could not be gathered does the whole tab refresh.
+    pub(super) fn on_anonymize_done(
+        &mut self,
+        browser_id: u64,
+        written: usize,
+        failed: usize,
+        rewrite: Option<Box<crate::app::types::Rewrite>>,
+        ctx: &egui::Context,
+    ) {
+        let mut status = if failed == 0 {
+            format!("Rewrote {written} instance(s) in place; the originals are in the recycle bin.")
         } else {
-            format!("Anonymized {written} instance(s) in place; {failed} failed.")
+            format!(
+                "Rewrote {written} instance(s) in place ({failed} failed); the originals \
+                 are in the recycle bin."
+            )
         };
-        if let Some(bi) = self.browser_idx_by_id(browser_id) {
-            self.refresh_tab_from_backend(bi);
+        match rewrite {
+            Some(rewrite) => {
+                let marked =
+                    self.apply_rewrite(rewrite.updates, &rewrite.touched, &rewrite.sops, None, ctx);
+                if marked > 0 {
+                    status.push_str(&format!(
+                        " {marked} open tab(s) show data from before the change."
+                    ));
+                }
+            }
+            None => {
+                if let Some(bi) = self.browser_idx_by_id(browser_id) {
+                    self.refresh_tab_from_backend(bi);
+                }
+            }
         }
+        self.status = status;
     }
 }

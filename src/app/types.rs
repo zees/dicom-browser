@@ -631,6 +631,9 @@ pub(super) enum TaskResult {
         browser_id: u64,
         written: usize,
         failed: usize,
+        /// The targeted update gathered after re-indexing the rewritten files
+        /// (plan-56 §2). `None` falls back to a full refresh of the tab.
+        rewrite: Option<Box<Rewrite>>,
     },
     /// An attribute tab's *Save* / *Save As* finished (plan-55 §7).
     AttributeSaved {
@@ -667,6 +670,22 @@ pub(super) struct EditTarget {
     pub store: std::sync::Arc<dyn crate::backend::edit::EditableStore>,
     /// The file as loaded (or last saved), for the external-change check.
     pub opened: Option<FileStamp>,
+}
+
+/// Where a bulk run's rewritten files are re-indexed and whose trees learn of
+/// them (plan-56 §2). Gathered on the UI thread when the run starts.
+#[derive(Clone, Default)]
+pub(super) struct RewriteTargets {
+    pub reindex: Option<std::sync::Arc<dyn crate::backend::edit::EditableStore>>,
+    pub targets: Vec<SaveTreeTarget>,
+}
+
+/// What a bulk run's re-index found, for `apply_rewrite`.
+pub(super) struct Rewrite {
+    pub updates: Vec<(u64, FolderUpdate)>,
+    pub touched: Vec<crate::backend::watch::TouchedSeries>,
+    /// SOP Instance UIDs before and after, of every rewritten instance.
+    pub sops: std::collections::HashSet<String>,
 }
 
 /// One folder connection whose index and tree a save has to update.
@@ -898,6 +917,9 @@ pub(super) enum TabContent {
         viewer: Box<AnonymizeTab>,
         backend: std::sync::Arc<dyn crate::backend::DicomBackend>,
         browser_id: u64,
+        /// The connection's reference index (folder sources), for the check
+        /// of references from outside the scope (plan-56 §4).
+        references: Option<std::sync::Arc<dyn crate::backend::references::ReferenceQueryable>>,
     },
     Delete {
         viewer: Box<DeleteTab>,

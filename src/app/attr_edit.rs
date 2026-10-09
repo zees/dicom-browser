@@ -92,7 +92,7 @@ impl DicomBrowserApp {
 
     /// Every open folder connection whose root holds `path`: their index and
     /// tree must learn about the write.
-    fn save_tree_targets(&self, path: &Path) -> Vec<SaveTreeTarget> {
+    pub(super) fn save_tree_targets(&self, path: &Path) -> Vec<SaveTreeTarget> {
         self.browser_tabs
             .iter()
             .filter_map(|t| {
@@ -272,6 +272,58 @@ impl DicomBrowserApp {
     }
 }
 
+/// Re-index rewritten files and gather each affected tree's update. Runs on a
+/// worker thread. Shared by the attribute editor's save (plan-55 §7.2) and the
+/// bulk *Modify / Anonymize* run (plan-56 §2).
+///
+/// `paths` may name files that no longer exist — an original renamed away —
+/// which the re-index treats as removals. The index is one SQLite file shared
+/// by every folder connection, keyed by path, so one re-index serves them
+/// all; each tree then reads its own root's view of the touched studies.
+pub(super) fn gather_rewrite(
+    store: &dyn EditableStore,
+    targets: &[SaveTreeTarget],
+    paths: &[PathBuf],
+) -> (
+    Vec<(u64, FolderUpdate)>,
+    Vec<crate::backend::watch::TouchedSeries>,
+) {
+    let failed = || FolderUpdate {
+        failed: true,
+        ..FolderUpdate::default()
+    };
+    let delta = match store.reindex_files(paths) {
+        Ok(delta) => delta,
+        Err(e) => {
+            log::warn!("[EDIT] re-index after writing failed: {e}");
+            return (
+                targets.iter().map(|t| (t.browser_id, failed())).collect(),
+                Vec::new(),
+            );
+        }
+    };
+    let studies = delta.study_uids();
+    let updates = targets
+        .iter()
+        .map(|t| {
+            let update = match t.watch.refresh_studies(&studies) {
+                Ok(fresh) => FolderUpdate {
+                    touched_studies: studies.clone(),
+                    fresh,
+                    series: Vec::new(),
+                    failed: false,
+                },
+                Err(e) => {
+                    log::warn!("[EDIT] refresh after writing failed: {e}");
+                    failed()
+                }
+            };
+            (t.browser_id, update)
+        })
+        .collect();
+    (updates, delta.touched)
+}
+
 /// Write, re-read, re-index (plan-55 §7.1–7.2). Runs on a worker thread.
 fn save_worker(
     obj: &DefaultDicomObject,
@@ -286,51 +338,11 @@ fn save_worker(
     let written = crate::dicomhelper::open::open_lenient(dest)
         .map_err(|e| format!("the file was written but cannot be read back: {e}"))?;
     let stamp = FileStamp::of(dest);
-
-    let mut touched = Vec::new();
-    let mut updates = Vec::new();
     let indexed = reindex.is_some();
-    // The index is one SQLite file shared by every folder connection, keyed
-    // by path: one re-index serves them all. Each tree then reads its own
-    // root's view of the touched studies.
-    if let Some(store) = reindex {
-        match store.reindex_files(&[dest.to_path_buf()]) {
-            Ok(delta) => {
-                let studies = delta.study_uids();
-                touched = delta.touched;
-                for t in targets {
-                    let update = match t.watch.refresh_studies(&studies) {
-                        Ok(fresh) => FolderUpdate {
-                            touched_studies: studies.clone(),
-                            fresh,
-                            series: Vec::new(),
-                            failed: false,
-                        },
-                        Err(e) => {
-                            log::warn!("[EDIT] refresh after save failed: {e}");
-                            FolderUpdate {
-                                failed: true,
-                                ..FolderUpdate::default()
-                            }
-                        }
-                    };
-                    updates.push((t.browser_id, update));
-                }
-            }
-            Err(e) => {
-                log::warn!("[EDIT] re-index after save failed: {e}");
-                for t in targets {
-                    updates.push((
-                        t.browser_id,
-                        FolderUpdate {
-                            failed: true,
-                            ..FolderUpdate::default()
-                        },
-                    ));
-                }
-            }
-        }
-    }
+    let (updates, touched) = match reindex {
+        Some(store) => gather_rewrite(store, targets, &[dest.to_path_buf()]),
+        None => (Vec::new(), Vec::new()),
+    };
     Ok(SavedInstance {
         path: dest.to_path_buf(),
         obj: written,

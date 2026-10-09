@@ -775,7 +775,7 @@ pub fn patient_menu(
         });
         ui.close();
     }
-    if ui.button("Anonymize…").clicked() {
+    if ui.button("Modify / Anonymize…").clicked() {
         actions.push(TreeAction::Anonymize {
             pi,
             si: None,
@@ -889,7 +889,7 @@ pub fn study_menu(
         });
         ui.close();
     }
-    if ui.button("Anonymize…").clicked() {
+    if ui.button("Modify / Anonymize…").clicked() {
         actions.push(TreeAction::Anonymize {
             pi,
             si: Some(si),
@@ -980,7 +980,7 @@ pub fn series_menu(
         });
         ui.close();
     }
-    if ui.button("Anonymize…").clicked() {
+    if ui.button("Modify / Anonymize…").clicked() {
         actions.push(TreeAction::Anonymize {
             pi,
             si: Some(si),
@@ -1169,7 +1169,7 @@ pub fn instance_menu(
         });
         ui.close();
     }
-    if ui.button("Anonymize…").clicked() {
+    if ui.button("Modify / Anonymize…").clicked() {
         actions.push(TreeAction::Anonymize {
             pi,
             si: Some(si),

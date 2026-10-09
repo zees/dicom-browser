@@ -481,7 +481,8 @@ impl DicomBrowserApp {
                     browser_id,
                     written,
                     failed,
-                } => self.on_anonymize_done(browser_id, written, failed),
+                    rewrite,
+                } => self.on_anonymize_done(browser_id, written, failed, rewrite, ui.ctx()),
             }
         }
         // Out of budget with messages possibly still queued: come straight back
