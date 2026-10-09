@@ -172,6 +172,73 @@ pub fn merge_nodes(left: &[AttrNode], right: &[AttrNode]) -> Vec<DiffRow> {
         .collect()
 }
 
+/// One line per difference between two trees of the *same* object — the
+/// attribute editor's save review (plan-55 §7.1). Paths read
+/// `Sequence › Item 2 › Keyword`; values are shortened.
+pub fn change_lines(before: &[AttrNode], after: &[AttrNode]) -> Vec<String> {
+    fn short(s: &str) -> String {
+        const MAX: usize = 80;
+        let s = s.replace(['\n', '\r'], " ");
+        if s.chars().count() > MAX {
+            format!("{}…", s.chars().take(MAX).collect::<String>())
+        } else {
+            s
+        }
+    }
+    fn label(row: &DiffRow) -> String {
+        let attr = row.right.as_ref().or(row.left.as_ref());
+        let name = attr.map(|a| a.name.as_str()).unwrap_or_default();
+        if name.starts_with("Item ") || name.is_empty() {
+            if name.is_empty() {
+                format!("({:04X},{:04X})", row.tag.group(), row.tag.element())
+            } else {
+                name.to_owned()
+            }
+        } else {
+            name.to_owned()
+        }
+    }
+    fn walk(rows: &[DiffRow], prefix: &str, out: &mut Vec<String>) {
+        for row in rows {
+            let here = if prefix.is_empty() {
+                label(row)
+            } else {
+                format!("{prefix} › {}", label(row))
+            };
+            match (&row.left, &row.right) {
+                (None, Some(r)) => out.push(format!("+ {here} = {}", short(&r.value))),
+                (Some(l), None) => out.push(format!("− {here} (was {})", short(&l.value))),
+                (Some(l), Some(r)) => {
+                    let embedded = row
+                        .children
+                        .iter()
+                        .any(|c| matches!(c.left.as_ref().or(c.right.as_ref()), Some(a) if ["XML", "JSON", "YAML"].contains(&a.vr.as_str())));
+                    if row.children.is_empty() || embedded {
+                        if l.vr != r.vr || l.value != r.value || l.vm != r.vm {
+                            let vr = if l.vr != r.vr {
+                                format!(" [{} → {}]", l.vr, r.vr)
+                            } else {
+                                String::new()
+                            };
+                            out.push(format!(
+                                "~ {here}: {} → {}{vr}",
+                                short(&l.value),
+                                short(&r.value)
+                            ));
+                        }
+                    } else {
+                        walk(&row.children, &here, out);
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&merge_nodes(before, after), "", &mut out);
+    out
+}
+
 fn aggregate_children_status(children: &[DiffRow]) -> FieldStatus {
     let mut has_expected = false;
     for child in children {

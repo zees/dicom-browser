@@ -16,11 +16,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use dicom_object::DefaultDicomObject;
-
 use crate::backend::DicomBackend;
 use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
 use crate::config::StoreLayout;
+use crate::dicomhelper::write::write_atomic;
 use crate::dicomhelper::deident::{
     DatePolicy, DeidReport, Deidentifier, RetainUids, RunReport, UidMapper, UidMode, UidSource,
 };
@@ -263,18 +262,6 @@ fn anonymize_one(
         }
         (None, None) => Err("no destination".to_owned()),
     }
-}
-
-/// Write to `<dest>.tmp` and rename over `dest`, so an interrupted write never
-/// leaves a truncated object behind.
-fn write_atomic(obj: &DefaultDicomObject, dest: &Path) -> Result<(), String> {
-    let tmp = dest.with_extension("dcm.part");
-    obj.write_to_file(&tmp)
-        .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, dest).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("renaming to {}: {e}", dest.display())
-    })
 }
 
 /// `Patient/Study/Series/<new-sop-uid>.dcm`, with every folder name built from

@@ -219,10 +219,16 @@ impl FilesystemBackend {
     /// phase on a network share, so reacting to a handful of changed files must
     /// not pay it. The diff/parse/insert machinery is the same `apply_sync` the
     /// full scan uses; only the way `disk_files` is gathered differs.
+    ///
+    /// `force` re-parses every given *file* even when its mtime matches the
+    /// index. A file this app has just rewritten needs that: mtimes are whole
+    /// seconds, so a second save within the same second looks unchanged
+    /// (plan-55 G3). The watcher never forces.
     pub(super) fn sync_paths_in(
         &self,
         conn: &rusqlite::Connection,
         paths: &[PathBuf],
+        force: bool,
     ) -> Result<IndexDelta, BackendError> {
         // If the root itself is gone -- an unmounted share, a disconnected
         // drive, a renamed folder -- every path under it reads as "removed" and
@@ -287,6 +293,14 @@ impl FilesystemBackend {
         for scope in &scopes {
             db_files.extend(load_file_mtimes_for_root(conn, scope)?);
         }
+        if force {
+            // No real mtime equals this, so `apply_sync` re-parses the file.
+            for path in disk_files.keys() {
+                if let Some(mtime) = db_files.get_mut(path) {
+                    *mtime = i64::MIN;
+                }
+            }
+        }
 
         let total = disk_files.len();
         let mut touched: Vec<TouchedSeries> = Vec::new();
@@ -332,6 +346,19 @@ fn touched_series_for_path(conn: &rusqlite::Connection, path: &str) -> Option<To
         },
     )
     .ok()
+}
+
+/// Drop every reference the instance stored at `path` makes. Keyed by that
+/// row's SOP UID, which is read before the row itself goes or is replaced.
+fn clear_references_of_path(conn: &rusqlite::Connection, path: &str) -> Result<(), BackendError> {
+    conn.execute(
+        "DELETE FROM instance_references \
+         WHERE from_sop_instance_uid = \
+           (SELECT sop_instance_uid FROM instances WHERE file_path = ?1)",
+        params![path],
+    )
+    .map(|_| ())
+    .map_err(|e| BackendError(format!("DB reference cleanup failed: {e}")))
 }
 
 /// Reconcile `db_files` (what the index holds) against `disk_files` (what is on
@@ -381,13 +408,7 @@ fn apply_sync(
         {
             acc.push(t);
         }
-        conn.execute(
-            "DELETE FROM instance_references \
-             WHERE from_sop_instance_uid = \
-               (SELECT sop_instance_uid FROM instances WHERE file_path = ?1)",
-            params![path],
-        )
-        .map_err(|e| BackendError(format!("DB reference cleanup failed: {e}")))?;
+        clear_references_of_path(conn, path)?;
         conn.execute("DELETE FROM instances WHERE file_path = ?1", params![path])
             .map_err(|e| BackendError(format!("DB cleanup failed: {e}")))?;
     }
@@ -449,6 +470,23 @@ fn apply_sync(
             cancelled = Some(e);
             break;
         }
+        // A file the index already has was *rewritten*, not added. Its row may
+        // now describe another patient/study/series, and its references may
+        // have changed or gone, so the old row is retired first (plan-55 G1,
+        // G2): its coordinates count as touched — the series it left must be
+        // refreshed too — and every reference it made is dropped, rather than
+        // only those under sequences the new content still has.
+        let rewritten = db_files.contains_key(&path_str);
+        if rewritten {
+            if let Some(acc) = touched.as_deref_mut()
+                && let Some(t) = touched_series_for_path(conn, &path_str)
+            {
+                acc.push(t);
+            }
+            if let Err(e) = clear_references_of_path(conn, &path_str) {
+                warn!("[FS] scan: {e} (non-fatal)");
+            }
+        }
         match result {
             Some(p) => {
                 for (seq_tag, seq_name, refs) in &p.references {
@@ -471,7 +509,18 @@ fn apply_sync(
                     uncommitted.push(p.record);
                 }
             }
-            None => trace!("FS skipped (not DICOM or missing UIDs): {path_str}"),
+            None => {
+                // A rewrite that no longer parses keeps no stale row behind.
+                if rewritten
+                    && let Err(e) = conn.execute(
+                        "DELETE FROM instances WHERE file_path = ?1",
+                        params![path_str],
+                    )
+                {
+                    warn!("[FS] scan: dropping unparsable {path_str} failed: {e}");
+                }
+                trace!("FS skipped (not DICOM or missing UIDs): {path_str}")
+            }
         }
         sink.progress(FsScanProgress {
             processed,
@@ -576,7 +625,7 @@ impl WatchableRoot for FilesystemBackend {
         if paths.is_empty() {
             return Ok(IndexDelta::default());
         }
-        self.with_db_connection(|conn| self.sync_paths_in(conn, paths))
+        self.with_db_connection(|conn| self.sync_paths_in(conn, paths, false))
     }
 
     /// The shallowest directories under the root that hold this patient's

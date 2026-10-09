@@ -1,10 +1,12 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::dicomhelper::dicom_edit::{AttrPath, EditError, EditOp, apply};
 use crate::dicomhelper::private_attributes::{lookup_private_keyword, private_creator_tag};
 use dicom_core::dictionary::DataDictionary;
 use dicom_core::header::Header;
 use dicom_core::value::{PrimitiveValue, Value as DicomValue};
-use dicom_core::{DataElement, Tag, VR};
+use dicom_core::{Tag, VR};
 use dicom_dictionary_std::StandardDataDictionary;
 use dicom_object::mem::InMemElement;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
@@ -68,6 +70,9 @@ pub struct AttrNode {
     pub children: Vec<AttrNode>,
     /// Whether the node is expanded in the UI.
     pub expanded: bool,
+    /// Where the node lives in the data set (plan-55). Decoded
+    /// XML/JSON/YAML nodes carry the path of the attribute they came from.
+    pub path: AttrPath,
 }
 
 // ---------------------------------------------------------------------------
@@ -84,8 +89,13 @@ fn private_creator_of(obj: &InMemDicomObject, tag: Tag) -> String {
         .unwrap_or_default()
 }
 
-fn node_from_element(obj: &InMemDicomObject, elem: &InMemElement) -> AttrNode {
+fn node_from_element(
+    obj: &InMemDicomObject,
+    elem: &InMemElement,
+    chain: &[(Tag, usize)],
+) -> AttrNode {
     let tag = elem.tag();
+    let path = AttrPath::element(chain, tag);
     let keyword = StandardDataDictionary
         .by_tag(tag)
         .map(|e| e.alias.to_owned())
@@ -99,9 +109,10 @@ fn node_from_element(obj: &InMemDicomObject, elem: &InMemElement) -> AttrNode {
                 .iter()
                 .enumerate()
                 .map(|(i, item_obj)| {
+                    let item_path = AttrPath::item(chain, tag, i);
                     let item_children: Vec<AttrNode> = item_obj
                         .iter()
-                        .map(|e| node_from_element(item_obj, e))
+                        .map(|e| node_from_element(item_obj, e, &item_path.items))
                         .collect();
                     AttrNode {
                         tag,
@@ -109,6 +120,7 @@ fn node_from_element(obj: &InMemDicomObject, elem: &InMemElement) -> AttrNode {
                         value: NodeValue::SequenceItem { index: i },
                         children: item_children,
                         expanded: false,
+                        path: item_path,
                     }
                 })
                 .collect();
@@ -130,6 +142,7 @@ fn node_from_element(obj: &InMemDicomObject, elem: &InMemElement) -> AttrNode {
                 },
                 children,
                 expanded: false,
+                path,
             }
         }
         DicomValue::Primitive(pv) => {
@@ -152,7 +165,9 @@ fn node_from_element(obj: &InMemDicomObject, elem: &InMemElement) -> AttrNode {
             ) {
                 Some(doc) => {
                     display = doc.preview;
-                    doc.nodes
+                    let mut nodes = doc.nodes;
+                    set_path_recursive(&mut nodes, &path);
+                    nodes
                 }
                 None => vec![],
             };
@@ -166,6 +181,7 @@ fn node_from_element(obj: &InMemDicomObject, elem: &InMemElement) -> AttrNode {
                 },
                 children,
                 expanded: false,
+                path,
             }
         }
         DicomValue::PixelSequence(_) => {
@@ -176,8 +192,17 @@ fn node_from_element(obj: &InMemDicomObject, elem: &InMemElement) -> AttrNode {
                 value: NodeValue::Other { vr },
                 children: vec![],
                 expanded: false,
+                path,
             }
         }
+    }
+}
+
+/// Decoded-document nodes point at the attribute they were decoded from.
+fn set_path_recursive(nodes: &mut [AttrNode], path: &AttrPath) {
+    for n in nodes {
+        n.path = path.clone();
+        set_path_recursive(&mut n.children, path);
     }
 }
 
@@ -246,9 +271,48 @@ fn extract_code_from_item_children(children: &[AttrNode]) -> Option<String> {
 }
 
 pub fn build_tree(obj: &InMemDicomObject) -> Vec<AttrNode> {
-    let mut nodes: Vec<AttrNode> = obj.iter().map(|e| node_from_element(obj, e)).collect();
+    let mut nodes: Vec<AttrNode> = obj.iter().map(|e| node_from_element(obj, e, &[])).collect();
     nodes.sort_by_key(|n| n.tag);
     nodes
+}
+
+/// Paths of the expanded rows, decoded-document rows excluded (they share
+/// their attribute's path, so they cannot be told apart by it).
+fn expanded_paths(nodes: &[AttrNode], out: &mut HashSet<AttrPath>) {
+    for n in nodes {
+        if matches!(n.value, NodeValue::Embedded { .. }) {
+            continue;
+        }
+        if n.expanded {
+            out.insert(n.path.clone());
+        }
+        expanded_paths(&n.children, out);
+    }
+}
+
+fn restore_expanded(nodes: &mut [AttrNode], set: &HashSet<AttrPath>) {
+    for n in nodes {
+        if matches!(n.value, NodeValue::Embedded { .. }) {
+            continue;
+        }
+        n.expanded = set.contains(&n.path);
+        restore_expanded(&mut n.children, set);
+    }
+}
+
+/// How an operation renumbers sequence items, for path-keyed UI state:
+/// `(sequence, first affected index, delta)`.
+fn item_shifts(op: &EditOp) -> Vec<(AttrPath, usize, isize)> {
+    match op {
+        EditOp::InsertItem { seq, index, .. } => vec![(seq.clone(), *index, 1)],
+        EditOp::RemoveItem { seq, index } => vec![(seq.clone(), *index, -1)],
+        // A move is a removal then an insertion; the moved item itself loses
+        // its expansion, every other item keeps it.
+        EditOp::MoveItem { seq, from, to } => {
+            vec![(seq.clone(), *from, -1), (seq.clone(), *to, 1)]
+        }
+        EditOp::Put { .. } | EditOp::Remove { .. } => Vec::new(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -259,7 +323,40 @@ pub struct DicomFileState {
     pub path: PathBuf,
     pub obj: DefaultDicomObject,
     pub tree: Vec<AttrNode>,
-    pub dirty: bool,
+    /// Inverses of the edits applied since load or the last save, newest last.
+    undo: Vec<EditOp>,
+    /// Inverses of undone edits, for redo.
+    redo: Vec<EditOp>,
+    /// The tree as loaded or last saved, for the save review.
+    baseline: Vec<AttrNode>,
+    /// SOP Instance UID as loaded or last saved.
+    baseline_sop_uid: String,
+}
+
+fn sop_instance_uid(obj: &InMemDicomObject) -> String {
+    obj.get(Tag(0x0008, 0x0018))
+        .and_then(|e| {
+            e.value()
+                .to_str()
+                .ok()
+                .map(|s| s.trim_end_matches('\0').trim().to_owned())
+        })
+        .unwrap_or_default()
+}
+
+fn find_node<'a>(nodes: &'a [AttrNode], path: &AttrPath) -> Option<&'a AttrNode> {
+    for n in nodes {
+        if matches!(n.value, NodeValue::Embedded { .. }) {
+            continue;
+        }
+        if n.path == *path {
+            return Some(n);
+        }
+        if let Some(found) = find_node(&n.children, path) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 impl DicomFileState {
@@ -271,57 +368,132 @@ impl DicomFileState {
 
     pub fn from_object(path: PathBuf, obj: DefaultDicomObject) -> Self {
         let tree = build_tree(&obj);
+        let baseline_sop_uid = sop_instance_uid(&obj);
         Self {
             path,
             obj,
+            baseline: tree.clone(),
             tree,
-            dirty: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            baseline_sop_uid,
         }
     }
 
-    pub fn save(&mut self) -> Result<(), String> {
-        self.obj
-            .write_to_file(&self.path)
-            .map_err(|e| e.to_string())?;
-        self.dirty = false;
+    /// The tree as loaded or last saved.
+    pub fn baseline(&self) -> &[AttrNode] {
+        &self.baseline
+    }
+
+    pub fn baseline_sop_uid(&self) -> &str {
+        &self.baseline_sop_uid
+    }
+
+    /// The inverses of the pending edits — what they touched.
+    pub fn pending_ops(&self) -> &[EditOp] {
+        &self.undo
+    }
+
+    /// The tree row at `path`.
+    pub fn tree_node(&self, path: &AttrPath) -> Option<&AttrNode> {
+        find_node(&self.tree, path)
+    }
+
+    /// Unsaved edits exist. Undoing every edit makes the file clean again.
+    pub fn is_dirty(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn change_count(&self) -> usize {
+        self.undo.len()
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Apply one edit. On error nothing changed.
+    pub fn edit(&mut self, op: EditOp) -> Result<(), EditError> {
+        let shifts = item_shifts(&op);
+        let inverse = apply(&mut self.obj, op)?;
+        self.undo.push(inverse);
+        self.redo.clear();
+        self.rebuild_tree(&shifts);
         Ok(())
     }
 
-    pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
-        let path = path.as_ref().to_path_buf();
-        self.obj.write_to_file(&path).map_err(|e| e.to_string())?;
+    pub fn undo(&mut self) -> Result<(), EditError> {
+        let Some(op) = self.undo.pop() else {
+            return Ok(());
+        };
+        let shifts = item_shifts(&op);
+        match apply(&mut self.obj, op.clone()) {
+            Ok(inverse) => {
+                self.redo.push(inverse);
+                self.rebuild_tree(&shifts);
+                Ok(())
+            }
+            Err(e) => {
+                self.undo.push(op);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn redo(&mut self) -> Result<(), EditError> {
+        let Some(op) = self.redo.pop() else {
+            return Ok(());
+        };
+        let shifts = item_shifts(&op);
+        match apply(&mut self.obj, op.clone()) {
+            Ok(inverse) => {
+                self.undo.push(inverse);
+                self.rebuild_tree(&shifts);
+                Ok(())
+            }
+            Err(e) => {
+                self.redo.push(op);
+                Err(e)
+            }
+        }
+    }
+
+    /// Adopt `obj` as the clean, saved state of `path` (after a save or a
+    /// reload), keeping which rows are expanded.
+    pub fn replace_saved(&mut self, path: PathBuf, obj: DefaultDicomObject) {
         self.path = path;
-        self.dirty = false;
-        Ok(())
+        self.obj = obj;
+        self.undo.clear();
+        self.redo.clear();
+        self.rebuild_tree(&[]);
+        self.baseline = self.tree.clone();
+        self.baseline_sop_uid = sop_instance_uid(&self.obj);
     }
 
-    /// Update (or insert) a root-level primitive attribute.
-    pub fn set_attribute(&mut self, tag: Tag, vr: VR, value: &str) -> Result<(), String> {
-        let elem: InMemElement = DataElement::new(tag, vr, value.to_owned());
-        self.obj.put(elem);
-        self.dirty = true;
-        self.refresh_tree();
-        Ok(())
-    }
-
-    /// Delete a root-level attribute by tag.
-    pub fn delete_attribute(&mut self, tag: Tag) -> bool {
-        let removed = self.obj.remove_element(tag);
-        if removed {
-            self.dirty = true;
-            self.refresh_tree();
+    /// Rebuild the tree from the object, carrying expansion over by path and
+    /// following the items an operation renumbered.
+    fn rebuild_tree(&mut self, shifts: &[(AttrPath, usize, isize)]) {
+        let mut expanded = HashSet::new();
+        expanded_paths(&self.tree, &mut expanded);
+        for (seq, from, delta) in shifts {
+            expanded = expanded
+                .iter()
+                .filter_map(|p| p.shifted(seq, *from, *delta))
+                .collect();
         }
-        removed
-    }
-
-    pub fn refresh_tree(&mut self) {
         self.tree = build_tree(&self.obj);
+        restore_expanded(&mut self.tree, &expanded);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dicom_core::DataElement;
     use dicom_core::value::PrimitiveValue;
 
     fn node(tree: &[AttrNode], tag: Tag) -> &AttrNode {
@@ -410,7 +582,11 @@ mod tests {
             let mut bytes = vec![0u8; 200_000];
             *bytes.last_mut().unwrap() = last;
             let mut obj = InMemDicomObject::new_empty();
-            obj.put(DataElement::new(tag, VR::OB, PrimitiveValue::U8(bytes.into())));
+            obj.put(DataElement::new(
+                tag,
+                VR::OB,
+                PrimitiveValue::U8(bytes.into()),
+            ));
             display_of(&build_tree(&obj), tag).to_owned()
         };
         assert_eq!(summary(1), summary(1));

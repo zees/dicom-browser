@@ -33,6 +33,7 @@ fn node_from_xml(node: roxmltree::Node) -> AttrNode {
             },
             children: Vec::new(),
             expanded: false,
+            path: Default::default(),
         });
     }
 
@@ -61,5 +62,6 @@ fn node_from_xml(node: roxmltree::Node) -> AttrNode {
         },
         children,
         expanded: false,
+        path: Default::default(),
     }
 }

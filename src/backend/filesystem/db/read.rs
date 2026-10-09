@@ -6,7 +6,9 @@ use crate::backend::BackendError;
 use crate::backend::filesystem::parser::InstanceRecord;
 use crate::backend::references::InstanceReference;
 
-use super::common::{INSTANCE_COLUMNS, instance_from_row, root_scope_params, root_scope_sql};
+use super::common::{
+    INSTANCE_COLUMNS, NEWEST_COPY_FIRST, instance_from_row, root_scope_params, root_scope_sql,
+};
 
 // ---------------------------------------------------------------------------
 // Read
@@ -38,18 +40,31 @@ pub(in crate::backend::filesystem) fn load_file_mtimes_for_root(
 /// `sop_instance_uid` can appear under multiple roots (e.g. after a dataset is
 /// moved). Scoping the lookup to the active root ensures we return the file the
 /// user is actually browsing rather than a stale row from a previous location.
+/// When the root holds the instance more than once, a copy in `prefer`
+/// (`(study_uid, series_uid)`, the node the caller is looking at) wins, then
+/// [`NEWEST_COPY_FIRST`] — the same choice `query_instances` and
+/// [`paths_for_series_in_root`] make, so the file opened is the file the tree
+/// describes (plan-55 G4).
+///
 /// Reachable from `backend_impl.rs` (`get_instance`) and `delete_impl.rs`
 /// (`delete_instances`), outside the `db` module.
 pub(in crate::backend::filesystem) fn file_path_for_sop_in_root(
     conn: &Connection,
     sop_instance_uid: &str,
     root_path_str: &str,
+    prefer: Option<(&str, &str)>,
 ) -> Result<Option<String>, BackendError> {
     let (root_exact, root_prefix) = root_scope_params(root_path_str);
+    let (study, series) = prefer.unwrap_or(("", ""));
     conn.query_row(
-        "SELECT file_path FROM instances \
-         WHERE sop_instance_uid = ?1 AND (file_path = ?2 OR file_path LIKE ?3)",
-        params![sop_instance_uid, root_exact, root_prefix],
+        &format!(
+            "SELECT file_path FROM instances \
+             WHERE sop_instance_uid = ?1 AND (file_path = ?2 OR file_path LIKE ?3) \
+             ORDER BY (study_instance_uid = ?4 AND series_instance_uid = ?5) DESC, \
+                      {NEWEST_COPY_FIRST} \
+             LIMIT 1"
+        ),
+        params![sop_instance_uid, root_exact, root_prefix, study, series],
         |row| row.get::<_, String>(0),
     )
     .optional()
@@ -67,9 +82,9 @@ pub(in crate::backend::filesystem) fn file_path_for_sop_in_root(
 /// `Export/` copy) has one row per copy. Returning both would hand the caller
 /// the same slice twice — for `get_series_objects` that means a volume with
 /// double the slices at unchanged spacing, i.e. an image stretched along the
-/// slice axis. `GROUP BY sop_instance_uid` collapses the copies; the single
-/// `MIN()` aggregate makes SQLite take the bare columns from the same row, so
-/// the chosen path is deterministic rather than whichever row it scanned first.
+/// slice axis. One row per `sop_instance_uid` survives, chosen by
+/// [`NEWEST_COPY_FIRST`] — deterministic, and the same copy `query_instances`
+/// shows and `get_instance` opens.
 pub(in crate::backend::filesystem) fn paths_for_series_in_root(
     conn: &Connection,
     study_instance_uid: &str,
@@ -78,12 +93,15 @@ pub(in crate::backend::filesystem) fn paths_for_series_in_root(
 ) -> Result<Vec<(String, String)>, BackendError> {
     let (root_exact, root_prefix) = root_scope_params(root_path_str);
     let mut stmt = conn
-        .prepare(
-            "SELECT sop_instance_uid, MIN(file_path) FROM instances \
-             WHERE study_instance_uid = ?1 AND series_instance_uid = ?2 \
-               AND (file_path = ?3 OR file_path LIKE ?4) \
-             GROUP BY sop_instance_uid",
-        )
+        .prepare(&format!(
+            "SELECT sop_instance_uid, file_path FROM ( \
+                SELECT sop_instance_uid, file_path, ROW_NUMBER() OVER ( \
+                    PARTITION BY sop_instance_uid ORDER BY {NEWEST_COPY_FIRST}) AS copy_rank \
+                FROM instances \
+                WHERE study_instance_uid = ?1 AND series_instance_uid = ?2 \
+                  AND (file_path = ?3 OR file_path LIKE ?4) \
+             ) WHERE copy_rank = 1"
+        ))
         .map_err(|e| BackendError(format!("DB prepare failed: {e}")))?;
     let rows = stmt
         .query_map(
@@ -312,7 +330,10 @@ mod tests {
     fn mem_db_with_rows(rows: &[(&str, &str)]) -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE instances (file_path TEXT PRIMARY KEY, sop_instance_uid TEXT NOT NULL);",
+            "CREATE TABLE instances (file_path TEXT PRIMARY KEY, sop_instance_uid TEXT NOT NULL,
+                file_mtime INTEGER NOT NULL DEFAULT 0,
+                study_instance_uid TEXT NOT NULL DEFAULT '',
+                series_instance_uid TEXT NOT NULL DEFAULT '');",
         )
         .unwrap();
         for (path, sop) in rows {
@@ -336,8 +357,52 @@ mod tests {
         let conn = mem_db_with_rows(&[(old_path.as_str(), "1.2.3"), (new_path.as_str(), "1.2.3")]);
 
         let root_b = format!("{sep}data{sep}B");
-        let resolved = file_path_for_sop_in_root(&conn, "1.2.3", &root_b).unwrap();
+        let resolved = file_path_for_sop_in_root(&conn, "1.2.3", &root_b, None).unwrap();
         assert_eq!(resolved.as_deref(), Some(new_path.as_str()));
+    }
+
+    #[test]
+    fn duplicate_sop_resolves_to_the_newest_copy_everywhere() {
+        // An edited copy saved next to its original, keeping the SOP UID
+        // (plan-55 G4). The copy's path sorts *first*, so a path-based pick
+        // would choose the original; the newer file must win in all three
+        // lookups — opening, loading the series, and the tree listing.
+        let sep = std::path::MAIN_SEPARATOR;
+        let conn = mem_db_full_schema();
+        let root = format!("{sep}data{sep}R");
+        let original = format!("{root}{sep}z_original.dcm");
+        let copy = format!("{root}{sep}a_copy.dcm");
+        insert_instance(&conn, &rec(&original, "p", "st", "se", "s1"), 100);
+        insert_instance(&conn, &rec(&copy, "p", "st", "se", "s1"), 200);
+
+        let opened = file_path_for_sop_in_root(&conn, "s1", &root, None).unwrap();
+        assert_eq!(opened.as_deref(), Some(copy.as_str()));
+        let series = paths_for_series_in_root(&conn, "st", "se", &root).unwrap();
+        assert_eq!(series, vec![("s1".to_owned(), copy.clone())]);
+
+        // The original touched later wins again: "newest" is the file's mtime.
+        insert_instance(&conn, &rec(&original, "p", "st", "se", "s1"), 300);
+        let opened = file_path_for_sop_in_root(&conn, "s1", &root, None).unwrap();
+        assert_eq!(opened.as_deref(), Some(original.as_str()));
+    }
+
+    #[test]
+    fn duplicate_sop_prefers_the_copy_in_the_requested_series() {
+        // A copy whose SeriesInstanceUID was edited but not its SOP UID shows
+        // up under the new series; opening it from the *old* series node must
+        // still open the file that node describes, even though it is older.
+        let sep = std::path::MAIN_SEPARATOR;
+        let conn = mem_db_full_schema();
+        let root = format!("{sep}data{sep}R");
+        let original = format!("{root}{sep}original.dcm");
+        let moved = format!("{root}{sep}moved.dcm");
+        insert_instance(&conn, &rec(&original, "p", "st", "se_old", "s1"), 100);
+        insert_instance(&conn, &rec(&moved, "p", "st", "se_new", "s1"), 200);
+
+        let from_old = file_path_for_sop_in_root(&conn, "s1", &root, Some(("st", "se_old")));
+        assert_eq!(from_old.unwrap().as_deref(), Some(original.as_str()));
+        let from_new = file_path_for_sop_in_root(&conn, "s1", &root, Some(("st", "se_new")));
+        assert_eq!(from_new.unwrap().as_deref(), Some(moved.as_str()));
     }
 
     #[test]
@@ -349,7 +414,7 @@ mod tests {
         let conn = mem_db_with_rows(&[(old_path.as_str(), "1.2.3")]);
 
         let root_b = format!("{sep}data{sep}B");
-        let resolved = file_path_for_sop_in_root(&conn, "1.2.3", &root_b).unwrap();
+        let resolved = file_path_for_sop_in_root(&conn, "1.2.3", &root_b, None).unwrap();
         assert_eq!(resolved, None);
     }
 
@@ -362,7 +427,7 @@ mod tests {
         let conn = mem_db_with_rows(&[(sibling.as_str(), "1.2.3")]);
 
         let root_b = format!("{sep}data{sep}B");
-        let resolved = file_path_for_sop_in_root(&conn, "1.2.3", &root_b).unwrap();
+        let resolved = file_path_for_sop_in_root(&conn, "1.2.3", &root_b, None).unwrap();
         assert_eq!(resolved, None);
     }
 
@@ -584,7 +649,8 @@ mod tests {
         resolved.sort();
         let sops: Vec<&str> = resolved.iter().map(|(sop, _)| sop.as_str()).collect();
         assert_eq!(sops, vec!["s1", "s2"], "one row per SOP instance");
-        // Deterministic pick: the lexicographically smallest path of each group.
+        // Deterministic pick: equal mtimes, so the lexicographically smallest
+        // path of each group.
         assert_eq!(
             resolved.iter().map(|(_, p)| p.as_str()).collect::<Vec<_>>(),
             vec![

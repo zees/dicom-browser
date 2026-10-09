@@ -138,6 +138,10 @@ pub struct AppSettings {
     /// what is stored rather than merely stopping new writes.
     #[serde(default = "default_archive_tree_cache")]
     pub archive_tree_cache: bool,
+    /// Show the list of changes before the attribute editor writes a file
+    /// (plan-55 §7.1).
+    #[serde(default = "default_review_attribute_saves")]
+    pub review_attribute_saves: bool,
     /// Cap on the archive tree cache, in megabytes. Enforced by evicting whole
     /// snapshots least-recently-used first, at startup.
     #[serde(default = "default_archive_tree_cache_mb")]
@@ -311,6 +315,10 @@ fn default_archive_tree_cache() -> bool {
     true
 }
 
+fn default_review_attribute_saves() -> bool {
+    true
+}
+
 fn default_archive_tree_cache_mb() -> u64 {
     crate::archive_tree_cache::DEFAULT_MAX_BYTES / (1024 * 1024)
 }
@@ -356,6 +364,7 @@ impl Default for AppSettings {
             series_preview_parallel: default_series_preview_parallel(),
             series_preview_cache_mb: default_series_preview_cache_mb(),
             archive_tree_cache: default_archive_tree_cache(),
+            review_attribute_saves: default_review_attribute_saves(),
             archive_tree_cache_mb: default_archive_tree_cache_mb(),
             archive_tree_max_age_hours: default_archive_tree_max_age_hours(),
             instance_cache: false,

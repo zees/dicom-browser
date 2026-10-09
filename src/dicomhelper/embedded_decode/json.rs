@@ -45,6 +45,7 @@ fn node_from_json(keyword: String, value: &serde_json::Value) -> AttrNode {
         },
         children: json_child_nodes(value).unwrap_or_default(),
         expanded: false,
+        path: Default::default(),
     }
 }
 

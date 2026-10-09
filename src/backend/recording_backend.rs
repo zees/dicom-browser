@@ -536,6 +536,8 @@ pub struct RecordedBackend {
     pub watch: Option<Arc<dyn crate::backend::watch::WatchableRoot>>,
     pub changes: Option<Arc<dyn crate::backend::watch::ChangeFeed>>,
     pub delta: Option<Arc<dyn crate::backend::delta::DeltaProbe>>,
+    /// In-place editing (plan-55); never fetches through the decorator.
+    pub edit: Option<Arc<dyn crate::backend::edit::EditableStore>>,
     pub record: Arc<InstanceRecord>,
 }
 
@@ -578,6 +580,7 @@ pub fn build_recording_backend(connection: crate::config::Connection) -> Recorde
         watch: built.watch,
         changes: built.changes,
         delta: built.delta,
+        edit: built.edit,
         record,
     }
 }

@@ -15,6 +15,27 @@ pub(super) fn show_active_tab_content(
     actions: &mut Vec<TabAction>,
 ) {
     if let Some(tab) = tabs.get_mut(active) {
+        if tab.source_changed {
+            let mut dismiss = false;
+            egui::Frame::new()
+                .fill(ui.visuals().warn_fg_color.gamma_multiply(0.15))
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(
+                                "⚠ Data shown here was changed on disk by the attribute editor \
+                                 after this tab loaded it. Close and reopen the tab to see it.",
+                            )
+                            .color(ui.visuals().warn_fg_color),
+                        );
+                        dismiss = ui.small_button("Dismiss").clicked();
+                    });
+                });
+            if dismiss {
+                tab.source_changed = false;
+            }
+        }
         match &mut tab.content {
             TabContent::PatientOverview {
                 viewer,
@@ -63,6 +84,12 @@ pub(super) fn show_active_tab_content(
                     actions.push(TabAction::ViewMlcLeaves {
                         tab_idx: active,
                         beam_number: request.beam_number,
+                    });
+                }
+                if let Some(request) = viewer.take_edit_request() {
+                    actions.push(TabAction::AttributeEdit {
+                        tab_idx: active,
+                        request,
                     });
                 }
             }

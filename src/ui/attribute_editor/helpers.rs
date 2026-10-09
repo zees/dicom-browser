@@ -500,6 +500,7 @@ mod tests {
             },
             children: Vec::new(),
             expanded: false,
+            path: Default::default(),
         }
     }
 
@@ -520,9 +521,11 @@ mod tests {
                     value: NodeValue::SequenceItem { index },
                     children,
                     expanded: true,
+                    path: Default::default(),
                 })
                 .collect(),
             expanded: true,
+            path: Default::default(),
         }
     }
 

@@ -260,6 +260,36 @@ Double-clicking any attribute row in the attribute viewer opens a dialog showing
 - The full tag value, untruncated.
 - For pixel-data tags: a rendered image with **Prev Frame** / **Next Frame** navigation (for multi-frame objects), a frame counter, and window center / window width controls.
 
+### Editing Attributes
+
+Editing is meant for testing and correcting data, by someone who knows the standard. It writes exactly what you enter and nothing else.
+
+**What can be edited.** Only instances opened from a **folder connection** (filesystem backend). Instances from DIMSE, DICOMweb or FHIR archives, files dropped onto the window, and tabs restored from a workspace are read-only; the viewer says why. Open the folder as a connection and reopen the instance from its tree to edit it.
+
+**Edit mode.** Click **✏ Edit** in the attribute tab's header. Edits stay in memory until saved; the header shows **Undo** / **Redo** (Ctrl+Z / Ctrl+Y), the number of pending changes, **Save** (Ctrl+S), **Save As…** and **Revert**. Values with pending edits are tinted orange. In edit mode, double-clicking a value opens the edit panel instead of the detail dialog.
+
+Right-click a row for the edit entries:
+
+| Row | Entries |
+|---|---|
+| Attribute | Edit value…, Insert attribute here…, Add sequence here…, Empty value, Delete attribute; for binary values also Export value… and Replace value from file… |
+| Sequence | Add empty item, Insert attribute here…, Add sequence here…, Delete sequence |
+| Sequence item | Insert attribute in this item…, Add sequence in this item…, Insert item before/after ▸ (copy with values · copy with values stripped · empty item), Move item up/down, Delete item |
+
+A stripped copy keeps every attribute with an empty value, and each nested sequence keeps one stripped item as a template of its shape.
+
+**The edit panel** shows the tag, VR and value. Multiple values are separated by `\`. Numeric VRs (US, FL, AT, …) are stored as numbers, not text. Binary values up to 64 KiB can be edited in **Dec** or **Hex**; OB/UN values that hold an XML/JSON/YAML document can be edited as **Text**, and must still parse as a document. A value that cannot be encoded at all (letters in a US, text the data set's character set cannot represent) blocks *Apply*. Everything else — a malformed date, an over-long string, a lowercase CS, a private tag without its Private Creator — is shown as a warning and saved as entered.
+
+**What is never changed for you.** No UID is generated or propagated. The file meta group (0002) is written exactly as read, even after you edit SOP Instance UID. No Private Creator, character set or MIME type is added or adjusted. Files are never moved or renamed.
+
+**Larger binary values** (Pixel Data, Encapsulated Document, anything over 64 KiB) are exported to a file and replaced from one. *Export value…* works in read-only tabs too; encapsulated Pixel Data is exported one file per fragment. Replacing native Pixel Data with a file of the wrong size gives a warning and is accepted. Replacing encapsulated (compressed) Pixel Data is not supported.
+
+**Saving.** *Save* overwrites the file the instance came from; *Save As…* writes a new file and leaves the original untouched — the tab then edits the copy. With **Settings → General → Review changes before the attribute editor writes a file** (on by default) a list of the changes is shown first. If the file changed on disk since it was opened, you choose between overwriting it, reloading it (discarding your edits) and cancelling. Closing a tab or the application with unsaved edits asks first.
+
+After a save, every browser tree showing that folder is updated (an instance whose Patient ID or Study/Series Instance UID was edited moves to its new place), cached RT bundle and thumbnail data for the affected studies is dropped, and other open tabs that show the changed data say so — reopen them to see the change.
+
+**Same SOP Instance UID twice.** A *Save As* into the same folder without changing SOP Instance UID leaves two files with one UID. The tree shows one entry for them: the most recently written file. The save review warns about this.
+
 ### Diff Viewer
 
 Side-by-side comparison of two DICOM instances. Differences are colour-coded:

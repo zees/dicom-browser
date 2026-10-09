@@ -11,8 +11,8 @@ use dicom_object::DefaultDicomObject;
 use log::{debug, error, info, warn};
 
 use super::db::{
-    file_path_for_sop_in_root, finalize_db_connection, open_db, paths_for_series_in_root,
-    root_scope_params, series_for_study_in_root,
+    NEWEST_COPY_FIRST, file_path_for_sop_in_root, finalize_db_connection, open_db,
+    paths_for_series_in_root, root_scope_params, series_for_study_in_root,
 };
 use super::parser::{
     InstanceRecord, group_into_patients, instance_attributes_from_record, record_matches_query,
@@ -163,26 +163,29 @@ impl DicomBackend for FilesystemBackend {
         //
         // Root scoping alone isn't enough: the table is keyed by `file_path`, so
         // a dataset holding two copies of the same SOP instance *under one root*
-        // still yields two rows. `GROUP BY sop_instance_uid` collapses them to
-        // the one instance they represent (mirroring `paths_for_series_in_root`,
-        // which the retrieval path uses); the trailing `MIN(file_path)` is the
-        // single aggregate that makes SQLite draw the bare columns from one
-        // consistent row, and is otherwise unused.
+        // still yields two rows. They collapse to the one instance they
+        // represent, drawn from the copy `NEWEST_COPY_FIRST` picks — the same
+        // copy `paths_for_series_in_root` loads and `get_instance` opens
+        // (plan-55 G4).
         let root_path_str = normalize_path_sep(self.root_path.to_string_lossy().into_owned());
         let (root_exact, root_prefix) = root_scope_params(&root_path_str);
         self.with_db_connection(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT sop_instance_uid, sop_class_uid, instance_number,
                         structure_set_label, structure_set_name, structure_set_date, structure_set_time,
                         rt_plan_label, rt_plan_name, rt_plan_description, rt_plan_date, rt_plan_time,
                         plan_intent, treatment_site,
                         content_date, content_time, dose_type, dose_comment, dose_summation_type,
-                        image_position_patient, rows, columns, MIN(file_path)
-                 FROM instances
-                 WHERE study_instance_uid = ?1 AND series_instance_uid = ?2
-                   AND (file_path = ?3 OR file_path LIKE ?4)
-                 GROUP BY sop_instance_uid",
-            ).map_err(|e| BackendError(e.to_string()))?;
+                        image_position_patient, rows, columns
+                 FROM (
+                    SELECT *, ROW_NUMBER() OVER (
+                        PARTITION BY sop_instance_uid ORDER BY {NEWEST_COPY_FIRST}) AS copy_rank
+                    FROM instances
+                    WHERE study_instance_uid = ?1 AND series_instance_uid = ?2
+                      AND (file_path = ?3 OR file_path LIKE ?4)
+                 )
+                 WHERE copy_rank = 1",
+            )).map_err(|e| BackendError(e.to_string()))?;
 
             let instances: Vec<Instance> = stmt
                 .query_map(params![study_instance_uid, series_instance_uid, root_exact, root_prefix], |row| {
@@ -240,8 +243,8 @@ impl DicomBackend for FilesystemBackend {
 
     fn get_instance(
         &self,
-        _study_instance_uid: &str,
-        _series_instance_uid: &str,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
         sop_instance_uid: &str,
         _sop_class_uid: &str,
     ) -> Result<PathBuf, BackendError> {
@@ -249,9 +252,12 @@ impl DicomBackend for FilesystemBackend {
         // Scope the lookup to the active root: the shared cache DB may hold a
         // stale row for this SOP under a previous location (e.g. after the
         // dataset was moved), and an unscoped query could return that dead path.
+        // The study/series the caller came from picks between copies of one
+        // SOP instance that sit in different series (plan-55 G4).
         let root_path_str = normalize_path_sep(self.root_path.to_string_lossy().into_owned());
+        let prefer = Some((study_instance_uid, series_instance_uid));
         self.with_db_connection(|conn| {
-            let path_str = file_path_for_sop_in_root(conn, sop_instance_uid, &root_path_str)?
+            let path_str = file_path_for_sop_in_root(conn, sop_instance_uid, &root_path_str, prefer)?
                 .ok_or_else(|| {
                     BackendError(format!("Instance not found in cache: {sop_instance_uid}"))
                 })?;

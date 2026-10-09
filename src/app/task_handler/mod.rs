@@ -2,6 +2,7 @@ use super::DicomBrowserApp;
 use super::types::TaskResult;
 
 mod archive_cache;
+mod attr_saved;
 mod browser;
 mod misc;
 mod patient_reload;
@@ -207,7 +208,11 @@ impl DicomBrowserApp {
                     series_desc,
                     inst_num,
                     result,
-                } => self.on_instance_file_ready(tab_id, series_desc, inst_num, result),
+                    edit_path,
+                } => self.on_instance_file_ready(tab_id, series_desc, inst_num, result, edit_path),
+                TaskResult::AttributeSaved { tab_id, result } => {
+                    self.on_attribute_saved(tab_id, result, ui.ctx())
+                }
                 TaskResult::SeriesViewerWl { tab_id, wc, ww } => {
                     self.on_series_viewer_wl(tab_id, wc, ww)
                 }

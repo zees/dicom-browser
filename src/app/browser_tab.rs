@@ -102,6 +102,9 @@ pub(super) struct BrowserTab {
     /// Only populated for backends whose storage is a watchable directory tree
     /// (filesystem). Drives the folder watcher (plan-35).
     pub watch_backend: Option<Arc<dyn crate::backend::watch::WatchableRoot>>,
+    /// Only populated for backends whose instances may be edited in place
+    /// (filesystem). Makes attribute tabs opened from here editable (plan-55).
+    pub edit_backend: Option<Arc<dyn crate::backend::edit::EditableStore>>,
     /// Only populated for backends that can report server-side changes
     /// (DICOMweb). Drives the change poller (plan-41).
     pub change_backend: Option<Arc<dyn crate::backend::watch::ChangeFeed>>,
@@ -223,6 +226,7 @@ impl BrowserTab {
             reference_backend: None,
             delete_backend: None,
             watch_backend: None,
+            edit_backend: None,
             change_backend: None,
             delta_backend: None,
             snapshot_key: None,

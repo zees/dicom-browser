@@ -4,6 +4,7 @@ pub mod delete;
 pub mod delta;
 pub mod dicomweb;
 pub mod dimse;
+pub mod edit;
 pub mod fhir;
 pub mod filesystem;
 pub mod recording_backend;
@@ -40,6 +41,7 @@ use std::sync::Arc;
 
 use crate::backend::delete::DeleteCapable;
 use crate::backend::delta::DeltaProbe;
+use crate::backend::edit::EditableStore;
 use crate::backend::references::ReferenceQueryable;
 use crate::backend::watch::{ChangeFeed, WatchableRoot};
 use crate::config::Connection;
@@ -68,6 +70,9 @@ pub struct BuiltBackend {
     /// is the single place the per-connection opt-out is honoured (plan-46
     /// §6.3).
     pub delta: Option<Arc<dyn DeltaProbe>>,
+    /// Instances that may be edited in place: the filesystem backend only
+    /// (plan-55).
+    pub edit: Option<Arc<dyn EditableStore>>,
 }
 
 /// Instantiate the runtime backend(s) for a connection. Centralizes the
@@ -86,6 +91,7 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
             watch: None,
             changes: None,
             delta: None,
+            edit: None,
         },
         Connection::DicomWeb(cfg) => {
             let dw = Arc::new(dicomweb::DicomwebBackend::new(cfg));
@@ -96,6 +102,7 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
                 backend: dw as Arc<dyn DicomBackend>,
                 reference: None,
                 watch: None,
+                edit: None,
             }
         }
         Connection::Fhir(cfg) => BuiltBackend {
@@ -105,6 +112,7 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
             watch: None,
             changes: None,
             delta: None,
+            edit: None,
         },
         Connection::FileSystem(cfg) => {
             let db_path = crate::config::config_dir().join("filesystem_cache.db");
@@ -113,6 +121,7 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
                 reference: Some(Arc::clone(&fs) as Arc<dyn ReferenceQueryable>),
                 delete: Some(Arc::clone(&fs) as Arc<dyn DeleteCapable>),
                 watch: Some(Arc::clone(&fs) as Arc<dyn WatchableRoot>),
+                edit: Some(Arc::clone(&fs) as Arc<dyn EditableStore>),
                 changes: None,
                 delta: None,
                 backend: fs as Arc<dyn DicomBackend>,

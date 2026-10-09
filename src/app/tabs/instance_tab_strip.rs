@@ -92,6 +92,12 @@ pub(in crate::app) enum TabAction {
         tab_idx: usize,
         actions: Vec<crate::ui::tree_view::TreeAction>,
     },
+    /// The attribute editor in tab `tab_idx` asks for a save, a reload or to
+    /// be closed (plan-55).
+    AttributeEdit {
+        tab_idx: usize,
+        request: crate::ui::attribute_editor::EditRequest,
+    },
 }
 
 /// Draw the instance tab strip and the active tab's content.
@@ -199,6 +205,10 @@ pub(in crate::app) fn show_instance_tabs(
                 if i == keep {
                     continue;
                 }
+                // A tab with unsaved attribute edits stays open.
+                if matches!(&tabs[i].content, TabContent::Attribute { viewer, .. } if viewer.is_dirty()) {
+                    continue;
+                }
                 tabs.remove(i);
                 if i < keep {
                     keep -= 1;
@@ -220,6 +230,14 @@ pub(in crate::app) fn show_instance_tabs(
 /// is left. Indices above the removed one shift down by one.
 fn close_tab(tabs: &mut Vec<ViewerTab>, active_tab: &mut usize, visible: &[usize], idx: usize) {
     if idx >= tabs.len() {
+        return;
+    }
+    // Unsaved attribute edits are not thrown away by a click on ✕: the tab
+    // comes to the front and asks (plan-55 §4).
+    if let TabContent::Attribute { viewer, .. } = &mut tabs[idx].content
+        && !viewer.request_close()
+    {
+        *active_tab = idx;
         return;
     }
     // Pick the successor *before* the removal shifts the indices.
@@ -393,7 +411,11 @@ fn draw_one_tab(
         Pos2::new(close_rect.left() - MENU_SIZE / 2.0, rect.center().y),
         Vec2::new(MENU_SIZE, CLOSE_SIZE),
     );
-    let menu_resp = ui.interact(menu_rect, ui.id().with("tab_menu").with(tab.id), Sense::click());
+    let menu_resp = ui.interact(
+        menu_rect,
+        ui.id().with("tab_menu").with(tab.id),
+        Sense::click(),
+    );
     let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&menu_resp));
 
     let hovered = body_resp.hovered() && !close_resp.hovered() && !menu_resp.hovered();
@@ -807,6 +829,7 @@ mod tests {
             detail: None,
             origin_address: String::new(),
             group: TabGroup::Unresolved,
+            source_changed: false,
             content: TabContent::FhirNotifications {
                 viewer: Box::new(
                     crate::ui::fhir_notifications_view::FhirNotificationsView::default(),

@@ -103,6 +103,7 @@ fn node_from_yaml(keyword: String, value: &serde_yaml_ng::Value) -> AttrNode {
         },
         children: yaml_child_nodes(value).unwrap_or_default(),
         expanded: false,
+        path: Default::default(),
     }
 }
 

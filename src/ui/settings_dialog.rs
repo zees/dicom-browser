@@ -156,6 +156,8 @@ pub struct SettingsDialog {
     archive_tree_cache: bool,
     archive_tree_cache_mb: u64,
     archive_tree_max_age_hours: u64,
+    /// Show the change list before the attribute editor writes (plan-55).
+    review_attribute_saves: bool,
     /// True once the user turned the master switch off in this session, so the
     /// stored trees are wiped on Save rather than merely orphaned.
     archive_tree_cache_turned_off: bool,
@@ -229,6 +231,7 @@ impl Default for SettingsDialog {
             archive_tree_cache: true,
             archive_tree_cache_mb: 256,
             archive_tree_max_age_hours: 24,
+            review_attribute_saves: true,
             archive_tree_cache_turned_off: false,
             archive_tree_stats: None,
             instance_cache: false,
@@ -275,6 +278,7 @@ impl SettingsDialog {
         self.preview_cache_stats = None;
         self.rt_cache_stats = None;
         self.archive_tree_cache = s.archive_tree_cache;
+        self.review_attribute_saves = s.review_attribute_saves;
         self.archive_tree_cache_mb = s.archive_tree_cache_mb;
         self.archive_tree_max_age_hours = s.archive_tree_max_age_hours;
         self.archive_tree_cache_turned_off = false;
@@ -465,6 +469,14 @@ impl SettingsDialog {
         let before = self.disable_splash;
         ui.checkbox(&mut self.disable_splash, "Disable splash screen");
         if self.disable_splash != before {
+            self.dirty = true;
+        }
+        let before = self.review_attribute_saves;
+        ui.checkbox(
+            &mut self.review_attribute_saves,
+            "Review changes before the attribute editor writes a file",
+        );
+        if self.review_attribute_saves != before {
             self.dirty = true;
         }
 
@@ -1512,6 +1524,10 @@ The next connect to each archive queries it in full.",
 
     pub fn applied_archive_tree_cache(&self) -> bool {
         self.archive_tree_cache
+    }
+
+    pub fn applied_review_attribute_saves(&self) -> bool {
+        self.review_attribute_saves
     }
 
     pub fn applied_archive_tree_cache_mb(&self) -> u64 {

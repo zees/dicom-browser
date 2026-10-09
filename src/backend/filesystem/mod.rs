@@ -3,6 +3,7 @@ mod parser;
 
 mod backend_impl;
 mod delete_impl;
+mod edit_impl;
 mod references;
 mod scan;
 
