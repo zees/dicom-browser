@@ -28,6 +28,7 @@ use crate::dicomhelper::deident::{
     BirthDateMode, ChangeAction, ChangeRow, DateMode, DeidConfig, DeidProfiles, JobMode, Preset,
     PrivateMode, ReplaceMode, RunReport, UidMode, parse_job_rules, rules,
 };
+use crate::ui::attribute_lookup_dialog::AttributeLookupDialog;
 use crate::ui::scope_tree::ScopeTree;
 
 /// The hierarchy level the tab was opened on.
@@ -283,6 +284,10 @@ pub struct AnonymizeTab {
     /// edit, together with the parse errors shown beside it.
     rules_text: String,
     rule_errors: Vec<rules::RuleError>,
+    /// Lookup dialog that inserts a tag into the rule text, at the selection
+    /// last seen in the editor (char indices, sorted).
+    rules_lookup: AttributeLookupDialog,
+    rules_selection: (usize, usize),
 
     /// Saved configurations, loaded once when the tab opens. Two tabs open at
     /// the same time each hold their own copy and a save writes the whole file,
@@ -360,6 +365,11 @@ impl AnonymizeTab {
             folder_refused: None,
             rules_text: String::new(),
             rule_errors: Vec::new(),
+            rules_lookup: AttributeLookupDialog::picker(egui::Id::new((
+                "anon_rules_lookup",
+                Arc::as_ptr(&cancel) as usize,
+            ))),
+            rules_selection: (0, 0),
             config,
             profiles: DeidProfiles::load_or_default(),
             active_profile: None,
@@ -915,6 +925,7 @@ impl AnonymizeTab {
     /// with the config it now shows.
     fn apply_config(&mut self, config: DeidConfig, profile: Option<String>) {
         self.rules_text = config.rules.join("\n");
+        self.rules_selection = (0, 0);
         self.config = config;
         self.reparse_rules();
         self.active_profile = profile;
@@ -1545,6 +1556,7 @@ impl AnonymizeTab {
     }
 
     fn show_rules(&mut self, ui: &mut Ui) {
+        let editor_id = ui.make_persistent_id("anon_rules_text");
         ui.collapsing("Advanced: rule text", |ui| {
             ui.label(
                 RichText::new(
@@ -1557,17 +1569,28 @@ impl AnonymizeTab {
                 )
                 .weak(),
             );
-            let resp = ui.add(
-                egui::TextEdit::multiline(&mut self.rules_text)
-                    .desired_rows(4)
-                    .desired_width(f32::INFINITY)
-                    .code_editor()
-                    .hint_text("(0008,1030)=Study description"),
-            );
-            if resp.changed() {
-                self.config.rules = self.rules_text.lines().map(|l| l.to_owned()).collect();
-                self.reparse_rules();
-                self.touched();
+            if ui
+                .button("🔍 Insert attribute…")
+                .on_hover_text(
+                    "Search the DICOM dictionary by name and insert the tag at the cursor",
+                )
+                .clicked()
+            {
+                self.rules_lookup.open();
+            }
+            let output = egui::TextEdit::multiline(&mut self.rules_text)
+                .id(editor_id)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY)
+                .code_editor()
+                .hint_text("(0008,1030)=Study description")
+                .show(ui);
+            if let Some(range) = output.cursor_range {
+                let [a, b] = range.sorted_cursors();
+                self.rules_selection = (a.index.0, b.index.0);
+            }
+            if output.response.changed() {
+                self.rules_changed();
             }
             for err in self
                 .rule_errors
@@ -1577,6 +1600,36 @@ impl AnonymizeTab {
                 ui.label(RichText::new(format!("⚠ {err}")).color(Color32::RED));
             }
         });
+        if let Some(tag) = self.rules_lookup.show(ui.ctx()) {
+            self.insert_rule_tag(ui.ctx(), editor_id, &tag);
+        }
+    }
+
+    fn rules_changed(&mut self) {
+        self.config.rules = self.rules_text.lines().map(|l| l.to_owned()).collect();
+        self.reparse_rules();
+        self.touched();
+    }
+
+    /// Replace the editor's last selection with `tag` and put the cursor
+    /// after it, so a following pick extends a sequence path.
+    fn insert_rule_tag(&mut self, ctx: &egui::Context, editor_id: egui::Id, tag: &str) {
+        let text = &self.rules_text;
+        let byte_at = |ci: usize| text.char_indices().nth(ci).map_or(text.len(), |(b, _)| b);
+        let (start, end) = self.rules_selection;
+        let (start_b, end_b) = (byte_at(start), byte_at(end));
+        self.rules_text.replace_range(start_b..end_b, tag);
+        let cursor = start + tag.chars().count();
+        self.rules_selection = (cursor, cursor);
+        let mut state = egui::text_edit::TextEditState::load(ctx, editor_id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(cursor),
+            )));
+        state.store(ctx, editor_id);
+        ctx.memory_mut(|m| m.request_focus(editor_id));
+        self.rules_changed();
     }
 
     // ── Scope warnings (plan-56 §4) ───────────────────────────────────────

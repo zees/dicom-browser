@@ -7,6 +7,9 @@ pub struct AttributeLookupDialog {
     pub open: bool,
     query: String,
     results: Vec<(String, String, String)>, // (name, tag, vr)
+    /// Set for a dialog that fills a text field: every row gets an *Insert*
+    /// button, and `show` returns the tag it picked.
+    picker_id: Option<egui::Id>,
 }
 
 /// DICOM PS3.5 definitions for all standard VRs, plus context-dependent forms.
@@ -114,6 +117,15 @@ fn vr_tooltip(vr: &str) -> &'static str {
 }
 
 impl AttributeLookupDialog {
+    /// A dialog that picks a tag for a text field. `id` keeps its window
+    /// apart from the menu's dialog and from other pickers.
+    pub fn picker(id: egui::Id) -> Self {
+        Self {
+            picker_id: Some(id),
+            ..Self::default()
+        }
+    }
+
     pub fn open(&mut self) {
         self.open = true;
         self.query.clear();
@@ -142,19 +154,33 @@ impl AttributeLookupDialog {
         self.results = matches;
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) {
+    /// Draws the dialog. In picker mode, returns the tag `"(GGGG,EEEE)"` whose
+    /// *Insert* button was clicked this frame; the dialog stays open so a
+    /// sequence path can be built one tag at a time.
+    pub fn show(&mut self, ctx: &egui::Context) -> Option<String> {
         if !self.open {
-            return;
+            return None;
         }
+        let picker = self.picker_id.is_some();
+        let mut picked = None;
         let mut open = self.open;
         egui::Window::new("Lookup DICOM Attribute")
-            .id(egui::Id::new("attribute_lookup_dialog"))
+            .id(self
+                .picker_id
+                .unwrap_or_else(|| egui::Id::new("attribute_lookup_dialog")))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
             .default_size([560.0, 420.0])
             .show(ctx, |ui| {
                 ui.label("Search by name or tag fragment (min. 3 characters):");
+                if picker {
+                    ui.label(
+                        egui::RichText::new("Insert puts the tag at the text cursor.")
+                            .weak()
+                            .small(),
+                    );
+                }
                 ui.add_space(4.0);
                 let response = ui.add(
                     TextEdit::singleline(&mut self.query)
@@ -178,13 +204,16 @@ impl AttributeLookupDialog {
                     ui.add_space(4.0);
                     ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                         Grid::new("lookup_results")
-                            .num_columns(3)
+                            .num_columns(if picker { 4 } else { 3 })
                             .spacing([16.0, 4.0])
                             .striped(true)
                             .show(ui, |ui| {
                                 ui.strong("Name");
                                 ui.strong("Tag");
                                 ui.strong("VR");
+                                if picker {
+                                    ui.label("");
+                                }
                                 ui.end_row();
                                 for (name, tag, vr) in &self.results {
                                     ui.label(name);
@@ -194,6 +223,14 @@ impl AttributeLookupDialog {
                                     if !tooltip.is_empty() {
                                         vr_label.on_hover_text(tooltip);
                                     }
+                                    if picker
+                                        && ui
+                                            .small_button("Insert")
+                                            .on_hover_text("Insert this tag at the cursor")
+                                            .clicked()
+                                    {
+                                        picked = Some(tag.clone());
+                                    }
                                     ui.end_row();
                                 }
                             });
@@ -201,5 +238,6 @@ impl AttributeLookupDialog {
                 }
             });
         self.open = open;
+        picked
     }
 }
