@@ -7,7 +7,7 @@ use crate::backend::delta::{DeltaOutcome, DeltaProbe, ProbeState};
 use crate::backend::watch::ChangedScope;
 use crate::backend::{
     BackendError, DicomBackend, LoadState, NavigationTarget, Patient, QueryCancel, StudyQuery,
-    StudyQueryObserver, looks_like_address_input, resolve_address,
+    StudyQueryObserver, address_problem, looks_like_address_input, resolve_address,
 };
 use crate::config::{ArchiveCacheMode, Config, Connection};
 use crate::ui::attribute_editor::AttributeEditorDialog;
@@ -283,6 +283,11 @@ impl DicomBrowserApp {
         let addr = self.browser_tabs[tab_idx].address.trim().to_owned();
         if addr.is_empty() {
             self.status = "Address is empty".to_owned();
+            return;
+        }
+        if let Some(problem) = address_problem(&addr) {
+            log::warn!("Not connecting to '{addr}': {problem}");
+            self.status = problem;
             return;
         }
 
