@@ -198,7 +198,36 @@ pub(super) fn render_registration_overlay(
         render_deformable_info(ui, &info);
     } else if let Some(m) = viewer.reg_matrix_fwd.as_ref() {
         render_rigid_components(ui, &decompose_rigid(m));
+        ui.add_space(4.0);
+        ui.label(RichText::new("Matrix").small()).on_hover_text(
+            "Frame of Reference Transformation Matrix of the secondary image set \
+             (secondary → Registered Frame of Reference): as stored in the Spatial \
+             Registration object, or with your edits applied.",
+        );
+        render_matrix(ui, "reg_matrix", m);
     }
+}
+
+/// A 4×4 matrix, row by row, as it appears in the DICOM attribute.
+fn render_matrix(ui: &mut Ui, id: &str, m: &[[f32; 4]; 4]) {
+    egui::Grid::new(id)
+        .num_columns(4)
+        .spacing([6.0, 0.0])
+        .show(ui, |ui| {
+            for row in m {
+                for &v in row {
+                    ui.label(RichText::new(fmt_matrix_entry(v)).small().monospace());
+                }
+                ui.end_row();
+            }
+        });
+}
+
+/// Six decimals, right-aligned to a common width; float noise below the
+/// display resolution shows as `+0.000000` rather than `-0.000000`.
+fn fmt_matrix_entry(v: f32) -> String {
+    let v = if v.abs() < 5e-7 { 0.0 } else { v };
+    format!("{v:>+12.6}")
 }
 
 /// Deformation-field display controls (plan-51 phase 2): arrows and grid,
