@@ -696,6 +696,7 @@ mod tests {
             description: String::new(),
             treatment_machine_name: String::new(),
             source_axis_distance_mm: Some(1000.0),
+            beam_type: String::new(),
             treatment_delivery_type: "TREATMENT".into(),
             mlc: None,
             control_points: cps

@@ -1119,6 +1119,7 @@ mod tests {
             description: String::new(),
             treatment_machine_name: String::new(),
             source_axis_distance_mm: Some(1000.0),
+            beam_type: String::new(),
             treatment_delivery_type: "TREATMENT".to_owned(),
             mlc: Some(mlc),
             control_points: cps,

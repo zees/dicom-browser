@@ -41,6 +41,7 @@ const TAG_BEAM_NUMBER: Tag = Tag(0x300A, 0x00C0);
 const TAG_BEAM_NAME: Tag = Tag(0x300A, 0x00C2);
 const TAG_BEAM_DESCRIPTION: Tag = Tag(0x300A, 0x00C3);
 const TAG_TREATMENT_MACHINE_NAME: Tag = Tag(0x300A, 0x00B2);
+const TAG_BEAM_TYPE: Tag = Tag(0x300A, 0x00C4);
 const TAG_TREATMENT_DELIVERY_TYPE: Tag = Tag(0x300A, 0x00CE);
 const TAG_SOURCE_AXIS_DISTANCE: Tag = Tag(0x300A, 0x00B4);
 const TAG_BEAM_LIMITING_DEVICE_SEQ: Tag = Tag(0x300A, 0x00B6);
@@ -764,6 +765,7 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
         name: beam_name,
         description: item_str(obj, TAG_BEAM_DESCRIPTION),
         treatment_machine_name: item_str(obj, TAG_TREATMENT_MACHINE_NAME),
+        beam_type: item_str(obj, TAG_BEAM_TYPE),
         treatment_delivery_type: item_str(obj, TAG_TREATMENT_DELIVERY_TYPE),
         mlc: mlc_definition,
         control_points,

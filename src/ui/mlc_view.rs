@@ -285,17 +285,6 @@ fn draw_mlc_view(ui: &mut Ui, state: &mut MlcView) {
     ui.allocate_rect(outer, Sense::hover());
 }
 
-/// Classify a beam as a rotating arc or a static field. The model carries no
-/// Beam Type tag, so the technique is derived from how far the gantry actually
-/// travels across the control points.
-fn beam_technique(beam: &RtPlanBeam) -> &'static str {
-    if beam.gantry_trajectory().is_arc() {
-        "ARC"
-    } else {
-        "STATIC"
-    }
-}
-
 fn beam_display_name(beam: &RtPlanBeam) -> String {
     if beam.name.is_empty() {
         format!("Beam {}", beam.number)
@@ -387,7 +376,7 @@ fn draw_beam_table(ui: &mut Ui, state: &mut MlcView) {
                 .body(|mut body| {
                     for (i, beam) in plan.beams.iter().enumerate() {
                         let name = beam_display_name(beam);
-                        let tech = beam_technique(beam);
+                        let tech = beam.beam_type.as_str();
                         let g_start = beam
                             .control_points
                             .first()
@@ -559,7 +548,7 @@ fn draw_center(ui: &mut Ui, state: &mut MlcView) {
         let cp_count = beam.control_points.len();
         let cp_idx = cp_idx.min(cp_count.saturating_sub(1));
         let cp = &beam.control_points[cp_idx];
-        let is_arc = beam_technique(beam) == "ARC";
+        let is_arc = beam.gantry_trajectory().is_arc();
 
         let beam_label = if beam.name.is_empty() {
             format!("Beam {}", beam.number)
