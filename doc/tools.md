@@ -71,6 +71,60 @@ Drop a `.zip` file that contains DICOM objects onto the application window. The 
 
 ---
 
+## Modify / Anonymize
+
+Opened from **Modify / Anonymize…** on any tree node (patient, study, series or instance). It changes every instance in the scope at once — to rename a patient, fix a description across a study, add or delete attributes wherever they occur — or de-identifies them. The scope is the same selection tree as *Create ZIP*.
+
+This is a tool for testing and correcting data. It writes what you configure and nothing else.
+
+**Mode** (top of the tab):
+
+- **Modify** (default) — no confidentiality profile, nothing stamped into the data. Only the settings below and the change list change anything. Preset: *Modify only* (everything kept).
+- **De-identify (PS3.15)** — the Basic Application Level Confidentiality Profile with the options you choose, stamped into every object (PatientIdentityRemoved, DeidentificationMethod…). Presets: *Full de-identification*, *Research*, *Pseudonymize only*.
+
+Switching the mode loads that mode's default preset and keeps the change list and the rule text.
+
+**Profiles** — the *Profile* combo lists the presets of the current mode and your saved profiles (*(modify)* marks Modify profiles, 🔑 those carrying a UID seed). **Save as…** keeps the current settings under a name; **Delete** removes the selected one.
+**Export…** writes the current settings — mode, options, change table and rules — to a `.json` file; if they carry a UID seed you choose whether it goes into the file (it lets anyone with the file and the source data recompute the UID mapping). **Import…** reads such a file, adds it to your saved profiles and loads it; a name already used by a different profile gets *(imported)* appended instead of overwriting it.
+
+**Settings:**
+
+| Setting | Modify | De-identify |
+|---|---|---|
+| Patient Name / ID | Keep, Remove or Replace with… | Remove or Replace with… |
+| Accession Number / Study ID / other IDs | emptied when ticked | replaced when ticked |
+| Birth date | Keep, Year only or Remove | Remove, Year only or Keep |
+| UIDs | Retain, or replace consistently (seeded) | same |
+| Dates | Keep, or shift (fixed, random, to an anchor) | also Remove |
+| Private attributes | Retain all, Retain safe, Remove all | same |
+| Patient characteristics, device/institution identity, clean descriptors | — | profile options |
+
+**Changes** — a table, one row per change:
+
+- **Where** — empty for the top level, or the sequence to descend into, e.g. `(3006,0020)->`. Every item of the sequence unless written `:n` (item *n*), e.g. `(3006,0039):2->(3006,0040)->`.
+- **Attribute** — a keyword (`StudyDescription`) or a tag (`(0008,1030)`, `00081030`); the resolved tag and keyword are shown beside it.
+- **VR** — leave empty to use the attribute's own VR, or the dictionary's. Needed for private tags (e.g. `LO`).
+- **Action** — *Set* (create or overwrite), *Replace if present*, *Add if absent*, *Empty*, *Delete*.
+- **Value** — `\` separates multiple values. Macros: `${uid}`, `${today}`, `${patient_id}`, `${patient_name}`, `${keep}`.
+
+**Advanced: rule text** — the same changes as text, one per line, applied after the table: `path=value`, `path?=value` (replace if present), `path+=value` (add if absent), `-path` (delete), with `[VR]` after the last tag when needed, e.g. `(0071,1001)[LO]=text`.
+
+**Scope warnings** (below patient level): the tab warns when patient attributes change but the patient's other studies would keep their old values, when study attributes change below study level, and when UIDs are replaced while objects outside the scope still reference the old ones. **Check references from outside the scope** (folder connections) lists those objects. **Widen scope to the patient / study** opens a new tab on the wider scope with the same settings.
+
+**👁 Preview first selected instance** runs the settings on one retrieved instance and lists what would change, with values. It writes nothing.
+
+**Output** — no destination is pre-selected:
+
+- **Replace the originals in this folder** (folder connections only; whole scope; confirmed). The originals are moved to the **recycle bin**, so a run can be undone from the operating system. A file whose SOP Instance UID changes is renamed `<new UID>.dcm`; with retained UIDs it keeps its name. Afterwards every tree open on the folder is updated in place, and open tabs showing the changed data say so.
+- **Another folder…** / **Download to folder…** — writes `Patient/Study/Series/<SOP UID>.dcm`, with folder names from the written values.
+- **Zip archive…**
+
+**Run report** — *Save run report…* after a run. In Modify mode it lists, per attribute, the action, how many instances it affected and up to five *before → after* values. In De-identify mode it records no values, only tags, actions and counts, plus the PS3.15 option codes the objects claim.
+
+Not covered: pixel data is never changed (burned-in text survives), and the de-identification is not certified — review the output before releasing it.
+
+---
+
 ## XML Data View
 
 Some DICOM attributes carry embedded XML (for example structured content in text VRs such as ST/LT/UT, or XML wrapped in binary VRs such as OB/OW). The browser detects well-formed XML automatically and lets you expand it as a nested tree in the [attribute viewer](main_window.md#query-attributes-mode-default) — the same way a DICOM sequence expands. Element and attribute names appear as child rows with their values, and you can fold/unfold elements individually. No special action is required; the decoded XML simply becomes expandable wherever it is present, including within the [Diff Viewer](main_window.md#diff-viewer).

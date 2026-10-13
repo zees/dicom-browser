@@ -134,6 +134,7 @@ impl DicomBrowserApp {
                     ),
                     viewer: Box::new(AttributeEditorDialog::default()),
                     loading: true,
+                    edit: self.edit_target_of(self.active_browser),
                 },
             })
         };
@@ -149,14 +150,23 @@ impl DicomBrowserApp {
                 .as_ref()
                 .unwrap(),
         );
+        // Only an attribute tab is edited; an SR tab ignores the path.
+        let edit_store = self.browser_tabs[self.active_browser].edit_backend.clone();
         std::thread::spawn(move || {
             let result =
                 backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid);
+            let edit_path = crate::app::attr_edit::locate_for_edit(
+                edit_store.as_ref(),
+                &study_uid,
+                &series_uid,
+                &sop_uid,
+            );
             let _ = tx.send(TaskResult::InstanceFileReady {
                 series_desc,
                 inst_num,
                 tab_id,
                 result,
+                edit_path,
             });
             ctx.request_repaint();
         });
@@ -224,6 +234,7 @@ impl DicomBrowserApp {
                 inst_num,
                 tab_id,
                 result,
+                edit_path: None,
             });
             ctx.request_repaint();
         });

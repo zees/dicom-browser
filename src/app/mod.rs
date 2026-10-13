@@ -5,6 +5,7 @@ use eframe::CreationContext;
 
 mod anonymize_worker;
 mod app_ui;
+mod attr_edit;
 mod browser_tab;
 mod bundle_image_sets;
 pub(crate) mod change_poll;
@@ -128,6 +129,13 @@ pub struct DicomBrowserApp {
     // a full sweep before one runs regardless of what a probe says.
     archive_tree_cache: bool,
     archive_tree_max_age_hours: u64,
+
+    // Attribute editor (plan-55). Mirrors AppSettings.
+    review_attribute_saves: bool,
+    /// The window was asked to close while attribute tabs held unsaved edits.
+    quit_confirm: bool,
+    /// The user chose to quit anyway; the next close request goes through.
+    quit_confirmed: bool,
 
     // Status bar message
     status: String,
@@ -371,6 +379,9 @@ impl DicomBrowserApp {
             series_preview_parallel: app_settings.series_preview_parallel,
             archive_tree_cache: app_settings.archive_tree_cache,
             archive_tree_max_age_hours: app_settings.archive_tree_max_age_hours,
+            review_attribute_saves: app_settings.review_attribute_saves,
+            quit_confirm: false,
+            quit_confirmed: false,
             status: if preload_file.is_some() {
                 "File opened for viewing.".to_owned()
             } else {

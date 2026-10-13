@@ -617,7 +617,7 @@ impl DicomBrowserApp {
                     rtstruct_series_uid,
                     rtstruct_sop_uid,
                     rtstruct_sop_class_uid,
-                    rt_images,
+                    rt_image_locations,
                 } => {
                     if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();
@@ -666,7 +666,7 @@ impl DicomBrowserApp {
                     );
                     self.set_loaded_instances(tab_id, instances);
                     self.set_rt_bundle_display_info(tab_id, Some(&plan_sop), None, None);
-                    self.set_rt_image_refs(tab_id, rt_images);
+                    self.set_rt_image_locations(tab_id, rt_image_locations);
                 }
                 TreeAction::ViewRtDose {
                     pi,
@@ -683,7 +683,7 @@ impl DicomBrowserApp {
                     rtstruct_series_uid,
                     rtstruct_sop_uid,
                     rtstruct_sop_class_uid,
-                    rt_images,
+                    rt_image_locations,
                 } => {
                     if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();
@@ -861,7 +861,7 @@ impl DicomBrowserApp {
                         Some(&dose_sop_for_lookup),
                         None,
                     );
-                    self.set_rt_image_refs(tab_id, rt_images);
+                    self.set_rt_image_locations(tab_id, rt_image_locations);
                     // Install the dose list for the selection UI (no-op when
                     // the bundle has fewer than two doses).
                     if let Some(tab) = self.tab_by_id_mut(tab_id)
@@ -918,6 +918,7 @@ impl DicomBrowserApp {
                             ),
                             viewer: Box::new(AttributeEditorDialog::default()),
                             loading: true,
+                            edit: self.edit_target_of(self.active_browser),
                         },
                     });
                     self.active_tab = tab_idx;
@@ -931,6 +932,7 @@ impl DicomBrowserApp {
                             .as_ref()
                             .unwrap(),
                     );
+                    let edit_store = self.browser_tabs[self.active_browser].edit_backend.clone();
                     std::thread::spawn(move || {
                         let result = backend.get_instance_object(
                             &study_uid,
@@ -938,11 +940,18 @@ impl DicomBrowserApp {
                             &sop_uid,
                             &sop_class_uid,
                         );
+                        let edit_path = crate::app::attr_edit::locate_for_edit(
+                            edit_store.as_ref(),
+                            &study_uid,
+                            &series_uid,
+                            &sop_uid,
+                        );
                         let _ = tx.send(TaskResult::InstanceFileReady {
                             series_desc,
                             inst_num,
                             tab_id,
                             result,
+                            edit_path,
                         });
                         ctx.request_repaint();
                     });
@@ -1004,6 +1013,7 @@ impl DicomBrowserApp {
                             ),
                             viewer: Box::new(AttributeEditorDialog::default()),
                             loading: true,
+                            edit: self.edit_target_of(self.active_browser),
                         },
                     });
                     self.active_tab = tab_idx;
@@ -1017,6 +1027,7 @@ impl DicomBrowserApp {
                             .as_ref()
                             .unwrap(),
                     );
+                    let edit_store = self.browser_tabs[self.active_browser].edit_backend.clone();
                     let series_desc = modality.clone();
                     std::thread::spawn(move || {
                         let result = backend.get_instance_object(
@@ -1025,11 +1036,18 @@ impl DicomBrowserApp {
                             &sop_uid,
                             &sop_class_uid,
                         );
+                        let edit_path = crate::app::attr_edit::locate_for_edit(
+                            edit_store.as_ref(),
+                            &study_uid,
+                            &series_uid,
+                            &sop_uid,
+                        );
                         let _ = tx.send(TaskResult::InstanceFileReady {
                             series_desc,
                             inst_num: String::new(),
                             tab_id,
                             result,
+                            edit_path,
                         });
                         ctx.request_repaint();
                     });

@@ -7,7 +7,7 @@ use crate::backend::delta::{DeltaOutcome, DeltaProbe, ProbeState};
 use crate::backend::watch::ChangedScope;
 use crate::backend::{
     BackendError, DicomBackend, LoadState, NavigationTarget, Patient, QueryCancel, StudyQuery,
-    StudyQueryObserver, looks_like_address_input, resolve_address,
+    StudyQueryObserver, address_problem, looks_like_address_input, resolve_address,
 };
 use crate::config::{ArchiveCacheMode, Config, Connection};
 use crate::ui::attribute_editor::AttributeEditorDialog;
@@ -285,6 +285,11 @@ impl DicomBrowserApp {
             self.status = "Address is empty".to_owned();
             return;
         }
+        if let Some(problem) = address_problem(&addr) {
+            log::warn!("Not connecting to '{addr}': {problem}");
+            self.status = problem;
+            return;
+        }
 
         let resolved = resolve_address(&addr, &self.address_bar.history);
         // Connecting to another archive (or for the first time), as opposed to
@@ -304,6 +309,7 @@ impl DicomBrowserApp {
         tab.reference_backend = None;
         tab.delete_backend = None;
         tab.watch_backend = None;
+        tab.edit_backend = None;
         tab.change_backend = None;
         tab.delta_backend = None;
         tab.snapshot_key = None;
@@ -341,6 +347,7 @@ impl DicomBrowserApp {
         tab.reference_backend = built.reference;
         tab.delete_backend = built.delete;
         tab.watch_backend = built.watch;
+        tab.edit_backend = built.edit;
         tab.change_backend = built.changes;
         tab.delta_backend = built.delta;
         tab.instance_record = built.record;
@@ -1260,6 +1267,7 @@ impl DicomBrowserApp {
                     ),
                     viewer: Box::new(AttributeEditorDialog::default()),
                     loading: true,
+                    edit: self.edit_target_of(tab_idx),
                 },
             });
             self.active_tab = new_tab_idx;
@@ -1272,15 +1280,23 @@ impl DicomBrowserApp {
                     .as_ref()
                     .expect("backend should exist"),
             );
+            let edit_store = self.browser_tabs[tab_idx].edit_backend.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 let result =
                     backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid);
+                let edit_path = super::attr_edit::locate_for_edit(
+                    edit_store.as_ref(),
+                    &study_uid,
+                    &series_uid,
+                    &sop_uid,
+                );
                 let _ = tx.send(TaskResult::InstanceFileReady {
                     series_desc,
                     inst_num,
                     tab_id: new_tab_id,
                     result,
+                    edit_path,
                 });
                 ctx.request_repaint();
             });

@@ -341,6 +341,7 @@ impl DicomBrowserApp {
         bt.reference_backend = built.reference;
         bt.delete_backend = built.delete;
         bt.watch_backend = built.watch;
+        bt.edit_backend = built.edit;
         bt.change_backend = built.changes;
         bt.instance_record = built.record;
         bt.backend = Some(built.backend);
@@ -427,6 +428,7 @@ impl DicomBrowserApp {
         bt.reference_backend = built.reference;
         bt.delete_backend = built.delete;
         bt.watch_backend = built.watch;
+        bt.edit_backend = built.edit;
         bt.change_backend = built.changes;
         bt.instance_record = built.record;
         bt.backend = Some(built.backend);
@@ -911,6 +913,9 @@ impl DicomBrowserApp {
                 specialized_view: SpecializedViewAction::for_instance("", &sop_class_uid),
                 viewer: Box::new(AttributeEditorDialog::default()),
                 loading: true,
+                // A restored tab is read-only; reopening it from a folder
+                // connection's tree makes it editable.
+                edit: None,
             }
         };
         let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
@@ -933,6 +938,7 @@ impl DicomBrowserApp {
                 inst_num: String::new(),
                 tab_id,
                 result,
+                edit_path: None,
             });
             ctx.request_repaint();
         });

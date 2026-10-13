@@ -1,5 +1,6 @@
 use super::AttributeEditorDialog;
 use super::detail_dialog::{AttributeDetailState, ViewMode};
+use super::edit::{EditAction, edit_menu, modified_color, touched_paths};
 use super::helpers::{
     SELECTED_TEXT_COLOR, VALUE_PREVIEW_MAX_CHARS, collect_visible_rows, copy_attr_selection,
     enclosing_item_attrs, highlighted_label, prim_val, row_context_menu,
@@ -28,6 +29,16 @@ impl AttributeEditorDialog {
         } else {
             return;
         };
+
+        // Edit mode (plan-55): the context menu's edit entries, the tint of
+        // rows with pending edits, and double-click opening the edit panel.
+        let edit_mode = self.edit.mode && !self.edit.saving;
+        let touched = self
+            .file
+            .as_ref()
+            .map(|f| touched_paths(f.pending_ops()))
+            .unwrap_or_default();
+        let mut edit_action: Option<EditAction> = None;
 
         {
             let mut toggle_row_idx: Option<usize> = None;
@@ -211,11 +222,17 @@ impl AttributeEditorDialog {
                                     }
                                 };
 
-                                let val_color = match &node.value {
-                                    NodeValue::Primitive { vr, .. } | NodeValue::Other { vr } => {
-                                        tc.for_vr(vr)
+                                let val_color = if !matches!(node.value, NodeValue::Embedded { .. })
+                                    && touched.contains(&node.path)
+                                {
+                                    Some(modified_color())
+                                } else {
+                                    match &node.value {
+                                        NodeValue::Primitive { vr, .. } | NodeValue::Other { vr } => {
+                                            tc.for_vr(vr)
+                                        }
+                                        _ => None,
                                     }
-                                    _ => None,
                                 };
 
                                 let row_coord = row_idx + 1;
@@ -248,7 +265,8 @@ impl AttributeEditorDialog {
                                             instance_sop_class_uid.as_deref(),
                                             &rows,
                                             row_idx,
-                                        )
+                                        );
+                                        edit_menu(ui, node, edit_mode, &mut edit_action);
                                     });
                                     let sel = in_selection(prev_anchor, prev_cursor, row_coord, 0);
                                     if sel {
@@ -308,7 +326,8 @@ impl AttributeEditorDialog {
                                             instance_sop_class_uid.as_deref(),
                                             &rows,
                                             row_idx,
-                                        )
+                                        );
+                                        edit_menu(ui, node, edit_mode, &mut edit_action);
                                     });
                                     let sel = in_selection(prev_anchor, prev_cursor, row_coord, 1);
                                     if sel {
@@ -356,7 +375,8 @@ impl AttributeEditorDialog {
                                             instance_sop_class_uid.as_deref(),
                                             &rows,
                                             row_idx,
-                                        )
+                                        );
+                                        edit_menu(ui, node, edit_mode, &mut edit_action);
                                     });
                                     let sel = in_selection(prev_anchor, prev_cursor, row_coord, 2);
                                     if sel {
@@ -404,7 +424,8 @@ impl AttributeEditorDialog {
                                             instance_sop_class_uid.as_deref(),
                                             &rows,
                                             row_idx,
-                                        )
+                                        );
+                                        edit_menu(ui, node, edit_mode, &mut edit_action);
                                     });
                                     let sel = in_selection(prev_anchor, prev_cursor, row_coord, 3);
                                     if sel {
@@ -452,7 +473,8 @@ impl AttributeEditorDialog {
                                             instance_sop_class_uid.as_deref(),
                                             &rows,
                                             row_idx,
-                                        )
+                                        );
+                                        edit_menu(ui, node, edit_mode, &mut edit_action);
                                     });
                                     let sel = in_selection(prev_anchor, prev_cursor, row_coord, 4);
                                     if sel {
@@ -472,7 +494,12 @@ impl AttributeEditorDialog {
                                     highlighted_label(ui, &val_str, &search_query, sel, val_color);
                                 });
 
-                                if row_double_clicked {
+                                if row_double_clicked
+                                    && edit_mode
+                                    && matches!(node.value, NodeValue::Primitive { .. })
+                                {
+                                    edit_action = Some(EditAction::EditValue(node.path.clone()));
+                                } else if row_double_clicked {
                                     match &node.value {
                                         NodeValue::Primitive {
                                             vr,
@@ -565,6 +592,9 @@ impl AttributeEditorDialog {
                     pixel_decode_attempted: false,
                 });
             }
+        }
+        if let Some(action) = edit_action {
+            self.apply_edit_action(action);
         }
     }
 }

@@ -72,6 +72,11 @@ impl DicomBrowserApp {
             Some(o) => viewer.open_object(path.clone(), o),
             None => viewer.open_file(&path),
         }
+        // A loose file belongs to no backend, so it is not editable (plan-55
+        // decision 1); opening its folder as a connection makes it so.
+        viewer.set_edit_capability(crate::ui::attribute_editor::EditCapability::ReadOnly(
+            super::attr_edit::READ_ONLY_NOT_FOLDER.to_owned(),
+        ));
         let (label, detail) = match title {
             Some(title) => (title.label, title.detail),
             None => ("FS".to_owned(), None),
@@ -97,6 +102,7 @@ impl DicomBrowserApp {
                 specialized_view,
                 viewer: Box::new(viewer),
                 loading: false,
+                edit: None,
             },
         });
         self.active_tab = self.instance_tabs.len() - 1;

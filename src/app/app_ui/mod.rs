@@ -31,6 +31,7 @@ impl eframe::App for DicomBrowserApp {
 
         self.handle_os_drop(ui.ctx());
         self.process_background_results(ui);
+        self.guard_unsaved_edits_on_close(ui.ctx());
 
         // One-time background sweep of all configured FHIR servers: discover our
         // subscriptions and reactivate any the server dropped, so the webhook is
@@ -227,6 +228,13 @@ impl eframe::App for DicomBrowserApp {
             s.series_preview_parallel = self.settings_dialog.applied_series_preview_parallel();
             s.series_preview_cache_mb = self.settings_dialog.applied_series_preview_cache_mb();
             s.archive_tree_cache = self.settings_dialog.applied_archive_tree_cache();
+            s.review_attribute_saves = self.settings_dialog.applied_review_attribute_saves();
+            self.review_attribute_saves = s.review_attribute_saves;
+            for tab in &mut self.instance_tabs {
+                if let TabContent::Attribute { viewer, .. } = &mut tab.content {
+                    viewer.set_review_before_save(s.review_attribute_saves);
+                }
+            }
             s.archive_tree_cache_mb = self.settings_dialog.applied_archive_tree_cache_mb();
             s.archive_tree_max_age_hours =
                 self.settings_dialog.applied_archive_tree_max_age_hours();

@@ -1,14 +1,26 @@
-//! What one instance's de-identification changed.
+//! What one instance's de-identification or modification changed.
 //!
-//! **The report never records values.** It carries tags, actions and value
-//! *lengths* only. A report that quoted the original values would be a PHI
-//! leak the moment it was exported or shown in a log, which defeats the tool.
+//! **A de-identification report never records values.** It carries tags,
+//! actions and value *lengths* only. A report that quoted the original values
+//! would be a PHI leak the moment it was exported or shown in a log, which
+//! defeats the tool.
+//!
+//! A *modification* report (plan-56) does record `before → after` values,
+//! because there the values are the point: the user renamed a patient and
+//! wants to see that the rename happened. The engine fills them only in
+//! Modify mode.
 
 use std::collections::{HashMap, HashSet};
 
 use dicom_core::Tag;
 
+use super::config::JobMode;
 use super::profile::Action;
+
+/// Longest value quoted in a modification report.
+const MAX_REPORT_VALUE_CHARS: usize = 64;
+/// Distinct `before → after` examples kept per attribute row.
+const MAX_REPORT_EXAMPLES: usize = 5;
 
 /// One attribute the engine acted on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +33,8 @@ pub struct DeidChange {
     pub before_len: usize,
     /// Value length in bytes afterwards; 0 for a removed attribute.
     pub after_len: usize,
+    /// The values, in Modify mode only (see the module docs).
+    pub values: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -53,6 +67,11 @@ pub struct AttributeSummary {
     pub occurrences: usize,
     /// Deepest sequence nesting it was found at; 0 = top level only.
     pub max_depth: u8,
+    /// Up to [`MAX_REPORT_EXAMPLES`] distinct `before → after` pairs with how
+    /// often each occurred. Modify mode only; empty otherwise.
+    pub examples: Vec<((String, String), usize)>,
+    /// More distinct pairs than were kept.
+    pub more_examples: bool,
 }
 
 /// What a whole job did, aggregated.
@@ -66,6 +85,8 @@ pub struct AttributeSummary {
 /// it.
 #[derive(Debug, Clone, Default)]
 pub struct RunReport {
+    /// Modify or de-identify: decides the title and whether values appear.
+    pub mode: JobMode,
     /// Local time the job started, `YYYY-MM-DD HH:MM:SS`.
     pub started: String,
     /// The preset or saved profile the settings came from.
@@ -109,6 +130,16 @@ impl RunReport {
             entry.max_depth = entry.max_depth.max(change.depth);
             if seen.insert(key) {
                 entry.instances += 1;
+            }
+            if let Some((before, after)) = &change.values {
+                let pair = (short(before), short(after));
+                if let Some((_, count)) = entry.examples.iter_mut().find(|(p, _)| *p == pair) {
+                    *count += 1;
+                } else if entry.examples.len() < MAX_REPORT_EXAMPLES {
+                    entry.examples.push((pair, 1));
+                } else {
+                    entry.more_examples = true;
+                }
             }
         }
         for note in &report.notes {
@@ -160,6 +191,9 @@ impl RunReport {
     /// The attribute table is still a plain pipe table, so a spreadsheet import
     /// is a paste away.
     pub fn to_markdown(&self) -> String {
+        if self.mode == JobMode::Modify {
+            return self.to_markdown_modify();
+        }
         let mut out = String::new();
         out.push_str("# De-identification run report\n\n");
         out.push_str(&format!("- **Run:** {}\n", self.started));
@@ -238,6 +272,102 @@ impl RunReport {
         );
         out
     }
+
+    /// The Modify-mode report: what changed, with values (plan-56 §1.4).
+    fn to_markdown_modify(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# Modification run report\n\n");
+        out.push_str(&format!("- **Run:** {}\n", self.started));
+        out.push_str(&format!("- **Settings:** {}\n", self.profile));
+        out.push_str(&format!("- **Destination:** {}\n", self.destination));
+        out.push_str(&format!(
+            "- **Instances:** {} written, {} failed\n",
+            self.instances_written, self.instances_failed
+        ));
+        out.push_str(&format!(
+            "- **Attribute actions:** {}\n",
+            self.total_changes()
+        ));
+
+        out.push_str("\n## Attributes\n\n");
+        out.push_str(
+            "| Tag | Keyword | Action | Instances | Occurrences | Values (before → after) |\n",
+        );
+        out.push_str("|---|---|---|---:|---:|---|\n");
+        for (tag, action, summary) in self.rows() {
+            let key = format!("({:04X},{:04X})", tag.group(), tag.element());
+            let keyword = crate::dicom_attribute_lookup::global_lookup()
+                .entries
+                .get(&key)
+                .map(|(name, _vr)| name.clone())
+                .unwrap_or_else(|| "(private or unknown)".to_owned());
+            let mut values: Vec<String> = summary
+                .examples
+                .iter()
+                .map(|((before, after), count)| {
+                    let n = if *count > 1 {
+                        format!(" ×{count}")
+                    } else {
+                        String::new()
+                    };
+                    format!("`{}` → `{}`{n}", md_cell(before), md_cell(after))
+                })
+                .collect();
+            if summary.more_examples {
+                values.push("…".to_owned());
+            }
+            out.push_str(&format!(
+                "| {key} | {keyword} | {action} | {} | {} | {} |\n",
+                summary.instances,
+                summary.occurrences,
+                values.join("<br>")
+            ));
+        }
+
+        let notes = self.note_rows();
+        if !notes.is_empty() {
+            out.push_str("\n## Notes\n\n");
+            for (text, count) in notes {
+                out.push_str(&format!("- ({count}×) {text}\n"));
+            }
+        }
+        if !self.failures.is_empty() {
+            out.push_str("\n## Failures\n\n");
+            for (sop_uid, error) in &self.failures {
+                out.push_str(&format!("- `{sop_uid}` — {error}\n"));
+            }
+        }
+        out.push_str(
+            "\n---\n\nA modification run applies no confidentiality profile and claims \
+             nothing about patient identity. Values are quoted as written, up to five \
+             distinct examples per attribute.\n",
+        );
+        out
+    }
+}
+
+/// A value for the report: at most [`MAX_REPORT_VALUE_CHARS`] characters.
+fn short(value: &str) -> String {
+    let value = value.trim_end_matches(['\0', ' ']);
+    if value.chars().count() > MAX_REPORT_VALUE_CHARS {
+        format!(
+            "{}…",
+            value
+                .chars()
+                .take(MAX_REPORT_VALUE_CHARS)
+                .collect::<String>()
+        )
+    } else {
+        value.to_owned()
+    }
+}
+
+/// Keep a value from breaking the Markdown table.
+fn md_cell(value: &str) -> String {
+    value
+        .replace('|', "\\|")
+        .replace(['\n', '\r'], " ")
+        .replace('`', "'")
 }
 
 impl DeidReport {
@@ -255,6 +385,27 @@ impl DeidReport {
             action,
             before_len,
             after_len,
+            values: None,
+        });
+    }
+
+    /// Record a change with its values. The engine calls this only in Modify
+    /// mode; a de-identification never carries values.
+    pub fn record_values(
+        &mut self,
+        tag: Tag,
+        depth: u8,
+        action: Action,
+        before: String,
+        after: String,
+    ) {
+        self.changes.push(DeidChange {
+            tag,
+            depth,
+            action,
+            before_len: before.len(),
+            after_len: after.len(),
+            values: Some((before, after)),
         });
     }
 

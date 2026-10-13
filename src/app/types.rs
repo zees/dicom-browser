@@ -41,6 +41,10 @@ pub struct RtBundleUpdate {
     /// Retrieval progress: set on every `RtBundlesProgress`, `None` on the
     /// cached and final updates.
     pub progress: Option<crate::model::RtFetchProgress>,
+    /// Every RT Image the live query listed in the scope, located but never
+    /// retrieved. A viewed bundle resolves its plan's DRR references against
+    /// it once the plan has loaded (plan-57 §7). Empty before Phase A.
+    pub image_locations: std::sync::Arc<crate::model::RtImageLocations>,
 }
 
 /// Everything the in-place tree update needs, gathered on a worker thread so
@@ -216,6 +220,9 @@ pub(super) enum TaskResult {
         series_desc: String,
         inst_num: String,
         result: Result<DefaultDicomObject, BackendError>,
+        /// The instance's own file, when it was opened from a folder
+        /// connection that may edit it (plan-55 §1).
+        edit_path: Option<std::path::PathBuf>,
     },
     /// Initial window/level determined for a series viewer tab.
     SeriesViewerWl {
@@ -363,6 +370,9 @@ pub(super) enum TaskResult {
     RtPlanReady {
         tab_id: TabId,
         plan: RtPlan,
+        /// The DRRs the plan's beams reference (plan-57 §7), resolved by the
+        /// tab against the RT Images its bundle located.
+        image_refs: Vec<crate::model::RtPlanImageRef>,
     },
     /// Parsed RT Plan for the in-pane MLC Viewer tab. `None` when the plan could
     /// not be fetched or parsed — the tab reports that rather than spinning.
@@ -628,7 +638,87 @@ pub(super) enum TaskResult {
         browser_id: u64,
         written: usize,
         failed: usize,
+        /// The targeted update gathered after re-indexing the rewritten files
+        /// (plan-56 §2). `None` falls back to a full refresh of the tab.
+        rewrite: Option<Box<Rewrite>>,
     },
+    /// An attribute tab's *Save* / *Save As* finished (plan-55 §7).
+    AttributeSaved {
+        tab_id: TabId,
+        result: Result<Box<SavedInstance>, String>,
+    },
+}
+
+/// Size and modification time of a file when it was loaded, to notice that
+/// someone else rewrote it before a save overwrites their change (plan-55
+/// §7.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FileStamp {
+    pub modified: Option<std::time::SystemTime>,
+    pub len: u64,
+}
+
+impl FileStamp {
+    pub fn of(path: &std::path::Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        })
+    }
+}
+
+/// What makes an attribute tab editable: it was opened from a folder
+/// connection whose index located the instance's file (plan-55 §1).
+#[derive(Clone)]
+pub(super) struct EditTarget {
+    /// The folder connection's store. Held, not looked up through the browser
+    /// tab, so a save still re-indexes after that tab was closed.
+    pub store: std::sync::Arc<dyn crate::backend::edit::EditableStore>,
+    /// The file as loaded (or last saved), for the external-change check.
+    pub opened: Option<FileStamp>,
+}
+
+/// Where a bulk run's rewritten files are re-indexed and whose trees learn of
+/// them (plan-56 §2). Gathered on the UI thread when the run starts.
+#[derive(Clone, Default)]
+pub(super) struct RewriteTargets {
+    pub reindex: Option<std::sync::Arc<dyn crate::backend::edit::EditableStore>>,
+    pub targets: Vec<SaveTreeTarget>,
+}
+
+/// What a bulk run's re-index found, for `apply_rewrite`.
+pub(super) struct Rewrite {
+    pub updates: Vec<(u64, FolderUpdate)>,
+    pub touched: Vec<crate::backend::watch::TouchedSeries>,
+    /// SOP Instance UIDs before and after, of every rewritten instance.
+    pub sops: std::collections::HashSet<String>,
+}
+
+/// One folder connection whose index and tree a save has to update.
+#[derive(Clone)]
+pub(super) struct SaveTreeTarget {
+    pub browser_id: u64,
+    pub store: std::sync::Arc<dyn crate::backend::edit::EditableStore>,
+    pub watch: std::sync::Arc<dyn crate::backend::watch::WatchableRoot>,
+}
+
+/// The result of a successful save.
+pub(super) struct SavedInstance {
+    pub path: std::path::PathBuf,
+    /// The file re-read from disk: what the tab shows from now on.
+    pub obj: DefaultDicomObject,
+    pub stamp: Option<FileStamp>,
+    pub save_as: bool,
+    /// Nothing was written: the file was re-read, discarding the edits.
+    pub reloaded: bool,
+    /// Per affected browser tab: the study-level tree update.
+    pub updates: Vec<(u64, FolderUpdate)>,
+    /// Every series a rewrite touched — where the instance was, and where it
+    /// is now.
+    pub touched: Vec<crate::backend::watch::TouchedSeries>,
+    /// The file lies under an open folder connection and was indexed.
+    pub indexed: bool,
 }
 
 /// One alternate background image set for a KOS composite tab, carried from the
@@ -765,6 +855,9 @@ pub(super) enum TabContent {
         specialized_view: Option<SpecializedViewAction>,
         viewer: Box<AttributeEditorDialog>,
         loading: bool,
+        /// `Some` when opened from a folder connection: the tab may become
+        /// editable once its file is located (plan-55).
+        edit: Option<EditTarget>,
     },
     Mpr {
         /// Series Instance UID - used for deduplication.
@@ -831,6 +924,9 @@ pub(super) enum TabContent {
         viewer: Box<AnonymizeTab>,
         backend: std::sync::Arc<dyn crate::backend::DicomBackend>,
         browser_id: u64,
+        /// The connection's reference index (folder sources), for the check
+        /// of references from outside the scope (plan-56 §4).
+        references: Option<std::sync::Arc<dyn crate::backend::references::ReferenceQueryable>>,
     },
     Delete {
         viewer: Box<DeleteTab>,
@@ -1056,7 +1152,7 @@ pub(super) struct ViewerTabInit {
 impl ViewerTabInit {
     pub(super) fn into_tab(self, id: TabId) -> ViewerTab {
         let ViewerTabInit { label, detail, content, origin_address, group } = self;
-        ViewerTab { id, label, detail, content, origin_address, group }
+        ViewerTab { id, label, detail, content, origin_address, group, source_changed: false }
     }
 }
 
@@ -1079,6 +1175,10 @@ pub(super) struct ViewerTab {
     /// Patient tab this tab is filed under. Purely a display-time partition:
     /// `instance_tabs` stays flat, and task results address tabs by `id`.
     pub group: TabGroup,
+    /// An instance this tab shows was rewritten by the attribute editor after
+    /// the tab loaded it (plan-55 §7.3). The tab is not reloaded behind the
+    /// user's back — that would discard its view state — but says so.
+    pub source_changed: bool,
 }
 
 #[derive(Clone)]

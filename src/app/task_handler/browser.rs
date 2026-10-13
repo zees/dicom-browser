@@ -5,8 +5,8 @@ use crate::backend::{BackendError, Instance, Patient, Series};
 
 use super::super::DicomBrowserApp;
 use super::super::instance_title::instance_title;
-use super::super::tree_update::StudyKey;
 use super::super::tab_ids::tab_mut;
+use super::super::tree_update::StudyKey;
 use super::super::types::{
     BrowseHint, FolderUpdate, PatientTag, TabContent, TabGroup, TabId, TaskResult,
 };
@@ -687,7 +687,7 @@ impl DicomBrowserApp {
         (inside, outside)
     }
 
-    fn flag_overview_stale(&mut self, tab_id: TabId) {
+    pub(super) fn flag_overview_stale(&mut self, tab_id: TabId) {
         let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id) else {
             return;
         };
@@ -1189,7 +1189,9 @@ impl DicomBrowserApp {
         series_desc: String,
         inst_num: String,
         result: Result<DefaultDicomObject, BackendError>,
+        edit_path: Option<std::path::PathBuf>,
     ) {
+        let review_before_save = self.review_attribute_saves;
         match result {
             Ok(obj) => {
                 if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id) {
@@ -1204,9 +1206,20 @@ impl DicomBrowserApp {
                     }
                     let retitle = match &mut tab.content {
                         TabContent::Attribute {
-                            viewer, loading, ..
+                            viewer,
+                            loading,
+                            edit,
+                            path,
+                            ..
                         } => {
-                            viewer.view_object(obj);
+                            Self::apply_edit_capability(
+                                viewer,
+                                edit,
+                                path,
+                                obj,
+                                edit_path,
+                                review_before_save,
+                            );
                             *loading = false;
                             true
                         }

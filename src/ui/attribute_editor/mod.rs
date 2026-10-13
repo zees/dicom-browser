@@ -5,12 +5,14 @@ use crate::dicomhelper::dicom_file::{AttrNode, DicomFileState};
 use crate::ui::attribute_renderers::RendererRegistry;
 
 mod detail_dialog;
+mod edit;
 mod helpers;
 mod rt_panel;
 mod search;
 mod tree_view;
 
 use self::detail_dialog::AttributeDetailState;
+pub use self::edit::{EditCapability, EditRequest};
 pub use self::rt_panel::OpenMlcViewer;
 use self::rt_panel::RtCache;
 
@@ -38,6 +40,8 @@ pub struct AttributeEditorDialog {
     sel_anchor: Option<(usize, usize)>,
     sel_cursor: Option<(usize, usize)>,
     sel_drag_active: bool,
+    /// Edit mode and its state (plan-55).
+    edit: edit::EditState,
 }
 
 impl AttributeEditorDialog {
@@ -45,6 +49,7 @@ impl AttributeEditorDialog {
         match DicomFileState::load(path) {
             Ok(state) => {
                 self.file = Some(state);
+                self.edit = edit::EditState::fresh(self.edit.review_before_save);
                 self.view_tree = None;
                 self.view_title = None;
                 self.read_only = false;
@@ -70,6 +75,8 @@ impl AttributeEditorDialog {
     pub fn open_object(&mut self, path: std::path::PathBuf, obj: DefaultDicomObject) {
         let state = DicomFileState::from_object(path, obj);
         self.file = Some(state);
+        // Whoever opened this decides afterwards whether it may be edited.
+        self.edit = edit::EditState::fresh(self.edit.review_before_save);
         self.view_tree = None;
         self.view_title = None;
         self.read_only = false;
@@ -143,8 +150,22 @@ impl AttributeEditorDialog {
                 )
                 .small()
                 .color(Color32::from_gray(160)),
-            );
+            )
+            .on_hover_text(f.path.display().to_string());
             ui.separator();
+        }
+
+        self.show_edit_toolbar(ui);
+        if self.edit_panel_open() {
+            egui::Panel::right("attr_edit_panel")
+                .resizable(true)
+                .min_size(260.0)
+                .default_size(360.0)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("attr_edit_panel_scroll")
+                        .show(ui, |ui| self.show_edit_panel(ui));
+                });
         }
 
         self.show_search_bar(ui);
@@ -161,6 +182,8 @@ impl AttributeEditorDialog {
         self.show_tree(ui, ui.available_height());
         self.show_detail_dialog(ui.ctx());
         self.show_roi_preview_dialog(ui.ctx());
+        self.show_save_review(ui.ctx());
+        self.show_edit_dialogs(ui.ctx());
         open_mlc
     }
 }

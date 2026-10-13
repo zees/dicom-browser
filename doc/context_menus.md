@@ -124,7 +124,7 @@ Because it can address DIMSE, DICOMweb, and the filesystem on both ends, the dia
 
 ### Download
 
-**Download…** is available at every level and on every backend. It asks for a folder and then copies the selected patient, study, series or instance into it — the plain "give me these files on disk" export, without the archive step of **Create Zip file…** or the de-identification of **Anonymize…**.
+**Download…** is available at every level and on every backend. It asks for a folder and then copies the selected patient, study, series or instance into it — the plain "give me these files on disk" export, without the archive step of **Create Zip file…** or the changes or de-identification of **[Modify / Anonymize…](tools.md#modify--anonymize)**.
 
 The transfer starts as soon as you pick the folder; there is no second dialog to fill in. Progress, the per-file log, the error count and **Cancel** appear in a window titled **Download**, which also offers an **Open folder** button for the destination.
 

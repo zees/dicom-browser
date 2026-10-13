@@ -96,12 +96,21 @@ impl DicomBrowserApp {
         }
     }
 
-    pub(super) fn on_rt_plan_ready(&mut self, tab_id: TabId, plan: RtPlan) {
+    pub(super) fn on_rt_plan_ready(
+        &mut self,
+        tab_id: TabId,
+        plan: RtPlan,
+        image_refs: Vec<crate::model::RtPlanImageRef>,
+    ) {
         if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
             tab.label = plan.label.clone();
             viewer.set_rt_plan(plan);
+            // The plan's DRRs, against what the bundle's sweep located: the
+            // list the MLC pane loads from on request. Nothing for a plan
+            // opened outside a bundle (plan-57 §7).
+            viewer.resolve_plan_rt_images(&image_refs);
         }
         self.status = "RT plan ready".to_owned();
     }
@@ -422,6 +431,7 @@ impl DicomBrowserApp {
         // must survive a later update that did not re-send it.
         state.previews.extend(update.previews);
         state.progress = update.progress;
+        state.image_locations = update.image_locations;
         // Byte counts belong to one stage; a new stage starts from nothing.
         if state.transfer.map(|t| t.stage) != state.progress.map(|p| p.stage) {
             state.transfer = None;

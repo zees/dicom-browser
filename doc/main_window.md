@@ -168,8 +168,9 @@ Opened by **View RT Data** from a patient or study context menu. Groups RT objec
 
 - The header names the **patient and patient ID**, with the scope — *All studies*, or the study the bundles were loaded from — beneath it. **↻** rescans the scope, re-reading every RT object instead of trusting the cache.
 - **Filter** narrows by bundle label, plan label or name, structure set label, or dose comment / type / summation type. **Sort** by *Date* or *Name*, and the **↓ / ↑** button flips the direction. A bundle's date is its RT Plan Date, falling back to its Structure Set Date; a bundle with neither (a dose-only bundle, since RTDOSE carries no date) sorts last either way.
-- **▦ Grid** shows one card per bundle, each with a rendered **preview**: the dose slice through the grid's maximum — not the geometric middle, which is often air — in the same wash palette the MPR viewer uses, with the structure set's ROI outlines drawn over it in their own display colours. A bundle with a structure set but no dose gets the outlines alone. A translucent strip along the bottom carries a ✓ when Plan, Structure Set and Dose are all present, plus a **P / S / D** badge per component (dimmed when missing, `D×3` when the bundle carries several doses). Below the image are the plan label, then the **RT Plan Name** (300A,0003) with the beam count — the planning system's own name for the plan, shown when it differs from the label the card is titled with — then the date and the ROI / dose counts.
-- Previews cost **no extra retrieval**: the discovery sweep already receives the whole dose grid and contour payload — DIMSE and WADO-RS transfer the entire instance whatever attributes are wanted — so they are rendered on the way past and cached with the scan metadata. A bundle whose preview could not be rendered (a compressed dose grid, say) falls back to the status box with the badges in it. **↻ Rescan** re-renders them.
+- **▦ Grid** shows one card per bundle, each with a rendered **preview**: the dose slice through the grid's maximum — not the geometric middle, which is often air — in the same wash palette the MPR viewer uses, with the structure set's ROI outlines drawn over it in their own display colours. A bundle with a structure set but no dose gets the outlines alone. A translucent strip along the bottom carries a ✓ when Plan, Structure Set and Dose are all present, plus a **P / S / D** badge per component (dimmed when missing, `D×3` when the bundle carries several doses). Below the image are the plan label, then the **RT Plan Name** (300A,0003) with the number of treatment beams — the planning system's own name for the plan, shown when it differs from the label the card is titled with — then the date and the ROI / dose counts. *n Tx beams* counts the beams the plan's fraction groups deliver, so setup beams are left out; a plan without fraction groups shows no count.
+- **How the bundles are found.** For each series with new RT objects, the archive is first asked, in one more instance query, which plan, structure set and dose belong together. What it answers completely is used without retrieving the object at all; the first answer of each kind is checked once against a real read of that object, and an archive whose answers do not match is not asked again. Everything else is retrieved as before — on a C-MOVE archive the whole object, elsewhere only its header. The connection's **RT metadata** setting switches the query off. The log line *N resolved by query, M by retrieve* says which way a run went.
+- Previews are drawn from the dose grid and contours. Where the sweep already received them (a C-MOVE retrieve transfers the whole object) they are rendered on the way past; otherwise each card's anchor dose and structure set are fetched in the background after the bundles are shown, pausing while a viewer loads from the same archive. Previews are cached with the scan metadata. A bundle whose preview could not be rendered (a compressed dose grid, say) falls back to the status box with the badges in it. **↻ Rescan** re-renders them, and also has the archive's query answers checked again.
 - **☰ Detailed list** is the stacked view: each bundle is a collapsible row listing its Plan, Structure Set and Dose lines in full, each with an **Open** button for that instance's attributes, and a **View** button on the header to open the bundle in the appropriate viewer.
 - In grid view, **double-click a card** to open the bundle, and **⋮ in the card's lower-right corner** (or right-click the card) for View plus **Open attributes** of each component.
 - Switch to the **Attributes** tab to read attributes without losing the bundles; close the tab with ✕ to discard them.
@@ -260,6 +261,36 @@ Double-clicking any attribute row in the attribute viewer opens a dialog showing
 - The full tag value, untruncated.
 - For pixel-data tags: a rendered image with **Prev Frame** / **Next Frame** navigation (for multi-frame objects), a frame counter, and window center / window width controls.
 
+### Editing Attributes
+
+Editing is meant for testing and correcting data, by someone who knows the standard. It writes exactly what you enter and nothing else.
+
+**What can be edited.** Only instances opened from a **folder connection** (filesystem backend). Instances from DIMSE, DICOMweb or FHIR archives, files dropped onto the window, and tabs restored from a workspace are read-only; the viewer says why. Open the folder as a connection and reopen the instance from its tree to edit it.
+
+**Edit mode.** Click **✏ Edit** in the attribute tab's header. Edits stay in memory until saved; the header shows **Undo** / **Redo** (Ctrl+Z / Ctrl+Y), the number of pending changes, **Save** (Ctrl+S), **Save As…** and **Revert**. Values with pending edits are tinted orange. In edit mode, double-clicking a value opens the edit panel instead of the detail dialog.
+
+Right-click a row for the edit entries:
+
+| Row | Entries |
+|---|---|
+| Attribute | Edit value…, Insert attribute here…, Add sequence here…, Empty value, Delete attribute; for binary values also Export value… and Replace value from file… |
+| Sequence | Add empty item, Insert attribute here…, Add sequence here…, Delete sequence |
+| Sequence item | Insert attribute in this item…, Add sequence in this item…, Insert item before/after ▸ (copy with values · copy with values stripped · empty item), Move item up/down, Delete item |
+
+A stripped copy keeps every attribute with an empty value, and each nested sequence keeps one stripped item as a template of its shape.
+
+**The edit panel** shows the tag, VR and value. Multiple values are separated by `\`. Numeric VRs (US, FL, AT, …) are stored as numbers, not text. Binary values up to 64 KiB can be edited in **Dec** or **Hex**; OB/UN values that hold an XML/JSON/YAML document can be edited as **Text**, and must still parse as a document. A value that cannot be encoded at all (letters in a US, text the data set's character set cannot represent) blocks *Apply*. Everything else — a malformed date, an over-long string, a lowercase CS, a private tag without its Private Creator — is shown as a warning and saved as entered.
+
+**What is never changed for you.** No UID is generated or propagated. The file meta group (0002) is written exactly as read, even after you edit SOP Instance UID. No Private Creator, character set or MIME type is added or adjusted. Files are never moved or renamed.
+
+**Larger binary values** (Pixel Data, Encapsulated Document, anything over 64 KiB) are exported to a file and replaced from one. *Export value…* works in read-only tabs too; encapsulated Pixel Data is exported one file per fragment. Replacing native Pixel Data with a file of the wrong size gives a warning and is accepted. Replacing encapsulated (compressed) Pixel Data is not supported.
+
+**Saving.** *Save* overwrites the file the instance came from; *Save As…* writes a new file and leaves the original untouched — the tab then edits the copy. With **Settings → General → Review changes before the attribute editor writes a file** (on by default) a list of the changes is shown first. If the file changed on disk since it was opened, you choose between overwriting it, reloading it (discarding your edits) and cancelling. Closing a tab or the application with unsaved edits asks first.
+
+After a save, every browser tree showing that folder is updated (an instance whose Patient ID or Study/Series Instance UID was edited moves to its new place), cached RT bundle and thumbnail data for the affected studies is dropped, and other open tabs that show the changed data say so — reopen them to see the change.
+
+**Same SOP Instance UID twice.** A *Save As* into the same folder without changing SOP Instance UID leaves two files with one UID. The tree shows one entry for them: the most recently written file. The save review warns about this.
+
 ### Diff Viewer
 
 Side-by-side comparison of two DICOM instances. Differences are colour-coded:
@@ -308,6 +339,7 @@ Opened with the ⚙ button in the address bar. Manages the list of saved connect
 | **Image cache** | DIMSE / DICOMWeb / FHIR | *Cache retrieved images on this computer*: keep this archive's retrieved images locally so they open without being downloaded again. Off by default, and only available while the image cache is enabled in Settings. Switching it off deletes this archive's cached images. See [Cached Images](#cached-images). |
 | **Store layout** | File System | Folder structure used when data is *stored into* this folder: *Patient / Study / Series folders* (default), *Patient folder*, or *Flat (all files in root)*. See below. |
 | **Watch folder** | File System | Notice changes made to the folder by other programs while it is open in a tab: *Watch for changes* (default), *Poll* with an interval, or *Off*. See below. |
+| **RT metadata** | DIMSE / DICOMWeb | How the [RT Bundles tab](#rt-bundles-tab) learns which RT objects belong together: *Ask by query, retrieve where needed* (default) or *Always retrieve*, the behaviour of earlier versions. Below it, what the archive's answers were found to be for plans, structure sets and doses (*verified*, *not supported* or *not yet checked*); **Re-check** forgets that, so the next RT Bundles overview checks again. |
 | **Instance encoding** | DICOMWeb | How images and other objects are transferred when retrieving and sending: *Binary (application/dicom)* (default) or *JSON + bulk data (application/dicom+json)*. Shown for send-only targets too. See below. |
 | **JWT token (optional)** | DIMSE / DICOMWeb / FHIR | Bearer token sent as `Authorization: Bearer …` (and via DIMSE User Identity for DIMSE) |
 | **Retrieve method** | DIMSE | *C-GET (default)* or *C-MOVE*. C-MOVE reveals **Local Move AET** and an optional **Local Move port** for the local receiver. |

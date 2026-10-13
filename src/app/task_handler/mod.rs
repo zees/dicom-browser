@@ -2,6 +2,7 @@ use super::DicomBrowserApp;
 use super::types::TaskResult;
 
 mod archive_cache;
+mod attr_saved;
 mod browser;
 mod misc;
 mod patient_reload;
@@ -207,7 +208,11 @@ impl DicomBrowserApp {
                     series_desc,
                     inst_num,
                     result,
-                } => self.on_instance_file_ready(tab_id, series_desc, inst_num, result),
+                    edit_path,
+                } => self.on_instance_file_ready(tab_id, series_desc, inst_num, result, edit_path),
+                TaskResult::AttributeSaved { tab_id, result } => {
+                    self.on_attribute_saved(tab_id, result, ui.ctx())
+                }
                 TaskResult::SeriesViewerWl { tab_id, wc, ww } => {
                     self.on_series_viewer_wl(tab_id, wc, ww)
                 }
@@ -300,7 +305,11 @@ impl DicomBrowserApp {
                     label,
                 } => self.on_dose_selection_ready(tab_id, overlay, decoded, shown_indices, label),
                 TaskResult::RtTabLabel { tab_id, label } => self.on_rt_tab_label(tab_id, label),
-                TaskResult::RtPlanReady { tab_id, plan } => self.on_rt_plan_ready(tab_id, plan),
+                TaskResult::RtPlanReady {
+                    tab_id,
+                    plan,
+                    image_refs,
+                } => self.on_rt_plan_ready(tab_id, plan, image_refs),
                 TaskResult::RtPlanForMlcTab { tab_id, plan } => {
                     self.on_rt_plan_for_mlc_tab(tab_id, plan)
                 }
@@ -476,7 +485,8 @@ impl DicomBrowserApp {
                     browser_id,
                     written,
                     failed,
-                } => self.on_anonymize_done(browser_id, written, failed),
+                    rewrite,
+                } => self.on_anonymize_done(browser_id, written, failed, rewrite, ui.ctx()),
             }
         }
         // Out of budget with messages possibly still queued: come straight back

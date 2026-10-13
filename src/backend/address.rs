@@ -2,7 +2,7 @@
 // Address parsing helper
 // ---------------------------------------------------------------------------
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::config::{Connection, DicomWebConfig, DimseConfig, FileSystemConfig};
 
@@ -82,6 +82,41 @@ pub fn looks_like_address_input(input: &str) -> bool {
     }
 
     value.starts_with("\\\\") || value.starts_with('\\') || value.starts_with('/')
+}
+
+/// Why `input` must not be connected to, or `None` when it may be.
+///
+/// Anything not recognisably a server address falls back to a filesystem path,
+/// and a path that does not exist roots the filesystem backend at its parent.
+/// For a bare name like `localhost:104` that parent is empty, i.e. the working
+/// directory — `/` for a macOS app bundle — so the backend would index the
+/// whole disk.
+pub fn address_problem(input: &str) -> Option<String> {
+    let addr = input.trim();
+    if classify_address(addr) != AddressKind::FileSystem || addr.starts_with("dicomfile://") {
+        return None;
+    }
+    if is_host_port(addr) {
+        return Some(format!(
+            "'{addr}' has no AE title — use AET@{addr} (e.g. ANY-SCP@{addr})"
+        ));
+    }
+    if !Path::new(addr).exists() {
+        return Some(format!("Path not found: {addr}"));
+    }
+    None
+}
+
+/// `host:port` with a numeric port, as opposed to a path. A one-letter host is
+/// a Windows drive (`C:` …), never a host.
+fn is_host_port(addr: &str) -> bool {
+    let Some((host, port)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    host.len() > 1
+        && !host.contains(['/', '\\'])
+        && (1..=5).contains(&port.len())
+        && port.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Build a default `Connection` for an ad-hoc address string (no saved config).
@@ -202,8 +237,12 @@ fn resolve_filesystem(addr: &str, saved: &[Connection]) -> ResolvedAddress {
             target: NavigationTarget::LocalBrowse { path },
         }
     } else {
+        // A bare file name has an empty parent; never root the backend at "".
         let root = path
             .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| std::path::absolute(&path).ok()?.parent().map(Path::to_path_buf))
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| addr.to_owned());
         let connection = saved
@@ -304,5 +343,50 @@ fn parse_remote_navigation(path: &str) -> NavigationTarget {
         study_instance_uid: study_uid.to_owned(),
         series_instance_uid: series_uid.to_owned(),
         sop_instance_uid: sop_uid.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_port_without_ae_title_is_rejected() {
+        for addr in ["localhost:104", "10.20.38.200:104", " pacs.example.org:11112 ", "[::1]:104"] {
+            let problem = address_problem(addr).unwrap_or_default();
+            assert!(problem.contains("no AE title"), "{addr}: {problem:?}");
+        }
+    }
+
+    #[test]
+    fn server_addresses_pass() {
+        for addr in [
+            "PROXY@localhost:104",
+            "dimse://10.20.38.200:104",
+            "https://pacs.example.org/dicomweb",
+        ] {
+            assert_eq!(address_problem(addr), None, "{addr}");
+        }
+    }
+
+    #[test]
+    fn missing_path_is_rejected_existing_one_passes() {
+        let dir = std::env::temp_dir();
+        assert_eq!(address_problem(&dir.to_string_lossy()), None);
+        let missing = dir.join("dicom-browser-surely-missing-7f3a");
+        assert!(address_problem(&missing.to_string_lossy()).is_some());
+    }
+
+    #[test]
+    fn drive_letter_is_not_host_port() {
+        assert!(!is_host_port("C:104"));
+        assert!(!is_host_port(r"C:\data"));
+        assert!(!is_host_port("/srv/a:104/b"));
+    }
+
+    #[test]
+    fn bare_file_name_never_gets_an_empty_root() {
+        let resolved = resolve_address("no-such-file.dcm", &[]);
+        assert!(!resolved.connection.address().is_empty());
     }
 }

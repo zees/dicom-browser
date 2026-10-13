@@ -145,7 +145,7 @@ impl DeleteCapable for FilesystemBackend {
 
             for (idx, target) in checked.iter().enumerate() {
                 let sop = &target.sop_instance_uid;
-                match file_path_for_sop_in_root(conn, sop, &root)? {
+                match file_path_for_sop_in_root(conn, sop, &root, None)? {
                     Some(path) => match trash::delete(&path) {
                         Ok(()) => {
                             report.deleted.push(sop.clone());

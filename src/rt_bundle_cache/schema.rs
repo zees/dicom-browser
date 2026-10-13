@@ -17,8 +17,14 @@
 //! A fourth table, `rt_preview`, holds the rendered bundle preview PNGs. It is
 //! the only table carrying a blob, so it keeps its own generation
 //! (`RT_PREVIEW_GEN`) and its own row cap rather than sharing the metadata
-//! tables' sweeps. Every table is created with `IF NOT EXISTS` on each open, so
-//! a cache written by an older build gains the table without a migration.
+//! tables' sweeps.
+//!
+//! A fifth, `rt_query_caps`, holds one verdict per archive and RT kind: whether
+//! that archive's instance-level query answers were checked against a real
+//! header read (plan-57 §4). A missing row means "not checked yet".
+//!
+//! Every table is created with `IF NOT EXISTS` on each open, so a cache written
+//! by an older build gains the table without a migration.
 
 use std::path::Path;
 
@@ -55,6 +61,7 @@ fn init_sql() -> String {
             plan_date        TEXT NOT NULL DEFAULT '',
             plan_time        TEXT NOT NULL DEFAULT '',
             num_beams        INTEGER NOT NULL DEFAULT 0,
+            num_tx_beams     INTEGER,
             ref_rtstruct_uid TEXT NOT NULL DEFAULT '',
             ref_images       TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (archive_key, sop_uid)
@@ -93,6 +100,14 @@ fn init_sql() -> String {
             last_used_at INTEGER NOT NULL,
             PRIMARY KEY (archive_key, sop_uid)
         );
+        CREATE TABLE IF NOT EXISTS rt_query_caps (
+            archive_key TEXT NOT NULL,
+            kind        TEXT NOT NULL,
+            verdict     TEXT NOT NULL,
+            scan_gen    INTEGER NOT NULL,
+            checked_at  INTEGER NOT NULL,
+            PRIMARY KEY (archive_key, kind)
+        );
         CREATE INDEX IF NOT EXISTS idx_rt_plan_study   ON rt_plan(archive_key, study_uid);
         CREATE INDEX IF NOT EXISTS idx_rt_struct_study ON rt_struct(archive_key, study_uid);
         CREATE INDEX IF NOT EXISTS idx_rt_dose_study   ON rt_dose(archive_key, study_uid);
@@ -118,6 +133,7 @@ pub(super) fn open_db(db_path: &Path) -> Result<Connection, String> {
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("rt_struct", "ref_images", "TEXT NOT NULL DEFAULT ''"),
     ("rt_plan", "ref_images", "TEXT NOT NULL DEFAULT ''"),
+    ("rt_plan", "num_tx_beams", "INTEGER"),
 ];
 
 fn add_missing_columns(conn: &Connection) {
@@ -152,6 +168,10 @@ pub(super) const TABLES: [&str; 3] = ["rt_plan", "rt_struct", "rt_dose"];
 
 /// The preview table, handled explicitly wherever it needs to be.
 pub(super) const PREVIEW_TABLE: &str = "rt_preview";
+
+/// The per-archive query verdicts (plan-57 §4). Tiny, keyed by archive and
+/// kind; handled explicitly like the preview table.
+pub(super) const CAPS_TABLE: &str = "rt_query_caps";
 
 /// A `?1, ?2, …` placeholder list for `n` bound values starting at `offset+1`.
 pub(super) fn placeholders(n: usize, offset: usize) -> String {

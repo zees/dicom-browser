@@ -17,7 +17,7 @@ use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Ui, Vec2};
 use crate::dicomhelper::datetime::format_dicom_datetime;
 use crate::model::{
     OverviewViewMode, PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo,
-    RtFetchStage, ThumbImage, classify_plan_doses,
+    RtFetchStage, RtImageLocations, ThumbImage, classify_plan_doses,
 };
 use crate::ui::overview_common::{
     ACCENT, CARD_GAP, CARD_H, CARD_W, CardColors, TextCursor, card_box_rect, card_colors,
@@ -273,6 +273,7 @@ pub fn show_rt_bundles(
                                     idx,
                                     pending,
                                     pi,
+                                    &state.image_locations,
                                     &mut Previews {
                                         images: &state.previews,
                                         textures,
@@ -286,7 +287,15 @@ pub fn show_rt_bundles(
                 }
                 OverviewViewMode::List => {
                     for &idx in &shown {
-                        show_bundle_row(ui, &state.bundles[idx], idx, pending, pi, actions);
+                        show_bundle_row(
+                            ui,
+                            &state.bundles[idx],
+                            idx,
+                            pending,
+                            pi,
+                            &state.image_locations,
+                            actions,
+                        );
                         ui.add_space(4.0);
                     }
                 }
@@ -386,7 +395,7 @@ fn visible_bundles(state: &RtBundleState) -> Vec<usize> {
 
 /// The view action for a bundle, following DICOM reference priority:
 /// RT Dose → RT Plan → RT Structure Set.
-fn view_action(bundle: &RtBundle, pi: usize) -> Option<TreeAction> {
+fn view_action(bundle: &RtBundle, pi: usize, images: &Arc<RtImageLocations>) -> Option<TreeAction> {
     if !bundle.doses.is_empty() {
         let ss = bundle.structure_set.as_ref();
         let plan = bundle.plan.as_ref();
@@ -406,7 +415,7 @@ fn view_action(bundle: &RtBundle, pi: usize) -> Option<TreeAction> {
             rtstruct_series_uid: ss.map(|s| s.series_uid.clone()),
             rtstruct_sop_uid: ss.map(|s| s.sop_uid.clone()),
             rtstruct_sop_class_uid: ss.map(|s| s.sop_class_uid.clone()),
-            rt_images: bundle.rt_images.clone(),
+            rt_image_locations: Arc::clone(images),
         })
     } else if let Some(plan) = &bundle.plan {
         let ss = bundle.structure_set.as_ref();
@@ -420,7 +429,7 @@ fn view_action(bundle: &RtBundle, pi: usize) -> Option<TreeAction> {
             rtstruct_series_uid: ss.map(|s| s.series_uid.clone()),
             rtstruct_sop_uid: ss.map(|s| s.sop_uid.clone()),
             rtstruct_sop_class_uid: ss.map(|s| s.sop_class_uid.clone()),
-            rt_images: bundle.rt_images.clone(),
+            rt_image_locations: Arc::clone(images),
         })
     } else {
         bundle
@@ -503,16 +512,14 @@ fn bundle_plan_line(bundle: &RtBundle) -> String {
             "Dose only".to_owned()
         };
     };
-    let beams = format!(
-        "{} beam{}",
-        p.num_beams,
-        if p.num_beams == 1 { "" } else { "s" }
-    );
     let name = p.plan_name.trim();
-    if name.is_empty() || name == bundle.label.trim() {
-        beams
-    } else {
-        format!("{name} · {beams}")
+    let name = (!name.is_empty() && name != bundle.label.trim()).then_some(name);
+    match (name, tx_beams(p)) {
+        (Some(name), Some(beams)) => format!("{name} · {beams}"),
+        (Some(name), None) => name.to_owned(),
+        (None, Some(beams)) => beams,
+        // Nothing to add to the title, but the line still says what it is.
+        (None, None) => "RT plan".to_owned(),
     }
 }
 
@@ -534,11 +541,12 @@ fn bundle_menu(
     ui: &mut Ui,
     bundle: &RtBundle,
     pi: Option<usize>,
+    images: &Arc<RtImageLocations>,
     pending: Pending,
     actions: &mut Vec<TreeAction>,
 ) {
     if let Some(pi) = pi
-        && let Some(action) = view_action(bundle, pi)
+        && let Some(action) = view_action(bundle, pi, images)
     {
         if ui
             .add_enabled(!pending.any(), egui::Button::new("View"))
@@ -784,12 +792,14 @@ impl Pending {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_bundle_card(
     ui: &mut Ui,
     bundle: &RtBundle,
     idx: usize,
     pending: Pending,
     pi: Option<usize>,
+    images: &Arc<RtImageLocations>,
     previews: &mut Previews<'_>,
     actions: &mut Vec<TreeAction>,
 ) {
@@ -856,7 +866,9 @@ fn show_bundle_card(
         text.line(ui, counts, FontId::proportional(11.0), c.weak);
     }
 
-    finish_bundle_entry(ui, rect, resp, bundle, idx, pending, pi, actions, &c);
+    finish_bundle_entry(
+        ui, rect, resp, bundle, idx, pending, pi, images, actions, &c,
+    );
 }
 
 /// The ⋮ menu, the double-click and the hover card of a grid card. The detailed
@@ -871,6 +883,7 @@ fn finish_bundle_entry(
     idx: usize,
     pending: Pending,
     pi: Option<usize>,
+    images: &Arc<RtImageLocations>,
     actions: &mut Vec<TreeAction>,
     c: &CardColors,
 ) {
@@ -883,13 +896,13 @@ fn finish_bundle_entry(
     paint_card_menu(ui, menu_rect, resp.hovered(), &menu_resp, c);
     let menu_resp = menu_resp.on_hover_text("More actions (or right-click the card)");
     wire_row_menu(&resp, &menu_resp, |ui: &mut Ui| {
-        bundle_menu(ui, bundle, pi, pending, actions);
+        bundle_menu(ui, bundle, pi, images, pending, actions);
     });
 
     if resp.double_clicked()
         && !pending.any()
         && let Some(pi) = pi
-        && let Some(action) = view_action(bundle, pi)
+        && let Some(action) = view_action(bundle, pi, images)
     {
         actions.push(action);
     }
@@ -897,7 +910,10 @@ fn finish_bundle_entry(
     let _ = resp.on_hover_ui(|ui| {
         ui.label(RichText::new(&bundle.label).strong());
         if let Some(p) = &bundle.plan {
-            ui.label(format!("Plan: {} · {} beam(s)", plan_names(p), p.num_beams));
+            match tx_beams(p) {
+                Some(beams) => ui.label(format!("Plan: {} · {beams}", plan_names(p))),
+                None => ui.label(format!("Plan: {}", plan_names(p))),
+            };
         }
         if let Some(s) = &bundle.structure_set {
             ui.label(format!("Struct: {} · {} ROI(s)", s.ss_label, s.num_rois));
@@ -927,6 +943,7 @@ fn show_bundle_row(
     idx: usize,
     pending: Pending,
     pi: Option<usize>,
+    images: &Arc<RtImageLocations>,
     actions: &mut Vec<TreeAction>,
 ) {
     let has_all_three = bundle.is_complete();
@@ -940,7 +957,7 @@ fn show_bundle_row(
         RichText::new(bundle.label.clone()).strong()
     };
 
-    let action = pi.and_then(|pi| view_action(bundle, pi));
+    let action = pi.and_then(|pi| view_action(bundle, pi, images));
 
     let id = ui.make_persistent_id(("rt_bundle", idx));
     let state =
@@ -975,11 +992,9 @@ fn show_bundle_row(
                                 .small(),
                         );
                     }
-                    ui.label(
-                        RichText::new(format!(", {} beam(s)", plan.num_beams))
-                            .small()
-                            .color(GRAY),
-                    );
+                    if let Some(beams) = tx_beams(plan) {
+                        ui.label(RichText::new(format!(", {beams}")).small().color(GRAY));
+                    }
                     ui.label(
                         RichText::new(format!(
                             ", …{}",
@@ -1115,25 +1130,14 @@ fn show_bundle_row(
                     });
                 }
             }
-
-            // ── RT Images ────────────────────────────────────────────────
-            // Only the ones the plan references and the archive has; no kind
-            // breakdown, since in practice these are DRRs.
-            if let Some(line) = rt_images_line(bundle) {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(line).small().color(GRAY));
-                });
-            }
         });
 }
 
-/// "4 RT images" — `None` when the plan references none the archive has.
-fn rt_images_line(bundle: &RtBundle) -> Option<String> {
-    match bundle.rt_images.len() {
-        0 => None,
-        1 => Some("1 RT image".to_owned()),
-        n => Some(format!("{n} RT images")),
-    }
+/// "3 Tx beams": the beams the fraction groups deliver. `None` when the plan
+/// does not say (no Fraction Group Sequence): no count is shown, never 0.
+fn tx_beams(p: &crate::model::RtPlanInfo) -> Option<String> {
+    p.num_tx_beams
+        .map(|n| format!("{n} Tx beam{}", if n == 1 { "" } else { "s" }))
 }
 
 #[cfg(test)]
@@ -1142,6 +1146,10 @@ mod tests {
     use crate::model::RtPlanInfo;
 
     fn plan(label: &str, name: &str, beams: usize) -> RtPlanInfo {
+        plan_with(label, name, Some(beams))
+    }
+
+    fn plan_with(label: &str, name: &str, beams: Option<usize>) -> RtPlanInfo {
         RtPlanInfo {
             sop_uid: "P1".to_owned(),
             study_uid: "ST1".to_owned(),
@@ -1149,11 +1157,10 @@ mod tests {
             sop_class_uid: String::new(),
             plan_label: label.to_owned(),
             plan_name: name.to_owned(),
-            num_beams: beams,
+            num_tx_beams: beams,
             referenced_rtstruct_uid: None,
             plan_date: String::new(),
             plan_time: String::new(),
-            referenced_images: Default::default(),
         }
     }
 
@@ -1163,31 +1170,24 @@ mod tests {
             plan,
             structure_set: None,
             doses: Vec::new(),
-            rt_images: Vec::new(),
         }
-    }
-
-    #[test]
-    fn the_rt_image_line_counts_and_is_absent_without_images() {
-        let mut b = bundle_with(Some(plan("Prostate", "", 2)));
-        assert_eq!(rt_images_line(&b), None);
-        let img = |sop: &str| crate::model::BundleRtImage {
-            beam_number: 1,
-            study_uid: "ST1".to_owned(),
-            series_uid: "SE_DRR".to_owned(),
-            sop_uid: sop.to_owned(),
-            sop_class_uid: String::new(),
-        };
-        b.rt_images = vec![img("A")];
-        assert_eq!(rt_images_line(&b).as_deref(), Some("1 RT image"));
-        b.rt_images = vec![img("A"), img("B"), img("C"), img("D")];
-        assert_eq!(rt_images_line(&b).as_deref(), Some("4 RT images"));
     }
 
     #[test]
     fn the_card_shows_the_plan_name_beside_the_beam_count() {
         let b = bundle_with(Some(plan("Prostate", "PROST_70/28", 7)));
-        assert_eq!(bundle_plan_line(&b), "PROST_70/28 · 7 beams");
+        assert_eq!(bundle_plan_line(&b), "PROST_70/28 · 7 Tx beams");
+    }
+
+    /// A plan without fraction groups has no known beam count: none is shown,
+    /// never 0.
+    #[test]
+    fn an_unknown_beam_count_is_left_out() {
+        let b = bundle_with(Some(plan_with("Prostate", "PROST_70/28", None)));
+        assert_eq!(bundle_plan_line(&b), "PROST_70/28");
+        let b = bundle_with(Some(plan_with("Prostate", "", None)));
+        assert_eq!(bundle_plan_line(&b), "RT plan");
+        assert_eq!(tx_beams(&plan_with("P", "", None)), None);
     }
 
     #[test]
@@ -1195,9 +1195,9 @@ mod tests {
         // The card is titled with the label, so printing the same text again
         // under it costs a line and says nothing.
         let b = bundle_with(Some(plan("Prostate", "Prostate", 7)));
-        assert_eq!(bundle_plan_line(&b), "7 beams");
+        assert_eq!(bundle_plan_line(&b), "7 Tx beams");
         let b = bundle_with(Some(plan("Prostate", "", 7)));
-        assert_eq!(bundle_plan_line(&b), "7 beams");
+        assert_eq!(bundle_plan_line(&b), "7 Tx beams");
     }
 
     #[test]
@@ -1205,7 +1205,7 @@ mod tests {
         // No label: `compute_label` falls back past the plan, so the name is the
         // only thing identifying it and must not be dropped.
         let b = bundle_with(Some(plan("", "PROST_70/28", 1)));
-        assert_eq!(bundle_plan_line(&b), "PROST_70/28 · 1 beam");
+        assert_eq!(bundle_plan_line(&b), "PROST_70/28 · 1 Tx beam");
     }
 
     #[test]

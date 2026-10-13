@@ -31,6 +31,15 @@ pub(in crate::backend::filesystem) const REFERENCES_FROM_SQL: &str = "SELECT r.f
         AND (i.file_path = ?2 OR i.file_path LIKE ?3) \
     WHERE r.from_sop_instance_uid = ?1";
 
+/// `ORDER BY` body that decides which row stands for a SOP instance stored more
+/// than once under one root: the newest file, the path breaking ties (mtime is
+/// whole seconds). Every query that collapses such copies orders by this, so
+/// showing an instance in the tree, opening it and loading its series all pick
+/// the same file — after an edited copy was saved next to its original, the
+/// copy (plan-55 G4).
+/// Reachable from `backend_impl.rs` (`query_instances`), outside the `db` module.
+pub(in crate::backend::filesystem) const NEWEST_COPY_FIRST: &str = "file_mtime DESC, file_path ASC";
+
 /// Only used within `db::` (by `read.rs`), so `pub(super)`.
 pub(super) fn instance_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceRecord> {
     Ok(InstanceRecord {

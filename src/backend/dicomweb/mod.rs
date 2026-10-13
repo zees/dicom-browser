@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
-use dicom_object::{DefaultDicomObject, OpenFileOptions, file::ReadPreamble};
+use dicom_object::{DefaultDicomObject, InMemDicomObject, OpenFileOptions, file::ReadPreamble};
 use log::{debug, error, info, warn};
 use reqwest::blocking::Client;
 use serde::Deserialize;
@@ -25,7 +25,7 @@ use super::{
     RetrieveRef, SendRsCapable, Series, StudyQuery, StudyQueryObserver, TRANSFER_ABORTED,
     TransferMeter, is_image_modality, is_rtdose, is_rtplan, is_rtstruct,
 };
-use crate::config::{DicomWebConfig, InstanceEncoding};
+use crate::config::{DicomWebConfig, InstanceEncoding, RtMetadataQuery};
 use changes::{FeedLevel, feed_state};
 use http::{HttpAuth, build_http_client, https_mismatch_hint, reqwest_error_chain};
 use json::{collect_attributes, get_tag_str};
@@ -102,6 +102,8 @@ pub struct DicomwebBackend {
     feed_level: AtomicU8,
     /// How instances travel on retrieve and store (plan-49).
     encoding: InstanceEncoding,
+    /// Whether the RT sweep may read RT metadata by query (plan-57).
+    rt_metadata_query: RtMetadataQuery,
 }
 
 impl DicomwebBackend {
@@ -117,6 +119,7 @@ impl DicomwebBackend {
             feed_state: AtomicU8::new(feed_state::UNKNOWN),
             feed_level: AtomicU8::new(FeedLevel::Patient as u8),
             encoding: config.instance_encoding,
+            rt_metadata_query: config.rt_metadata_query,
         }
     }
 
@@ -286,6 +289,60 @@ pub fn query_capabilities(config: &DicomWebConfig) -> Result<CapabilitiesResult,
     })
 }
 
+/// The IMAGE-level QIDO-RS parameters `query_instances` sends: the modality's
+/// optional return keys.
+fn instance_query_params(modality: &str) -> Vec<(String, String)> {
+    let mut fields: Vec<&str> = Vec::new();
+    if is_rtstruct(modality) {
+        fields.extend([
+            "30060002", // StructureSetLabel
+            "30060004", // StructureSetName
+            "30060008", // StructureSetDate
+            "30060009", // StructureSetTime
+        ]);
+    }
+    if is_rtplan(modality) {
+        fields.extend([
+            "300A0002", // RTPlanLabel
+            "300A0003", // RTPlanName
+            "300A0004", // RTPlanDescription
+            "300A0006", // RTPlanDate
+            "300A0007", // RTPlanTime
+            "300A000A", // PlanIntent
+            "30100077", // TreatmentSite
+        ]);
+    }
+    if is_rtdose(modality) {
+        fields.extend([
+            "00080023", // ContentDate
+            "00080033", // ContentTime
+            "30040004", // DoseType
+            "30040006", // DoseComment
+            "3004000A", // DoseSummationType
+        ]);
+    }
+    if is_image_modality(modality) {
+        fields.extend([
+            "00200032", // ImagePositionPatient
+            "00280010", // Rows
+            "00280011", // Columns
+        ]);
+    }
+    fields
+        .into_iter()
+        .map(|f| ("includefield".to_owned(), f.to_owned()))
+        .collect()
+}
+
+fn instance_from_dataset(ds: &serde_json::Value) -> Instance {
+    Instance {
+        sop_instance_uid: get_tag_str(ds, "00080018"),
+        sop_class_uid: get_tag_str(ds, "00080016"),
+        instance_number: get_tag_str(ds, "00200013"),
+        attributes: collect_attributes(ds),
+    }
+}
+
 impl DicomBackend for DicomwebBackend {
     fn name(&self) -> &str {
         &self.base_url
@@ -351,60 +408,55 @@ impl DicomBackend for DicomwebBackend {
             "QIDO-RS query_instances: study={study_instance_uid} series={series_instance_uid} modality={modality}"
         );
         let suffix = format!("studies/{study_instance_uid}/series/{series_instance_uid}/instances");
-        let mut fields: Vec<(&str, &str)> = Vec::new();
-        if is_rtstruct(modality) {
-            fields.extend([
-                ("includefield", "30060002"), // StructureSetLabel
-                ("includefield", "30060004"), // StructureSetName
-                ("includefield", "30060008"), // StructureSetDate
-                ("includefield", "30060009"), // StructureSetTime
-            ]);
-        }
-        if is_rtplan(modality) {
-            fields.extend([
-                ("includefield", "300A0002"), // RTPlanLabel
-                ("includefield", "300A0003"), // RTPlanName
-                ("includefield", "300A0004"), // RTPlanDescription
-                ("includefield", "300A0006"), // RTPlanDate
-                ("includefield", "300A0007"), // RTPlanTime
-                ("includefield", "300A000A"), // PlanIntent
-                ("includefield", "30100077"), // TreatmentSite
-            ]);
-        }
-        if is_rtdose(modality) {
-            fields.extend([
-                ("includefield", "00080023"), // ContentDate
-                ("includefield", "00080033"), // ContentTime
-                ("includefield", "30040004"), // DoseType
-                ("includefield", "30040006"), // DoseComment
-                ("includefield", "3004000A"), // DoseSummationType
-            ]);
-        }
-        if is_image_modality(modality) {
-            fields.extend([
-                ("includefield", "00200032"), // ImagePositionPatient
-                ("includefield", "00280010"), // Rows
-                ("includefield", "00280011"), // Columns
-            ]);
-        }
-        let params: Vec<(String, String)> = fields
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
+        let params = instance_query_params(modality);
         let datasets = self.send_json_query(&suffix, &params)?;
         info!(
             "QIDO-RS query_instances: {} instances found for series={series_instance_uid}",
             datasets.len()
         );
-        Ok(datasets
-            .into_iter()
-            .map(|ds| Instance {
-                sop_instance_uid: get_tag_str(&ds, "00080018"),
-                sop_class_uid: get_tag_str(&ds, "00080016"),
-                instance_number: get_tag_str(&ds, "00200013"),
-                attributes: collect_attributes(&ds),
-            })
-            .collect())
+        Ok(datasets.iter().map(instance_from_dataset).collect())
+    }
+
+    fn query_instances_with_keys(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        modality: &str,
+        keys: &InMemDicomObject,
+    ) -> Result<Option<Vec<(Instance, InMemDicomObject)>>, BackendError> {
+        if self.rt_metadata_query == RtMetadataQuery::Off {
+            return Ok(None);
+        }
+        let suffix = format!("studies/{study_instance_uid}/series/{series_instance_uid}/instances");
+        // The template repeats some of the plain query's keys (a plan's label
+        // and dates); each is asked for once, as the DIMSE identifier merge
+        // does by tag.
+        let mut params = instance_query_params(modality);
+        for path in qido::includefield_paths(keys) {
+            let param = ("includefield".to_owned(), path);
+            if !params.contains(&param) {
+                params.push(param);
+            }
+        }
+        let datasets = self.send_json_query(&suffix, &params)?;
+        debug!(
+            "QIDO-RS query_instances_with_keys: {} instance(s) for series={series_instance_uid}",
+            datasets.len()
+        );
+        let mut answers = Vec::with_capacity(datasets.len());
+        for ds in datasets {
+            let instance = instance_from_dataset(&ds);
+            // An answer that does not parse leaves its instance out: the
+            // caller retrieves it instead, as for any instance not answered.
+            match json_instance::query_answer_object(ds) {
+                Ok(obj) => answers.push((instance, obj)),
+                Err(e) => warn!(
+                    "QIDO-RS query answer for {} unusable: {e}",
+                    instance.sop_instance_uid
+                ),
+            }
+        }
+        Ok(Some(answers))
     }
 
     fn get_instance_object(

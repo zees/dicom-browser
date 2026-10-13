@@ -393,3 +393,85 @@ fn unsupported_sources_fail_with_a_hint_at_the_binary_encoding() {
     let err = encode_stow_json(&big_endian).err().unwrap();
     assert!(err.contains("Big Endian"), "{err}");
 }
+
+// ── Query answers (plan-57) ───────────────────────────────────────────
+
+/// Nested sequences come through as items; a bare `{"vr":"SQ"}` and an empty
+/// `Value` are both kept as present, empty sequences — "answered, absent".
+#[test]
+fn a_query_answer_keeps_nested_and_empty_sequences() {
+    let ds = json!({
+        "00080018": {"vr": "UI", "Value": ["1.2.3"]},
+        "300C0002": {"vr": "SQ", "Value": [
+            {
+                "00081155": {"vr": "UI", "Value": ["P1"]},
+                "300C0020": {"vr": "SQ", "Value": [
+                    {"300C0004": {"vr": "SQ", "Value": [
+                        {"300C0006": {"vr": "IS", "Value": [2]}}
+                    ]}}
+                ]}
+            }
+        ]},
+        "300C0060": {"vr": "SQ"},
+        "300C0116": {"vr": "SQ", "Value": []},
+        "30040006": {"vr": "LO"}
+    });
+    let obj = query_answer_object(ds).unwrap();
+
+    let plan = obj.element(Tag(0x300C, 0x0002)).unwrap();
+    let DicomValue::Sequence(items) = plan.value() else {
+        panic!("not a sequence");
+    };
+    let item = &items.items()[0];
+    assert_eq!(
+        item.element(Tag(0x0008, 0x1155)).unwrap().to_str().unwrap(),
+        "P1"
+    );
+    let first = |o: &InMemDicomObject, tag: Tag| -> InMemDicomObject {
+        match o.element(tag).unwrap().value() {
+            DicomValue::Sequence(s) => s.items()[0].clone(),
+            _ => panic!("{tag} is not a sequence"),
+        }
+    };
+    let beam = first(&first(item, Tag(0x300C, 0x0020)), Tag(0x300C, 0x0004));
+    assert_eq!(
+        beam.element(Tag(0x300C, 0x0006))
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim(),
+        "2"
+    );
+
+    for tag in [Tag(0x300C, 0x0060), Tag(0x300C, 0x0116)] {
+        let elem = obj.element(tag).expect("an empty sequence is present");
+        let empty = match elem.value() {
+            DicomValue::Sequence(s) => s.items().is_empty(),
+            DicomValue::Primitive(p) => p.to_str().is_empty(),
+            DicomValue::PixelSequence(_) => false,
+        };
+        assert!(empty, "{tag} should be empty");
+    }
+    assert!(
+        obj.element(Tag(0x3004, 0x0006)).is_ok(),
+        "an empty value is present"
+    );
+    assert!(
+        obj.element(Tag(0x3004, 0x0004)).is_err(),
+        "a key left out stays absent"
+    );
+}
+
+/// A query answer is never completed by fetching bulk data.
+#[test]
+fn a_query_answer_leaves_bulk_data_empty() {
+    let ds = json!({
+        "00080018": {"vr": "UI", "Value": ["1.2.3"]},
+        "7FE00010": {"vr": "OW", "BulkDataURI": "https://pacs/bulk"}
+    });
+    let obj = query_answer_object(ds).unwrap();
+    assert_eq!(
+        obj.element(Tag(0x0008, 0x0018)).unwrap().to_str().unwrap(),
+        "1.2.3"
+    );
+}

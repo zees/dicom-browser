@@ -16,27 +16,28 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use dicom_object::DefaultDicomObject;
-
 use crate::backend::DicomBackend;
 use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
 use crate::config::StoreLayout;
 use crate::dicomhelper::deident::{
-    DatePolicy, DeidReport, Deidentifier, RetainUids, RunReport, UidMapper, UidMode, UidSource,
+    DatePolicy, DeidReport, Deidentifier, JobMode, RetainUids, RunReport, UidMapper, UidMode,
+    UidSource,
 };
 use crate::dicomhelper::store_layout::{PathParts, relative_dirs, sanitize, sanitize_or};
+use crate::dicomhelper::write::write_atomic;
 use crate::ui::anonymize_tab::{AnonMsg, AnonymizeItem, AnonymizeRequest, Destination};
 
-use super::types::TaskResult;
+use super::types::{Rewrite, RewriteTargets, TaskResult};
 
 /// Layout used for a folder or zip destination — the same one the ZIP export
 /// produces, so an anonymized folder looks like every other export.
 const OUTPUT_LAYOUT: StoreLayout = StoreLayout::PatientStudySeries;
 
-pub fn run_anonymize_worker(
+pub(super) fn run_anonymize_worker(
     backend: Arc<dyn DicomBackend>,
     browser_id: u64,
     request: AnonymizeRequest,
+    rewrite_targets: RewriteTargets,
     tab_tx: Sender<AnonMsg>,
     task_tx: Sender<TaskResult>,
     ctx: egui::Context,
@@ -52,38 +53,14 @@ pub fn run_anonymize_worker(
     };
 
     // ── Build the engine ──────────────────────────────────────────────────
-    let uids: Arc<dyn UidSource> = match &request.config.uids {
-        UidMode::Retain => Arc::new(RetainUids),
-        UidMode::Remap { seed: Some(seed) } => Arc::new(UidMapper::new(seed.clone())),
-        UidMode::Remap { seed: None } => Arc::new(UidMapper::random_seed()),
-    };
-    // `ShiftToAnchor` needs the scope's earliest study date and `ShiftRandom`
-    // the patient id; neither is knowable from one object, so the policy is
-    // resolved once here and every instance shares it.
-    let seed = match &request.config.uids {
-        UidMode::Remap { seed: Some(seed) } => seed.clone(),
-        _ => request.patient_id.clone(),
-    };
-    let dates = DatePolicy::resolve(
-        request.config.dates,
+    let engine = match build_engine(
+        &request.config,
         request.earliest_study_date.as_deref(),
-        &seed,
         &request.patient_id,
-    );
-    let engine = match Deidentifier::new(request.config.clone(), uids, dates) {
+    ) {
         Ok(engine) => engine,
-        Err(errors) => {
-            // The tab disables the run button while a rule fails to parse, so
-            // this is a belt-and-braces path; report it rather than running a
-            // job that quietly ignores a rule the operator wrote.
-            fail(format!(
-                "custom rules do not parse: {}",
-                errors
-                    .iter()
-                    .map(|e| e.to_string())
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ));
+        Err(e) => {
+            fail(e);
             return;
         }
     };
@@ -132,11 +109,24 @@ pub fn run_anonymize_worker(
             .map(|(value, meaning)| (value.to_owned(), meaning.to_owned()))
             .collect(),
     );
+    run.mode = engine.mode();
     let mut zip_entries: Vec<ZipEntry> = Vec::new();
+    // Files a *replace* run removed or wrote, and the SOP UIDs involved, for
+    // the targeted re-index afterwards.
+    let mut rewritten_paths: Vec<PathBuf> = Vec::new();
+    let mut rewritten_sops: std::collections::HashSet<String> = Default::default();
 
     for (idx, item) in request.items.iter().enumerate() {
         match anonymize_one(&engine, item, out_root.as_deref(), originals.as_ref()) {
             Ok(outcome) => {
+                if let Some((original, written)) = &outcome.replaced {
+                    rewritten_paths.push(original.clone());
+                    if written != original {
+                        rewritten_paths.push(written.clone());
+                    }
+                    rewritten_sops.insert(item.sop_uid.clone());
+                    rewritten_sops.insert(outcome.report.new_sop_uid.clone());
+                }
                 run.add(&outcome.report);
                 if let (Some(root), Some(rel)) = (out_root.as_ref(), outcome.relative.as_ref()) {
                     zip_entries.push(ZipEntry {
@@ -189,13 +179,25 @@ pub fn run_anonymize_worker(
     };
 
     // Replacing rewrote the archive under the browser's feet: the index still
-    // holds the original patient name and id until it is re-scanned, so the
-    // tree is refreshed before the job reports done (plan-33 §9.3).
+    // holds the original patient name and id until it learns otherwise, so it
+    // is updated before the job reports done (plan-33 §9.3) — by re-indexing
+    // exactly the files the run touched, not by rescanning the folder
+    // (plan-56 §2).
     if matches!(request.destination, Destination::ReplaceOriginals) {
+        let rewrite = rewrite_targets.reindex.as_deref().map(|store| {
+            let (updates, touched) =
+                super::attr_edit::gather_rewrite(store, &rewrite_targets.targets, &rewritten_paths);
+            Box::new(Rewrite {
+                updates,
+                touched,
+                sops: rewritten_sops,
+            })
+        });
         let _ = task_tx.send(TaskResult::AnonymizeDone {
             browser_id,
             written: run.instances_written,
             failed: run.instances_failed,
+            rewrite,
         });
     }
 
@@ -206,12 +208,116 @@ pub fn run_anonymize_worker(
     notify();
 }
 
+/// One engine for a job. `ShiftToAnchor` needs the scope's earliest study date
+/// and `ShiftRandom` the patient id; neither is knowable from one object, so
+/// the date policy is resolved once here and every instance shares it.
+fn build_engine(
+    config: &crate::dicomhelper::deident::DeidConfig,
+    earliest_study_date: Option<&str>,
+    patient_id: &str,
+) -> Result<Deidentifier, String> {
+    let uids: Arc<dyn UidSource> = match &config.uids {
+        UidMode::Retain => Arc::new(RetainUids),
+        UidMode::Remap { seed: Some(seed) } => Arc::new(UidMapper::new(seed.clone())),
+        UidMode::Remap { seed: None } => Arc::new(UidMapper::random_seed()),
+    };
+    let seed = match &config.uids {
+        UidMode::Remap { seed: Some(seed) } => seed.clone(),
+        _ => patient_id.to_owned(),
+    };
+    let dates = DatePolicy::resolve(config.dates, earliest_study_date, &seed, patient_id);
+    // The tab disables the run button while a rule fails to parse, so this is
+    // a belt-and-braces path; report it rather than running a job that
+    // quietly ignores a rule the operator wrote.
+    Deidentifier::new(config.clone(), uids, dates).map_err(|errors| {
+        format!(
+            "rules do not parse: {}",
+            errors
+                .iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    })
+}
+
+/// Run the job's engine on one retrieved instance and report what it would
+/// change, with values (plan-56 §5). Writes nothing.
+pub(super) fn run_preview(request: crate::ui::anonymize_tab::PreviewRequest, ctx: egui::Context) {
+    use crate::dicomhelper::dicom_file::build_tree;
+    use crate::ui::anonymize_tab::PreviewOutcome;
+
+    let _guard = Arc::clone(&request.temp_guard);
+    let result = (|| {
+        let engine = build_engine(
+            &request.config,
+            request.earliest_study_date.as_deref(),
+            &request.patient_id,
+        )?;
+        let mut obj = crate::dicomhelper::open::open_lenient(&request.item.path)
+            .map_err(|e| format!("open {}: {e}", request.item.path.display()))?;
+        let before = build_tree(&obj);
+        let report = engine.apply(&mut obj);
+        let after = build_tree(&obj);
+        Ok(PreviewOutcome {
+            lines: crate::dicomhelper::diff::change_lines(&before, &after),
+            notes: report.notes,
+        })
+    })();
+    let _ = request.tx.send(result);
+    ctx.request_repaint();
+}
+
+/// Which objects outside the scope reference instances in it (plan-56 §4).
+/// Asks the folder connection's reference index once per instance.
+pub(super) fn run_ref_check(
+    references: Arc<dyn crate::backend::references::ReferenceQueryable>,
+    request: crate::ui::anonymize_tab::RefCheckRequest,
+    ctx: egui::Context,
+) {
+    let in_scope: std::collections::HashSet<&str> =
+        request.sops.iter().map(String::as_str).collect();
+    let mut found: Vec<(String, String, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = Default::default();
+    let mut error = None;
+    for sop in &request.sops {
+        match references.references_to(sop) {
+            Ok(refs) => {
+                for r in refs {
+                    if in_scope.contains(r.from_sop_instance_uid.as_str())
+                        || !seen.insert(r.from_sop_instance_uid.clone())
+                    {
+                        continue;
+                    }
+                    let via = if r.sequence_name.is_empty() {
+                        r.sequence_tag.clone()
+                    } else {
+                        r.sequence_name.clone()
+                    };
+                    found.push((r.from_sop_instance_uid, r.modality, via));
+                }
+            }
+            Err(e) => {
+                error = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    let _ = request.tx.send(match error {
+        Some(e) => Err(e),
+        None => Ok(found),
+    });
+    ctx.request_repaint();
+}
+
 /// What one instance produced.
 struct Outcome {
     report: DeidReport,
     /// Archive-relative path of the written file, for the zip writer. `None`
     /// when the file replaced an original.
     relative: Option<String>,
+    /// `(original, written)` when the file replaced an original.
+    replaced: Option<(PathBuf, PathBuf)>,
 }
 
 fn anonymize_one(
@@ -225,11 +331,12 @@ fn anonymize_one(
     let report = engine.apply(&mut obj);
 
     match (out_root, originals) {
-        // Replace: write beside the original, then remove it. With new UIDs the
-        // file is renamed (a file named after a UID it no longer contains is
-        // wrong); with Retain UIDs the name is unchanged and this is an
-        // overwrite. Either way the write goes to a temp file first, so a crash
-        // cannot leave a truncated file where a valid one was.
+        // Replace. With new UIDs the file is renamed (a file named after a UID
+        // it no longer contains is wrong); with Retain UIDs the name is
+        // unchanged and this is an overwrite. The new version is written to a
+        // temp file first, so a crash cannot leave a truncated file where a
+        // valid one was; the original then goes to the **recycle bin**, so a
+        // bulk change can be undone from the OS (plan-56 decision 3).
         (None, Some(map)) => {
             let original = map
                 .get(&item.sop_uid)
@@ -237,19 +344,22 @@ fn anonymize_one(
             let dir = original
                 .parent()
                 .ok_or_else(|| format!("{} has no parent folder", original.display()))?;
-            let final_path = dir.join(format!("{}.dcm", sanitize(&report.new_sop_uid)));
-            write_atomic(&obj, &final_path)?;
-            if *original != final_path {
-                std::fs::remove_file(original)
-                    .map_err(|e| format!("removing {}: {e}", original.display()))?;
-            }
+            // A kept SOP UID keeps its file name, whatever it is; a new one
+            // names the file after itself (plan-56 decision 2).
+            let final_path = if report.new_sop_uid == item.sop_uid {
+                original.clone()
+            } else {
+                dir.join(format!("{}.dcm", sanitize(&report.new_sop_uid)))
+            };
+            replace_via_recycle_bin(&obj, original, &final_path)?;
             Ok(Outcome {
                 report,
                 relative: None,
+                replaced: Some((original.clone(), final_path)),
             })
         }
         (Some(root), _) => {
-            let relative = output_relative_path(item, engine, &report.new_sop_uid);
+            let relative = output_relative_path(item, engine, &obj, &report.new_sop_uid);
             let dest = root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)
@@ -259,43 +369,104 @@ fn anonymize_one(
             Ok(Outcome {
                 report,
                 relative: Some(relative),
+                replaced: None,
             })
         }
         (None, None) => Err("no destination".to_owned()),
     }
 }
 
-/// Write to `<dest>.tmp` and rename over `dest`, so an interrupted write never
-/// leaves a truncated object behind.
-fn write_atomic(obj: &DefaultDicomObject, dest: &Path) -> Result<(), String> {
-    let tmp = dest.with_extension("dcm.part");
-    obj.write_to_file(&tmp)
-        .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, dest).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("renaming to {}: {e}", dest.display())
+/// Write `obj` to `<final>.dcm.part`, move `original` to the recycle bin, then
+/// rename the part file into place. If the original cannot be moved, nothing
+/// is overwritten: the part file is removed and the instance fails.
+fn replace_via_recycle_bin(
+    obj: &dicom_object::DefaultDicomObject,
+    original: &Path,
+    final_path: &Path,
+) -> Result<(), String> {
+    replace_discarding(obj, original, final_path, &|p| {
+        trash::delete(p).map_err(|e| e.to_string())
     })
 }
 
-/// `Patient/Study/Series/<new-sop-uid>.dcm`, with every folder name built from
-/// the **anonymized** values — a folder tree named after the original patient
-/// would defeat the tool.
-fn output_relative_path(item: &AnonymizeItem, engine: &Deidentifier, new_sop_uid: &str) -> String {
-    let (patient_id, patient_name) = engine.replacement_identity();
-    // Study and series descriptions are descriptors the profile removes, so the
-    // folder names fall back to the (already replaced) UIDs rather than leaking
-    // a description the object itself no longer carries.
-    let parts = PathParts {
-        patient_id: &patient_id,
-        patient_name: &patient_name,
-        study_date: "",
-        study_description: "",
-        study_uid: &item.study_uid,
-        modality: &item.modality,
-        series_description: "",
-        series_uid: &item.series_uid,
+/// [`replace_via_recycle_bin`] with the discard step passed in, so a test can
+/// use a folder instead of the machine's recycle bin.
+fn replace_discarding(
+    obj: &dicom_object::DefaultDicomObject,
+    original: &Path,
+    final_path: &Path,
+    discard: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let part = final_path.with_extension("dcm.part");
+    obj.write_to_file(&part)
+        .map_err(|e| format!("writing {}: {e}", part.display()))?;
+    if let Err(e) = discard(original) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!(
+            "moving {} to the recycle bin failed ({e}); the original was left in place",
+            original.display()
+        ));
+    }
+    std::fs::rename(&part, final_path).map_err(|e| {
+        format!(
+            "the original is in the recycle bin, but renaming {} to {} failed: {e}",
+            part.display(),
+            final_path.display()
+        )
+    })
+}
+
+/// `Patient/Study/Series/<new-sop-uid>.dcm`.
+///
+/// De-identify: every folder name built from the **anonymized** values — a
+/// folder tree named after the original patient would defeat the tool.
+/// Modify: from the written object itself, so the folders say what the files
+/// now say.
+fn output_relative_path(
+    item: &AnonymizeItem,
+    engine: &Deidentifier,
+    obj: &dicom_object::DefaultDicomObject,
+    new_sop_uid: &str,
+) -> String {
+    let mut dirs = if engine.mode() == JobMode::Modify {
+        let text = |g: u16, e: u16| {
+            obj.element(dicom_core::Tag(g, e))
+                .ok()
+                .and_then(|el| el.to_str().ok().map(|s| s.trim().to_owned()))
+                .unwrap_or_default()
+        };
+        let (patient_id, patient_name) = (text(0x0010, 0x0020), text(0x0010, 0x0010));
+        let (study_date, study_description) = (text(0x0008, 0x0020), text(0x0008, 0x1030));
+        let (study_uid, series_uid) = (text(0x0020, 0x000D), text(0x0020, 0x000E));
+        let series_description = text(0x0008, 0x103E);
+        let parts = PathParts {
+            patient_id: &patient_id,
+            patient_name: &patient_name,
+            study_date: &study_date,
+            study_description: &study_description,
+            study_uid: &study_uid,
+            modality: &item.modality,
+            series_description: &series_description,
+            series_uid: &series_uid,
+        };
+        relative_dirs(OUTPUT_LAYOUT, &parts)
+    } else {
+        let (patient_id, patient_name) = engine.replacement_identity();
+        // Study and series descriptions are descriptors the profile removes,
+        // so the folder names fall back to the (already replaced) UIDs rather
+        // than leaking a description the object itself no longer carries.
+        let parts = PathParts {
+            patient_id: &patient_id,
+            patient_name: &patient_name,
+            study_date: "",
+            study_description: "",
+            study_uid: &item.study_uid,
+            modality: &item.modality,
+            series_description: "",
+            series_uid: &item.series_uid,
+        };
+        relative_dirs(OUTPUT_LAYOUT, &parts)
     };
-    let mut dirs = relative_dirs(OUTPUT_LAYOUT, &parts);
     dirs.push(format!("{}.dcm", sanitize_or(new_sop_uid, &item.sop_uid)));
     dirs.join("/")
 }
@@ -340,4 +511,109 @@ fn staging_dir(zip_path: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("creating a staging folder for {}: {e}", zip_path.display()))?;
     Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dicom_core::{DataElement, Tag, VR};
+    use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
+
+    fn file(sop: &str, name: &str) -> dicom_object::DefaultDicomObject {
+        let obj = InMemDicomObject::from_element_iter(vec![
+            DataElement::new(Tag(0x0008, 0x0018), VR::UI, sop),
+            DataElement::new(Tag(0x0010, 0x0010), VR::PN, name),
+        ]);
+        let meta = FileMetaTableBuilder::new()
+            .transfer_syntax("1.2.840.10008.1.2.1")
+            .media_storage_sop_class_uid("1.2.840.10008.5.1.4.1.1.2")
+            .media_storage_sop_instance_uid(sop)
+            .build()
+            .unwrap();
+        obj.with_exact_meta(meta)
+    }
+
+    fn temp() -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("dcmb-replace-{}", uuid::Uuid::new_v4()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        (dir, bin)
+    }
+
+    fn to_bin(bin: PathBuf) -> impl Fn(&Path) -> Result<(), String> {
+        move |p: &Path| {
+            std::fs::rename(p, bin.join(p.file_name().unwrap())).map_err(|e| e.to_string())
+        }
+    }
+
+    fn name_in(path: &Path) -> String {
+        let obj = dicom_object::open_file(path).unwrap();
+        obj.element(Tag(0x0010, 0x0010))
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    /// Kept UID: the same path holds the new version, the old one is in the bin.
+    #[test]
+    fn replacing_in_place_keeps_the_original_in_the_bin() {
+        let (dir, bin) = temp();
+        let original = dir.join("RS.whatever.dcm");
+        file("1.2.3", "OLD^NAME").write_to_file(&original).unwrap();
+
+        replace_discarding(
+            &file("1.2.3", "NEW^NAME"),
+            &original,
+            &original,
+            &to_bin(bin.clone()),
+        )
+        .unwrap();
+        assert_eq!(name_in(&original), "NEW^NAME");
+        assert_eq!(name_in(&bin.join("RS.whatever.dcm")), "OLD^NAME");
+        assert!(!dir.join("RS.whatever.dcm.part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// New UID: the file is renamed after it, the original is in the bin.
+    #[test]
+    fn replacing_with_a_new_uid_renames_the_file() {
+        let (dir, bin) = temp();
+        let original = dir.join("1.2.3.dcm");
+        file("1.2.3", "OLD^NAME").write_to_file(&original).unwrap();
+        let renamed = dir.join("2.25.9.dcm");
+
+        replace_discarding(
+            &file("2.25.9", "NEW^NAME"),
+            &original,
+            &renamed,
+            &to_bin(bin.clone()),
+        )
+        .unwrap();
+        assert!(!original.exists());
+        assert_eq!(name_in(&renamed), "NEW^NAME");
+        assert_eq!(name_in(&bin.join("1.2.3.dcm")), "OLD^NAME");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When the original cannot go to the bin, nothing is overwritten.
+    #[test]
+    fn a_failed_discard_leaves_the_original_untouched() {
+        let (dir, _bin) = temp();
+        let original = dir.join("1.2.3.dcm");
+        file("1.2.3", "OLD^NAME").write_to_file(&original).unwrap();
+
+        let err = replace_discarding(&file("1.2.3", "NEW^NAME"), &original, &original, &|_| {
+            Err("no recycle bin here".to_owned())
+        })
+        .unwrap_err();
+        assert!(err.contains("left in place"), "{err}");
+        assert_eq!(name_in(&original), "OLD^NAME");
+        assert!(
+            !dir.join("1.2.3.dcm.part").exists(),
+            "the part file is cleaned up"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

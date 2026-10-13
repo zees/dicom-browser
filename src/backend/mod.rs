@@ -4,6 +4,7 @@ pub mod delete;
 pub mod delta;
 pub mod dicomweb;
 pub mod dimse;
+pub mod edit;
 pub mod fhir;
 pub mod filesystem;
 pub mod recording_backend;
@@ -34,12 +35,13 @@ pub use send_rs::{
 pub use store::*;
 pub use transfer::*;
 
-use dicom_object::DefaultDicomObject;
+use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::backend::delete::DeleteCapable;
 use crate::backend::delta::DeltaProbe;
+use crate::backend::edit::EditableStore;
 use crate::backend::references::ReferenceQueryable;
 use crate::backend::watch::{ChangeFeed, WatchableRoot};
 use crate::config::Connection;
@@ -68,6 +70,9 @@ pub struct BuiltBackend {
     /// is the single place the per-connection opt-out is honoured (plan-46
     /// §6.3).
     pub delta: Option<Arc<dyn DeltaProbe>>,
+    /// Instances that may be edited in place: the filesystem backend only
+    /// (plan-55).
+    pub edit: Option<Arc<dyn EditableStore>>,
 }
 
 /// Instantiate the runtime backend(s) for a connection. Centralizes the
@@ -86,6 +91,7 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
             watch: None,
             changes: None,
             delta: None,
+            edit: None,
         },
         Connection::DicomWeb(cfg) => {
             let dw = Arc::new(dicomweb::DicomwebBackend::new(cfg));
@@ -96,6 +102,7 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
                 backend: dw as Arc<dyn DicomBackend>,
                 reference: None,
                 watch: None,
+                edit: None,
             }
         }
         Connection::Fhir(cfg) => BuiltBackend {
@@ -105,6 +112,7 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
             watch: None,
             changes: None,
             delta: None,
+            edit: None,
         },
         Connection::FileSystem(cfg) => {
             let db_path = crate::config::config_dir().join("filesystem_cache.db");
@@ -113,6 +121,7 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
                 reference: Some(Arc::clone(&fs) as Arc<dyn ReferenceQueryable>),
                 delete: Some(Arc::clone(&fs) as Arc<dyn DeleteCapable>),
                 watch: Some(Arc::clone(&fs) as Arc<dyn WatchableRoot>),
+                edit: Some(Arc::clone(&fs) as Arc<dyn EditableStore>),
                 changes: None,
                 delta: None,
                 backend: fs as Arc<dyn DicomBackend>,
@@ -246,6 +255,30 @@ pub trait DicomBackend: Send + Sync {
         series_instance_uid: &str,
         modality: &str,
     ) -> Result<Vec<Instance>, BackendError>;
+
+    /// IMAGE-level query returning each instance's identifier as a data set,
+    /// with `keys` requested on top of the usual [`query_instances`]
+    /// return keys (plan-57).
+    ///
+    /// `keys` is a template in C-FIND identifier form: top-level return keys,
+    /// and sequence keys holding one item of nested return keys (PS3.4
+    /// C.2.2.1.3). DIMSE merges it into the identifier as is; DICOMweb turns
+    /// each leaf into a dotted `includefield` path.
+    ///
+    /// `Ok(None)`: this backend cannot ask (the default — filesystem, FHIR). A
+    /// query the archive refuses is `Err`, never an empty `Ok`: a caller diffing
+    /// the answer against a cache would otherwise read every row as gone.
+    ///
+    /// [`query_instances`]: Self::query_instances
+    fn query_instances_with_keys(
+        &self,
+        _study_instance_uid: &str,
+        _series_instance_uid: &str,
+        _modality: &str,
+        _keys: &InMemDicomObject,
+    ) -> Result<Option<Vec<(Instance, InMemDicomObject)>>, BackendError> {
+        Ok(None)
+    }
 
     /// Retrieve a single SOP instance as a Part-10 file path.
     /// The default implementation calls `get_instance_object` and writes a temp file;

@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 
 use crate::backend::RetrieveRef;
-use crate::model::{RtDoseInfo, RtImageRef, RtPlanImageRef, RtPlanInfo, RtStructInfo};
+use crate::model::{RtDoseInfo, RtImageRef, RtPlanInfo, RtStructInfo};
 
-use super::{PreviewBlob, RtBundleCache, RtKind};
+use super::{PreviewBlob, QueryVerdict, RtBundleCache, RtKind};
 
 struct TempCache {
     cache: RtBundleCache,
@@ -41,17 +41,8 @@ fn plan(sop: &str, ref_ss: Option<&str>) -> RtPlanInfo {
         plan_name: "prostate_vmat".to_owned(),
         plan_date: "20260115".to_owned(),
         plan_time: "143022.000".to_owned(),
-        num_beams: 4,
+        num_tx_beams: Some(4),
         referenced_rtstruct_uid: ref_ss.map(str::to_owned),
-        referenced_images: vec![plan_image_ref(1, "DRR1"), plan_image_ref(2, "DRR2")].into(),
-    }
-}
-
-fn plan_image_ref(beam: i32, sop: &str) -> RtPlanImageRef {
-    RtPlanImageRef {
-        beam_number: beam,
-        sop_uid: sop.to_owned(),
-        sop_class_uid: "1.2.840.10008.5.1.4.1.1.481.1".to_owned(),
     }
 }
 
@@ -109,32 +100,31 @@ fn plan_round_trip() {
     let got = scope.plans.get("P1").expect("plan row");
     assert_eq!(got.plan_label, "Plan A");
     assert_eq!(got.plan_name, "prostate_vmat");
-    assert_eq!(got.num_beams, 4);
+    assert_eq!(got.num_tx_beams, Some(4));
     assert_eq!(got.referenced_rtstruct_uid.as_deref(), Some("SS1"));
     assert_eq!(got.series_uid, "SE1");
+}
+
+/// An unknown beam count (a plan without fraction groups) reads back unknown,
+/// not as 0.
+#[test]
+fn an_unknown_tx_beam_count_round_trips_as_none() {
+    let t = tmp_cache("plan_no_count");
+    let mut p = plan("P1", None);
+    p.num_tx_beams = None;
+    t.cache.put_plans("k", &[p]);
     assert_eq!(
-        &*got.referenced_images,
-        &[plan_image_ref(1, "DRR1"), plan_image_ref(2, "DRR2")],
-        "beam image references round-trip in order, with their beam"
+        t.cache.scope_rows("k", &studies()).plans["P1"].num_tx_beams,
+        None
     );
 }
 
+/// A cache written before plans counted their treatment beams gains the
+/// column on open, and its older plan rows stay invisible, so every plan is
+/// read again once rather than served with the old count.
 #[test]
-fn a_plan_without_image_references_reads_back_empty() {
-    let t = tmp_cache("plan_no_refs");
-    let mut p = plan("P1", None);
-    p.referenced_images = Default::default();
-    t.cache.put_plans("k", &[p]);
-    assert!(t.cache.scope_rows("k", &studies()).plans["P1"].referenced_images.is_empty());
-    assert!(super::read::decode_plan_image_refs("not json").is_empty());
-}
-
-/// A cache written before plans carried their image references gains the
-/// column on open, and its generation-3 plan rows stay invisible, so every
-/// plan is read again once rather than served without its references.
-#[test]
-fn a_cache_from_before_plan_image_references_is_migrated() {
-    let t = tmp_cache("migrate_plan_ref_images");
+fn a_cache_from_before_tx_beam_counts_is_migrated() {
+    let t = tmp_cache("migrate_plan_tx_beams");
     let path = t.dir.join("rt_bundle_cache.db");
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
@@ -154,18 +144,52 @@ fn a_cache_from_before_plan_image_references_is_migrated() {
             );
             INSERT INTO rt_plan (archive_key, sop_uid, study_uid, scan_gen, built_at,
                                  last_used_at, last_seen_at)
-            VALUES ('k', 'OLD', 'ST1', 3, 0, 0, 0);",
+            VALUES ('k', 'OLD', 'ST1', 4, 0, 0, 0);",
         )
         .unwrap();
     }
 
     assert!(
         t.cache.scope_rows("k", &studies()).plans.is_empty(),
-        "a generation-3 plan row must not be served"
+        "a generation-4 plan row must not be served"
     );
     t.cache.put_plans("k", &[plan("P1", None)]);
     let scope = t.cache.scope_rows("k", &studies());
-    assert_eq!(scope.plans["P1"].referenced_images.len(), 2);
+    assert_eq!(scope.plans["P1"].num_tx_beams, Some(4));
+}
+
+/// Verdicts are kept per archive and kind, and Rescan, a re-check and
+/// forgetting the archive all clear them.
+#[test]
+fn query_verdicts_round_trip_and_are_forgotten() {
+    let t = tmp_cache("verdicts");
+    assert_eq!(t.cache.query_verdict("k", RtKind::Struct), None);
+    t.cache
+        .set_query_verdict("k", RtKind::Struct, QueryVerdict::Verified);
+    t.cache
+        .set_query_verdict("k", RtKind::Dose, QueryVerdict::Unsupported);
+    t.cache
+        .set_query_verdict("other", RtKind::Struct, QueryVerdict::Unsupported);
+    assert_eq!(
+        t.cache.query_verdict("k", RtKind::Struct),
+        Some(QueryVerdict::Verified)
+    );
+    assert_eq!(
+        t.cache.query_verdict("k", RtKind::Dose),
+        Some(QueryVerdict::Unsupported)
+    );
+    assert_eq!(t.cache.query_verdict("k", RtKind::Plan), None);
+
+    // Rescan of any scope in the archive re-checks the archive.
+    t.cache.forget_studies("k", &studies());
+    assert_eq!(t.cache.query_verdict("k", RtKind::Struct), None);
+    assert_eq!(
+        t.cache.query_verdict("other", RtKind::Struct),
+        Some(QueryVerdict::Unsupported),
+        "another archive keeps its verdict"
+    );
+    t.cache.forget_archive("other");
+    assert_eq!(t.cache.query_verdict("other", RtKind::Struct), None);
 }
 
 /// An absent reference is stored as `''` and must read back as `None`, not as

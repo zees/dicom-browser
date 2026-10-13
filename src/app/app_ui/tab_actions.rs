@@ -346,6 +346,7 @@ impl DicomBrowserApp {
                                 crate::ui::attribute_editor::AttributeEditorDialog::default(),
                             ),
                             loading: true,
+                            edit: self.edit_target_of(self.active_browser),
                         },
                     });
                     self.active_tab = tab_idx;
@@ -358,6 +359,7 @@ impl DicomBrowserApp {
                             .as_ref()
                             .unwrap(),
                     );
+                    let edit_store = self.browser_tabs[self.active_browser].edit_backend.clone();
                     let series_desc = inst.modality.clone();
                     std::thread::spawn(move || {
                         let result = backend.get_instance_object(
@@ -366,11 +368,18 @@ impl DicomBrowserApp {
                             &inst.sop_uid,
                             &inst.sop_class_uid,
                         );
+                        let edit_path = crate::app::attr_edit::locate_for_edit(
+                            edit_store.as_ref(),
+                            &inst.study_uid,
+                            &inst.series_uid,
+                            &inst.sop_uid,
+                        );
                         let _ = tx.send(super::super::types::TaskResult::InstanceFileReady {
                             series_desc,
                             inst_num: String::new(),
                             tab_id,
                             result,
+                            edit_path,
                         });
                         ctx2.request_repaint();
                     });
@@ -620,6 +629,7 @@ impl DicomBrowserApp {
                         viewer,
                         backend,
                         browser_id,
+                        ..
                     }) = self.instance_tabs.get_mut(tab_idx).map(|t| &mut t.content)
                     else {
                         self.status = "Anonymize: the tab is gone.".to_owned();
@@ -631,14 +641,43 @@ impl DicomBrowserApp {
                     let browser_id = *browser_id;
                     let task_tx = self.task_tx.clone();
                     let ctx_clone = ui.ctx().clone();
+                    // A *replace* run re-indexes what it rewrote through the
+                    // folder connection it came from, and updates every tree
+                    // open on that folder (plan-56 §2).
+                    let rewrite_targets = self
+                        .browser_idx_by_id(browser_id)
+                        .and_then(|bi| {
+                            let tab = &self.browser_tabs[bi];
+                            let store = tab.edit_backend.clone()?;
+                            let root = store.root();
+                            Some(super::super::types::RewriteTargets {
+                                reindex: Some(store),
+                                targets: self.save_tree_targets(&root),
+                            })
+                        })
+                        .unwrap_or_default();
                     std::thread::spawn(move || {
-                        run_anonymize_worker(backend, browser_id, *request, tx, task_tx, ctx_clone);
+                        run_anonymize_worker(
+                            backend,
+                            browser_id,
+                            *request,
+                            rewrite_targets,
+                            tx,
+                            task_tx,
+                            ctx_clone,
+                        );
                     });
                 }
                 TabAction::PatientOverview { tab_idx, action } => {
                     if let Some(tab_id) = self.instance_tabs.get(tab_idx).map(|t| t.id) {
                         self.handle_patient_overview_action(tab_id, action, ui);
                     }
+                }
+                TabAction::ModifyTool { tab_idx, request } => {
+                    self.handle_modify_tool(tab_idx, *request, ui);
+                }
+                TabAction::AttributeEdit { tab_idx, request } => {
+                    self.handle_attribute_edit_request(tab_idx, request, ui.ctx());
                 }
                 TabAction::PatientOverviewTree { tab_idx, actions } => {
                     let Some(tab) = self.instance_tabs.get(tab_idx) else {

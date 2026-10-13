@@ -21,6 +21,7 @@ use serde_json::{Map, Value};
 
 pub(super) use retrieve::{
     BulkPart, BulkRef, BulkValue, assemble, bulk_value_from_parts, prepare_metadata,
+    query_answer_object,
 };
 pub(super) use store::encode_stow_json;
 

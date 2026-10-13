@@ -468,6 +468,37 @@ impl ArchiveCacheMode {
     }
 }
 
+/// Whether the RT bundle sweep may ask the archive for RT reference metadata
+/// by instance-level query instead of retrieving each object (plan-57).
+///
+/// `Auto` asks, and falls back to retrieving per instance wherever the answer
+/// is refused, incomplete or failed its one-off verification. `Off` never
+/// asks: exactly the behaviour before plan-57, the escape hatch for an
+/// archive whose answers pass verification but are wrong in a case the sample
+/// missed. Only the DIMSE and DICOMweb kinds carry it; the others cannot ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RtMetadataQuery {
+    #[default]
+    Auto,
+    Off,
+}
+
+impl RtMetadataQuery {
+    pub const ALL: [RtMetadataQuery; 2] = [RtMetadataQuery::Auto, RtMetadataQuery::Off];
+
+    pub fn is_default(&self) -> bool {
+        *self == RtMetadataQuery::Auto
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RtMetadataQuery::Auto => "Ask by query, retrieve where needed (recommended)",
+            RtMetadataQuery::Off => "Always retrieve",
+        }
+    }
+}
+
 /// How instances travel on WADO-RS retrieve and STOW-RS store (plan-49).
 /// Queries are always DICOM JSON regardless.
 ///

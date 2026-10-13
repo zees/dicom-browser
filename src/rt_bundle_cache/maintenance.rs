@@ -2,7 +2,7 @@
 
 use log::info;
 
-use super::schema::{PREVIEW_TABLE, TABLES, now_secs, open_db, soft_fail};
+use super::schema::{CAPS_TABLE, PREVIEW_TABLE, TABLES, now_secs, open_db, soft_fail};
 use super::{DEFAULT_MAX_PREVIEWS, RT_PREVIEW_GEN, RT_SCAN_GEN, RtBundleCache};
 
 /// What the Settings dialog reports about the cache.
@@ -80,6 +80,14 @@ impl RtBundleCache {
                 Ok(n) => stale += n,
                 Err(e) => soft_fail("sweep stale generations", e),
             }
+        }
+        // A verdict was reached by comparing infos of one generation; a new
+        // extraction is checked again.
+        if let Err(e) = conn.execute(
+            &format!("DELETE FROM {CAPS_TABLE} WHERE scan_gen <> ?1"),
+            [RT_SCAN_GEN],
+        ) {
+            soft_fail("sweep stale verdicts", e);
         }
         if stale > 0 {
             info!("[rt_bundle_cache] dropped {stale} row(s) from an older scan generation");
@@ -185,7 +193,7 @@ impl RtBundleCache {
             Err(e) => return soft_fail("open", e),
         };
         let mut dropped = 0usize;
-        for table in TABLES.iter().copied().chain([PREVIEW_TABLE]) {
+        for table in TABLES.iter().copied().chain([PREVIEW_TABLE, CAPS_TABLE]) {
             match conn.execute(
                 &format!("DELETE FROM {table} WHERE archive_key = ?1"),
                 [archive_key],
@@ -205,7 +213,7 @@ impl RtBundleCache {
             Ok(c) => c,
             Err(e) => return soft_fail("open", e),
         };
-        for table in TABLES.iter().copied().chain([PREVIEW_TABLE]) {
+        for table in TABLES.iter().copied().chain([PREVIEW_TABLE, CAPS_TABLE]) {
             if let Err(e) = conn.execute(&format!("DELETE FROM {table}"), []) {
                 soft_fail("clear", e);
             }

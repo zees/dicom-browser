@@ -315,6 +315,21 @@ impl DicomBackend for RecordingBackend {
             .query_instances(study_instance_uid, series_instance_uid, modality)
     }
 
+    fn query_instances_with_keys(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        modality: &str,
+        keys: &dicom_object::InMemDicomObject,
+    ) -> Result<Option<Vec<(Instance, dicom_object::InMemDicomObject)>>, BackendError> {
+        self.inner.query_instances_with_keys(
+            study_instance_uid,
+            series_instance_uid,
+            modality,
+            keys,
+        )
+    }
+
     fn get_instance(
         &self,
         study_instance_uid: &str,
@@ -536,6 +551,8 @@ pub struct RecordedBackend {
     pub watch: Option<Arc<dyn crate::backend::watch::WatchableRoot>>,
     pub changes: Option<Arc<dyn crate::backend::watch::ChangeFeed>>,
     pub delta: Option<Arc<dyn crate::backend::delta::DeltaProbe>>,
+    /// In-place editing (plan-55); never fetches through the decorator.
+    pub edit: Option<Arc<dyn crate::backend::edit::EditableStore>>,
     pub record: Arc<InstanceRecord>,
 }
 
@@ -578,6 +595,7 @@ pub fn build_recording_backend(connection: crate::config::Connection) -> Recorde
         watch: built.watch,
         changes: built.changes,
         delta: built.delta,
+        edit: built.edit,
         record,
     }
 }

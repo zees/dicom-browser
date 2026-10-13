@@ -97,11 +97,10 @@ mod tests {
                 sop_class_uid: String::new(),
                 plan_label: String::new(),
                 plan_name: String::new(),
-                num_beams: 0,
+                num_tx_beams: None,
                 referenced_rtstruct_uid: None,
                 plan_date: String::new(),
                 plan_time: String::new(),
-                referenced_images: Default::default(),
             },
         );
     }

@@ -7,7 +7,9 @@ mod write;
 // Flat re-exports so the rest of `backend::filesystem` (`scan.rs`,
 // `backend_impl.rs`, `references.rs`, `delete_impl.rs`) can keep importing
 // `db::function_name` exactly as it did when this module was a single file.
-pub(in crate::backend::filesystem) use common::{REFERENCES_FROM_SQL, root_scope_params};
+pub(in crate::backend::filesystem) use common::{
+    NEWEST_COPY_FIRST, REFERENCES_FROM_SQL, root_scope_params,
+};
 pub(in crate::backend::filesystem) use maintenance::{
     ROOT_MAX_AGE_SECS, delete_sops_in_root_txn, evict_stale_roots, stamp_root,
 };

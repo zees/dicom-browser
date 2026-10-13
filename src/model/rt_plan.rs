@@ -145,6 +145,8 @@ pub struct RtPlanBeam {
     pub description: String,
     pub treatment_machine_name: String,
     pub source_axis_distance_mm: Option<f32>,
+    /// BeamType (300A,00C4) as written — STATIC or DYNAMIC. Empty when absent.
+    pub beam_type: String,
     pub treatment_delivery_type: String,
     pub mlc: Option<RtMlcDefinition>,
     pub control_points: Vec<RtControlPoint>,
@@ -987,6 +989,7 @@ pub(crate) mod tests {
             description: String::new(),
             treatment_machine_name: String::new(),
             source_axis_distance_mm: Some(1000.0),
+            beam_type: String::new(),
             treatment_delivery_type: "TREATMENT".to_owned(),
             mlc: None,
             control_points: cps

@@ -1,16 +1,16 @@
 use std::sync::Arc;
 
 use crate::backend::{AddressKind, classify_address};
-use crate::ui::anonymize_tab::{AnonymizeTab, SCOPE_TREE_SALT, SourceKind};
+use crate::ui::anonymize_tab::{AnonymizeTab, SCOPE_TREE_SALT, ScopeLevel, SourceKind};
 
 use super::super::DicomBrowserApp;
 use super::super::types::{TabContent, ViewerTabInit};
 
 impl DicomBrowserApp {
-    /// Open an "Anonymize…" tab for the selected scope (plan-33 §9.5). The
-    /// scope tree and the background fetch are shared with *Create Zip file…*;
-    /// what differs is the tab that renders them.
-    pub(super) fn handle_anonymize(
+    /// Open a "Modify / Anonymize…" tab for the selected scope (plan-33 §9.5,
+    /// plan-56). The scope tree and the background fetch are shared with
+    /// *Create Zip file…*; what differs is the tab that renders them.
+    pub(in crate::app) fn handle_anonymize(
         &mut self,
         pi: usize,
         si: Option<usize>,
@@ -30,8 +30,17 @@ impl DicomBrowserApp {
         };
         let backend = Arc::clone(backend);
         let browser_id = self.browser_tabs[self.active_browser].id;
+        let references = self.browser_tabs[self.active_browser]
+            .reference_backend
+            .clone();
+        let level = match (si, ri, ii) {
+            (None, _, _) => ScopeLevel::Patient,
+            (Some(_), None, _) => ScopeLevel::Study,
+            (Some(_), Some(_), None) => ScopeLevel::Series,
+            (Some(_), Some(_), Some(_)) => ScopeLevel::Instance,
+        };
 
-        let Some(open) = self.prepare_scope_fetch(pi, si, ri, ii, "Anonymize", SCOPE_TREE_SALT, ui)
+        let Some(open) = self.prepare_scope_fetch(pi, si, ri, ii, "Modify", SCOPE_TREE_SALT, ui)
         else {
             return;
         };
@@ -44,6 +53,8 @@ impl DicomBrowserApp {
             open.context_label,
             open.tree,
             source,
+            level,
+            references.is_some(),
             archive_root,
             Arc::clone(&open.temp_guard),
             Arc::clone(&open.cancel),
@@ -59,9 +70,106 @@ impl DicomBrowserApp {
                 viewer: Box::new(tab),
                 backend,
                 browser_id,
+                references,
             },
         });
         self.active_tab = self.instance_tabs.len() - 1;
         self.show_viewer = true;
+    }
+
+    /// A *Modify / Anonymize* tab asks for a preview, a reference check or a
+    /// wider scope (plan-56 §4–5).
+    pub(in crate::app) fn handle_modify_tool(
+        &mut self,
+        tab_idx: usize,
+        request: crate::ui::anonymize_tab::TabRequest,
+        ui: &mut egui::Ui,
+    ) {
+        use crate::ui::anonymize_tab::TabRequest;
+        let ctx = ui.ctx().clone();
+        match request {
+            TabRequest::Run(_) => {} // routed as `StartAnonymize`
+            TabRequest::Preview(request) => {
+                std::thread::spawn(move || {
+                    crate::app::anonymize_worker::run_preview(request, ctx);
+                });
+            }
+            TabRequest::CheckReferences(request) => {
+                let references = match self.instance_tabs.get(tab_idx).map(|t| &t.content) {
+                    Some(TabContent::Anonymize {
+                        references: Some(r),
+                        ..
+                    }) => Arc::clone(r),
+                    _ => {
+                        let _ = request
+                            .tx
+                            .send(Err("this connection keeps no reference index".to_owned()));
+                        return;
+                    }
+                };
+                std::thread::spawn(move || {
+                    crate::app::anonymize_worker::run_ref_check(references, request, ctx);
+                });
+            }
+            TabRequest::Widen(request) => self.widen_modify_scope(tab_idx, request, ui),
+        }
+    }
+
+    /// Open the tool again on the patient or study, carrying the settings.
+    /// The scope is resolved in the browser tab the original was opened from,
+    /// by identity — the tree may have changed since.
+    fn widen_modify_scope(
+        &mut self,
+        tab_idx: usize,
+        request: crate::ui::anonymize_tab::WidenRequest,
+        ui: &mut egui::Ui,
+    ) {
+        let Some(TabContent::Anonymize { browser_id, .. }) =
+            self.instance_tabs.get(tab_idx).map(|t| &t.content)
+        else {
+            return;
+        };
+        let Some(bi) = self.browser_idx_by_id(*browser_id) else {
+            self.status = "The browser tab this scope came from is closed.".to_owned();
+            return;
+        };
+        let patients = &self.browser_tabs[bi].patients;
+        let Some(pi) = patients
+            .iter()
+            .position(|p| p.patient_id == request.patient_id)
+        else {
+            self.status = format!(
+                "Patient {} is no longer in the tree; reload it and try again.",
+                request.patient_id
+            );
+            return;
+        };
+        let si = match request.to {
+            ScopeLevel::Patient => None,
+            _ => {
+                let Some(si) = request.study_uid.as_deref().and_then(|uid| {
+                    patients[pi]
+                        .studies
+                        .iter()
+                        .position(|s| s.study_instance_uid == uid)
+                }) else {
+                    self.status = "That study is no longer in the tree.".to_owned();
+                    return;
+                };
+                Some(si)
+            }
+        };
+        // `handle_anonymize` works on the active browser tab.
+        let previous = self.active_browser;
+        self.active_browser = bi;
+        let before = self.instance_tabs.len();
+        self.handle_anonymize(pi, si, None, None, ui);
+        self.active_browser = previous;
+        if self.instance_tabs.len() > before
+            && let Some(TabContent::Anonymize { viewer, .. }) =
+                self.instance_tabs.last_mut().map(|t| &mut t.content)
+        {
+            viewer.adopt_config(request.config);
+        }
     }
 }

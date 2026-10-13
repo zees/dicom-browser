@@ -24,7 +24,7 @@ use super::{
     StudyQueryObserver, TransferMeter, is_image_modality, is_rtdose, is_rtplan, is_rtstruct,
     run_batch_with, write_scratch_file,
 };
-use crate::config::{DimseConfig, RetrieveMethod, RetrieveMode};
+use crate::config::{DimseConfig, RetrieveMethod, RetrieveMode, RtMetadataQuery};
 use assoc::aet_implied_port;
 use attr::{collect_attributes, get_str};
 use cmove::{SharedCmoveScp, run_shared_cmove_scp};
@@ -434,6 +434,70 @@ impl DimseBackend {
     }
 }
 
+/// The IMAGE-level C-FIND identifier `query_instances` sends: the usual return
+/// keys plus the modality's optional ones.
+fn instance_identifier(
+    study_instance_uid: &str,
+    series_instance_uid: &str,
+    modality: &str,
+) -> InMemDicomObject {
+    let mut elems: Vec<DataElement<InMemDicomObject>> = vec![
+        DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, "IMAGE"),
+        DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, study_instance_uid),
+        DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, series_instance_uid),
+        DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, ""),
+        DataElement::new(tags::SOP_CLASS_UID, VR::UI, ""),
+        DataElement::new(tags::INSTANCE_NUMBER, VR::IS, ""),
+    ];
+    if is_rtstruct(modality) {
+        elems.extend([
+            DataElement::new(Tag(0x3006, 0x0002), VR::LO, ""), // StructureSetLabel
+            DataElement::new(Tag(0x3006, 0x0004), VR::LO, ""), // StructureSetName
+            DataElement::new(Tag(0x3006, 0x0008), VR::DA, ""), // StructureSetDate
+            DataElement::new(Tag(0x3006, 0x0009), VR::TM, ""), // StructureSetTime
+        ]);
+    }
+    if is_rtplan(modality) {
+        elems.extend([
+            DataElement::new(Tag(0x300A, 0x0002), VR::SH, ""), // RTPlanLabel
+            DataElement::new(Tag(0x300A, 0x0003), VR::LO, ""), // RTPlanName
+            DataElement::new(Tag(0x300A, 0x0004), VR::ST, ""), // RTPlanDescription
+            DataElement::new(Tag(0x300A, 0x0006), VR::DA, ""), // RTPlanDate
+            DataElement::new(Tag(0x300A, 0x0007), VR::TM, ""), // RTPlanTime
+            DataElement::new(Tag(0x300A, 0x000A), VR::CS, ""), // PlanIntent
+            DataElement::new(Tag(0x3010, 0x0077), VR::LO, ""), // TreatmentSite
+        ]);
+    }
+    if is_rtdose(modality) {
+        elems.extend([
+            DataElement::new(tags::CONTENT_DATE, VR::DA, ""),
+            DataElement::new(tags::CONTENT_TIME, VR::TM, ""),
+            DataElement::new(Tag(0x3004, 0x0004), VR::CS, ""), // DoseType
+            DataElement::new(Tag(0x3004, 0x0006), VR::LO, ""), // DoseComment
+            DataElement::new(Tag(0x3004, 0x000A), VR::CS, ""), // DoseSummationType
+        ]);
+    }
+    if is_image_modality(modality) {
+        elems.extend([
+            DataElement::new(tags::IMAGE_POSITION_PATIENT, VR::DS, ""),
+            DataElement::new(tags::ROWS, VR::US, PrimitiveValue::Empty),
+            DataElement::new(tags::COLUMNS, VR::US, PrimitiveValue::Empty),
+        ]);
+    }
+    // Declare the character set so returned text keys decode correctly.
+    elems.extend(cfind_charset_element());
+    InMemDicomObject::from_element_iter(elems)
+}
+
+fn instance_from_identifier(ds: &InMemDicomObject) -> Instance {
+    Instance {
+        sop_instance_uid: get_str(ds, tags::SOP_INSTANCE_UID),
+        sop_class_uid: get_str(ds, tags::SOP_CLASS_UID),
+        instance_number: get_str(ds, tags::INSTANCE_NUMBER),
+        attributes: collect_attributes(ds),
+    }
+}
+
 // ── DicomBackend implementation ──────────────────────────────────────────────
 
 impl DicomBackend for DimseBackend {
@@ -508,64 +572,34 @@ impl DicomBackend for DimseBackend {
         series_instance_uid: &str,
         modality: &str,
     ) -> Result<Vec<Instance>, BackendError> {
-        let mut elems: Vec<DataElement<InMemDicomObject>> = vec![
-            DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, "IMAGE"),
-            DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, study_instance_uid),
-            DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, series_instance_uid),
-            DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, ""),
-            DataElement::new(tags::SOP_CLASS_UID, VR::UI, ""),
-            DataElement::new(tags::INSTANCE_NUMBER, VR::IS, ""),
-        ];
-        if is_rtstruct(modality) {
-            elems.extend([
-                DataElement::new(Tag(0x3006, 0x0002), VR::LO, ""), // StructureSetLabel
-                DataElement::new(Tag(0x3006, 0x0004), VR::LO, ""), // StructureSetName
-                DataElement::new(Tag(0x3006, 0x0008), VR::DA, ""), // StructureSetDate
-                DataElement::new(Tag(0x3006, 0x0009), VR::TM, ""), // StructureSetTime
-            ]);
-        }
-        if is_rtplan(modality) {
-            elems.extend([
-                DataElement::new(Tag(0x300A, 0x0002), VR::SH, ""), // RTPlanLabel
-                DataElement::new(Tag(0x300A, 0x0003), VR::LO, ""), // RTPlanName
-                DataElement::new(Tag(0x300A, 0x0004), VR::ST, ""), // RTPlanDescription
-                DataElement::new(Tag(0x300A, 0x0006), VR::DA, ""), // RTPlanDate
-                DataElement::new(Tag(0x300A, 0x0007), VR::TM, ""), // RTPlanTime
-                DataElement::new(Tag(0x300A, 0x000A), VR::CS, ""), // PlanIntent
-                DataElement::new(Tag(0x3010, 0x0077), VR::LO, ""), // TreatmentSite
-            ]);
-        }
-        if is_rtdose(modality) {
-            elems.extend([
-                DataElement::new(tags::CONTENT_DATE, VR::DA, ""),
-                DataElement::new(tags::CONTENT_TIME, VR::TM, ""),
-                DataElement::new(Tag(0x3004, 0x0004), VR::CS, ""), // DoseType
-                DataElement::new(Tag(0x3004, 0x0006), VR::LO, ""), // DoseComment
-                DataElement::new(Tag(0x3004, 0x000A), VR::CS, ""), // DoseSummationType
-            ]);
-        }
-        if is_image_modality(modality) {
-            elems.extend([
-                DataElement::new(tags::IMAGE_POSITION_PATIENT, VR::DS, ""),
-                DataElement::new(tags::ROWS, VR::US, PrimitiveValue::Empty),
-                DataElement::new(tags::COLUMNS, VR::US, PrimitiveValue::Empty),
-            ]);
-        }
-        // Declare the character set so returned text keys decode correctly.
-        elems.extend(cfind_charset_element());
-        let id_obj = InMemDicomObject::from_element_iter(elems);
-
+        let id_obj = instance_identifier(study_instance_uid, series_instance_uid, modality);
         let datasets = self.do_cfind(STUDY_ROOT_FIND, id_obj)?;
-        let instances = datasets
-            .into_iter()
-            .map(|ds| Instance {
-                sop_instance_uid: get_str(&ds, tags::SOP_INSTANCE_UID),
-                sop_class_uid: get_str(&ds, tags::SOP_CLASS_UID),
-                instance_number: get_str(&ds, tags::INSTANCE_NUMBER),
-                attributes: collect_attributes(&ds),
-            })
-            .collect();
-        Ok(instances)
+        Ok(datasets.iter().map(instance_from_identifier).collect())
+    }
+
+    fn query_instances_with_keys(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        modality: &str,
+        keys: &InMemDicomObject,
+    ) -> Result<Option<Vec<(Instance, InMemDicomObject)>>, BackendError> {
+        if self.config.rt_metadata_query == RtMetadataQuery::Off {
+            return Ok(None);
+        }
+        // The template is already a C-FIND identifier fragment: merged as is,
+        // a sequence key with its item of nested keys included.
+        let mut id_obj = instance_identifier(study_instance_uid, series_instance_uid, modality);
+        for elem in keys.iter() {
+            id_obj.put(elem.clone());
+        }
+        let datasets = self.do_cfind(STUDY_ROOT_FIND, id_obj)?;
+        Ok(Some(
+            datasets
+                .into_iter()
+                .map(|ds| (instance_from_identifier(&ds), ds))
+                .collect(),
+        ))
     }
 
     fn get_instance_object(

@@ -4,8 +4,8 @@ use super::BackendError;
 use super::DimseBackend;
 use super::assoc::{base_assoc_opts, establish_dimse_assoc, with_read_timeout};
 use super::pdu::{
-    build_cfind_rq, collect_data_pdus, decode_dataset, encode_dataset, parse_status,
-    split_command_data,
+    build_cfind_rq, collect_data_pdus, decode_dataset, encode_dataset, parse_error_comment,
+    parse_status, split_command_data,
 };
 use crate::backend::QueryCancel;
 use dicom_object::InMemDicomObject;
@@ -150,8 +150,14 @@ impl DimseBackend {
                             }
                             s => {
                                 if s & 0xF000 != 0 {
-                                    error!("C-FIND error status: 0x{s:04X}");
-                                    break 'recv; // failure
+                                    // A refused query must not pass for one
+                                    // that matched nothing: a caller diffing
+                                    // the answer against a cache would read
+                                    // every cached row as gone.
+                                    let err = find_failure(s, &cmd_bytes);
+                                    error!("{err}");
+                                    let _ = assoc.release();
+                                    return Err(err);
                                 } else {
                                     warn!("C-FIND warning status: 0x{s:04X}");
                                 }
@@ -165,5 +171,49 @@ impl DimseBackend {
 
         let _ = assoc.release();
         Ok(())
+    }
+}
+
+/// The error for a C-FIND-RSP with failure status `status`, carrying the
+/// archive's Error Comment (0000,0902) when it sent one — the only place an
+/// SCP says *which* key it refused.
+fn find_failure(status: u16, cmd_bytes: &[u8]) -> BackendError {
+    let comment = parse_error_comment(cmd_bytes);
+    if comment.is_empty() {
+        BackendError(format!("C-FIND failed: status 0x{status:04X}"))
+    } else {
+        BackendError(format!("C-FIND failed: status 0x{status:04X}: {comment}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::pdu::{build_command, encode_u16};
+    use super::find_failure;
+    use dicom_core::VR;
+    use dicom_dictionary_std::tags;
+
+    #[test]
+    fn a_failure_status_carries_the_error_comment() {
+        let cmd = build_command(&[
+            (tags::STATUS, VR::US, encode_u16(0xC000)),
+            (
+                tags::ERROR_COMMENT,
+                VR::LO,
+                b"Extended key 300A0070 needs a series scope".to_vec(),
+            ),
+        ]);
+        let err = find_failure(0xC000, &cmd).to_string();
+        assert!(err.contains("0xC000"), "{err}");
+        assert!(err.contains("needs a series scope"), "{err}");
+    }
+
+    #[test]
+    fn a_failure_without_a_comment_names_the_status() {
+        let cmd = build_command(&[(tags::STATUS, VR::US, encode_u16(0xA900))]);
+        assert_eq!(
+            find_failure(0xA900, &cmd).to_string(),
+            "C-FIND failed: status 0xA900"
+        );
     }
 }

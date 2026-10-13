@@ -180,6 +180,8 @@ impl FhirBackend {
             // browses it, so it has no tree to remember either.
             change_poll_secs: 0,
             archive_cache: crate::config::ArchiveCacheMode::Off,
+            // Nothing sweeps it for RT bundles; the FHIR backend cannot ask.
+            rt_metadata_query: crate::config::RtMetadataQuery::Off,
             // Built directly, never through `build_recording_backend`; the
             // FHIR connection's own decorator caches what it retrieves.
             instance_cache: false,
