@@ -428,12 +428,16 @@ impl DicomBackend for DicomwebBackend {
             return Ok(None);
         }
         let suffix = format!("studies/{study_instance_uid}/series/{series_instance_uid}/instances");
+        // The template repeats some of the plain query's keys (a plan's label
+        // and dates); each is asked for once, as the DIMSE identifier merge
+        // does by tag.
         let mut params = instance_query_params(modality);
-        params.extend(
-            qido::includefield_paths(keys)
-                .into_iter()
-                .map(|path| ("includefield".to_owned(), path)),
-        );
+        for path in qido::includefield_paths(keys) {
+            let param = ("includefield".to_owned(), path);
+            if !params.contains(&param) {
+                params.push(param);
+            }
+        }
         let datasets = self.send_json_query(&suffix, &params)?;
         debug!(
             "QIDO-RS query_instances_with_keys: {} instance(s) for series={series_instance_uid}",
