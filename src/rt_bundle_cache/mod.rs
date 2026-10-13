@@ -21,12 +21,19 @@
 //! [`crate::sqlite_cache::archive_key`]. A row is also a retrieval address, and
 //! those coordinates only mean anything inside the archive they were read from.
 //!
+//! **Query verdicts** (plan-57) live here too: per archive and RT kind, whether
+//! the archive's instance-level query answers matched a real header read. They
+//! decide whether the sweep resolves new objects by query or retrieves them;
+//! see `app::rt_bundle_worker::query`. Rescan and the connection dialog's
+//! Re-check forget them.
+//!
 //! This store sits above the `DicomBackend` trait and has nothing to do with
 //! the filesystem backend's own `filesystem_cache.db` index. Every operation is
 //! best-effort: a broken cache degrades to today's behaviour — fetch
 //! everything, keep nothing — and is logged, never surfaced as an error.
 
 mod maintenance;
+mod query_caps;
 mod read;
 mod schema;
 #[cfg(test)]
@@ -40,6 +47,7 @@ use crate::config::config_dir;
 use crate::model::{RtDoseInfo, RtPlanInfo, RtStructInfo};
 
 pub use maintenance::RtCacheStats;
+pub use query_caps::QueryVerdict;
 
 /// Generation of the extraction logic. Bump this whenever the worker changes
 /// *which* attributes it reads out of an RT object or how it derives a field
@@ -50,7 +58,12 @@ pub use maintenance::RtCacheStats;
 /// 2: RTSTRUCT rows carry their referenced images (`ref_images`).
 /// 3: RT Ion Plans count their Ion Beam Sequence in `num_beams`.
 /// 4: RTPLAN rows carry their beams' referenced images (`ref_images`).
-pub const RT_SCAN_GEN: i64 = 4;
+/// 5: RTPLAN rows count treatment beams from the fraction groups
+///    (`num_tx_beams`) and carry no image references (plan-57).
+/// 6: RTDOSE rows read the Referenced Beam Number through Referenced Fraction
+///    Group Sequence (300C,0020), not (300C,0022) — the Group *Number* — which
+///    left every beam dose without its beam.
+pub const RT_SCAN_GEN: i64 = 6;
 
 /// Generation of the preview renderer. Bump whenever
 /// `app::rt_bundle_worker::preview` changes what it draws — stored previews of
@@ -85,11 +98,22 @@ pub enum RtKind {
 }
 
 impl RtKind {
+    pub const ALL: [RtKind; 3] = [RtKind::Plan, RtKind::Struct, RtKind::Dose];
+
     fn table(self) -> &'static str {
         match self {
             RtKind::Plan => "rt_plan",
             RtKind::Struct => "rt_struct",
             RtKind::Dose => "rt_dose",
+        }
+    }
+
+    /// Short name for log lines, the settings dialog and the verdict table.
+    pub fn name(self) -> &'static str {
+        match self {
+            RtKind::Plan => "plan",
+            RtKind::Struct => "struct",
+            RtKind::Dose => "dose",
         }
     }
 }

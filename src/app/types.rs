@@ -41,6 +41,10 @@ pub struct RtBundleUpdate {
     /// Retrieval progress: set on every `RtBundlesProgress`, `None` on the
     /// cached and final updates.
     pub progress: Option<crate::model::RtFetchProgress>,
+    /// Every RT Image the live query listed in the scope, located but never
+    /// retrieved. A viewed bundle resolves its plan's DRR references against
+    /// it once the plan has loaded (plan-57 §7). Empty before Phase A.
+    pub image_locations: std::sync::Arc<crate::model::RtImageLocations>,
 }
 
 /// Everything the in-place tree update needs, gathered on a worker thread so
@@ -366,6 +370,9 @@ pub(super) enum TaskResult {
     RtPlanReady {
         tab_id: TabId,
         plan: RtPlan,
+        /// The DRRs the plan's beams reference (plan-57 §7), resolved by the
+        /// tab against the RT Images its bundle located.
+        image_refs: Vec<crate::model::RtPlanImageRef>,
     },
     /// Parsed RT Plan for the in-pane MLC Viewer tab. `None` when the plan could
     /// not be fetched or parsed — the tab reports that rather than spinning.

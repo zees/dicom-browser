@@ -617,7 +617,7 @@ impl DicomBrowserApp {
                     rtstruct_series_uid,
                     rtstruct_sop_uid,
                     rtstruct_sop_class_uid,
-                    rt_images,
+                    rt_image_locations,
                 } => {
                     if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();
@@ -666,7 +666,7 @@ impl DicomBrowserApp {
                     );
                     self.set_loaded_instances(tab_id, instances);
                     self.set_rt_bundle_display_info(tab_id, Some(&plan_sop), None, None);
-                    self.set_rt_image_refs(tab_id, rt_images);
+                    self.set_rt_image_locations(tab_id, rt_image_locations);
                 }
                 TreeAction::ViewRtDose {
                     pi,
@@ -683,7 +683,7 @@ impl DicomBrowserApp {
                     rtstruct_series_uid,
                     rtstruct_sop_uid,
                     rtstruct_sop_class_uid,
-                    rt_images,
+                    rt_image_locations,
                 } => {
                     if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();
@@ -861,7 +861,7 @@ impl DicomBrowserApp {
                         Some(&dose_sop_for_lookup),
                         None,
                     );
-                    self.set_rt_image_refs(tab_id, rt_images);
+                    self.set_rt_image_locations(tab_id, rt_image_locations);
                     // Install the dose list for the selection UI (no-op when
                     // the bundle has fewer than two doses).
                     if let Some(tab) = self.tab_by_id_mut(tab_id)

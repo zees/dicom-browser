@@ -237,6 +237,31 @@ fn sanitize_element(
     true
 }
 
+/// A QIDO-RS answer data set as an object, smoothed exactly as a retrieved
+/// one's metadata is. A query answer is never completed by fetching bulk
+/// data: any value it names by `BulkDataURI` stays empty.
+///
+/// An element sent bare (`{"vr":"SQ"}`) or with an empty `Value` is kept, as
+/// an empty element: to a caller asking what the archive answered, "present
+/// and empty" differs from "left out" (plan-57).
+pub(in super::super) fn query_answer_object(dataset: Value) -> Result<InMemDicomObject, String> {
+    let PreparedMetadata {
+        dataset,
+        bulk: _,
+        retype,
+    } = prepare_metadata(dataset)?;
+    let mut obj: InMemDicomObject = dicom_json::from_value(dataset)
+        .map_err(|e| format!("DICOM JSON query answer does not parse: {e}"))?;
+    for (path, vr) in &retype {
+        let _ = obj.update_value_at(path.selector(), |v| {
+            if let DicomValue::Primitive(p @ PrimitiveValue::U8(_)) = v {
+                *p = typed_primitive(*vr, &p.to_bytes());
+            }
+        });
+    }
+    Ok(obj)
+}
+
 // ---------------------------------------------------------------------------
 // Retrieve: bulk responses
 // ---------------------------------------------------------------------------

@@ -10,19 +10,26 @@
 //! cached per archive in [`rt_bundle_cache`](crate::rt_bundle_cache) and a
 //! re-open retrieves only what is genuinely new (plan-37).
 //!
-//! The run has five stages:
+//! The run has six stages:
 //!
 //! - **Phase 0** paints bundles rebuilt from the cache, before any query runs.
 //! - **Phase A** re-queries series and instances — the cheap part, and the
 //!   freshness check. Its result is diffed against the cache. It also lists
 //!   the instances of every RTIMAGE series, only to locate the RT Images the
-//!   plans reference (plan-53); those are never retrieved here.
+//!   plans reference (plan-53); those are never retrieved here, and the plans'
+//!   references to them are only read when a bundle is viewed (plan-57 §7).
+//! - **Query** ([`query`], plan-57): for each series holding something new,
+//!   one more instance query asking for the reference sequences. What the
+//!   archive answers completely — and, once per archive and kind, verifiably
+//!   — is resolved without a retrieve. The rest goes on to Phases 1 and 2.
 //! - **Phase 1** retrieves the new RTPLANs, then the new RTSTRUCTs.
 //! - **Phase 2** retrieves the new RTDOSEs — header-only where that bounds
 //!   the transfer.
-//! - **Phase 3** ([`preview_pass`]), only after a header-only Phase 2, fetches
-//!   each bundle's anchor dose in full in the background to draw its card,
-//!   yielding to anything else retrieving from the archive.
+//! - **Phase 3** ([`preview_pass`]), after a header-only Phase 2 or when
+//!   anything was resolved by query — either way objects arrived without
+//!   contours or grid — fetches each bundle's anchor dose in full in the
+//!   background to draw its card, yielding to anything else retrieving from
+//!   the archive.
 //!
 //! Phases 1 and 2 re-send the bundles as objects arrive (throttled): on a slow
 //! link a whole phase can take minutes, and the panel would otherwise sit
@@ -44,6 +51,7 @@ mod diff;
 mod extract;
 mod preview;
 mod preview_pass;
+mod query;
 
 use crate::app::types::TabId;
 use std::cell::Cell;
@@ -148,11 +156,11 @@ struct WorkingSet {
     /// say), remembered in the cache so the preview pass does not fetch them
     /// again on every open. A Rescan forgets them with the other previews.
     unrenderable: HashSet<String>,
-    /// Every RT Image the live query listed, by SOP UID — what lets a bundle
-    /// show the images its plan references. Kept apart from the RT instances
-    /// the sweep reads: none of these is ever retrieved, diffed or cached.
-    /// Empty until Phase A has run, so the cache-only paint shows no images.
-    image_locations: RtImageLocations,
+    /// Every RT Image the live query listed, by SOP UID — what lets a viewed
+    /// bundle find the images its plan references. Kept apart from the RT
+    /// instances the sweep reads: none of these is ever retrieved, diffed or
+    /// cached. Empty until Phase A has run.
+    image_locations: Arc<RtImageLocations>,
 }
 
 impl WorkingSet {
@@ -190,7 +198,7 @@ impl WorkingSet {
             outlines: HashMap::new(),
             previewed_bundles: HashSet::new(),
             unrenderable: HashSet::new(),
-            image_locations: RtImageLocations::new(),
+            image_locations: Arc::default(),
         }
     }
 
@@ -240,13 +248,7 @@ impl WorkingSet {
         });
         let struct_uids: Vec<String> = structs.iter().map(|s| s.sop_uid.clone()).collect();
 
-        assemble_bundles(
-            &plans,
-            &self.structs,
-            &doses,
-            &struct_uids,
-            &self.image_locations,
-        )
+        assemble_bundles(&plans, &self.structs, &doses, &struct_uids)
     }
 
     fn update(&self, generation: u64) -> RtBundleUpdate {
@@ -256,6 +258,7 @@ impl WorkingSet {
             failed: self.failed.clone(),
             previews: self.previews.clone(),
             progress: None,
+            image_locations: Arc::clone(&self.image_locations),
         }
     }
 
@@ -518,12 +521,56 @@ fn run(req: RtBundleRequest) {
         "[rt_bundle_worker] {} RT Image(s) listed (located only, never retrieved)",
         image_locations.len()
     );
-    work.image_locations = image_locations;
+    work.image_locations = Arc::new(image_locations);
+
+    // Where the backend stops the transfer at the stop tag, structure sets
+    // and doses are read header-only: every bundle-level attribute sits before
+    // the contours and the grid, and those are megabytes (a dose grid 150 MB)
+    // that a slow link takes minutes over just to learn how the objects link
+    // up. The card previews, which do need them, follow in the background
+    // pass below. Elsewhere (C-MOVE) the whole object crosses the wire anyway,
+    // so it is parsed and drawn on the way past, as before.
+    let header_only = backend.stop_tag_bounds_transfer();
+
+    // ------------------------------------------------------------------
+    // Query: resolve what the archive can answer without a retrieve
+    // ------------------------------------------------------------------
+
+    let by_query = query::resolve_by_query(
+        &*backend,
+        &cache,
+        &archive_key,
+        &live,
+        &fetch,
+        header_only,
+        &mut work,
+    );
+    if !by_query.resolved.is_empty() {
+        // The bundles of everything resolved, at once: on an archive that
+        // answers everything, this is the sweep's last word before the end.
+        send(TaskResult::RtBundlesProgress {
+            tab_id,
+            update: work.update(generation),
+        });
+    }
+    let by_retrieve = fetch.len() - by_query.resolved.len();
+    if by_query.unavailable {
+        info!("[rt_bundle_worker] {by_retrieve} by retrieve (no metadata query on this backend)");
+    } else {
+        info!(
+            "[rt_bundle_worker] {} resolved by query, {by_retrieve} by retrieve ({} incomplete \
+             answers), verdicts {}",
+            by_query.resolved.len(),
+            by_query.incomplete,
+            by_query.verdict_summary()
+        );
+    }
 
     // Partition the retrieval list by modality, keeping the sorted order.
     let by_modality = |pred: fn(&str) -> bool| -> Vec<String> {
         fetch
             .iter()
+            .filter(|uid| !by_query.resolved.contains(*uid))
             .filter(|uid| live.get(*uid).is_some_and(|(_, _, _, m)| pred(m)))
             .cloned()
             .collect()
@@ -609,14 +656,6 @@ fn run(req: RtBundleRequest) {
         &by_modality(is_rtplan),
         TAG_STOP_RTPLAN,
     );
-    // Where the backend stops the transfer at the stop tag, structure sets
-    // and doses are read header-only: every bundle-level attribute sits before
-    // the contours and the grid, and those are megabytes (a dose grid 150 MB)
-    // that a slow link takes minutes over just to learn how the objects link
-    // up. The card previews, which do need them, follow in the background
-    // pass below. Elsewhere (C-MOVE) the whole object crosses the wire anyway,
-    // so it is parsed and drawn on the way past, as before.
-    let header_only = backend.stop_tag_bounds_transfer();
     fetch_stage(
         &mut work,
         RtFetchStage::Structures,
@@ -653,7 +692,12 @@ fn run(req: RtBundleRequest) {
     // ------------------------------------------------------------------
     // Phase 3: card previews, in the background
     // ------------------------------------------------------------------
-    if header_only {
+    //
+    // Needed wherever objects arrived without their contours or grid: a
+    // header-only Phase 2, or anything resolved by query. On C-MOVE the latter
+    // replaces "move every dose grid during the sweep" with "move one anchor
+    // dose per card, in the background".
+    if header_only || !by_query.resolved.is_empty() {
         preview_pass::run(preview_pass::PreviewPass {
             backend: &*backend,
             cache: &cache,

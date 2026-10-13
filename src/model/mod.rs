@@ -54,7 +54,7 @@ pub use rt_bundle::{
     BundleRtImage, PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo,
     RtFetchProgress, RtFetchStage, RtImageLocations, RtImageRef, RtPlanImageRef, RtPlanInfo,
     RtPreviewPass, RtStructInfo, RtTransferProgress, assemble_bundles, classify_plan_doses,
-    extents_identical, extents_overlap,
+    extents_identical, extents_overlap, located_plan_images,
 };
 pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview};
 pub use rt_image::{

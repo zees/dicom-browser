@@ -13,7 +13,7 @@ use crate::dicomhelper::datetime::format_dicom_datetime;
 use crate::model::{
     BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview, DosimeterUnit, MlcEncoding,
     PatientPosition, PlanPatient, PlanSite, PlanSiteCode, RtControlPoint, RtDoseRefPoint,
-    RtMlcDefinition, RtMlcLayer, RtPlan, RtPlanBeam, RtPrescriptionTarget,
+    RtMlcDefinition, RtMlcLayer, RtPlan, RtPlanBeam, RtPlanImageRef, RtPrescriptionTarget,
 };
 
 use super::types::TaskResult;
@@ -119,6 +119,9 @@ const TAG_DOSE_VALUE_INTERPRETATION: Tag = Tag(0x300A, 0x068B);
 const TAG_REFERENCED_ROI_NUMBER: Tag = Tag(0x3006, 0x0084);
 const TAG_REFERENCED_STRUCTURE_SET_SEQ: Tag = Tag(0x300C, 0x0060);
 const TAG_REFERENCED_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
+const TAG_REFERENCED_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
+/// Per beam: plan → DRR.
+const TAG_REF_REFERENCE_IMAGE_SEQ: Tag = Tag(0x300C, 0x0042);
 const TAG_PATIENT_SETUP_SEQ: Tag = Tag(0x300A, 0x0180);
 const TAG_PATIENT_SETUP_NUMBER: Tag = Tag(0x300A, 0x0182);
 const TAG_PATIENT_POSITION: Tag = Tag(0x0018, 0x5100);
@@ -169,8 +172,15 @@ pub(super) fn load_rtplan_into_mpr(
         ctx.request_repaint();
         return;
     };
+    // The DRRs the beams name; the tab resolves them against the archive's
+    // RT Image list when it has one (opened from a bundle).
+    let image_refs = plan_image_refs(&obj);
 
-    let _ = tx.send(TaskResult::RtPlanReady { tab_id, plan });
+    let _ = tx.send(TaskResult::RtPlanReady {
+        tab_id,
+        plan,
+        image_refs,
+    });
     ctx.request_repaint();
 }
 
@@ -547,6 +557,44 @@ fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
             .map(|item| item_str(&item, TAG_REFERENCED_SOP_INSTANCE_UID))
             .filter(|uid| !uid.is_empty()),
     })
+}
+
+/// Every image a beam of the plan names in its Referenced Reference Image
+/// Sequence (300C,0042), across Beam Sequence (300A,00B0) and Ion Beam Sequence
+/// (300A,03A2), in plan order and each SOP UID once. Setup beams included:
+/// their DRRs are the ones a setup check wants.
+///
+/// This is the only plan → image link a bundle uses. RT Images that only
+/// point back at the plan (portal images) are deliberately not followed.
+/// Read from the full plan the viewer loads anyway, so the RT bundle sweep
+/// never needs the beams (plan-57 §7).
+pub(super) fn plan_image_refs(obj: &InMemDicomObject) -> Vec<RtPlanImageRef> {
+    let mut refs: Vec<RtPlanImageRef> = Vec::new();
+    for beam in BEAM_SEQS
+        .iter()
+        .filter_map(|&tag| first_sequence(obj, &[tag]))
+        .flatten()
+    {
+        let Some(images) = first_sequence(beam, &[TAG_REF_REFERENCE_IMAGE_SEQ]) else {
+            continue;
+        };
+        let Some(beam_number) = item_i32(beam, TAG_BEAM_NUMBER) else {
+            log::warn!("[rtplan] beam with reference images but no usable Beam Number; skipped");
+            continue;
+        };
+        for image in images {
+            let sop_uid = item_str(image, TAG_REFERENCED_SOP_INSTANCE_UID);
+            if sop_uid.is_empty() || refs.iter().any(|r| r.sop_uid == sop_uid) {
+                continue;
+            }
+            refs.push(RtPlanImageRef {
+                beam_number,
+                sop_uid,
+                sop_class_uid: item_str(image, TAG_REFERENCED_SOP_CLASS_UID),
+            });
+        }
+    }
+    refs
 }
 
 /// The plan's own statement of the site it treats, from whichever of the three
@@ -2443,5 +2491,139 @@ mod tests {
         )]));
 
         assert!(parse_dose_ref_points(&obj).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod image_ref_tests {
+    use super::*;
+    use dicom_core::value::DataSetSequence;
+    use dicom_core::{DataElement, VR};
+
+    fn image_ref_item(sop: &str) -> InMemDicomObject {
+        InMemDicomObject::from_element_iter(vec![
+            DataElement::new(
+                TAG_REFERENCED_SOP_CLASS_UID,
+                VR::UI,
+                "1.2.840.10008.5.1.4.1.1.481.1",
+            ),
+            DataElement::new(TAG_REFERENCED_SOP_INSTANCE_UID, VR::UI, sop),
+        ])
+    }
+
+    fn beam_item(number: Option<&str>, images: &[&str]) -> InMemDicomObject {
+        let mut elems = Vec::new();
+        if let Some(n) = number {
+            elems.push(DataElement::new(TAG_BEAM_NUMBER, VR::IS, n));
+        }
+        if !images.is_empty() {
+            elems.push(DataElement::new(
+                TAG_REF_REFERENCE_IMAGE_SEQ,
+                VR::SQ,
+                DicomValue::Sequence(DataSetSequence::from(
+                    images.iter().map(|s| image_ref_item(s)).collect::<Vec<_>>(),
+                )),
+            ));
+        }
+        InMemDicomObject::from_element_iter(elems)
+    }
+
+    fn plan_object(seq_tag: Tag, beams: Vec<InMemDicomObject>) -> InMemDicomObject {
+        InMemDicomObject::from_element_iter(vec![DataElement::new(
+            seq_tag,
+            VR::SQ,
+            DicomValue::Sequence(DataSetSequence::from(beams)),
+        )])
+    }
+
+    /// A photon plan: each beam's references come with that beam's number, in
+    /// plan order; a beam without references contributes nothing.
+    #[test]
+    fn photon_plan_image_refs_carry_their_beam() {
+        let obj = plan_object(
+            TAG_BEAM_SEQ,
+            vec![
+                beam_item(Some("1"), &["DRR1"]),
+                beam_item(Some("2"), &[]),
+                beam_item(Some("3"), &["DRR3a", "DRR3b"]),
+            ],
+        );
+        let refs = plan_image_refs(&obj);
+        let got: Vec<(i32, &str)> = refs
+            .iter()
+            .map(|r| (r.beam_number, r.sop_uid.as_str()))
+            .collect();
+        assert_eq!(got, [(1, "DRR1"), (3, "DRR3a"), (3, "DRR3b")]);
+        assert_eq!(refs[0].sop_class_uid, "1.2.840.10008.5.1.4.1.1.481.1");
+    }
+
+    /// An RT Ion Plan keeps its beams in Ion Beam Sequence.
+    #[test]
+    fn ion_plan_image_refs_are_read() {
+        let obj = plan_object(TAG_ION_BEAM_SEQ, vec![beam_item(Some("7"), &["DRR7"])]);
+        let refs = plan_image_refs(&obj);
+        assert_eq!(refs.len(), 1);
+        assert_eq!((refs[0].beam_number, refs[0].sop_uid.as_str()), (7, "DRR7"));
+    }
+
+    /// The same image named twice is kept once, under the first beam; a beam
+    /// without a usable number cannot own a reference and is skipped.
+    #[test]
+    fn plan_image_refs_are_deduplicated_and_need_a_beam_number() {
+        let obj = plan_object(
+            TAG_BEAM_SEQ,
+            vec![
+                beam_item(Some("1"), &["DRR"]),
+                beam_item(Some("2"), &["DRR", "DRR2"]),
+                beam_item(None, &["ORPHAN"]),
+            ],
+        );
+        let got: Vec<(i32, String)> = plan_image_refs(&obj)
+            .into_iter()
+            .map(|r| (r.beam_number, r.sop_uid))
+            .collect();
+        assert_eq!(got, [(1, "DRR".to_owned()), (2, "DRR2".to_owned())]);
+    }
+
+    /// What the bundle used to show at once, the tab now gets once the plan has
+    /// loaded: the plan's references resolved against the sweep's locations
+    /// give the list assembly used to give.
+    #[test]
+    fn resolving_the_loaded_plan_gives_the_bundle_list() {
+        let obj = plan_object(
+            TAG_BEAM_SEQ,
+            vec![
+                beam_item(Some("1"), &["DRR1", "GONE"]),
+                beam_item(Some("2"), &["DRR2"]),
+            ],
+        );
+        let locations: crate::model::RtImageLocations = ["DRR1", "DRR2"]
+            .iter()
+            .map(|s| {
+                (
+                    (*s).to_owned(),
+                    ("ST".to_owned(), "SE.DRR".to_owned(), String::new()),
+                )
+            })
+            .collect();
+        let got = crate::model::located_plan_images(&plan_image_refs(&obj), &locations);
+        let expected = vec![
+            crate::model::BundleRtImage {
+                beam_number: 1,
+                study_uid: "ST".to_owned(),
+                series_uid: "SE.DRR".to_owned(),
+                sop_uid: "DRR1".to_owned(),
+                // The archive listed no class: the plan's own is kept.
+                sop_class_uid: "1.2.840.10008.5.1.4.1.1.481.1".to_owned(),
+            },
+            crate::model::BundleRtImage {
+                beam_number: 2,
+                study_uid: "ST".to_owned(),
+                series_uid: "SE.DRR".to_owned(),
+                sop_uid: "DRR2".to_owned(),
+                sop_class_uid: "1.2.840.10008.5.1.4.1.1.481.1".to_owned(),
+            },
+        ];
+        assert_eq!(got, expected);
     }
 }

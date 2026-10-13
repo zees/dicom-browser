@@ -1,7 +1,8 @@
 //! The plan-referenced RT Images (DRRs) of an RT bundle tab (plan-53).
 //!
-//! The bundle hands the tab its list (`rt_image_refs`) when it opens. Nothing
-//! loads until the MLC pane is in ROI mode on a beam that has images; then
+//! The bundle hands the tab the RT Images its sweep located when it opens;
+//! once the plan has loaded, its beams' references are resolved against them
+//! into the tab's list (`refs`, plan-57 §7). Nothing loads until the MLC pane is in ROI mode on a beam that has images; then
 //! that beam's images are queued in `pending_rt_image_loads`, which the app
 //! drains after `show` and turns into an `rtimage_worker` run. Loaded images
 //! are kept per SOP UID, so switching beams back and forth never fetches one
@@ -10,7 +11,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::model::{BundleRtImage, RtImage2d, RtPlanBeam, image_shown_at, rt_image_to_iso_plane};
+use crate::model::{
+    BundleRtImage, RtImage2d, RtImageLocations, RtPlanBeam, RtPlanImageRef, image_shown_at,
+    located_plan_images, rt_image_to_iso_plane,
+};
 
 use super::MprViewer;
 
@@ -25,8 +29,12 @@ pub enum RtImageLoad {
 #[derive(Default)]
 pub struct RtImageState {
     /// The plan-referenced images the archive has, in plan order. Empty on
-    /// every tab not opened from a bundle that has some.
+    /// every tab not opened from a bundle that has some, and until the plan
+    /// has loaded.
     pub refs: Vec<BundleRtImage>,
+    /// Where the bundle's archive keeps its RT Images, held until the plan
+    /// arrives to resolve its references against. `None` outside a bundle.
+    locations: Option<Arc<RtImageLocations>>,
     /// Load state by SOP UID; an image not in here has not been asked for.
     pub(super) loads: HashMap<String, RtImageLoad>,
     /// Images to start loading, drained by the app after `show`.
@@ -48,9 +56,19 @@ pub(super) enum BeamRtImage {
 }
 
 impl MprViewer {
-    /// Give the tab its bundle's RT Images (plan-53).
-    pub fn set_rt_image_refs(&mut self, refs: Vec<BundleRtImage>) {
-        self.rt_images.refs = refs;
+    /// Give the tab the RT Images its bundle's sweep located (plan-57 §7).
+    pub fn set_rt_image_locations(&mut self, locations: Arc<RtImageLocations>) {
+        self.rt_images.locations = Some(locations);
+    }
+
+    /// Resolve the loaded plan's image references against the bundle's
+    /// locations into the list the MLC pane loads from. A tab opened outside
+    /// a bundle has no locations and keeps no images.
+    pub fn resolve_plan_rt_images(&mut self, refs: &[RtPlanImageRef]) {
+        let st = &mut self.rt_images;
+        if let Some(locations) = &st.locations {
+            st.refs = located_plan_images(refs, locations);
+        }
     }
 
     /// The RT Images the app should start loading, once.

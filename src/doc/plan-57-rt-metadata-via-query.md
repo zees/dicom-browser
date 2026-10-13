@@ -43,7 +43,7 @@ Every field `extract.rs` reads, with the key that would carry it:
 | Struct | `referenced_images` | (3006,0010) › (3006,0012) › (3006,0014) › (3006,0016) › (0008,1150/1155), plus study/series UIDs on the way | **4** |
 | Dose | comment/type/summation | (3004,0006/4/A) | top, already requested |
 | Dose | `referenced_plan_uid` | (300C,0002) › (0008,1155) | 1 |
-| Dose | `referenced_beam_number` | (300C,0002) › (300C,0022) › (300C,0004) › (300C,0006) | 3 |
+| Dose | `referenced_beam_number` | (300C,0002) › (300C,0020) › (300C,0004) › (300C,0006) | 3 |
 | Dose | `referenced_rtstruct_uid` | (300C,0060) › (0008,1155), else Plan Overview (300C,0116) › (300C,0060) › (0008,1155) | 1–2 |
 | Dose | `frame_of_reference_uid` | (0020,0052) | top |
 | Dose | `extent_mm` | IPP, IOP, Rows, Columns, Pixel Spacing, Number of Frames, Grid Frame Offset Vector | top |
@@ -172,7 +172,7 @@ fn query_instances_with_keys(
   return the decoded identifiers. It needs a cfind variant that returns `Err` on
   a failure status (see above).
 - **DICOMweb**: turn the template into `includefield` values by walking it,
-  one dotted path per leaf (`300C0002.300C0022.300C0004.300C0006`). Paths,
+  one dotted path per leaf (`300C0002.300C0020.300C0004.300C0006`). Paths,
   not top-level tags: a bare top-level tag returns the whole element, and for a
   structure set's (3006,0010) that is far more than the leaves we read. Treat an empty sequence in
   the JSON (`{"vr":"SQ"}` or `"Value": []`) as present. Convert each

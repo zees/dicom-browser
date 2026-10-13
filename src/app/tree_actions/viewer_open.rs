@@ -443,17 +443,18 @@ impl DicomBrowserApp {
         }
     }
 
-    /// Hand the bundle's plan-referenced RT Images to the MLC pane of the MPR
-    /// tab at `tab_id` (plan-53). Nothing loads until that pane asks.
-    pub(super) fn set_rt_image_refs(
+    /// Hand the bundle's located RT Images to the MPR tab at `tab_id`, which
+    /// resolves its plan's references against them once the plan has loaded
+    /// (plan-57 §7). Nothing loads until the MLC pane asks.
+    pub(super) fn set_rt_image_locations(
         &mut self,
         tab_id: TabId,
-        rt_images: Vec<crate::model::BundleRtImage>,
+        locations: std::sync::Arc<crate::model::RtImageLocations>,
     ) {
         if let Some(tab) = self.tab_by_id_mut(tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
-            viewer.set_rt_image_refs(rt_images);
+            viewer.set_rt_image_locations(locations);
         }
     }
 

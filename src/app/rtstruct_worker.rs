@@ -1019,7 +1019,7 @@ fn has_roi_level_source_pixel_planes(obj: &DefaultDicomObject) -> bool {
 /// The images the structure set references, in sequence order, each once. Also
 /// what the RT Bundles scan caches as `RtStructInfo::referenced_images`, so the
 /// two lists compare equal for the same object.
-pub(super) fn parse_referenced_images(obj: &DefaultDicomObject) -> Vec<ReferencedImage> {
+pub(super) fn parse_referenced_images(obj: &InMemDicomObject) -> Vec<ReferencedImage> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 

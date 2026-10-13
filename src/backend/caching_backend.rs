@@ -280,6 +280,21 @@ impl DicomBackend for CachingBackend {
             .query_instances(study_instance_uid, series_instance_uid, modality)
     }
 
+    fn query_instances_with_keys(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        modality: &str,
+        keys: &dicom_object::InMemDicomObject,
+    ) -> Result<Option<Vec<(Instance, dicom_object::InMemDicomObject)>>, BackendError> {
+        self.inner.query_instances_with_keys(
+            study_instance_uid,
+            series_instance_uid,
+            modality,
+            keys,
+        )
+    }
+
     /// A hit hands out the cached file itself — a backend-owned path, not a
     /// scratch copy, so callers leave it alone. A miss caches a copy of the
     /// archive's scratch file and returns the scratch path as before.

@@ -305,7 +305,11 @@ impl DicomBrowserApp {
                     label,
                 } => self.on_dose_selection_ready(tab_id, overlay, decoded, shown_indices, label),
                 TaskResult::RtTabLabel { tab_id, label } => self.on_rt_tab_label(tab_id, label),
-                TaskResult::RtPlanReady { tab_id, plan } => self.on_rt_plan_ready(tab_id, plan),
+                TaskResult::RtPlanReady {
+                    tab_id,
+                    plan,
+                    image_refs,
+                } => self.on_rt_plan_ready(tab_id, plan, image_refs),
                 TaskResult::RtPlanForMlcTab { tab_id, plan } => {
                     self.on_rt_plan_for_mlc_tab(tab_id, plan)
                 }

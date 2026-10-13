@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::enums::{
-    ArchiveCacheMode, InstanceEncoding, RetrieveMethod, RetrieveMode, StoreLayout, WatchMode,
+    ArchiveCacheMode, InstanceEncoding, RetrieveMethod, RetrieveMode, RtMetadataQuery, StoreLayout,
+    WatchMode,
 };
 
 // ---------------------------------------------------------------------------
@@ -86,6 +87,10 @@ pub struct DicomWebConfig {
     /// setting stay byte-for-byte unchanged.
     #[serde(default, skip_serializing_if = "InstanceEncoding::is_default")]
     pub instance_encoding: InstanceEncoding,
+    /// Whether the RT bundle sweep may read RT reference metadata by query
+    /// (plan-57). Missing means `auto`, and `auto` is not written back.
+    #[serde(default, skip_serializing_if = "RtMetadataQuery::is_default")]
+    pub rt_metadata_query: RtMetadataQuery,
 }
 
 impl DicomWebConfig {
@@ -111,6 +116,7 @@ impl DicomWebConfig {
             archive_cache: ArchiveCacheMode::default(),
             instance_cache: false,
             instance_encoding: InstanceEncoding::default(),
+            rt_metadata_query: RtMetadataQuery::default(),
         }
     }
 }
@@ -326,6 +332,10 @@ pub struct DimseConfig {
     /// (plan-50). Opt-in; effective only while the global switch is on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub instance_cache: bool,
+    /// Whether the RT bundle sweep may read RT reference metadata by query
+    /// (plan-57). Missing means `auto`, and `auto` is not written back.
+    #[serde(default, skip_serializing_if = "RtMetadataQuery::is_default")]
+    pub rt_metadata_query: RtMetadataQuery,
 
     // --- Expert settings ---
     pub calling_ae_title: String,
@@ -386,6 +396,7 @@ impl Default for DimseConfig {
             send_only: false,
             archive_cache: ArchiveCacheMode::default(),
             instance_cache: false,
+            rt_metadata_query: RtMetadataQuery::default(),
             calling_ae_title: "DICOM_BROWSER".to_owned(),
             connection_timeout_secs: 10,
             response_timeout_secs: 0,
@@ -492,6 +503,16 @@ impl Connection {
             Connection::DicomWeb(c) => c.archive_cache,
             Connection::Fhir(c) => c.archive_cache,
             Connection::FileSystem(_) => ArchiveCacheMode::Off,
+        }
+    }
+
+    /// Whether the RT bundle sweep may read RT metadata by query (plan-57).
+    /// `Off` for the kinds that cannot ask at all.
+    pub fn rt_metadata_query(&self) -> RtMetadataQuery {
+        match self {
+            Connection::Dimse(c) => c.rt_metadata_query,
+            Connection::DicomWeb(c) => c.rt_metadata_query,
+            Connection::Fhir(_) | Connection::FileSystem(_) => RtMetadataQuery::Off,
         }
     }
 
@@ -801,6 +822,30 @@ mod tests {
                 toml::from_str(&toml::to_string_pretty(&web).unwrap()).unwrap();
             assert_eq!(parsed.archive_cache, mode, "{mode:?}");
         }
+    }
+
+    /// `auto` is the default and is not written, so existing connection files
+    /// stay unchanged; `off` round-trips (plan-57 §5).
+    #[test]
+    fn rt_metadata_query_defaults_to_auto_and_round_trips() {
+        let web = DicomWebConfig::new("https://pacs.example.org/dicom-web");
+        let text = toml::to_string_pretty(&web).unwrap();
+        assert!(!text.contains("rt_metadata_query"), "{text}");
+        let parsed: DicomWebConfig = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.rt_metadata_query, RtMetadataQuery::Auto);
+
+        let dimse = DimseConfig {
+            rt_metadata_query: RtMetadataQuery::Off,
+            ..DimseConfig::default()
+        };
+        let text = toml::to_string_pretty(&dimse).unwrap();
+        assert!(text.contains("rt_metadata_query = \"off\""), "{text}");
+        let parsed: DimseConfig = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.rt_metadata_query, RtMetadataQuery::Off);
+        assert_eq!(
+            Connection::Dimse(parsed).rt_metadata_query(),
+            RtMetadataQuery::Off
+        );
     }
 
     /// A filesystem connection keeps no snapshot — its own index already is one

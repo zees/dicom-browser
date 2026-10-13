@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use rusqlite::Row;
 
-use crate::model::{RtDoseInfo, RtImageRef, RtPlanImageRef, RtPlanInfo, RtStructInfo};
+use crate::model::{RtDoseInfo, RtImageRef, RtPlanInfo, RtStructInfo};
 
 use super::schema::{COMMON_SELECT, PREVIEW_TABLE, TABLES, open_db, placeholders, soft_fail};
 use super::{CachedRtScope, FailedScan, PreviewBlob, RT_PREVIEW_GEN, RT_SCAN_GEN, RtBundleCache};
@@ -48,34 +48,12 @@ fn row_to_plan(row: &Row) -> rusqlite::Result<(Common, RtPlanInfo)> {
         plan_name: row.get("plan_name")?,
         plan_date: row.get("plan_date")?,
         plan_time: row.get("plan_time")?,
-        num_beams: row.get::<_, i64>("num_beams")?.max(0) as usize,
+        num_tx_beams: row
+            .get::<_, Option<i64>>("num_tx_beams")?
+            .map(|n| n.max(0) as usize),
         referenced_rtstruct_uid: opt(row.get("ref_rtstruct_uid")?),
-        referenced_images: decode_plan_image_refs(&row.get::<_, String>("ref_images")?),
     };
     Ok((c, info))
-}
-
-/// The `rt_plan.ref_images` column: a JSON array of `[beam, sop, class]`.
-/// Empty or unreadable reads as "no referenced images", which only leaves the
-/// bundle without its RT Image line until a rescan.
-pub(super) fn decode_plan_image_refs(json: &str) -> Arc<[RtPlanImageRef]> {
-    if json.is_empty() {
-        return Arc::default();
-    }
-    match serde_json::from_str::<Vec<(i32, String, String)>>(json) {
-        Ok(refs) => refs
-            .into_iter()
-            .map(|(beam_number, sop_uid, sop_class_uid)| RtPlanImageRef {
-                beam_number,
-                sop_uid,
-                sop_class_uid,
-            })
-            .collect(),
-        Err(e) => {
-            soft_fail("decode plan ref_images", e);
-            Arc::default()
-        }
-    }
 }
 
 fn row_to_struct(row: &Row) -> rusqlite::Result<(Common, RtStructInfo)> {
@@ -158,7 +136,7 @@ fn row_to_dose(row: &Row) -> rusqlite::Result<(Common, RtDoseInfo)> {
 }
 
 const PLAN_COLS: &str =
-    "plan_label, plan_name, plan_date, plan_time, num_beams, ref_rtstruct_uid, ref_images";
+    "plan_label, plan_name, plan_date, plan_time, num_tx_beams, ref_rtstruct_uid";
 const STRUCT_COLS: &str = "ss_label, ss_date, ss_time, num_rois, ref_images";
 const DOSE_COLS: &str = "dose_comment, dose_type, dose_summation_type, ref_plan_uid, \
      ref_rtstruct_uid, ref_beam_number, frame_of_reference_uid, \

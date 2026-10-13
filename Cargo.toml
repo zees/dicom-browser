@@ -1,6 +1,6 @@
 [package]
 name = "dicom_browser"
-version = "0.9.9"
+version = "26.10.0"
 edition = "2024"
 build = "build.rs"
 publish = false

@@ -5,8 +5,9 @@ use egui::{Button, CollapsingHeader, ComboBox, Grid, ScrollArea, Ui};
 
 use crate::config::{
     ArchiveCacheMode, Connection, DicomWebConfig, DimseConfig, FhirConfig, FileSystemConfig,
-    InstanceEncoding, RetrieveMethod, RetrieveMode, StoreLayout, WatchMode,
+    InstanceEncoding, RetrieveMethod, RetrieveMode, RtMetadataQuery, StoreLayout, WatchMode,
 };
+use crate::rt_bundle_cache::{QueryVerdict, RtBundleCache, RtKind};
 use crate::sqlite_cache::archive_key;
 
 // ---------------------------------------------------------------------------
@@ -151,6 +152,73 @@ fn media_type_unlisted(listed: &[String], media_type: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// RT metadata by query (plan-57)
+// ---------------------------------------------------------------------------
+
+/// The `rt_metadata_query` choice, and below it what the archive's answers
+/// were found to be per RT kind, with a button to check them again.
+fn show_rt_metadata_query(ui: &mut Ui, buf: &mut EntryEditBuffer) {
+    ui.vertical(|ui| {
+        ComboBox::from_id_salt("rt_metadata_query")
+            .selected_text(buf.rt_metadata_query.label())
+            .width(280.0)
+            .show_ui(ui, |ui| {
+                for mode in RtMetadataQuery::ALL {
+                    ui.selectable_value(&mut buf.rt_metadata_query, mode, mode.label());
+                }
+            })
+            .response
+            .on_hover_text(
+                "How the RT Bundles overview learns which plans, structure sets and \
+                 doses belong together. Asking by query avoids retrieving every \
+                 object; answers are checked once against a real read, and anything \
+                 incomplete is retrieved. \"Always retrieve\" is the behaviour of \
+                 earlier versions.",
+            );
+        let Some((key, verdicts)) = &mut buf.rt_query_verdicts else {
+            return;
+        };
+        let line = RtKind::ALL
+            .iter()
+            .zip(verdicts.iter())
+            .map(|(kind, v)| {
+                let what = match kind {
+                    RtKind::Plan => "plans",
+                    RtKind::Struct => "structure sets",
+                    RtKind::Dose => "doses",
+                };
+                let state = match v {
+                    Some(QueryVerdict::Verified) => "verified",
+                    Some(QueryVerdict::Unsupported) => "not supported",
+                    None => "not yet checked",
+                };
+                format!("{what}: {state}")
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(line).small().weak());
+            if verdicts.iter().any(Option::is_some)
+                && ui
+                    .small_button("Re-check")
+                    .on_hover_text(
+                        "Forget what was found, so the next RT Bundles overview of this \
+                         archive checks its answers again",
+                    )
+                    .clicked()
+            {
+                *verdicts = [None; 3];
+                // Off the UI thread, like the other cache writes.
+                let key = key.clone();
+                std::thread::spawn(move || {
+                    RtBundleCache::open_default().forget_query_verdicts(&key);
+                });
+            }
+        });
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Edit buffer
 // ---------------------------------------------------------------------------
 
@@ -175,6 +243,12 @@ struct EntryEditBuffer {
     instance_cache: bool,
     // DICOMweb — how instances travel on retrieve and store (plan-49).
     instance_encoding: InstanceEncoding,
+    // DIMSE + DICOMweb — may the RT sweep read RT metadata by query (plan-57).
+    rt_metadata_query: RtMetadataQuery,
+    // The stored query verdicts of the edited connection's archive, read once
+    // when the form opens, with the archive key they belong to. `None` for a
+    // new connection or a kind that cannot ask.
+    rt_query_verdicts: Option<(String, [Option<QueryVerdict>; 3])>,
     // FileSystem — folder layout used when storing into this connection.
     store_layout: StoreLayout,
     // FileSystem — watch the folder for outside changes while a tab has it open.
@@ -224,6 +298,8 @@ impl Default for EntryEditBuffer {
             archive_cache: ArchiveCacheMode::default(),
             instance_cache: false,
             instance_encoding: InstanceEncoding::default(),
+            rt_metadata_query: RtMetadataQuery::default(),
+            rt_query_verdicts: None,
             jwt_token: String::new(),
             webhook_callback_url: String::new(),
             retrieve_method: RetrieveMethod::default(),
@@ -288,6 +364,15 @@ impl EntryEditBuffer {
         buf.send_only = c.send_only();
         buf.archive_cache = c.archive_cache();
         buf.instance_cache = c.instance_cache();
+        if matches!(c, Connection::Dimse(_) | Connection::DicomWeb(_)) {
+            buf.rt_metadata_query = c.rt_metadata_query();
+            // One small read when the form opens, as the settings dialog reads
+            // the cache sizes.
+            let key = archive_key(c);
+            let cache = RtBundleCache::open_default();
+            let verdicts = RtKind::ALL.map(|k| cache.query_verdict(&key, k));
+            buf.rt_query_verdicts = Some((key, verdicts));
+        }
         if let Connection::DicomWeb(d) = c {
             buf.change_poll_secs = d.change_poll_secs.to_string();
             buf.instance_encoding = d.instance_encoding;
@@ -367,6 +452,7 @@ impl EntryEditBuffer {
                 archive_cache: self.archive_cache,
                 instance_cache: self.instance_cache,
                 instance_encoding: self.instance_encoding,
+                rt_metadata_query: self.rt_metadata_query,
             }),
             ConnectionKind::Fhir => Connection::Fhir(FhirConfig {
                 name,
@@ -401,6 +487,7 @@ impl EntryEditBuffer {
                 send_only: self.send_only,
                 archive_cache: self.archive_cache,
                 instance_cache: self.instance_cache,
+                rt_metadata_query: self.rt_metadata_query,
                 retrieve_method: self.retrieve_method.clone(),
                 retrieve_mode: self.retrieve_mode.clone(),
                 move_aet: {
@@ -923,6 +1010,16 @@ impl ConnectionSettingsDialog {
                         ui.end_row();
                     }
 
+                    if matches!(
+                        self.buffer.kind,
+                        ConnectionKind::Dimse | ConnectionKind::DicomWeb
+                    ) && !send_only
+                    {
+                        ui.label("RT metadata:");
+                        show_rt_metadata_query(ui, &mut self.buffer);
+                        ui.end_row();
+                    }
+
                     if self.buffer.kind == ConnectionKind::DicomWeb && !send_only {
                         ui.label("Change polling:");
                         ui.horizontal(|ui| {
@@ -1311,6 +1408,7 @@ impl ConnectionSettingsDialog {
                 archive_cache: self.buffer.archive_cache,
                 instance_cache: false,
                 instance_encoding: self.buffer.instance_encoding,
+                rt_metadata_query: self.buffer.rt_metadata_query,
             };
             self.spawn_capabilities(i, cfg);
             self.capabilities_dialog_idx = Some(i);

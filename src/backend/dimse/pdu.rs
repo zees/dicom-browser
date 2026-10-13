@@ -271,6 +271,19 @@ pub(super) fn parse_command_field_status(bytes: &[u8]) -> Result<(u16, u16, bool
     Ok((command_field, status, cdst != NO_DATASET))
 }
 
+/// Error Comment (0000,0902) of a raw command PDV, trimmed; empty when the
+/// response carries none or the command does not decode.
+pub(super) fn parse_error_comment(bytes: &[u8]) -> String {
+    decode_implicit_le(bytes)
+        .ok()
+        .and_then(|obj| {
+            obj.element(tags::ERROR_COMMENT)
+                .ok()
+                .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
+        })
+        .unwrap_or_default()
+}
+
 fn get_u16_raw(obj: &InMemDicomObject, tag: dicom_core::Tag) -> u16 {
     obj.element(tag)
         .ok()

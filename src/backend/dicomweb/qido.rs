@@ -2,6 +2,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use dicom_core::header::Header;
+use dicom_core::value::Value as DicomValue;
+use dicom_object::InMemDicomObject;
 use log::{debug, error, info};
 use serde_json::Value;
 
@@ -146,6 +149,34 @@ impl DicomwebBackend {
     }
 }
 
+/// The `includefield` values that ask for a C-FIND-style key template: one
+/// dotted path per leaf (`300C0002.300C0020.300C0004.300C0006`), never a bare
+/// top-level sequence tag — that returns the whole element, and for a
+/// structure set's (3006,0010) that is far more than the leaves wanted. A
+/// sequence key without nested keys is asked for whole.
+pub(super) fn includefield_paths(template: &InMemDicomObject) -> Vec<String> {
+    fn walk(obj: &InMemDicomObject, prefix: &str, out: &mut Vec<String>) {
+        for elem in obj.iter() {
+            let tag = elem.tag();
+            let path = format!("{prefix}{:04X}{:04X}", tag.group(), tag.element());
+            match elem.value() {
+                DicomValue::Sequence(seq)
+                    if seq
+                        .items()
+                        .first()
+                        .is_some_and(|i| i.iter().next().is_some()) =>
+                {
+                    walk(&seq.items()[0], &format!("{path}."), out);
+                }
+                _ => out.push(path),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(template, "", &mut out);
+    out
+}
+
 /// Group STUDY-level QIDO-RS results into patients — by Patient ID, or by name
 /// when the ID is empty.
 /// Decode a successful QIDO-RS response body.
@@ -211,8 +242,64 @@ fn group_study_datasets(datasets: &[Value]) -> Vec<Patient> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_qido_body;
+    use super::{includefield_paths, parse_qido_body};
+    use dicom_core::value::{DataSetSequence, Value as DicomValue};
+    use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+    use dicom_object::InMemDicomObject;
     use reqwest::StatusCode;
+
+    fn key(tag: Tag, vr: VR) -> DataElement<InMemDicomObject> {
+        DataElement::new(tag, vr, PrimitiveValue::Empty)
+    }
+
+    fn seq_key(
+        tag: Tag,
+        nested: Vec<DataElement<InMemDicomObject>>,
+    ) -> DataElement<InMemDicomObject> {
+        DataElement::new(
+            tag,
+            VR::SQ,
+            DicomValue::Sequence(DataSetSequence::from(vec![
+                InMemDicomObject::from_element_iter(nested),
+            ])),
+        )
+    }
+
+    /// One dotted path per leaf, sharing prefixes rather than naming the
+    /// sequence itself; a top-level key stays a bare tag. Tag order.
+    #[test]
+    fn a_template_becomes_one_path_per_leaf() {
+        let template = InMemDicomObject::from_element_iter(vec![
+            key(Tag(0x3004, 0x0004), VR::CS),
+            seq_key(
+                Tag(0x300C, 0x0002),
+                vec![
+                    key(Tag(0x0008, 0x1155), VR::UI),
+                    seq_key(
+                        Tag(0x300C, 0x0020),
+                        vec![seq_key(
+                            Tag(0x300C, 0x0004),
+                            vec![key(Tag(0x300C, 0x0006), VR::IS)],
+                        )],
+                    ),
+                ],
+            ),
+            DataElement::new(
+                Tag(0x3006, 0x0020),
+                VR::SQ,
+                DicomValue::Sequence(DataSetSequence::from(Vec::<InMemDicomObject>::new())),
+            ),
+        ]);
+        assert_eq!(
+            includefield_paths(&template),
+            [
+                "30040004",
+                "30060020",
+                "300C0002.00081155",
+                "300C0002.300C0020.300C0004.300C0006",
+            ]
+        );
+    }
 
     #[test]
     fn no_content_is_an_empty_result() {

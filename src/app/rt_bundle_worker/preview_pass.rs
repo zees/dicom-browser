@@ -392,11 +392,10 @@ mod tests {
             sop_class_uid: "1.2.840.10008.5.1.4.1.1.481.5".to_owned(),
             plan_label: sop.to_owned(),
             plan_name: String::new(),
-            num_beams: 2,
+            num_tx_beams: Some(2),
             referenced_rtstruct_uid: ss.map(str::to_owned),
             plan_date: String::new(),
             plan_time: String::new(),
-            referenced_images: Default::default(),
         }
     }
 

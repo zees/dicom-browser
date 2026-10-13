@@ -1,5 +1,13 @@
 # Plan 53 — RT Images in RT Bundles, shown in the MLC pane's ROI mode
 
+> **Revised by plan-57 §7.** The sweep still lists the RT Images of the scope,
+> but no longer reads the plan's references to them: the plan → image
+> references are resolved **when the bundle is viewed**, from the full plan
+> the viewer loads anyway (`rtplan_worker::plan_image_refs`, resolved in
+> `on_rt_plan_ready`). The overview's "n RT images" line is gone, and
+> `RtBundle::rt_images` with it. The MLC pane gets the same list, only once
+> the plan has loaded.
+
 ## Goal
 
 RT Bundles keep being built from RTPLAN, RTSTRUCT and RTDOSE, exactly as now.
