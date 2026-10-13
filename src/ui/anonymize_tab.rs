@@ -22,14 +22,18 @@ use std::sync::mpsc::{Receiver, Sender};
 use dicom_core::Tag;
 use egui::{Color32, RichText, Ui};
 
-use crate::app::TempDirGuard;
+use crate::app::{TabId, TempDirGuard};
 use crate::backend::scope_fetch::ScopeFetchMsg;
 use crate::dicomhelper::deident::{
     BirthDateMode, ChangeAction, ChangeRow, DateMode, DeidConfig, DeidProfiles, JobMode, Preset,
     PrivateMode, ReplaceMode, RunReport, UidMode, parse_job_rules, rules,
 };
+use crate::model::deface::{DefaceJob, DefaceSpec};
 use crate::ui::attribute_lookup_dialog::AttributeLookupDialog;
 use crate::ui::scope_tree::ScopeTree;
+
+mod deface;
+pub use deface::DefineRequest;
 
 /// The hierarchy level the tab was opened on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,11 +77,26 @@ pub enum TabRequest {
     CheckReferences(RefCheckRequest),
     /// Open a new tab on a wider scope, carrying these settings.
     Widen(WidenRequest),
+    /// Run the defacing header pass (plan-57 §4.2).
+    HeaderScan(HeaderScanRequest),
+    /// Open an MPR viewer to author defacing geometry for this tab (§6).
+    DefineInViewer(DefineRequest),
+    /// Bring the viewer that authored a frame's geometry to the front.
+    ShowViewer(TabId),
+}
+
+/// Classify every retrieved instance for the defacing coverage table.
+pub struct HeaderScanRequest {
+    pub items: Vec<crate::app::deface_coverage::ScanItem>,
+    pub tx: Sender<crate::app::deface_coverage::HeaderScan>,
+    /// Keeps the retrieved copies alive while the pass reads them.
+    pub temp_guard: Arc<TempDirGuard>,
 }
 
 /// A preview of the job on one retrieved instance (plan-56 §5).
 pub struct PreviewRequest {
     pub config: DeidConfig,
+    pub deface: Option<DefaceJob>,
     pub item: AnonymizeItem,
     pub earliest_study_date: Option<String>,
     pub patient_id: String,
@@ -199,6 +218,8 @@ pub struct AnonymizeItem {
 /// Everything `app::anonymize_worker` needs once the user confirms.
 pub struct AnonymizeRequest {
     pub config: DeidConfig,
+    /// The defacing job (plan-57), resolved from the coverage table.
+    pub deface: Option<DefaceJob>,
     pub destination: Destination,
     pub items: Vec<AnonymizeItem>,
     /// Earliest StudyDate in the scope — `DateMode::ShiftToAnchor` resolves
@@ -335,6 +356,11 @@ pub struct AnonymizeTab {
     temp_guard: Arc<TempDirGuard>,
     /// Set on drop so the background fetch stops early.
     cancel: Arc<AtomicBool>,
+
+    /// The Defacing section (plan-57), once added.
+    deface: Option<deface::DefaceSection>,
+    /// Viewer tabs open right now, so *Show in viewer* can tell a closed one.
+    open_tabs: HashSet<TabId>,
 }
 
 impl AnonymizeTab {
@@ -392,7 +418,46 @@ impl AnonymizeTab {
             errors: Vec::new(),
             temp_guard,
             cancel,
+            deface: None,
+            open_tabs: HashSet::new(),
         }
+    }
+
+    /// Which viewer tabs are open this frame (plan-57 §6).
+    pub fn set_open_tabs(&mut self, ids: HashSet<TabId>) {
+        self.open_tabs = ids;
+    }
+
+    /// A viewer sent defacing geometry for this tab (*Use for anonymization*).
+    pub fn receive_deface_spec(&mut self, spec: DefaceSpec, viewer: TabId) {
+        self.deface
+            .get_or_insert_with(deface::DefaceSection::new)
+            .receive(spec, viewer);
+    }
+
+    /// Opened from a viewer with *Anonymize study with defacing…*: start in
+    /// de-identify mode with that viewer's geometry.
+    pub fn seed_deface(&mut self, spec: DefaceSpec, viewer: TabId) {
+        if self.mode() != JobMode::Deidentify {
+            let mut config = DeidConfig::preset(Preset::offered(JobMode::Deidentify)[0]);
+            config.changes = std::mem::take(&mut self.config.changes);
+            config.rules = std::mem::take(&mut self.config.rules);
+            self.apply_config(config, None);
+        }
+        self.receive_deface_spec(spec, viewer);
+    }
+
+    /// Defacing applies to this run: added, and de-identifying.
+    fn deface_active(&self) -> bool {
+        self.deface.is_some() && self.mode() == JobMode::Deidentify
+    }
+
+    /// The defacing job the next run carries.
+    fn deface_job(&self) -> Option<DefaceJob> {
+        if !self.deface_active() {
+            return None;
+        }
+        self.deface.as_ref().and_then(|d| d.job(&self.tree))
     }
 
     /// Hand the tab the channel the worker reports on.
@@ -553,6 +618,22 @@ impl AnonymizeTab {
                     .to_owned(),
             );
         }
+        if self.deface_active() {
+            if matches!(self.config.uids, UidMode::Retain) {
+                return Some(
+                    "Defacing cannot be combined with Retain UIDs: changed pixels and \
+                     contours need new UIDs."
+                        .to_owned(),
+                );
+            }
+            if let Some(reason) = self
+                .deface
+                .as_ref()
+                .and_then(|d| d.blocked_reason(&self.tree))
+            {
+                return Some(reason);
+            }
+        }
         None
     }
 
@@ -608,6 +689,7 @@ impl AnonymizeTab {
     fn build_request(&self) -> AnonymizeRequest {
         AnonymizeRequest {
             config: self.config.clone(),
+            deface: self.deface_job(),
             destination: self
                 .destination
                 .clone()
@@ -657,6 +739,12 @@ impl AnonymizeTab {
                 self.show_settings(ui);
                 if let Some(r) = self.show_scope_warnings(ui) {
                     request = Some(r);
+                }
+                if self.mode() == JobMode::Deidentify {
+                    ui.separator();
+                    if let Some(r) = self.show_deface(ui) {
+                        request = Some(r);
+                    }
                 }
                 ui.separator();
                 if let Some(r) = self.show_preview(ui) {
@@ -1793,6 +1881,39 @@ impl AnonymizeTab {
         })
     }
 
+    // ── Defacing (plan-57) ────────────────────────────────────────────────
+
+    fn show_deface(&mut self, ui: &mut Ui) -> Option<TabRequest> {
+        let Some(section) = self.deface.as_mut() else {
+            if ui
+                .button("Add defacing…")
+                .on_hover_text(
+                    "Remove the face from every image of the job with a cut plane and \
+                     a dental block positioned in an MPR viewer, and cut the RTSTRUCT \
+                     contours and SEG masks the same way.",
+                )
+                .clicked()
+            {
+                self.deface = Some(deface::DefaceSection::new());
+            }
+            return None;
+        };
+        let replace = self.destination.as_ref().is_some_and(|d| d.is_replace());
+        let retain = matches!(self.config.uids, UidMode::Retain);
+        let (request, remove) = section.show(
+            ui,
+            &mut self.tree,
+            &self.temp_guard,
+            replace,
+            retain,
+            &self.open_tabs,
+        );
+        if remove {
+            self.deface = None;
+        }
+        request
+    }
+
     // ── Preview (plan-56 §5) ──────────────────────────────────────────────
 
     fn show_preview(&mut self, ui: &mut Ui) -> Option<TabRequest> {
@@ -1831,6 +1952,7 @@ impl AnonymizeTab {
                 self.preview = PreviewState::Running(rx);
                 request = Some(TabRequest::Preview(PreviewRequest {
                     config: self.config.clone(),
+                    deface: self.deface_job(),
                     item,
                     earliest_study_date: self.earliest_study_date(),
                     patient_id: self.tree.patient_id().to_owned(),
@@ -1979,11 +2101,14 @@ impl AnonymizeTab {
                 None => resp,
             };
             if resp.clicked() {
-                if self
+                let replace_pending = self
                     .destination
                     .as_ref()
-                    .is_some_and(|d| d.is_replace() && !self.replace_confirmed)
-                {
+                    .is_some_and(|d| d.is_replace() && !self.replace_confirmed);
+                // Objects written unmasked are repeated in a confirmation
+                // before every run (plan-57 §4.4).
+                let unmasked_pending = !self.unmasked_listing().is_empty();
+                if replace_pending || unmasked_pending {
                     self.confirm_open = true;
                 } else {
                     request = Some(self.build_request());
@@ -2011,11 +2136,24 @@ impl AnonymizeTab {
         {
             self.confirm_open = false;
             if confirmed {
-                self.replace_confirmed = true;
+                if self.destination.as_ref().is_some_and(|d| d.is_replace()) {
+                    self.replace_confirmed = true;
+                }
                 request = Some(self.build_request());
             }
         }
         request
+    }
+
+    /// The *write unmasked* rows of an active defacing job.
+    fn unmasked_listing(&self) -> Vec<String> {
+        if !self.deface_active() {
+            return Vec::new();
+        }
+        self.deface
+            .as_ref()
+            .map(|d| d.unmasked_summary(&self.tree))
+            .unwrap_or_default()
     }
 
     /// The replace confirmation. Returns `Some(true)` on confirm, `Some(false)`
@@ -2023,7 +2161,15 @@ impl AnonymizeTab {
     fn show_confirm(&mut self, ui: &mut Ui) -> Option<bool> {
         let (checked, _) = self.tree.selection_counts();
         let mut answer = None;
-        egui::Window::new("Replace the originals?")
+        let replace = self.destination.as_ref().is_some_and(|d| d.is_replace());
+        let unmasked = self.unmasked_listing();
+        let defacing = self.deface_active();
+        let title = if replace {
+            "Replace the originals?"
+        } else {
+            "Write objects unmasked?"
+        };
+        egui::Window::new(title)
             .id(egui::Id::new("anon_confirm"))
             .collapsible(false)
             .resizable(false)
@@ -2033,6 +2179,43 @@ impl AnonymizeTab {
                     JobMode::Modify => "modified",
                     JobMode::Deidentify => "de-identified",
                 };
+                if !unmasked.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "These objects may show the face and will be written \
+                             unmasked, without a defacing claim:",
+                        )
+                        .color(WARN_COLOR)
+                        .strong(),
+                    );
+                    for line in &unmasked {
+                        ui.label(RichText::new(format!("  • {line}")).color(WARN_COLOR));
+                    }
+                    ui.add_space(6.0);
+                }
+                if !replace {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(RichText::new("Run anyway").color(WARN_COLOR))
+                            .clicked()
+                        {
+                            answer = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                    return;
+                }
+                if defacing {
+                    ui.label(
+                        RichText::new(
+                            "Pixel data and contours will be overwritten; the originals \
+                             go to the recycle bin.",
+                        )
+                        .color(WARN_COLOR),
+                    );
+                }
                 ui.label(
                     RichText::new(format!(
                         "{checked} file(s) in this folder connection will be replaced \

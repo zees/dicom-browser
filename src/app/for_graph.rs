@@ -38,7 +38,7 @@ const TAG_FOR_TRANSFORMATION_MATRIX: Tag = Tag(0x3006, 0x00C6);
 /// the rigid 4×4 matrix mapping that frame's patient coordinates into the REG's
 /// Registered Coordinate System.
 #[derive(Clone, Debug)]
-pub(super) struct RegItem {
+pub(in crate::app) struct RegItem {
     pub for_uid: String,
     pub matrix: [[f32; 4]; 4],
 }
@@ -46,7 +46,7 @@ pub(super) struct RegItem {
 /// Parse every RegistrationSequence (0070,0308) item of a Spatial Registration
 /// object into `(FoR UID, rigid matrix)` pairs. Items without a FoR UID or a
 /// readable matrix, and non-`RIGID` matrix types, are skipped.
-pub(super) fn parse_registration_items(obj: &DefaultDicomObject) -> Vec<RegItem> {
+pub(in crate::app) fn parse_registration_items(obj: &DefaultDicomObject) -> Vec<RegItem> {
     let mut out = Vec::new();
     let Some(items) = seq_items(obj, TAG_REGISTRATION_SEQ) else {
         return out;
@@ -103,7 +103,7 @@ pub(in crate::app) fn read_item_matrix(item: &InMemDicomObject) -> Option<[[f32;
 type Edge = (String, [[f32; 4]; 4]);
 
 /// A graph over frames of reference.
-pub(super) struct ForGraph {
+pub(in crate::app) struct ForGraph {
     adjacency: HashMap<String, Vec<Edge>>,
 }
 
@@ -112,7 +112,7 @@ impl ForGraph {
     /// a synthetic RCS node linked to every item's FoR by that item's matrix (FoR
     /// → RCS) and its inverse (RCS → FoR). REGs that share a FoR are thereby
     /// connected, enabling chained transforms.
-    pub(super) fn from_regs(regs: &[Vec<RegItem>]) -> Self {
+    pub(in crate::app) fn from_regs(regs: &[Vec<RegItem>]) -> Self {
         let mut adjacency: HashMap<String, Vec<Edge>> = HashMap::new();
         for (ri, items) in regs.iter().enumerate() {
             // Synthetic RCS node id; NUL keeps it distinct from any real UID.
@@ -158,6 +158,48 @@ impl ForGraph {
                 }
                 if visited.insert(next.as_str(), ()).is_none() {
                     queue.push_back((next.as_str(), new_acc));
+                }
+            }
+        }
+        None
+    }
+
+    /// [`Self::transform_between`], plus the indices (into the `regs` slice the
+    /// graph was built from) of the REG objects the path crosses, in order.
+    /// The defacing coverage (plan-57 §4.4) names them in the report.
+    pub(in crate::app) fn transform_and_regs_between(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Option<([[f32; 4]; 4], Vec<usize>)> {
+        if from == to {
+            return Some((identity4(), Vec::new()));
+        }
+        let mut visited: HashMap<&str, ()> = HashMap::new();
+        visited.insert(from, ());
+        // (node, transform so far, REG indices crossed so far)
+        type Step<'a> = (&'a str, [[f32; 4]; 4], Vec<usize>);
+        let mut queue: VecDeque<Step<'_>> = VecDeque::new();
+        queue.push_back((from, identity4(), Vec::new()));
+
+        while let Some((node, acc, path)) = queue.pop_front() {
+            let Some(neighbors) = self.adjacency.get(node) else {
+                continue;
+            };
+            for (next, edge) in neighbors {
+                let new_acc = mat_mul(edge, &acc);
+                let mut new_path = path.clone();
+                if let Some(ri) = next
+                    .strip_prefix("\u{0}rcs")
+                    .and_then(|n| n.parse::<usize>().ok())
+                {
+                    new_path.push(ri);
+                }
+                if next == to {
+                    return Some((new_acc, new_path));
+                }
+                if visited.insert(next.as_str(), ()).is_none() {
+                    queue.push_back((next.as_str(), new_acc, new_path));
                 }
             }
         }

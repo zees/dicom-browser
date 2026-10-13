@@ -82,6 +82,9 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
     prev_hovered: Option<usize>,
     prev_hovered_vertex: Option<HoveredVertex>,
     structure_volume_mm3: &[Option<f32>],
+    // Display-mm predicate of the defacing preview (plan-57 §5.3): segments
+    // whose midpoint it removes are not drawn. Display only.
+    deface_clip: Option<&dyn Fn([f32; 3]) -> bool>,
 ) -> OverlayHover {
     if structures.is_empty() {
         return OverlayHover::default();
@@ -180,14 +183,29 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
             (Vec::new(), Vec::new(), Vec::new(), 0.0)
         };
 
+        // The display-mm point of a plane coordinate on this slice.
+        let kept = |a: [f32; 2], b: [f32; 2]| -> bool {
+            let Some(clip) = deface_clip else {
+                return true;
+            };
+            let (u, v) = ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5);
+            let p = match plane {
+                Plane::Axial => [u, v, plane_mm],
+                Plane::Coronal => [u, plane_mm, v],
+                Plane::Sagittal => [plane_mm, u, v],
+            };
+            !clip(p)
+        };
         let to_screen_segs = |segs: SegmentsMm| -> Vec<[Pos2; 2]> {
             segs.into_iter()
+                .filter(|(a, b)| kept(*a, *b))
                 .map(|(a, b)| [to_screen(a), to_screen(b)])
                 .collect()
         };
         let solid_segments = to_screen_segs(solid_mm);
         let ghost_segments: Vec<GhostDraw> = ghost_mm
             .into_iter()
+            .filter(|g| kept(g.a, g.b))
             .map(|g| ([to_screen(g.a), to_screen(g.b)], g.wa, g.wb))
             .collect();
         let dashed_segments = to_screen_segs(dashed_mm);

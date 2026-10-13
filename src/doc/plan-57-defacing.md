@@ -1,6 +1,6 @@
 # Plan 57 — Defacing (pixel-level de-identification of the face)
 
-Status: **proposed**. Extends the anonymizer of plan-33 (and its bulk-modify
+Status: **implemented** (phases 1–4; see §14 for where the code departs from the text). Extends the anonymizer of plan-33 (and its bulk-modify
 sibling, plan-56) with a defacing stage: a **cut plane** that removes the frontal
 part of the head and a **dental block** that covers the teeth. The geometry is
 positioned in the MPR viewer and applied by the anonymize worker to **every
@@ -743,3 +743,55 @@ Machine-independent, synthetic in-memory objects, no fixture paths (CLAUDE.md).
   with plane geometry, RTSTRUCT, SEG) to the supported options.
 - plan-33 §1.2 — point to this plan for the retired part of the non-goal.
 - `CHANGELOG.md`.
+
+---
+
+## 14. Implementation notes
+
+Where the code deliberately differs from the text above:
+
+- **Signed fill values are sign-extended** (§3.4). Clearing every bit above
+  `HighBit` is right for unsigned data (it also clears a legacy overlay) but
+  wrong for a negative fill in signed data with `BitsStored < BitsAllocated`:
+  readers that take a 16-bit word as `i16` — this browser's own
+  `frame_decode` among them — would read −1000 HU stored in 12 bits as +3096.
+  `SampleFormat::encode` clears the high bits for unsigned data and
+  sign-extends for signed data.
+- **Non-CT air** without PixelPaddingValue is the stored value of modality 0
+  (no signal), not the smallest representable value (§3.5). The two agree for
+  unsigned data without an intercept; for signed PET the smallest stored value
+  would be strongly negative activity.
+- **Viewer frame.** The MPR viewer draws in mm along the volume's own axes
+  (`voxel × spacing`), which is "patient − origin" only for an identity IOP.
+  The conversion is `model::deface::VolumeFrame` (origin + IOP axes), so
+  feet-first and sagittally acquired volumes convert correctly; it still
+  happens exactly once each way (`MprViewer::deface_spec`, `sync_deface`).
+- `Deidentifier::with_deface(job)` is a builder step after `new`, not a new
+  argument; it refuses Retain UIDs and Modify mode.
+- `DefaceJob` has `unmasked_series`: the engine fails an unmaskable image
+  unless the operator released its series, so "write unmasked" is never a
+  default.
+- `DefaceOutcome` splits SEG from RTSTRUCT (`SegClipped { frames, voxels }`
+  next to `Clipped { contours_cut, contours_removed }`).
+- The `(0012,0063)` suffix is "(via spatial registration)": LO components are
+  limited to 64 characters.
+- A lossy source that lacks `LossyImageCompression` gets `01` (§3.4 only says
+  an existing flag is kept).
+- A **Parametric Map with Modality `RT`** (how Brainlab stores dose
+  distributions) is treated like RTDOSE: not modified, so it stays aligned with
+  the images (its geometry is untouched; its FoR UID is remapped consistently).
+  Parametric maps of other modalities (ADC, perfusion) derive from anatomy and
+  are refused like other enhanced multi-frame images.
+- An RTSTRUCT whose ROI contours name an ROI the structure set does not define
+  fails rather than passing those contours through.
+- The fill policy is chosen in the anonymize tab and applies to every frame;
+  the viewer sidebar has no fill control.
+- Images without plane geometry get one coverage row per series, so *Leave
+  out* / *Write unmasked* act on exactly one series.
+- The block's rotation knob turns it about the axis through the current view
+  in every view, not only the sagittal one.
+- The preview's structure clip is display-only and approximate: 2-D contour
+  segments are dropped by midpoint, 3-D mesh triangles by centroid.
+- Test 8 uses a hand-encoded RLE Lossless frame; test 9 checks that an
+  existing flag survives, not the flag being added (that needs a lossy codec in
+  the test).

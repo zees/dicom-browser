@@ -11,6 +11,7 @@ use crate::model::{Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, Struct
 mod bev;
 mod body_region;
 mod conformity;
+mod deface;
 mod dose_layer;
 mod dvh;
 mod field_layer;
@@ -443,6 +444,10 @@ pub struct MprViewer {
     /// the image series' progress: over a slow link a dose lands minutes after
     /// the last image, and the tab must not look finished meanwhile.
     pub object_downloads: std::collections::BTreeMap<String, crate::model::ObjectDownload>,
+
+    /// The defacing tool (plan-57): cut plane, dental block, preview and the
+    /// hand-off to an anonymize tab.
+    pub(crate) deface: deface::DefaceTool,
 }
 
 impl MprViewer {
@@ -565,7 +570,13 @@ impl MprViewer {
             maximized_quadrant: None,
             app_fullscreen: false,
             object_downloads: std::collections::BTreeMap::new(),
+            deface: deface::DefaceTool::new(),
         }
+    }
+
+    /// What the defacing tool asks the app for this frame (plan-57 §6).
+    pub(crate) fn take_deface_outgoing(&mut self) -> Option<deface::DefaceOutgoing> {
+        self.deface.take_outgoing()
     }
 
     fn slice_texture_options(&self) -> TextureOptions {
@@ -654,6 +665,7 @@ impl MprViewer {
         }
 
         self.poll_structure_cache_build(ui.ctx());
+        self.sync_deface(ui.ctx());
         self.show_warning_banner(ui);
 
         // ── Layout ────────────────────────────────────────────────────────────

@@ -20,11 +20,12 @@ use crate::backend::DicomBackend;
 use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
 use crate::config::StoreLayout;
 use crate::dicomhelper::deident::{
-    DatePolicy, DeidReport, Deidentifier, JobMode, RetainUids, RunReport, UidMapper, UidMode,
-    UidSource,
+    DatePolicy, DefaceOutcome, DefaceSummary, DeidReport, Deidentifier, JobMode, RetainUids,
+    RunReport, UidMapper, UidMode, UidSource,
 };
 use crate::dicomhelper::store_layout::{PathParts, relative_dirs, sanitize, sanitize_or};
 use crate::dicomhelper::write::write_atomic;
+use crate::model::deface::DefaceJob;
 use crate::ui::anonymize_tab::{AnonMsg, AnonymizeItem, AnonymizeRequest, Destination};
 
 use super::types::{Rewrite, RewriteTargets, TaskResult};
@@ -57,6 +58,7 @@ pub(super) fn run_anonymize_worker(
         &request.config,
         request.earliest_study_date.as_deref(),
         &request.patient_id,
+        request.deface.clone(),
     ) {
         Ok(engine) => engine,
         Err(e) => {
@@ -110,6 +112,16 @@ pub(super) fn run_anonymize_worker(
             .collect(),
     );
     run.mode = engine.mode();
+    if let Some(job) = engine.deface_job() {
+        run.deface = Some(DefaceSummary::new(
+            job,
+            engine
+                .deface_method_codes()
+                .into_iter()
+                .map(|(value, meaning)| (value.to_owned(), meaning.to_owned()))
+                .collect(),
+        ));
+    }
     let mut zip_entries: Vec<ZipEntry> = Vec::new();
     // Files a *replace* run removed or wrote, and the SOP UIDs involved, for
     // the targeted re-index afterwards.
@@ -140,6 +152,11 @@ pub(super) fn run_anonymize_worker(
             }
             Err(e) => {
                 log::warn!("anonymize {}: {e}", item.sop_uid);
+                if e.starts_with(DEFACE_FAILURE)
+                    && let Some(deface) = run.deface.as_mut()
+                {
+                    deface.failed += 1;
+                }
                 run.add_failure(item.sop_uid.clone(), e.clone());
                 let _ = tab_tx.send(AnonMsg::InstanceError {
                     sop_uid: item.sop_uid.clone(),
@@ -208,6 +225,10 @@ pub(super) fn run_anonymize_worker(
     notify();
 }
 
+/// Prefix of the error an instance fails with when the defacing stage refused
+/// it; the run report counts those apart.
+const DEFACE_FAILURE: &str = "defacing: ";
+
 /// One engine for a job. `ShiftToAnchor` needs the scope's earliest study date
 /// and `ShiftRandom` the patient id; neither is knowable from one object, so
 /// the date policy is resolved once here and every instance shares it.
@@ -215,6 +236,7 @@ fn build_engine(
     config: &crate::dicomhelper::deident::DeidConfig,
     earliest_study_date: Option<&str>,
     patient_id: &str,
+    deface: Option<DefaceJob>,
 ) -> Result<Deidentifier, String> {
     let uids: Arc<dyn UidSource> = match &config.uids {
         UidMode::Retain => Arc::new(RetainUids),
@@ -229,16 +251,20 @@ fn build_engine(
     // The tab disables the run button while a rule fails to parse, so this is
     // a belt-and-braces path; report it rather than running a job that
     // quietly ignores a rule the operator wrote.
-    Deidentifier::new(config.clone(), uids, dates).map_err(|errors| {
-        format!(
-            "rules do not parse: {}",
-            errors
-                .iter()
-                .map(|e| e.to_string())
-                .collect::<Vec<_>>()
-                .join("; ")
-        )
-    })
+    Deidentifier::new(config.clone(), uids, dates)
+        .map_err(|errors| {
+            format!(
+                "rules do not parse: {}",
+                errors
+                    .iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        })?
+        // The tab disables the run while defacing meets Retain UIDs; this is
+        // the engine refusing it anyway.
+        .with_deface(deface)
 }
 
 /// Run the job's engine on one retrieved instance and report what it would
@@ -253,18 +279,38 @@ pub(super) fn run_preview(request: crate::ui::anonymize_tab::PreviewRequest, ctx
             &request.config,
             request.earliest_study_date.as_deref(),
             &request.patient_id,
+            request.deface.clone(),
         )?;
         let mut obj = crate::dicomhelper::open::open_lenient(&request.item.path)
             .map_err(|e| format!("open {}: {e}", request.item.path.display()))?;
         let before = build_tree(&obj);
         let report = engine.apply(&mut obj);
         let after = build_tree(&obj);
+        let mut notes = report.notes;
+        // The preview lists attributes, not pixels; say what defacing did.
+        match &report.deface {
+            DefaceOutcome::NotApplicable => {}
+            DefaceOutcome::Failed(why) => notes.push(format!("defacing would refuse it: {why}")),
+            other => notes.push(format!("defacing: {other:?}")),
+        }
         Ok(PreviewOutcome {
             lines: crate::dicomhelper::diff::change_lines(&before, &after),
-            notes: report.notes,
+            notes,
         })
     })();
     let _ = request.tx.send(result);
+    ctx.request_repaint();
+}
+
+/// The defacing header pass (plan-57 §4.2): classify every retrieved instance
+/// and read the REGs in the scope, without decoding any pixels.
+pub(super) fn run_header_scan(
+    request: crate::ui::anonymize_tab::HeaderScanRequest,
+    ctx: egui::Context,
+) {
+    let _guard = Arc::clone(&request.temp_guard);
+    let scan = super::deface_coverage::scan_headers(&request.items);
+    let _ = request.tx.send(scan);
     ctx.request_repaint();
 }
 
@@ -329,6 +375,11 @@ fn anonymize_one(
     let mut obj = crate::dicomhelper::open::open_lenient(&item.path)
         .map_err(|e| format!("open {}: {e}", item.path.display()))?;
     let report = engine.apply(&mut obj);
+    // An object the defacing stage refused is not written — neither as it was
+    // nor half-done (plan-57 §3.2).
+    if let DefaceOutcome::Failed(why) = &report.deface {
+        return Err(format!("{DEFACE_FAILURE}{why}"));
+    }
 
     match (out_root, originals) {
         // Replace. With new UIDs the file is renamed (a file named after a UID

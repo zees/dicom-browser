@@ -51,6 +51,30 @@ pub struct DeidReport {
     /// intermediate sequence, an out-of-range item index, a value that does not
     /// fit the attribute's VR. Carries tags and reasons, never values.
     pub notes: Vec<String>,
+    /// What the defacing stage did (plan-57 §7).
+    pub deface: DefaceOutcome,
+}
+
+/// What pipeline step 7a did to one object.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DefaceOutcome {
+    /// No defacing job, or an object it does not touch (RTDOSE, RTPLAN, …).
+    #[default]
+    NotApplicable,
+    /// An image, with the number of pixels removed (0 is a valid answer: the
+    /// image was checked and had nothing to remove).
+    Masked { pixels: usize },
+    /// An RTSTRUCT: contour items cut, and items removed outright.
+    Clipped {
+        contours_cut: usize,
+        contours_removed: usize,
+    },
+    /// A SEG: frames that lost voxels, and the voxels cleared.
+    SegClipped { frames: usize, voxels: usize },
+    /// Written as it was, by the operator's choice; the reason says why.
+    WrittenUnmasked(String),
+    /// Not written.
+    Failed(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -105,6 +129,179 @@ pub struct RunReport {
     notes: HashMap<String, usize>,
     /// `(original SOP Instance UID, error)` for the instances that failed.
     pub failures: Vec<(String, String)>,
+    /// The defacing section, when the job defaced (plan-57 §7).
+    pub deface: Option<DefaceSummary>,
+}
+
+/// One frame of reference of a defacing job, as the report states it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DefaceFrameRow {
+    /// Shortened to its last two components.
+    pub for_uid: String,
+    /// *Authored* / *Registered via …* / *Write unmasked*.
+    pub coverage: String,
+    /// Plane, block and fill in that frame's patient mm; empty when unmasked.
+    pub geometry: Vec<String>,
+}
+
+/// The defacing part of a run, aggregated (plan-57 §7).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DefaceSummary {
+    pub frames: Vec<DefaceFrameRow>,
+    /// The codes a defaced object claims; the rest claim
+    /// [`RunReport::method_codes`].
+    pub codes: Vec<(String, String)>,
+    pub images_masked: usize,
+    pub pixels_masked: usize,
+    pub rtstruct_clipped: usize,
+    pub contours_cut: usize,
+    pub contours_removed: usize,
+    pub seg_clipped: usize,
+    pub seg_frames: usize,
+    pub seg_voxels: usize,
+    /// Objects written unmasked, by reason.
+    pub unmasked: std::collections::BTreeMap<String, usize>,
+    /// Objects the defacing stage refused (also listed under Failures).
+    pub failed: usize,
+}
+
+impl DefaceSummary {
+    /// The report's frame rows for `job`, with the codes defaced objects claim.
+    pub fn new(job: &crate::model::deface::DefaceJob, codes: Vec<(String, String)>) -> Self {
+        use crate::model::deface::{ForCoverage, short_for_uid};
+        let v = |p: [f64; 3]| format!("({:.1}, {:.1}, {:.1})", p[0], p[1], p[2]);
+        let d = |p: [f64; 3]| format!("({:.3}, {:.3}, {:.3})", p[0], p[1], p[2]);
+        let frames = job
+            .coverage
+            .iter()
+            .map(|(uid, coverage)| {
+                let kind = match coverage {
+                    ForCoverage::Authored(_) => "Authored".to_owned(),
+                    ForCoverage::Registered {
+                        from_for, via_regs, ..
+                    } => format!(
+                        "Registered from {} via {} rigid REG(s)",
+                        short_for_uid(from_for),
+                        via_regs.len()
+                    ),
+                    ForCoverage::WriteUnmasked => "Write unmasked".to_owned(),
+                };
+                let mut geometry = Vec::new();
+                if let Some(spec) = coverage.spec() {
+                    if let Some(p) = &spec.plane {
+                        geometry.push(format!(
+                            "cut plane: point {} mm, normal {}",
+                            v(p.point),
+                            d(p.normal)
+                        ));
+                    }
+                    if let Some(b) = &spec.block {
+                        geometry.push(format!(
+                            "dental block: centre {} mm, axes {} {} {}, size {:.1} × {:.1} × {:.1} mm",
+                            v(b.center),
+                            d(b.axes[0]),
+                            d(b.axes[1]),
+                            d(b.axes[2]),
+                            2.0 * b.half[0],
+                            2.0 * b.half[1],
+                            2.0 * b.half[2]
+                        ));
+                    }
+                    geometry.push(format!("fill: {}", spec.fill.label()));
+                }
+                DefaceFrameRow {
+                    for_uid: short_for_uid(uid),
+                    coverage: kind,
+                    geometry,
+                }
+            })
+            .collect();
+        Self {
+            frames,
+            codes,
+            ..Default::default()
+        }
+    }
+
+    /// The *Defacing* section. `other_codes` is what every object that was
+    /// not defaced claims.
+    pub fn to_markdown(&self, other_codes: &[(String, String)]) -> String {
+        let mut out = String::from("\n## Defacing\n\n");
+        out.push_str(
+            "Operator-positioned cut plane and dental block, applied to every image \
+             with plane geometry in each frame of reference below, and to the \
+             RTSTRUCT contours and SEG frames in it. Frame-of-reference UIDs are \
+             shortened.\n\n",
+        );
+        out.push_str("| Frame of reference | Coverage | Geometry (patient mm) |\n");
+        out.push_str("|---|---|---|\n");
+        for row in &self.frames {
+            let geometry = if row.geometry.is_empty() {
+                "—".to_owned()
+            } else {
+                row.geometry.join("<br>")
+            };
+            out.push_str(&format!(
+                "| `{}` | {} | {} |\n",
+                row.for_uid, row.coverage, geometry
+            ));
+        }
+
+        out.push_str("\n| Objects | Count |\n|---|---:|\n");
+        out.push_str(&format!(
+            "| Images masked | {} ({} pixels) |\n",
+            self.images_masked, self.pixels_masked
+        ));
+        out.push_str(&format!(
+            "| RTSTRUCT clipped | {} ({} contours cut, {} removed) |\n",
+            self.rtstruct_clipped, self.contours_cut, self.contours_removed
+        ));
+        out.push_str(&format!(
+            "| SEG clipped | {} ({} frames touched, {} voxels) |\n",
+            self.seg_clipped, self.seg_frames, self.seg_voxels
+        ));
+        for (reason, count) in &self.unmasked {
+            out.push_str(&format!("| Written unmasked — {reason} | {count} |\n"));
+        }
+        out.push_str(&format!("| Refused by defacing | {} |\n", self.failed));
+
+        out.push_str("\n**Codes claimed by defaced objects:** ");
+        out.push_str(&codes_line(&self.codes));
+        out.push_str("\n\n**Codes claimed by all other objects:** ");
+        out.push_str(&codes_line(other_codes));
+        out.push_str(
+            "\n\nWhether the face is gone is the operator's judgement of the 3-D \
+             preview; ears and other features are not covered.\n",
+        );
+        out
+    }
+
+    fn add(&mut self, outcome: &DefaceOutcome) {
+        match outcome {
+            DefaceOutcome::NotApplicable => {}
+            DefaceOutcome::Masked { pixels } => {
+                self.images_masked += 1;
+                self.pixels_masked += pixels;
+            }
+            DefaceOutcome::Clipped {
+                contours_cut,
+                contours_removed,
+            } => {
+                self.rtstruct_clipped += 1;
+                self.contours_cut += contours_cut;
+                self.contours_removed += contours_removed;
+            }
+            DefaceOutcome::SegClipped { frames, voxels } => {
+                self.seg_clipped += 1;
+                self.seg_frames += frames;
+                self.seg_voxels += voxels;
+            }
+            DefaceOutcome::WrittenUnmasked(reason) => {
+                *self.unmasked.entry(reason.clone()).or_default() += 1;
+            }
+            DefaceOutcome::Failed(_) => self.failed += 1,
+        }
+    }
 }
 
 impl RunReport {
@@ -144,6 +341,9 @@ impl RunReport {
         }
         for note in &report.notes {
             *self.notes.entry(note.clone()).or_default() += 1;
+        }
+        if let Some(deface) = &mut self.deface {
+            deface.add(&report.deface);
         }
     }
 
@@ -226,6 +426,10 @@ impl RunReport {
             }
         }
 
+        if let Some(deface) = &self.deface {
+            out.push_str(&deface.to_markdown(&self.method_codes));
+        }
+
         out.push_str("\n## Attributes\n\n");
         out.push_str("| Tag | Keyword | Action | Instances | Occurrences | Max depth |\n");
         out.push_str("|---|---|---|---:|---:|---:|\n");
@@ -268,7 +472,8 @@ impl RunReport {
         out.push_str(
             "\n---\n\nThis report records tags, actions and counts only — never \
              attribute values. It is evidence of what was done, not a copy of what was \
-             removed. Pixel data is not examined: burned-in identity, if any, survives.\n",
+             removed. Pixel data is not examined for burned-in text: burned-in identity, \
+             if any, survives.\n",
         );
         out
     }
@@ -343,6 +548,18 @@ impl RunReport {
              distinct examples per attribute.\n",
         );
         out
+    }
+}
+
+fn codes_line(codes: &[(String, String)]) -> String {
+    if codes.is_empty() {
+        "none".to_owned()
+    } else {
+        codes
+            .iter()
+            .map(|(value, _)| format!("`{value}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -597,5 +814,80 @@ mod tests {
         let md = run.to_markdown();
         assert!(!md.contains("## Notes"));
         assert!(!md.contains("## Failures"));
+    }
+
+    /// Test 30 (plan-57): the defacing section lists coverage, geometry and
+    /// counts, shortens FoR UIDs, and quotes no attribute values.
+    #[test]
+    fn report_section() {
+        use crate::model::deface::{CutPlane, DefaceJob, DefaceSpec, FillPolicy, ForCoverage};
+
+        let spec = DefaceSpec {
+            frame_of_reference_uid: "1.2.840.10008.99.3.7".into(),
+            plane: Some(CutPlane {
+                point: [0.0, -80.0, 10.0],
+                normal: [0.0, -1.0, 0.0],
+            }),
+            block: None,
+            fill: FillPolicy::Air,
+        };
+        let mut job = DefaceJob::default();
+        job.coverage.insert(
+            "1.2.840.10008.99.3.7".into(),
+            ForCoverage::Authored(spec.clone()),
+        );
+        job.coverage.insert(
+            "1.2.840.10008.99.9.1".into(),
+            ForCoverage::Registered {
+                spec,
+                from_for: "1.2.840.10008.99.3.7".into(),
+                via_regs: vec!["1.2.3".into()],
+            },
+        );
+        job.coverage
+            .insert("1.2.840.10008.99.4.4".into(), ForCoverage::WriteUnmasked);
+
+        let codes = vec![
+            ("113100".to_owned(), "Basic".to_owned()),
+            (
+                "113102".to_owned(),
+                "Clean Recognizable Visual Features".to_owned(),
+            ),
+        ];
+        let mut run = RunReport::new("now".into(), "Full".into(), vec![codes[0].clone()]);
+        run.deface = Some(DefaceSummary::new(&job, codes));
+        let mut masked = instance("1.2.1", &[(PATIENT_NAME, 0, Action::Zero)], &[]);
+        masked.deface = DefaceOutcome::Masked { pixels: 1234 };
+        run.add(&masked);
+        let mut clipped = instance("1.2.2", &[], &[]);
+        clipped.deface = DefaceOutcome::Clipped {
+            contours_cut: 7,
+            contours_removed: 2,
+        };
+        run.add(&clipped);
+        let mut seg = instance("1.2.3", &[], &[]);
+        seg.deface = DefaceOutcome::SegClipped {
+            frames: 12,
+            voxels: 900,
+        };
+        run.add(&seg);
+        let mut unmasked = instance("1.2.4", &[], &[]);
+        unmasked.deface = DefaceOutcome::WrittenUnmasked("no plane geometry".into());
+        run.add(&unmasked);
+
+        let md = run.to_markdown();
+        assert!(md.contains("## Defacing"), "{md}");
+        assert!(md.contains("`…3.7`") && md.contains("`…9.1`") && md.contains("`…4.4`"));
+        assert!(!md.contains("1.2.840.10008.99"), "FoR UIDs are shortened");
+        assert!(md.contains("Authored"));
+        assert!(md.contains("Registered from …3.7 via 1 rigid REG(s)"));
+        assert!(md.contains("Write unmasked"));
+        assert!(md.contains("cut plane: point (0.0, -80.0, 10.0) mm"));
+        assert!(md.contains("| Images masked | 1 (1234 pixels) |"));
+        assert!(md.contains("7 contours cut, 2 removed"));
+        assert!(md.contains("12 frames touched, 900 voxels"));
+        assert!(md.contains("Written unmasked — no plane geometry | 1"));
+        assert!(md.contains("**Codes claimed by defaced objects:** `113100`, `113102`"));
+        assert!(md.contains("**Codes claimed by all other objects:** `113100`"));
     }
 }

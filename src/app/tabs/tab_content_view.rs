@@ -14,6 +14,10 @@ pub(super) fn show_active_tab_content(
     ui: &mut egui::Ui,
     actions: &mut Vec<TabAction>,
 ) {
+    // Which tabs exist this frame: the defacing hand-off addresses tabs by id
+    // and must know when its peer has been closed (plan-57 §6).
+    let open_ids: std::collections::HashSet<crate::app::TabId> =
+        tabs.iter().map(|t| t.id).collect();
     if let Some(tab) = tabs.get_mut(active) {
         if tab.source_changed {
             let mut dismiss = false;
@@ -172,7 +176,18 @@ pub(super) fn show_active_tab_content(
                     // RT objects outlive the image progress above: a dose can
                     // land minutes after the last image.
                     viewer.show_object_downloads(ui);
+                    viewer.deface.target_open = viewer
+                        .deface
+                        .target
+                        .is_some_and(|id| open_ids.contains(&id));
                     viewer.show(ui);
+                    if let Some(out) = viewer.take_deface_outgoing() {
+                        actions.push(TabAction::DefaceSpec {
+                            tab_idx: active,
+                            target: out.target,
+                            spec: Box::new(out.spec),
+                        });
+                    }
                     if let Some(inst) = viewer.pending_open_instance.take() {
                         actions.push(TabAction::OpenInstanceByUid {
                             tab_idx: active,
@@ -253,6 +268,7 @@ pub(super) fn show_active_tab_content(
             }
             TabContent::Anonymize { viewer, .. } => {
                 use crate::ui::anonymize_tab::TabRequest;
+                viewer.set_open_tabs(open_ids);
                 if let Some(request) = viewer.show_inline(ui) {
                     actions.push(match request {
                         TabRequest::Run(request) => TabAction::StartAnonymize {

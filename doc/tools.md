@@ -113,6 +113,26 @@ Switching the mode loads that mode's default preset and keeps the change list an
 
 **👁 Preview first selected instance** runs the settings on one retrieved instance and lists what would change, with values. It writes nothing.
 
+### Defacing
+
+In De-identify mode, **Add defacing…** removes the face from every image of the job: a **cut plane** takes away the front of the head and a **dental block** covers the teeth. Both are positioned in an MPR viewer and applied to each instance's own stored pixels, so every image in the same frame of reference is masked — CT, the PET of a PET/CT, localizers and other orientations alike. RT Structure Set contours and Segmentation masks in that frame are cut the same way (always; an External contour or a skin segment would otherwise rebuild the face in 3-D).
+
+*Positioning (MPR viewer, sidebar section **Defacing**):* tick **Defacing tool**, then **Add plane** / **Add block** — both start from a default position derived from the body outline, which you then adjust. In the views, drag the plane's line to move it, a round handle to tilt it; drag inside the block to move it, an edge to resize it, the knob off its corner to turn it. The sidebar shows the position in patient coordinates and has fields for fine adjustment. **Preview** shows the views and the 3-D surface with the removed region as air, and cuts the displayed structures along with it; the loaded data is not changed.
+
+*Hand-off:* in a viewer opened from the browser, **Anonymize study with defacing…** opens this tab for the series' study with the geometry filled in. In a viewer opened from this tab, the button reads **Use for anonymization**; sending again replaces the geometry for that frame of reference.
+
+*Coverage table* — one row per frame of reference in the selection, built from the instance headers once everything is retrieved:
+
+- **✔ defined** — positioned in a viewer. **Show in viewer** brings that viewer back.
+- **✔ via REG** — reached from a defined frame over **rigid** registrations in the scope. **Preview** opens a viewer with the carried geometry, so you can check the registration; **Define here instead** positions it separately.
+- **✖ not covered** — **Define in viewer**, **Leave out** (deselects those series), or **Write unmasked** (shown in orange, repeated in the confirmation, no defacing claim).
+- **(no geometry)** — images without plane geometry (screenshots, RT Images, colour images): they cannot be masked; leave them out or write them unmasked.
+- **(enhanced multi-frame)** — not supported for defacing; leave it out.
+
+The run is blocked while any row is ✖, and defacing cannot be combined with *Retain UIDs*. Masked images are written uncompressed (Explicit VR Little Endian); a lossy source keeps its *Lossy Image Compression* flag. Defaced objects carry Recognizable Visual Features `NO` (images and SEG) and, when the Basic Profile is claimed, the option code `113102`; the run report gets a *Defacing* section.
+
+Not covered by defacing: ears and other features, deformable registrations (such frames must be defined directly), and dose — RT Dose and dose maps stored as Parametric Maps (modality RT) are not changed, so they stay aligned with the images. Whether the face is gone is your judgement of the 3-D preview.
+
 **Output** — no destination is pre-selected:
 
 - **Replace the originals in this folder** (folder connections only; whole scope; confirmed). The originals are moved to the **recycle bin**, so a run can be undone from the operating system. A file whose SOP Instance UID changes is renamed `<new UID>.dcm`; with retained UIDs it keeps its name. Afterwards every tree open on the folder is updated in place, and open tabs showing the changed data say so.
@@ -121,7 +141,7 @@ Switching the mode loads that mode's default preset and keeps the change list an
 
 **Run report** — *Save run report…* after a run. In Modify mode it lists, per attribute, the action, how many instances it affected and up to five *before → after* values. In De-identify mode it records no values, only tags, actions and counts, plus the PS3.15 option codes the objects claim.
 
-Not covered: pixel data is never changed (burned-in text survives), and the de-identification is not certified — review the output before releasing it.
+Not covered: burned-in text is never removed (only defacing changes pixel data), and the de-identification is not certified — review the output before releasing it.
 
 ---
 

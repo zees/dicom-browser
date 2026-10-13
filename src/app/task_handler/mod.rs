@@ -268,6 +268,7 @@ impl DicomBrowserApp {
                     sop_uid,
                     sop_class_uid,
                     modality,
+                    frame_of_reference_uid,
                 } => self.on_series_viewer_native_ref(
                     tab_id,
                     study_uid,
@@ -275,6 +276,7 @@ impl DicomBrowserApp {
                     sop_uid,
                     sop_class_uid,
                     modality,
+                    frame_of_reference_uid,
                 ),
                 TaskResult::MprBuildProgress {
                     tab_id,

@@ -720,6 +720,7 @@ pub(super) fn decode_reference_images(
                 sop_uid: img_ref.sop_instance_uid.clone(),
                 sop_class_uid: img_ref.sop_class_uid.clone(),
                 modality: decoded.modality.clone().unwrap_or_default(),
+                frame_of_reference_uid: decoded.frame_of_reference_uid.clone(),
             });
             native_ref_sent = true;
         }

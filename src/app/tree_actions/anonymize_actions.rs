@@ -112,6 +112,15 @@ impl DicomBrowserApp {
                 });
             }
             TabRequest::Widen(request) => self.widen_modify_scope(tab_idx, request, ui),
+            TabRequest::HeaderScan(request) => {
+                std::thread::spawn(move || {
+                    crate::app::anonymize_worker::run_header_scan(request, ctx);
+                });
+            }
+            TabRequest::DefineInViewer(request) => {
+                self.open_deface_viewer(tab_idx, request, &ctx);
+            }
+            TabRequest::ShowViewer(id) => self.show_tab_by_id(id),
         }
     }
 

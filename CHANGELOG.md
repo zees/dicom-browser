@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Features
+
+- Defacing in the anonymizer (plan-57): a cut plane and a dental block, positioned in the MPR viewer with a 3-D preview, remove the face from every image of a de-identification job and cut RTSTRUCT contours and SEG masks the same way. Frames of reference are covered per frame, or over rigid registrations in the scope; images that cannot be masked must be left out or written unmasked explicitly. Defaced objects claim Clean Recognizable Visual Features (`113102`).
+
 ## [0.9.6] - 2026-07-27
 
 ### Features

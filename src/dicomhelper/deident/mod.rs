@@ -6,7 +6,8 @@
 //!
 //! # What this is not
 //!
-//! Pixel data is **not** cleaned: burned-in annotations survive. Structured
+//! Pixel data is **not** cleaned of burned-in text: annotations survive. A job
+//! with a [`DefaceJob`] removes the face (plan-57), nothing else. Structured
 //! content is treated as ordinary attributes, not parsed for free-text PHI.
 //! This is not a certified de-identifier — its output must be reviewed before
 //! release.
@@ -24,6 +25,9 @@
 //! 5. **Dates** — shift `DA`/`DT` by the job offset
 //! 6. **Identity overrides** — name, id, birth date, other ids
 //! 7. **Custom rules** — the path language of §6, in file order
+//!
+//!    7a. **Deface** — mask images, clip RTSTRUCT and SEG (plan-57), decided
+//!    from the original object at step 1
 //! 8. **Provenance stamp**
 //! 9. **File meta**
 //! 10. **Report**
@@ -31,6 +35,8 @@
 pub mod changes;
 pub mod config;
 pub mod dates;
+pub mod deface;
+pub mod deface_rt;
 pub mod private;
 pub mod profile;
 pub mod report;
@@ -45,6 +51,8 @@ use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_object::mem::{InMemDicomObject, InMemFragment};
 use dicom_object::{DefaultDicomObject, FileMetaTable};
 
+use crate::model::deface::DefaceJob;
+
 pub use changes::{ChangeAction, ChangeRow};
 pub use config::{
     BirthDateMode, DateMode, DeidConfig, DeidProfile, DeidProfiles, JobMode, Preset, PrivateMode,
@@ -53,7 +61,9 @@ pub use config::{
 pub use dates::DatePolicy;
 pub use private::SafePrivateList;
 pub use profile::{Action, ProfileOptions, ProfileTable};
-pub use report::{AttributeSummary, DeidChange, DeidReport, RunReport};
+pub use report::{
+    AttributeSummary, DefaceOutcome, DefaceSummary, DeidChange, DeidReport, RunReport,
+};
 pub use rules::{Rule, RuleError};
 pub use uids::UidMapper;
 
@@ -168,6 +178,8 @@ pub struct Deidentifier {
     rules: Vec<Rule>,
     /// `${today}` — fixed when the job starts so every instance agrees.
     job_date: String,
+    /// The defacing geometry per frame of reference (plan-57), if any.
+    deface: Option<DefaceJob>,
 }
 
 impl Deidentifier {
@@ -210,7 +222,31 @@ impl Deidentifier {
             remap_uids,
             rules,
             job_date: chrono::Local::now().format("%Y%m%d").to_string(),
+            deface: None,
         })
+    }
+
+    /// Add a defacing job (plan-57). Refused with *Retain UIDs* — changed
+    /// pixels and contours need a new SOP Instance UID, and silently forcing
+    /// one would break that option's meaning (§4.1) — and in Modify mode,
+    /// where nothing is claimed and a pixel edit without provenance has no
+    /// place (§4.5).
+    pub fn with_deface(mut self, job: Option<DefaceJob>) -> Result<Self, String> {
+        if job.is_some() {
+            if !self.remap_uids {
+                return Err("defacing cannot be combined with Retain UIDs".to_owned());
+            }
+            if self.mode != JobMode::Deidentify {
+                return Err("defacing is only available when de-identifying".to_owned());
+            }
+        }
+        self.deface = job;
+        Ok(self)
+    }
+
+    /// The defacing job, if any.
+    pub fn deface_job(&self) -> Option<&DefaceJob> {
+        self.deface.as_ref()
     }
 
     /// The parsed rules, for the tab to show what will run.
@@ -239,8 +275,11 @@ impl Deidentifier {
 
     /// De-identify `obj` in place, returning what changed.
     pub fn apply(&self, obj: &mut DefaultDicomObject) -> DeidReport {
-        // Step 1 — snapshot, before anything is touched.
+        // Step 1 — snapshot, before anything is touched. Defacing is decided
+        // here too: it is keyed by the original FrameOfReferenceUID, which the
+        // UID sweep is about to replace.
         let snapshot = Snapshot::of(obj);
+        let deface = self.deface.as_ref().map(|job| deface::prepare(job, obj));
         let mut report = DeidReport {
             original_sop_uid: snapshot.sop_uid.clone(),
             ..Default::default()
@@ -271,11 +310,21 @@ impl Deidentifier {
         // Step 7 — custom rules, last, so a rule always wins.
         self.apply_rules(obj, &mut report);
 
+        // Step 7a — deface. A failure is reported and the caller must not
+        // write the object: unmasked under a job that claims defacing is the
+        // worst outcome there is.
+        let mut claim = None;
+        if let Some(prepared) = &deface {
+            let (outcome, c) = deface::execute(prepared, obj);
+            report.deface = outcome;
+            claim = c;
+        }
+
         report.new_sop_uid = string_at(obj, TAG_SOP_INSTANCE_UID);
         match self.mode {
             JobMode::Deidentify => {
                 // Step 8 — provenance.
-                self.stamp_provenance(obj);
+                self.stamp_provenance(obj, claim.as_ref());
                 // Step 9 — file meta follows the (possibly new) SOP Instance
                 // UID, and the fields that can carry site information go.
                 update_file_meta(obj.meta_mut(), &report.new_sop_uid);
@@ -940,8 +989,18 @@ impl Deidentifier {
     /// Stamp what was done. `(0400,0561)` Original Attributes Sequence is
     /// **removed, never written** — it would carry the original values straight
     /// back into the de-identified object.
-    fn stamp_provenance(&self, obj: &mut DefaultDicomObject) {
+    ///
+    /// `deface` is what a defaced object may add (plan-57 §3.6): the `113102`
+    /// code — only when the Basic Profile is claimed at all — a
+    /// `(0012,0063)` component naming the shapes, and RecognizableVisualFeatures
+    /// on an IOD that has it.
+    fn stamp_provenance(&self, obj: &mut DefaultDicomObject, deface: Option<&deface::Claim>) {
         obj.remove_element(TAG_ORIGINAL_ATTRIBUTES_SEQ);
+        if let Some(claim) = deface
+            && claim.image_module
+        {
+            deface::stamp_visual_features(obj);
+        }
 
         obj.put(DataElement::new(
             TAG_PATIENT_IDENTITY_REMOVED,
@@ -953,7 +1012,10 @@ impl Deidentifier {
             }),
         ));
 
-        let codes = self.method_codes();
+        let mut codes = self.method_codes();
+        if deface.is_some() && !codes.is_empty() {
+            codes.push(deface::CODE_CLEAN_VISUAL);
+        }
 
         // An empty code list means the settings do not implement the Basic
         // Profile (config::profile_deviations). Three things follow, and all
@@ -969,7 +1031,7 @@ impl Deidentifier {
         //    birth date still in place this engine cannot assert that the
         //    identity is gone — and a consumer trusting a false YES is worse off
         //    than one that sees NO and looks.
-        let summary: String = if codes.is_empty() {
+        let mut summary: String = if codes.is_empty() {
             let mut parts = vec![
                 "No PS3.15 confidentiality profile applied".to_owned(),
                 "Patient identity replaced or removed".to_owned(),
@@ -988,6 +1050,10 @@ impl Deidentifier {
                 .collect::<Vec<_>>()
                 .join("\\")
         };
+        if let Some(claim) = deface {
+            summary.push('\\');
+            summary.push_str(&claim.method_text());
+        }
         obj.put(DataElement::new(
             TAG_DEIDENTIFICATION_METHOD,
             VR::LO,
@@ -1060,6 +1126,20 @@ impl Deidentifier {
         // applies the stricter Basic Profile action. Stamping it because the
         // operator ticked the box would put a false conformance claim into the
         // object. See `DeidConfig::clean_descriptors`.
+        codes
+    }
+
+    /// The codes a **defaced** object claims: [`Self::method_codes`] plus
+    /// `113102`, or nothing when the profile itself is not claimed. Empty for
+    /// a job without defacing.
+    pub fn deface_method_codes(&self) -> Vec<(&'static str, &'static str)> {
+        if self.deface.is_none() {
+            return Vec::new();
+        }
+        let mut codes = self.method_codes();
+        if !codes.is_empty() {
+            codes.push(deface::CODE_CLEAN_VISUAL);
+        }
         codes
     }
 }

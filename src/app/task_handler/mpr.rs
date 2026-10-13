@@ -182,6 +182,7 @@ impl DicomBrowserApp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn on_series_viewer_native_ref(
         &mut self,
         tab_id: TabId,
@@ -190,11 +191,15 @@ impl DicomBrowserApp {
         sop_uid: String,
         sop_class_uid: String,
         modality: String,
+        frame_of_reference_uid: String,
     ) {
         if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
             && viewer.native_instance_ref.is_none()
         {
+            if !frame_of_reference_uid.is_empty() {
+                viewer.deface.frame_of_reference_uid = Some(frame_of_reference_uid);
+            }
             viewer.native_instance_ref = Some(LoadedInstanceRef {
                 label: modality.clone(),
                 modality,

@@ -22,6 +22,7 @@ use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
 use egui::Color32;
 
 use crate::backend::DicomBackend;
+use crate::dicomhelper::seg_geometry;
 use crate::model::{
     ImageVolume, RawFrame, SegMask, Structure3D, StructureGeometry, StructureSource,
 };
@@ -48,14 +49,6 @@ const TAG_REFERENCED_SEGMENT_NUMBER: Tag = Tag(0x0062, 0x000B);
 
 const TAG_SHARED_FG_SEQ: Tag = Tag(0x5200, 0x9229);
 const TAG_PER_FRAME_FG_SEQ: Tag = Tag(0x5200, 0x9230);
-const TAG_PLANE_POSITION_SEQ: Tag = Tag(0x0020, 0x9113);
-const TAG_PLANE_ORIENTATION_SEQ: Tag = Tag(0x0020, 0x9116);
-const TAG_PIXEL_MEASURES_SEQ: Tag = Tag(0x0028, 0x9110);
-const TAG_IMAGE_POSITION: Tag = Tag(0x0020, 0x0032);
-const TAG_IMAGE_ORIENTATION: Tag = Tag(0x0020, 0x0037);
-const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
-const TAG_SPACING_BETWEEN_SLICES: Tag = Tag(0x0018, 0x0088);
-const TAG_SLICE_THICKNESS: Tag = Tag(0x0018, 0x0050);
 
 const TAG_REFERENCED_SERIES_SEQ: Tag = Tag(0x0008, 0x1115);
 const TAG_STUDIES_CONTAINING_SEQ: Tag = Tag(0x0008, 0x1200);
@@ -251,8 +244,8 @@ pub(super) fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegIn
 
     // Shared functional-group fallbacks (orientation / pixel measures).
     let shared = seq_item0(obj, TAG_SHARED_FG_SEQ);
-    let shared_iop = shared.as_ref().and_then(plane_orientation);
-    let shared_measures = shared.as_ref().and_then(pixel_measures);
+    let shared_iop = shared.as_ref().and_then(seg_geometry::plane_orientation);
+    let shared_measures = shared.as_ref().and_then(seg_geometry::pixel_measures);
 
     // Per-frame functional groups: one item per frame.
     let per_frame = sequence_items(obj, TAG_PER_FRAME_FG_SEQ);
@@ -286,13 +279,13 @@ pub(super) fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegIn
     let mut measures = shared_measures;
     for f in 0..nframes {
         let item = per_frame.get(f);
-        let ipp = item.and_then(plane_position);
+        let ipp = item.and_then(seg_geometry::plane_position);
         let seg_num = item.and_then(referenced_segment_number).unwrap_or(1);
         if iop.is_none() {
-            iop = item.and_then(plane_orientation);
+            iop = item.and_then(seg_geometry::plane_orientation);
         }
         if measures.is_none() {
-            measures = item.and_then(pixel_measures);
+            measures = item.and_then(seg_geometry::pixel_measures);
         }
         frame_infos.push(ipp.map(|ipp| FrameInfo { ipp, seg_num }));
     }
@@ -776,25 +769,6 @@ pub(super) fn materialize_segments(
 
 // ── Functional-group / value helpers ─────────────────────────────────────────────
 
-fn plane_position(item: &InMemDicomObject) -> Option<[f32; 3]> {
-    let seq = seq_item0(item, TAG_PLANE_POSITION_SEQ)?;
-    triple(&seq, TAG_IMAGE_POSITION)
-}
-
-fn plane_orientation(item: &InMemDicomObject) -> Option<[f32; 6]> {
-    let seq = seq_item0(item, TAG_PLANE_ORIENTATION_SEQ)?;
-    sextuple(&seq, TAG_IMAGE_ORIENTATION)
-}
-
-/// Returns (row_spacing, col_spacing, slice_spacing_hint).
-fn pixel_measures(item: &InMemDicomObject) -> Option<(f32, f32, Option<f32>)> {
-    let seq = seq_item0(item, TAG_PIXEL_MEASURES_SEQ)?;
-    let (row_sp, col_sp) = pair(&seq, TAG_PIXEL_SPACING)?;
-    let slice =
-        float_at(&seq, TAG_SPACING_BETWEEN_SLICES).or_else(|| float_at(&seq, TAG_SLICE_THICKNESS));
-    Some((row_sp, col_sp, slice))
-}
-
 fn referenced_segment_number(item: &InMemDicomObject) -> Option<i32> {
     let seq = seq_item0(item, TAG_SEGMENT_IDENTIFICATION_SEQ)?;
     int_at(&seq, TAG_REFERENCED_SEGMENT_NUMBER).map(|v| v as i32)
@@ -836,39 +810,6 @@ fn prim_str(obj: &InMemDicomObject, tag: Tag) -> String {
 
 fn int_at(obj: &InMemDicomObject, tag: Tag) -> Option<i64> {
     obj.element_opt(tag).ok().flatten()?.to_int::<i64>().ok()
-}
-
-fn float_at(obj: &InMemDicomObject, tag: Tag) -> Option<f32> {
-    obj.element_opt(tag).ok().flatten()?.to_float32().ok()
-}
-
-fn pair(obj: &InMemDicomObject, tag: Tag) -> Option<(f32, f32)> {
-    let v = obj.element_opt(tag).ok()??.strings().ok()?;
-    Some((
-        v.first()?.trim().parse().ok()?,
-        v.get(1)?.trim().parse().ok()?,
-    ))
-}
-
-fn triple(obj: &InMemDicomObject, tag: Tag) -> Option<[f32; 3]> {
-    let v = obj.element_opt(tag).ok()??.strings().ok()?;
-    Some([
-        v.first()?.trim().parse().ok()?,
-        v.get(1)?.trim().parse().ok()?,
-        v.get(2)?.trim().parse().ok()?,
-    ])
-}
-
-fn sextuple(obj: &InMemDicomObject, tag: Tag) -> Option<[f32; 6]> {
-    let v = obj.element_opt(tag).ok()??.strings().ok()?;
-    Some([
-        v.first()?.trim().parse().ok()?,
-        v.get(1)?.trim().parse().ok()?,
-        v.get(2)?.trim().parse().ok()?,
-        v.get(3)?.trim().parse().ok()?,
-        v.get(4)?.trim().parse().ok()?,
-        v.get(5)?.trim().parse().ok()?,
-    ])
 }
 
 fn gray_ipp(frame: &RawFrame) -> Option<[f32; 3]> {
