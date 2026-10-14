@@ -251,6 +251,7 @@ pub enum AnonMsg {
         changed: usize,
     },
     InstanceError {
+        series_uid: String,
         sop_uid: String,
         error: String,
     },
@@ -273,6 +274,51 @@ enum RunStatus {
         destination: String,
     },
     Error(String),
+}
+
+/// One instance the run did not write.
+struct FailedInstance {
+    series_uid: String,
+    sop_uid: String,
+    error: String,
+}
+
+/// The instances of one series the run did not write, as the tab shows them
+/// once the run is done: the report in the output does not name them, so this
+/// is where the operator learns which they are and can still fix it.
+struct NotIncludedSeries {
+    series_uid: String,
+    /// Modality and description, from the scope tree.
+    label: String,
+    /// `(reason, count)`, most frequent first — the report's wording.
+    reasons: Vec<(String, usize)>,
+    /// `(original SOP Instance UID, full error)`.
+    instances: Vec<(String, String)>,
+}
+
+/// What the operator can do about a reason the run gave.
+fn fix_hint(reason: &str) -> Option<&'static str> {
+    if reason.contains("Burned In Annotation") || reason.contains("burned-in") {
+        Some(
+            "Check the images for burned-in text. Leave the series out, or correct \
+             Burned In Annotation (0028,0301) in the source if it is wrong.",
+        )
+    } else if reason.contains("confirmed to show no face") {
+        Some(
+            "Open the series in a viewer and, in its defacing options, confirm that \
+             it shows no face — or deface it.",
+        )
+    } else if reason.contains("not defaced") || reason.contains("not covered by the defacing") {
+        Some("Deface this frame of reference in the Defacing section.")
+    } else if reason.contains("replacement Patient ID") {
+        Some("Choose a Patient ID that does not contain the original one.")
+    } else if reason.contains("defacing job") {
+        Some("Add the Defacing section and cover every frame of reference.")
+    } else if reason.contains("could not be") {
+        Some("See the log for the error; then run again.")
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -349,7 +395,10 @@ pub struct AnonymizeTab {
     run_report: Option<Box<RunReport>>,
     /// Outcome of the last report save, shown beside the button.
     report_status: Option<String>,
-    errors: Vec<String>,
+    /// Instances that failed, as the run reports them.
+    errors: Vec<FailedInstance>,
+    /// [`Self::errors`] grouped by series, once the run is done.
+    not_included: Vec<NotIncludedSeries>,
 
     /// Shared handle to the temp folder; removed once both this and the worker
     /// have released it.
@@ -416,6 +465,7 @@ impl AnonymizeTab {
             run_report: None,
             report_status: None,
             errors: Vec::new(),
+            not_included: Vec::new(),
             temp_guard,
             cancel,
             deface: None,
@@ -455,6 +505,130 @@ impl AnonymizeTab {
         self.receive_deface_spec(spec, viewer);
     }
 
+    /// The failed instances by series, in scope-tree order, each labelled as
+    /// the tree shows it.
+    fn group_not_included(&self) -> Vec<NotIncludedSeries> {
+        use crate::dicomhelper::deident::report::failure_reason;
+        let mut labels: Vec<(String, String)> = Vec::new();
+        self.tree.for_each_selected(|inst| {
+            if labels.last().is_none_or(|(uid, _)| uid != inst.series_uid) {
+                let label = match (inst.modality, inst.series_description) {
+                    (m, "") => format!("{m} series"),
+                    (m, d) => format!("{m} — {d}"),
+                };
+                labels.push((inst.series_uid.to_owned(), label));
+            }
+        });
+        let mut groups: Vec<NotIncludedSeries> = Vec::new();
+        for failed in &self.errors {
+            let idx = match groups.iter().position(|g| g.series_uid == failed.series_uid) {
+                Some(idx) => idx,
+                None => {
+                    let label = labels
+                        .iter()
+                        .find(|(uid, _)| *uid == failed.series_uid)
+                        .map(|(_, label)| label.clone())
+                        .unwrap_or_else(|| "Series".to_owned());
+                    groups.push(NotIncludedSeries {
+                        series_uid: failed.series_uid.clone(),
+                        label,
+                        reasons: Vec::new(),
+                        instances: Vec::new(),
+                    });
+                    groups.len() - 1
+                }
+            };
+            let group = &mut groups[idx];
+            let reason = failure_reason(&failed.error);
+            match group.reasons.iter_mut().find(|(r, _)| *r == reason) {
+                Some((_, count)) => *count += 1,
+                None => group.reasons.push((reason, 1)),
+            }
+            group
+                .instances
+                .push((failed.sop_uid.clone(), failed.error.clone()));
+        }
+        let order = |uid: &str| labels.iter().position(|(u, _)| u == uid);
+        groups.sort_by_key(|g| order(&g.series_uid));
+        for group in &mut groups {
+            group.reasons.sort_by_key(|r| std::cmp::Reverse(r.1));
+        }
+        groups
+    }
+
+    /// What the run left out, by series, with what to do about it — and a way
+    /// to leave those series out of the next run.
+    fn show_not_included(&mut self, ui: &mut Ui) {
+        if self.not_included.is_empty() {
+            return;
+        }
+        let total: usize = self.not_included.iter().map(|g| g.instances.len()).sum();
+        let mut deselect: Vec<String> = Vec::new();
+        egui::Frame::group(ui.style())
+            .stroke(egui::Stroke::new(1.0, WARN_COLOR))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "⚠ {total} instance(s) in {} series were not included in the output",
+                        self.not_included.len()
+                    ))
+                    .color(WARN_COLOR)
+                    .strong(),
+                );
+                ui.label(
+                    RichText::new(
+                        "The report in the output states only why and how many, never \
+                         which. Fix the cause and run again, or deselect the series to \
+                         leave them out knowingly.",
+                    )
+                    .weak(),
+                );
+                for group in &self.not_included {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} — {} instance(s)",
+                                group.label,
+                                group.instances.len()
+                            ))
+                            .strong(),
+                        );
+                        if ui
+                            .small_button("Deselect series")
+                            .on_hover_text("Untick this series in the scope for the next run")
+                            .clicked()
+                        {
+                            deselect.push(group.series_uid.clone());
+                        }
+                    });
+                    for (reason, count) in &group.reasons {
+                        ui.label(format!("• {reason} ({count})"));
+                        if let Some(hint) = fix_hint(reason) {
+                            ui.indent(("anon_fix_hint", &group.series_uid, reason), |ui| {
+                                ui.label(RichText::new(format!("→ {hint}")).weak());
+                            });
+                        }
+                    }
+                    egui::CollapsingHeader::new("Instances")
+                        .id_salt(("anon_not_included", &group.series_uid))
+                        .show(ui, |ui| {
+                            for (sop_uid, error) in &group.instances {
+                                ui.label(
+                                    RichText::new(format!("{sop_uid}: {error}"))
+                                        .small()
+                                        .color(Color32::RED),
+                                );
+                            }
+                        });
+                }
+            });
+        for uid in deselect {
+            self.tree.set_series_checked(&uid, false);
+            self.not_included.retain(|g| g.series_uid != uid);
+        }
+    }
+
     /// Defacing applies to this run: added, and de-identifying.
     fn deface_active(&self) -> bool {
         self.deface.is_some() && self.mode() == JobMode::Deidentify
@@ -474,6 +648,7 @@ impl AnonymizeTab {
         self.status = RunStatus::Running { done: 0, total };
         self.notes.clear();
         self.errors.clear();
+        self.not_included.clear();
         self.attrs_changed = 0;
         self.run_report = None;
         self.report_status = None;
@@ -512,10 +687,19 @@ impl AnonymizeTab {
                     Ok(AnonMsg::InstanceDone { changed }) => {
                         self.attrs_changed += changed;
                     }
-                    Ok(AnonMsg::InstanceError { sop_uid, error }) => {
-                        self.errors.push(format!("{sop_uid}: {error}"));
+                    Ok(AnonMsg::InstanceError {
+                        series_uid,
+                        sop_uid,
+                        error,
+                    }) => {
+                        self.errors.push(FailedInstance {
+                            series_uid,
+                            sop_uid,
+                            error,
+                        });
                     }
                     Ok(AnonMsg::Done { report }) => {
+                        self.not_included = self.group_not_included();
                         self.notes = report
                             .note_rows()
                             .into_iter()
@@ -2459,7 +2643,8 @@ impl AnonymizeTab {
                 } else {
                     format!(
                         "{written} instance(s) written to {destination} \
-                         ({changed} attribute(s) changed); {failed} failed"
+                         ({changed} attribute(s) changed); {failed} not included — \
+                         see below"
                     )
                 };
                 let color = if *failed == 0 { OK_COLOR } else { WARN_COLOR };
@@ -2480,13 +2665,7 @@ impl AnonymizeTab {
                 },
             );
         }
-        if !self.errors.is_empty() {
-            ui.collapsing(format!("{} error(s)", self.errors.len()), |ui| {
-                for err in &self.errors {
-                    ui.label(RichText::new(err).color(Color32::RED));
-                }
-            });
-        }
+        self.show_not_included(ui);
     }
 }
 

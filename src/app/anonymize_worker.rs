@@ -159,6 +159,7 @@ pub(super) fn run_anonymize_worker(
                 }
                 run.add_failure(item.sop_uid.clone(), e.clone());
                 let _ = tab_tx.send(AnonMsg::InstanceError {
+                    series_uid: item.series_uid.clone(),
                     sop_uid: item.sop_uid.clone(),
                     error: e,
                 });
@@ -331,7 +332,7 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
 
 /// Prefix of the error an instance fails with when the defacing stage refused
 /// it; the run report counts those apart.
-const DEFACE_FAILURE: &str = "defacing: ";
+const DEFACE_FAILURE: &str = crate::dicomhelper::deident::report::DEFACE_PREFIX;
 
 /// One engine for a job. `ShiftToAnchor` needs the scope's earliest study date
 /// and `ShiftRandom` the patient id; neither is knowable from one object, so
@@ -490,7 +491,10 @@ fn anonymize_one(
     // Nor one the engine could not finish cleanly, or a check of the Strict
     // preset refused.
     if let Some(why) = &report.refused {
-        return Err(format!("not written: {why}"));
+        return Err(format!(
+            "{}{why}",
+            crate::dicomhelper::deident::report::REFUSED_PREFIX
+        ));
     }
 
     match (out_root, originals) {
