@@ -525,3 +525,40 @@ Where the code departs from the text above:
 - **Grid presets.** P1 already has Preview (1 mm), Quick (2 mm), Head CT
   (512², 0.625 mm) and Thick (512², 5 mm). Custom and tilted grids follow with
   export (P2).
+
+### 13.1 Inspecting a phantom without the GUI
+
+`cargo run --release -p phantom --example render_slices -- <seed> <mm> <out_dir>`
+renders the default recipe and prints the render time, then voxel count and
+mean ± SD of HU per structure, and writes `axial.png` (through the AC–PC
+origin), `coronal.png` and `sagittal.png` in a brain window. Use it for
+anatomy tuning (P4–P7) and sanity checks: Claude can open the PNGs itself, so
+the GUI is only needed for the manual checklists. Reference at seed 0, 1 mm:
+grid 194 × 224 × 285, ~4 s; white matter 28 ± 4 HU, ventricles ~10 HU, brain
+~1.33 L.
+
+### 13.2 P1 manual check (pending)
+
+`cargo run`, no dataset needed:
+
+1. *Tools → Generate Phantom…* opens the form under "Misc." with a random
+   seed; choosing it again focuses the same tab.
+2. **▶ Preview** with *Preview — 1 mm*: a tab "Phantom <seed>" appears under
+   the patient `PHANTOM^SEED_<seed>`, with a progress bar, ready in seconds.
+3. Orientation: axial shows the face anterior (top) and the patient's left on
+   screen right, with eyes and ventricles in place; sagittal shows the face on
+   the left and the neck going down. Orientation labels are correct.
+4. ROIs: External, Brain, Eye_L, Eye_R visible; Skull, Lens_L/R and
+   Ventricles_Lat hidden. Each one, toggled on, sits on its tissue in all three
+   planes and in 3D, and Brain includes the ventricles.
+5. Cancel: preview *Head CT — 512²* (~160 M voxels) and close the tab while
+   it renders. CPU use drops and the log says "render cancelled".
+6. Form: the same recipe again focuses its tab; a new seed or 🎲 opens a new
+   one; an edited parameter shows "(parameters edited)" and enables **Reset
+   parameters**; a saved recipe, loaded back, restores the form.
+7. Kernel/noise: noise off with the Bone kernel gives a clean, sharp image;
+   the default is grainy (4 HU).
+8. Saving a workspace with a phantom tab open still works; the phantom tab is
+   left out.
+
+Logs: `[PHANTOM]` lines in `<config_dir>/logs/`.
