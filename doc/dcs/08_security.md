@@ -69,12 +69,172 @@ The anonymizer implements the **Basic Application Level Confidentiality Profile*
 4. **Dates:** DA/DT values follow the profile table (removed or emptied), are kept (*Retain Longitudinal Full Dates*), or are all shifted by one offset for the whole job (*Modified Dates*). The offset is either fixed, chosen so the earliest Study Date lands on a given date, or random within a bound. TM values are not shifted.
 5. **Identity:** Patient's Name, Patient ID, Birth Date and Other Patient IDs are replaced as configured, and user-defined rules are applied.
 6. **Defacing** (*Clean Recognizable Visual Features*, when configured): a cut plane and a dental block, positioned by the operator in patient coordinates per frame of reference (or carried over rigid Spatial Registrations in the job), remove the face. Single-frame images with Image Position, Image Orientation and Pixel Spacing have their stored pixels in the removed region set to air and are written in Explicit VR Little Endian; RT Structure Set contours are cut with a polygon difference; Segmentation frames have the removed voxels cleared. Images without plane geometry must be left out or explicitly written unmasked; enhanced multi-frame images are refused. Defaced images and Segmentations get Recognizable Visual Features (0028,0302) = `NO`; defaced objects add code `113102` when the Basic Profile is claimed. *Retain UIDs* is not allowed with defacing.
-7. **Provenance:** Patient Identity Removed (0012,0062), De-identification Method (0012,0063) and De-identification Method Code Sequence (0012,0064) are written (9.1.4). Original Attributes Sequence (0400,0561) is removed.
+7. **Provenance:** Patient Identity Removed (0012,0062), De-identification Method (0012,0063) and De-identification Method Code Sequence (0012,0064) are written (9.1.4). The application appends itself to Contributing Equipment Sequence (0018,A001) with Purpose of Reference (109104, DCM, "De-identifying Equipment"), Manufacturer `IHE-RO Tooling`, Manufacturer's Model Name `DICOM Browser` and the application version in Software Versions; items already present are kept. No Contribution DateTime or operator is recorded. Original Attributes Sequence (0400,0561) is removed.
 8. **File meta:** the file meta group is updated to the new SOP Instance UID. Source Application Entity Title and the private information fields are removed.
 
 If the chosen settings deviate from the Basic Profile in a way no option covers (e.g. keeping all private attributes or the real birth date), Patient Identity Removed is set to `NO`. The code sequence is then omitted, and the method text names what was kept.
 
 **Not supported:** removal of burned-in annotations (*Clean Pixel Data*), *Clean Graphics*, *Clean Structured Content* and *Clean Descriptors*. *Clean Recognizable Visual Features* covers the face only (not ears or other features), and whether it is gone is the operator's judgement of the preview. Structured content is treated as ordinary attributes. The output is not certified and must be reviewed before release.
+
+The subsections below describe the attribute handling in detail.
+
+#### 8.4.4.1 Profile Table
+
+The Table E.1-1 actions are compiled into the application. The table is generated from the online "current" edition of PS3.15 and has 655 rows. Three of them are repeating-group patterns: Curve Data (50xx,xxxx), Overlay Data (60xx,3000) and Overlay Comments (60xx,4000).
+
+- A row applies wherever its attribute occurs, at any sequence nesting level. The items of a sequence are processed before the action on the sequence itself.
+- An attribute that is not in the table is **kept unchanged** by this step. UIDs, dates and private attributes are still handled by their own steps.
+- The application has no IOD type information for an attribute. Each compound action is therefore resolved to the least destructive alternative that still de-identifies, so that Type 1 attributes stay present.
+
+| Table E.1-1 action | Rows | Action applied |
+|--------------------|------|----------------|
+| `X` | 415 | Removed |
+| `Z` | 42 | Replaced with a zero-length value |
+| `D` | 93 | Replaced with a dummy value (8.4.4.2) |
+| `U` | 55 | Replaced with a new UID (8.4.4.5) |
+| `X/Z` | 11 | Zero-length value |
+| `X/D` | 23 | Dummy value |
+| `X/Z/D` | 8 | Dummy value |
+| `Z/D` | 6 | Dummy value |
+| `X/Z/U*` | 2 | Sequence kept; the UIDs inside it are replaced |
+
+With no options selected, the table therefore removes 415 attributes, empties 53, replaces 130 with dummy values and remaps 57 UID attributes.
+
+#### 8.4.4.2 Dummy Values
+
+A `D` action writes a fixed value that is valid for the attribute's VR:
+
+| VR | Value written |
+|----|---------------|
+| PN, AE | `ANONYMOUS` |
+| LO, SH, ST, LT, UT, UC, CS | `ANONYMIZED` |
+| DA | `19000101` |
+| TM | `000000` |
+| DT | `19000101000000` |
+| AS | `000Y` |
+| IS, DS | `0` |
+| US, SS, UL, SL, UV, SV, FL, FD, OW | `0` |
+| UR | `http://localhost/anonymized` |
+| UI | The replacement UID of the original value (8.4.4.5) |
+| SQ, AT, OB and other binary VRs | Zero-length value |
+
+A `D` action on a sequence therefore leaves an **empty sequence**. This applies to Content Sequence (0040,A730): de-identified Structured Reports and Key Object Selection documents have no content items.
+
+#### 8.4.4.3 Option Columns
+
+Each option enables one column of Table E.1-1. A `K` in an enabled column keeps the value. A `C` (clean) is only honoured for *Modified Dates*, where the value is kept so that the date step can shift it. Every other `C` falls back to the basic action, because no other cleaning is implemented.
+
+| Option | Rows with `K` | Rows with `C` | Effect of `C` |
+|--------|---------------|---------------|---------------|
+| Retain Longitudinal Temporal Information with Full Dates | 169 | 0 | — |
+| Retain Longitudinal Temporal Information with Modified Dates | 0 | 169 | Kept, then shifted (8.4.4.6) |
+| Retain UIDs | 60 | 0 | — |
+| Retain Device Identity | 48 | 11 | Basic action |
+| Retain Patient Characteristics | 14 | 5 | Basic action |
+| Retain Institution Identity | 10 | 0 | — |
+| Clean Descriptors | 0 | 140 | Basic action |
+
+The Full Dates and Modified Dates options are mutually exclusive. The setting for Clean Descriptors is stored with the job but has no effect, and code 113105 is never written (9.1.4).
+
+#### 8.4.4.4 Patient Identity
+
+After the profile table has run, the patient identity is written as configured. These settings always override the table.
+
+| Attribute | Tag | Settings | Default |
+|-----------|-----|----------|---------|
+| Patient's Name | (0010,0010) | Fixed text, or zero-length | `ANONYMOUS` |
+| Patient ID | (0010,0020) | Fixed text, or zero-length | `ANON001` |
+| Patient's Birth Date | (0010,0030) | Zero-length; year only (`YYYY0101`); or kept | Zero-length |
+| Accession Number, Study ID, Other Patient IDs | (0008,0050), (0020,0010), (0010,1000) | Zero-length when *Other IDs* is selected | Selected |
+| Other Patient IDs Sequence | (0010,1002) | Removed when *Other IDs* is selected | Selected |
+
+When dates are shifted, the birth date is shifted by the same offset before the year-only reduction, so that the patient's age stays correct. The *Other IDs* setting applies to the top-level dataset. Table E.1-1 already empties or removes these attributes at every level.
+
+Keeping the real birth date is not covered by any PS3.15 option. A job that keeps it writes Patient Identity Removed = `NO` (see above).
+
+#### 8.4.4.5 UIDs
+
+Every attribute with VR UI is replaced, at every nesting level, including UID attributes that Table E.1-1 does not list. These values are never replaced:
+
+- empty values;
+- values under the DICOM root `1.2.840.10008.` (SOP Classes, Transfer Syntaxes, well-known instances);
+- SOP Class UID (0008,0016), Media Storage SOP Class UID (0002,0002), Transfer Syntax UID (0002,0010), Implementation Class UID (0002,0012) and Referenced SOP Class UID in File (0004,1510), so that private SOP Classes are preserved.
+
+A replacement UID is `2.25.` followed by the first 16 bytes of SHA-256(seed, 0x00, original UID), read as an unsigned 128-bit integer. One mapping is shared by all instances of a job, so every reference to an instance, series, study or frame of reference points to the same new UID. The same seed gives the same UIDs in a later job, so follow-up data can be linked. Anyone who has the seed and the original data can recompute the mapping, so a saved seed must be protected like the original data.
+
+With *Retain UIDs*, no UID is replaced.
+
+#### 8.4.4.6 Dates and Times
+
+| Date setting | Option claimed | DA and DT values | TM values |
+|--------------|----------------|------------------|-----------|
+| Remove | none | Per Table E.1-1 (zero-length, removed, or `19000101`) | Per Table E.1-1 |
+| Shift by a fixed number of days | Modified Dates | Shifted by the offset | Kept where Table E.1-1 has `C` under Modified Dates, otherwise per the table |
+| Shift so the earliest Study Date falls on a chosen date | Modified Dates | Shifted by the offset | As above |
+| Shift by a random offset within ±N days | Modified Dates | Shifted by the offset | As above |
+| Keep | Full Dates | Kept where Table E.1-1 has `K` under Full Dates, otherwise per the table | Same as DA and DT |
+
+In the shift modes:
+
+- One offset applies to the whole job, so intervals between studies are kept exactly.
+- **Every** DA and DT value still present after the profile table is shifted, at every nesting level, including attributes that Table E.1-1 does not list.
+- For DT, only the date part is shifted; the time, fraction and UTC offset are kept. A DT value with less than a full date (year or year and month only) is kept unchanged.
+- A value that cannot be parsed is kept unchanged, and a warning is logged.
+- The random offset is derived from the seed and the original Patient ID, so the same seed gives the same offset for the same patient.
+- If no usable Study Date is found for the anchored shift, the job falls back to *Remove*.
+
+#### 8.4.4.7 Private Attributes
+
+A private attribute is any attribute in an odd group other than 0001, 0003, 0005, 0007 and FFFF. Private attributes are handled at every nesting level, before the profile table is applied.
+
+| Setting | Result | Claim |
+|---------|--------|-------|
+| Remove all | All private attributes removed | Basic Profile |
+| Retain safe | Only the attributes in PS3.15 Table E.3.10-1 are kept | Basic Profile + 113111 |
+| Retain all | All private attributes kept | Patient Identity Removed = `NO`, no code sequence |
+
+The safe list ships with the application and has 479 entries. An entry is matched by group, element offset within the block, and Private Creator value, because the block number is assigned per dataset. A Private Creator element is kept only while its block still contains a safe attribute. A private attribute whose block has no Private Creator element is always removed.
+
+#### 8.4.4.8 Presets
+
+The anonymizer offers three presets. Changing any setting turns the preset into *Custom*.
+
+| Setting | Full de-identification | Research | Pseudonymize only |
+|---------|------------------------|----------|-------------------|
+| Patient's Name / Patient ID | `ANONYMOUS` / `ANON001` | `ANONYMOUS` / `ANON001` | `ANONYMOUS` / `ANON001` |
+| Other IDs | Replaced | Replaced | Replaced |
+| Birth Date | Zero-length | Zero-length | Kept |
+| Patient Characteristics | Per Table E.1-1 | Retained | Retained |
+| UIDs | Replaced | Replaced | Replaced |
+| Dates | Per Table E.1-1 | Shifted by −3650 days | Kept |
+| Private attributes | Removed | Removed | All kept |
+| Device Identity | Per Table E.1-1 | Retained | Retained |
+| Institution Identity | Per Table E.1-1 | Per Table E.1-1 | Retained |
+| Patient Identity Removed | `YES` | `YES` | `NO` |
+
+*Pseudonymize only* is not a PS3.15 profile, and is labelled as such in the application.
+
+#### 8.4.4.9 User-Defined Changes
+
+The operator can add rules that delete or set attributes at a path through sequences, including private attributes. Rules run after the profile and the identity settings, so a rule always takes effect. Rules are not checked against the profile: a rule that puts identifying data back does not change Patient Identity Removed or the code sequence. Responsibility for such rules lies with the operator.
+
+#### 8.4.4.10 Effects on Specific Objects
+
+With no retain options selected, Table E.1-1 has the following results. They are listed because they affect how the copies can be used:
+
+| Object | Attribute | Result |
+|--------|-----------|--------|
+| SR, Key Object Selection | Content Sequence (0040,A730) | Empty sequence (8.4.4.2) |
+| RT Structure Set | Structure Set Label (3006,0002) | `ANONYMIZED` |
+| RT Structure Set | ROI Name (3006,0026), ROI Interpreter (3006,00A6) | Zero-length |
+| RT Structure Set | ROI Observation Label (3006,0085) | Removed |
+| RT Structure Set (defaced) | ROI Volume (3006,002C) | Removed from ROIs whose contours were cut |
+| RT Plan | RT Plan Label (300A,0002) | `ANONYMIZED` |
+| All | Study Description (0008,1030), Series Description (0008,103E), Image Comments (0020,4000) | Removed |
+| All | Protocol Name (0018,1030), Station Name (0008,1010), Institution Name (0008,0080) | `ANONYMIZED` (unless retained by an option) |
+| All | Overlay Data (60xx,3000), Curve Data (50xx,xxxx) | Removed |
+
+Pixel data is not changed except by defacing. Burned-in Annotation (0028,0301) is neither read nor changed.
 
 ### 8.4.5 Digital Signature Profiles
 
