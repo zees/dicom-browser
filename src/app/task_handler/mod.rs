@@ -244,10 +244,9 @@ impl DicomBrowserApp {
                     self.on_series_viewer_warning(tab_id, message)
                 }
                 TaskResult::SeriesViewerDone { tab_id } => self.on_series_viewer_done(tab_id),
-                TaskResult::SeriesViewerSpacing {
-                    tab_id,
-                    spacing_mm,
-                } => self.on_series_viewer_spacing(tab_id, spacing_mm),
+                TaskResult::SeriesViewerSpacing { tab_id, spacing_mm } => {
+                    self.on_series_viewer_spacing(tab_id, spacing_mm)
+                }
                 TaskResult::SeriesViewerIop { tab_id, iop } => {
                     self.on_series_viewer_iop(tab_id, iop)
                 }
@@ -331,13 +330,7 @@ impl DicomBrowserApp {
                     backend,
                     primary_series_uid,
                     primary_study_uid,
-                } => self.on_reg_parsed(
-                    tab_id,
-                    backend,
-                    primary_series_uid,
-                    primary_study_uid,
-                    ui,
-                ),
+                } => self.on_reg_parsed(tab_id, backend, primary_series_uid, primary_study_uid, ui),
                 TaskResult::RegSecondaryVolumeReady {
                     tab_id,
                     volume,

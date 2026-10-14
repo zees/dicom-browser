@@ -9,7 +9,8 @@ use super::DicomBrowserApp;
 use super::instance_title::instance_title;
 use super::recent_items::RecentItemMetadata;
 use super::types::{
-    DiffSource, PatientTag, SpecializedViewAction, TabContent, TabGroup, TabId, TaskResult, ViewerTabInit,
+    DiffSource, PatientTag, SpecializedViewAction, TabContent, TabGroup, TabId, TaskResult,
+    ViewerTabInit,
 };
 
 impl DicomBrowserApp {

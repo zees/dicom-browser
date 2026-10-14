@@ -78,9 +78,12 @@ fn run(dir: &Path, out: &Path, mode: &str, amp: f32, pre_x: f32) -> Result<(), S
         .fold((f32::MAX, f32::MIN), |(a, b), &t| (a.min(t), b.max(t)));
     let lowest = &images[ts.iter().position(|&t| t == t0).unwrap()];
     let origin = lowest.ipp;
-    let extent = [(cols - 1.0) * spacing[1], (rows - 1.0) * spacing[0], t1 - t0];
-    let dims: [u32; 3] =
-        std::array::from_fn(|a| ((extent[a] / CELL_MM).ceil() as u32 + 1).max(2));
+    let extent = [
+        (cols - 1.0) * spacing[1],
+        (rows - 1.0) * spacing[0],
+        t1 - t0,
+    ];
+    let dims: [u32; 3] = std::array::from_fn(|a| ((extent[a] / CELL_MM).ceil() as u32 + 1).max(2));
     let res: [f32; 3] = std::array::from_fn(|a| (extent[a] / (dims[a] - 1) as f32).max(0.1));
 
     let n = (dims[0] * dims[1] * dims[2]) as usize;
@@ -116,7 +119,10 @@ fn run(dir: &Path, out: &Path, mode: &str, amp: f32, pre_x: f32) -> Result<(), S
     let series_uid = text(first, Tag(0x0020, 0x000E));
     let sop_uid = new_uid();
     let now = chrono::Local::now();
-    let (date, time) = (now.format("%Y%m%d").to_string(), now.format("%H%M%S").to_string());
+    let (date, time) = (
+        now.format("%Y%m%d").to_string(),
+        now.format("%H%M%S").to_string(),
+    );
 
     let mut obj = InMemDicomObject::new_empty();
     put(&mut obj, Tag(0x0008, 0x0016), VR::UI, SOP_REG_DEFORMABLE);
@@ -142,8 +148,18 @@ fn run(dir: &Path, out: &Path, mode: &str, amp: f32, pre_x: f32) -> Result<(), S
     put(&mut obj, Tag(0x0008, 0x0031), VR::TM, &time);
     put(&mut obj, Tag(0x0008, 0x0033), VR::TM, &time);
     put(&mut obj, Tag(0x0008, 0x0060), VR::CS, "REG");
-    put(&mut obj, Tag(0x0008, 0x0070), VR::LO, "dicom-browser make_drro");
-    put(&mut obj, Tag(0x0008, 0x103E), VR::LO, &format!("Synthetic DVF ({mode} {amp} mm)"));
+    put(
+        &mut obj,
+        Tag(0x0008, 0x0070),
+        VR::LO,
+        "dicom-browser make_drro",
+    );
+    put(
+        &mut obj,
+        Tag(0x0008, 0x103E),
+        VR::LO,
+        &format!("Synthetic DVF ({mode} {amp} mm)"),
+    );
     put(&mut obj, Tag(0x0020, 0x000E), VR::UI, &new_uid());
     put(&mut obj, Tag(0x0020, 0x0011), VR::IS, "9051");
     put(&mut obj, Tag(0x0020, 0x0013), VR::IS, "1");

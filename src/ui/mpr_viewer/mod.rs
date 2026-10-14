@@ -58,14 +58,13 @@ type RegMatrixPair = ([[f32; 4]; 4], [[f32; 4]; 4]);
 // Public types (defined in types.rs, re-exported here)
 // ---------------------------------------------------------------------------
 
+pub use image_sets::{
+    BaseImageSet, BaseSetState, BundleImageSets, BundleImageSetsStatus, LoadedBaseSet,
+};
 pub use orientation_figure::{draw_patient_badge, set_hand_colors as set_figure_hand_colors};
 pub use types::{
     GeometryItem, GeometryTool, LoadedInstanceRef, PatientInfo, PendingVolumeMeta, PointMarker,
     RtBundleDisplayInfo, RtDoseSelection,
-};
-pub use image_sets::{
-    BaseImageSet, BaseSetState, BundleImageSets, BundleImageSetsStatus,
-    LoadedBaseSet,
 };
 pub use viewport_render::labels::anatomical_edge_labels;
 

@@ -162,8 +162,11 @@ fn do_load_deformable(
 
     let first_series = |sops: &[String]| sops.iter().find_map(|s| sop_to_series.get(s)).cloned();
     let outside = |other: Option<&String>| {
-        series_outside(&sop_to_series, other.map(std::slice::from_ref).unwrap_or_default())
-            .and_then(|v| v.into_iter().next())
+        series_outside(
+            &sop_to_series,
+            other.map(std::slice::from_ref).unwrap_or_default(),
+        )
+        .and_then(|v| v.into_iter().next())
     };
     let mut registered = first_series(&parsed.registered.sop_uids);
     let mut source = first_series(&parsed.source.sop_uids);
@@ -250,8 +253,11 @@ fn load_both_sides(
     });
     ctx.request_repaint();
 
-    let secondary_instances =
-        decode_reg_series(Arc::clone(&backend), secondary_study_uid, secondary_series_uid)?;
+    let secondary_instances = decode_reg_series(
+        Arc::clone(&backend),
+        secondary_study_uid,
+        secondary_series_uid,
+    )?;
 
     // Build the secondary volume with correct spatial sorting.
     let (secondary_volume, secondary_iop) =

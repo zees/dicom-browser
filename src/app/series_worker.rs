@@ -432,10 +432,7 @@ pub(super) fn decode_series_frames(
                 ctx.request_repaint();
             }
             Err(err) => {
-                let _ = tx.send(TaskResult::SeriesViewerError {
-                    tab_id,
-                    error: err,
-                });
+                let _ = tx.send(TaskResult::SeriesViewerError { tab_id, error: err });
                 ctx.request_repaint();
                 return;
             }

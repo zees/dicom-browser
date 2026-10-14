@@ -76,9 +76,13 @@ impl DicomBrowserApp {
         if self.tab_idx_by_id(tab_id).is_none() {
             return;
         }
-        self.tab_pending
-            .frame_inbox
-            .push_back((tab_id, instance_order, frame_in_instance, frame, sop_uid));
+        self.tab_pending.frame_inbox.push_back((
+            tab_id,
+            instance_order,
+            frame_in_instance,
+            frame,
+            sop_uid,
+        ));
     }
 
     pub(super) fn on_series_viewer_error(&mut self, tab_id: TabId, error: String) {

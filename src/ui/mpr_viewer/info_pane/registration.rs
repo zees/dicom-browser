@@ -33,7 +33,10 @@ pub(super) fn render_registration_overlay(
     let mut changed = false;
     const BLUE_COL: Color32 = Color32::from_rgb(0, 90, 255);
     const AMBER_COL: Color32 = Color32::from_rgb(255, 191, 0);
-    let deformable = viewer.reg_deformable.as_ref().map(|(_, info)| Arc::clone(info));
+    let deformable = viewer
+        .reg_deformable
+        .as_ref()
+        .map(|(_, info)| Arc::clone(info));
     let (primary_name, secondary_name, primary_tip, secondary_tip) = if deformable.is_some() {
         (
             "Registered",
@@ -89,7 +92,10 @@ pub(super) fn render_registration_overlay(
     ui.horizontal(|ui| {
         if ui
             .checkbox(&mut viewer.reg_show_primary, "")
-            .on_hover_text(format!("Show the {} image set", primary_name.to_lowercase()))
+            .on_hover_text(format!(
+                "Show the {} image set",
+                primary_name.to_lowercase()
+            ))
             .changed()
         {
             changed = true;
@@ -115,7 +121,10 @@ pub(super) fn render_registration_overlay(
             .on_hover_text(secondary_tip);
         if ui
             .checkbox(&mut viewer.reg_show_secondary, "")
-            .on_hover_text(format!("Show the {} image set", secondary_name.to_lowercase()))
+            .on_hover_text(format!(
+                "Show the {} image set",
+                secondary_name.to_lowercase()
+            ))
             .changed()
         {
             changed = true;
@@ -326,7 +335,11 @@ fn render_deformable_info(ui: &mut Ui, info: &DeformableInfo) {
                 ),
             );
             if info.stats.nan_count > 0 {
-                row(ui, "No vector", format!("{} grid points (NaN)", info.stats.nan_count));
+                row(
+                    ui,
+                    "No vector",
+                    format!("{} grid points (NaN)", info.stats.nan_count),
+                );
             }
         });
 
@@ -348,13 +361,21 @@ fn render_deformable_info(ui: &mut Ui, info: &DeformableInfo) {
 
     if !info.warnings.is_empty() {
         ui.add_space(4.0);
-        ui.label(RichText::new("Conformance (IHE-RO DRRO)").small().color(WARN_COL))
-            .on_hover_text(
-                "Deviations from the DRRO profile. The registration is displayed \
+        ui.label(
+            RichText::new("Conformance (IHE-RO DRRO)")
+                .small()
+                .color(WARN_COL),
+        )
+        .on_hover_text(
+            "Deviations from the DRRO profile. The registration is displayed \
                  anyway; check the result.",
-            );
+        );
         for w in &info.warnings {
-            ui.label(RichText::new(format!("• {w}")).small().color(TEXT_SECONDARY));
+            ui.label(
+                RichText::new(format!("• {w}"))
+                    .small()
+                    .color(TEXT_SECONDARY),
+            );
         }
     }
 }

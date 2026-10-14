@@ -242,7 +242,12 @@ fn resolve_filesystem(addr: &str, saved: &[Connection]) -> ResolvedAddress {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
-            .or_else(|| std::path::absolute(&path).ok()?.parent().map(Path::to_path_buf))
+            .or_else(|| {
+                std::path::absolute(&path)
+                    .ok()?
+                    .parent()
+                    .map(Path::to_path_buf)
+            })
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| addr.to_owned());
         let connection = saved
@@ -352,7 +357,12 @@ mod tests {
 
     #[test]
     fn host_port_without_ae_title_is_rejected() {
-        for addr in ["localhost:104", "10.20.38.200:104", " pacs.example.org:11112 ", "[::1]:104"] {
+        for addr in [
+            "localhost:104",
+            "10.20.38.200:104",
+            " pacs.example.org:11112 ",
+            "[::1]:104",
+        ] {
             let problem = address_problem(addr).unwrap_or_default();
             assert!(problem.contains("no AE title"), "{addr}: {problem:?}");
         }

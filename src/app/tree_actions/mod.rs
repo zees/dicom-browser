@@ -743,8 +743,7 @@ impl DicomBrowserApp {
                         let selection = initial_selection;
                         // With a structure set its CT loads alongside: hold the
                         // dose's pixel conversion until the first image is up.
-                        let gate = match self.tab_by_id_mut(tab_id).map(|t| &mut t.content)
-                        {
+                        let gate = match self.tab_by_id_mut(tab_id).map(|t| &mut t.content) {
                             Some(TabContent::Mpr { viewer, .. })
                                 if has_rtstruct && viewer.volume.is_none() =>
                             {

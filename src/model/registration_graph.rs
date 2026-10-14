@@ -400,10 +400,11 @@ pub fn registered_image_sets(
 
 /// Some link of `tree` touching `node` describes it in frame `frame`.
 fn node_in_frame(tree: &RegTree, node: &RegTreeNode, frame: &str) -> bool {
-    let mut links = tree
-        .nodes
-        .iter()
-        .flat_map(|n| n.to_parent.iter().chain(n.cross.iter().flat_map(|(_, l)| l)));
+    let mut links = tree.nodes.iter().flat_map(|n| {
+        n.to_parent
+            .iter()
+            .chain(n.cross.iter().flat_map(|(_, l)| l))
+    });
     links.any(|l| {
         (l.moving == node.series_uid && l.reg.moving.for_uid == frame)
             || (l.fixed == node.series_uid && l.reg.fixed.for_uid == frame)
@@ -819,7 +820,11 @@ mod tests {
         assert_eq!(order, vec!["ct", "pet"], "tree order");
         // MR (0,0,0) = CT (10,0,0) = PET (10,0,-7).
         let pet = find(&c, "pet");
-        assert_maps(pet.to_ref_inv.as_ref().unwrap(), [0.0; 3], [10.0, 0.0, -7.0]);
+        assert_maps(
+            pet.to_ref_inv.as_ref().unwrap(),
+            [0.0; 3],
+            [10.0, 0.0, -7.0],
+        );
     }
 
     #[test]
@@ -891,7 +896,11 @@ mod tests {
         let forest = forest_of(&[ct_mr(), old], &["ct", "mr"]);
         let c = registered_image_sets(&forest, "ct", None).unwrap();
         assert_eq!(c[0].path_regs[0].sop_uid, "r1");
-        assert_maps(c[0].to_ref_inv.as_ref().unwrap(), [10.0, 0.0, 0.0], [0.0; 3]);
+        assert_maps(
+            c[0].to_ref_inv.as_ref().unwrap(),
+            [10.0, 0.0, 0.0],
+            [0.0; 3],
+        );
     }
 
     #[test]

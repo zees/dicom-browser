@@ -1157,8 +1157,22 @@ pub(super) struct ViewerTabInit {
 
 impl ViewerTabInit {
     pub(super) fn into_tab(self, id: TabId) -> ViewerTab {
-        let ViewerTabInit { label, detail, content, origin_address, group } = self;
-        ViewerTab { id, label, detail, content, origin_address, group, source_changed: false }
+        let ViewerTabInit {
+            label,
+            detail,
+            content,
+            origin_address,
+            group,
+        } = self;
+        ViewerTab {
+            id,
+            label,
+            detail,
+            content,
+            origin_address,
+            group,
+            source_changed: false,
+        }
     }
 }
 

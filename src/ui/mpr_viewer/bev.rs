@@ -112,7 +112,11 @@ pub(super) fn render_beam_plane_slice(
             // alternate image set is sampled at the point mapped into its own
             // patient frame; the plane itself stays the native one.
             let (img, img_iop, img_mm) = match base {
-                Some(b) => (&*b.volume, b.iop, transform_point(&b.matrix_inv, patient_mm)),
+                Some(b) => (
+                    &*b.volume,
+                    b.iop,
+                    transform_point(&b.matrix_inv, patient_mm),
+                ),
                 None => (vol, primary_iop, patient_mm),
             };
             let base = match patient_to_voxel(img_iop, img, img_mm) {

@@ -135,7 +135,11 @@ mod tests {
     }
 
     fn frame(id: u64) -> InboxFrame {
-        let frame = RawFrame::Rgb { rgba: Vec::new(), rows: 0, cols: 0 };
+        let frame = RawFrame::Rgb {
+            rgba: Vec::new(),
+            rows: 0,
+            cols: 0,
+        };
         (TabId::for_test(id), 0, 0, frame, String::new())
     }
 
@@ -147,7 +151,10 @@ mod tests {
             p.done.insert(id_);
             p.workspace_mpr.insert(
                 id_,
-                PendingMpr { state: Box::default(), wait_for_structures: false },
+                PendingMpr {
+                    state: Box::default(),
+                    wait_for_structures: false,
+                },
             );
         }
         p

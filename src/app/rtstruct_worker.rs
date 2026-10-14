@@ -682,10 +682,7 @@ pub(super) fn decode_reference_images(
             wl_sent = true;
         }
         if !spacing_sent && let Some(spacing_mm) = decoded.spacing_mm {
-            let _ = tx.send(TaskResult::SeriesViewerSpacing {
-                tab_id,
-                spacing_mm,
-            });
+            let _ = tx.send(TaskResult::SeriesViewerSpacing { tab_id, spacing_mm });
             spacing_sent = true;
         }
         if !iop_sent && let Some(iop) = decoded.iop {

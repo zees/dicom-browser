@@ -45,12 +45,14 @@ pub(super) fn load_base_image_set(
     ctx: egui::Context,
 ) {
     std::thread::spawn(move || {
-        let result = super::reg_worker::build_series_volume(backend, &study_uid, &series_uid)
-            .map(|sv| LoadedBaseSet {
-                volume: sv.volume,
-                iop: sv.iop,
-                wc: sv.wc,
-                ww: sv.ww,
+        let result =
+            super::reg_worker::build_series_volume(backend, &study_uid, &series_uid).map(|sv| {
+                LoadedBaseSet {
+                    volume: sv.volume,
+                    iop: sv.iop,
+                    wc: sv.wc,
+                    ww: sv.ww,
+                }
             });
         if let Err(e) = &result {
             warn!("[images] image set {series_uid}: {e}");
@@ -146,16 +148,14 @@ impl DicomBrowserApp {
                 .series
                 .as_ref()
                 .map_or(&[][..], |s| &s.registrations.links),
-            scanning: o.series.as_ref().is_none_or(|s| {
-                s.registrations.scanning || s.phase != SeriesOverviewPhase::Ready
-            }),
+            scanning: o
+                .series
+                .as_ref()
+                .is_none_or(|s| s.registrations.scanning || s.phase != SeriesOverviewPhase::Ready),
             bundles: o.rt_bundles.as_ref().map(|b| {
                 (
                     &b.bundles[..],
-                    matches!(
-                        b.phase,
-                        RtBundlePhase::Complete | RtBundlePhase::Error(_)
-                    ),
+                    matches!(b.phase, RtBundlePhase::Complete | RtBundlePhase::Error(_)),
                 )
             }),
         }) else {
@@ -329,7 +329,9 @@ fn bundle_anchor(bundle: &RtBundle) -> (Option<String>, Option<String>) {
 fn base_set_from(c: ImageSetCandidate, rows: &HashMap<&str, &SeriesPreviewRow>) -> BaseImageSet {
     let row = rows.get(c.series_uid.as_str());
     let modality = row.map(|r| r.modality.clone()).unwrap_or_default();
-    let description = row.map(|r| r.series_description.clone()).unwrap_or_default();
+    let description = row
+        .map(|r| r.series_description.clone())
+        .unwrap_or_default();
     let date = row
         .map(|r| format_dicom_datetime(&r.series_date, &r.series_time))
         .unwrap_or_default();
@@ -374,7 +376,9 @@ fn base_set_from(c: ImageSetCandidate, rows: &HashMap<&str, &SeriesPreviewRow>) 
         } else {
             label
         },
-        study_uid: row.map(|r| r.study_instance_uid.clone()).unwrap_or_default(),
+        study_uid: row
+            .map(|r| r.study_instance_uid.clone())
+            .unwrap_or_default(),
         series_uid: c.series_uid,
         depth: c.depth,
         details,

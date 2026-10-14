@@ -162,9 +162,12 @@ pub fn image_shown_at(
         .iter()
         .enumerate()
         .map(|(i, c)| (i, angle_diff_deg(c.gantry_angle_deg, g)))
-        .fold((0, f32::INFINITY), |best, cur| {
-            if cur.1 < best.1 { cur } else { best }
-        });
+        .fold(
+            (0, f32::INFINITY),
+            |best, cur| {
+                if cur.1 < best.1 { cur } else { best }
+            },
+        );
     if nearest != cp_idx {
         return false;
     }
@@ -217,7 +220,10 @@ mod tests {
         img.position_mm = Some([-25.0, 25.0]);
         let m = rt_image_to_iso_plane(&img).unwrap();
         assert!(close(m.map(50.0, 50.0), [0.0, 0.0]));
-        assert!(close(m.map(0.0, 0.0), [-25.0, 25.0]), "first pixel top-left");
+        assert!(
+            close(m.map(0.0, 0.0), [-25.0, 25.0]),
+            "first pixel top-left"
+        );
         assert!(close(m.map(100.0, 0.0), [25.0, 25.0]), "columns run +u");
         assert!(close(m.map(0.0, 100.0), [-25.0, -25.0]), "rows run −v");
     }
@@ -252,7 +258,10 @@ mod tests {
         img.receptor_angle_deg = 90.0;
         let m = rt_image_to_iso_plane(&img).unwrap();
         assert!(close(m.map(1.0, 1.0), [0.0, 0.0]), "the centre stays put");
-        assert!(close(m.map(2.0, 1.0), [0.0, 1.0]), "a column step is now +v");
+        assert!(
+            close(m.map(2.0, 1.0), [0.0, 1.0]),
+            "a column step is now +v"
+        );
         assert!(close(m.map(1.0, 2.0), [1.0, 0.0]), "a row step is now +u");
     }
 

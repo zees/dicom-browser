@@ -704,16 +704,25 @@ pub(super) mod tests {
         use dicom_dictionary_std::tags as std;
         for (ours, theirs) in [
             (TAG_FRACTION_GROUP_SEQ, std::FRACTION_GROUP_SEQUENCE),
-            (TAG_REF_STRUCT_SET_SEQ, std::REFERENCED_STRUCTURE_SET_SEQUENCE),
+            (
+                TAG_REF_STRUCT_SET_SEQ,
+                std::REFERENCED_STRUCTURE_SET_SEQUENCE,
+            ),
             (TAG_REF_RT_PLAN_SEQ, std::REFERENCED_RT_PLAN_SEQUENCE),
-            (TAG_REF_FRAME_OF_REF_SEQ, std::REFERENCED_FRAME_OF_REFERENCE_SEQUENCE),
+            (
+                TAG_REF_FRAME_OF_REF_SEQ,
+                std::REFERENCED_FRAME_OF_REFERENCE_SEQUENCE,
+            ),
             (TAG_RT_REF_STUDY_SEQ, std::RT_REFERENCED_STUDY_SEQUENCE),
             (TAG_RT_REF_SERIES_SEQ, std::RT_REFERENCED_SERIES_SEQUENCE),
             (TAG_CONTOUR_IMAGE_SEQ, std::CONTOUR_IMAGE_SEQUENCE),
             (TAG_STRUCT_SET_ROI_SEQ, std::STRUCTURE_SET_ROI_SEQUENCE),
             (TAG_ROI_NUMBER, std::ROI_NUMBER),
             (TAG_PLAN_OVERVIEW_SEQ, std::PLAN_OVERVIEW_SEQUENCE),
-            (TAG_REF_FRACTION_GROUP_SEQ, std::REFERENCED_FRACTION_GROUP_SEQUENCE),
+            (
+                TAG_REF_FRACTION_GROUP_SEQ,
+                std::REFERENCED_FRACTION_GROUP_SEQUENCE,
+            ),
             (TAG_REF_BEAM_SEQ, std::REFERENCED_BEAM_SEQUENCE),
             (TAG_REF_BEAM_NUMBER, std::REFERENCED_BEAM_NUMBER),
             (TAG_GRID_FRAME_OFFSET_VEC, std::GRID_FRAME_OFFSET_VECTOR),

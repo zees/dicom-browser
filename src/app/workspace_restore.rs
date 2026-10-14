@@ -33,8 +33,8 @@ use super::DicomBrowserApp;
 use super::browser_tab::BrowserTab;
 use super::tree_actions::patient_info_from_tag;
 use super::types::{
-    DiffSelection, DiffSource, PatientTag, SpecializedViewAction, TabContent, TabGroup, TaskResult,
-    TabId, ViewerTabInit,
+    DiffSelection, DiffSource, PatientTag, SpecializedViewAction, TabContent, TabGroup, TabId,
+    TaskResult, ViewerTabInit,
 };
 
 /// Where a diff's local side lives now. A `.dwz` export rewrites local sides to

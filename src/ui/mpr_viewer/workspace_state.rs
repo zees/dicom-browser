@@ -120,10 +120,8 @@ impl MprViewer {
             .displayed_base()
             .filter(|b| !b.on_demand)
             .map(|b| b.label.clone());
-        let selected_base_series_uid = self
-            .base_select_pending()
-            .map(str::to_owned)
-            .or_else(|| {
+        let selected_base_series_uid =
+            self.base_select_pending().map(str::to_owned).or_else(|| {
                 self.displayed_base()
                     .filter(|b| b.on_demand)
                     .map(|b| b.series_uid.clone())
