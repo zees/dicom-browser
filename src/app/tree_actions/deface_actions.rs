@@ -23,18 +23,37 @@ impl DicomBrowserApp {
         ri: usize,
         ctx: &egui::Context,
     ) -> Option<usize> {
-        let backend = Arc::clone(self.browser_tabs[self.active_browser].backend.as_ref()?);
         let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
-        let study_uid = study.study_instance_uid.clone();
         let series = &study.series[ri];
-        let series_uid = series.series_instance_uid.clone();
-        let series_desc = series.series_description.clone();
-        let series_date = series.series_date.clone();
-        let series_time = series.series_time.clone();
-        let modality = series.modality.clone();
-        // Use the known count if instances are already loaded; otherwise 0
-        // (updated as frames arrive).
-        let total_instances = series.instances.len();
+        let head = SeriesHead {
+            study_uid: study.study_instance_uid.clone(),
+            series_uid: series.series_instance_uid.clone(),
+            description: series.series_description.clone(),
+            date: series.series_date.clone(),
+            time: series.series_time.clone(),
+            modality: series.modality.clone(),
+            // Use the known count if instances are already loaded; otherwise 0
+            // (updated as frames arrive).
+            total_instances: series.instances.len(),
+        };
+        self.open_mpr_on(pi, head, ctx)
+    }
+
+    /// Open (or bring forward) the MPR viewer of a series of patient `pi` of
+    /// the active browser tab. The series need not be in the tree: a study
+    /// loads its series list only when expanded, and the viewer streams from
+    /// the backend by UID either way.
+    fn open_mpr_on(&mut self, pi: usize, head: SeriesHead, ctx: &egui::Context) -> Option<usize> {
+        let backend = Arc::clone(self.browser_tabs[self.active_browser].backend.as_ref()?);
+        let SeriesHead {
+            study_uid,
+            series_uid,
+            description: series_desc,
+            date: series_date,
+            time: series_time,
+            modality,
+            total_instances,
+        } = head;
 
         // Deduplicate by series UID
         let already_open = self.instance_tabs.iter().position(
@@ -115,17 +134,40 @@ impl DicomBrowserApp {
             self.status = "The browser tab this scope came from is closed.".to_owned();
             return;
         };
-        let Some((pi, si, ri)) = self.locate_series(bi, &request.study_uid, &request.series_uid)
-        else {
+        // The scope tree fetches series on its own, so a series it lists may
+        // be missing from a browser study that was never expanded. Fall back
+        // to the study and open the viewer from what the coverage row knows.
+        let located = match self.locate_series(bi, &request.study_uid, &request.series_uid) {
+            Some((pi, si, ri)) => Some((pi, Some((si, ri)))),
+            None => self
+                .locate_study_in(bi, &request.study_uid)
+                .map(|(pi, _)| (pi, None)),
+        };
+        let Some((pi, at)) = located else {
             self.status = format!(
-                "Series {} is not in the tree; expand its study and try again.",
+                "The study of series {} is not in the browser tab's tree.",
                 request.label
             );
             return;
         };
         let previous = self.active_browser;
         self.active_browser = bi;
-        let opened = self.open_series_mpr(pi, si, ri, ctx);
+        let opened = match at {
+            Some((si, ri)) => self.open_series_mpr(pi, si, ri, ctx),
+            None => self.open_mpr_on(
+                pi,
+                SeriesHead {
+                    study_uid: request.study_uid.clone(),
+                    series_uid: request.series_uid.clone(),
+                    description: request.description.clone(),
+                    date: String::new(),
+                    time: String::new(),
+                    modality: request.modality.clone(),
+                    total_instances: 0,
+                },
+                ctx,
+            ),
+        };
         self.active_browser = previous;
         let Some(idx) = opened else {
             self.status = "No active backend".to_owned();
@@ -235,21 +277,38 @@ impl DicomBrowserApp {
         None
     }
 
-    /// `(browser, pi, si)` of a study, preferring the active browser tab.
-    fn locate_study(&self, study_uid: &str) -> Option<(usize, usize, usize)> {
-        let order = std::iter::once(self.active_browser)
-            .chain((0..self.browser_tabs.len()).filter(|&b| b != self.active_browser));
-        for bi in order {
-            for (pi, p) in self.browser_tabs[bi].patients.iter().enumerate() {
-                if let Some(si) = p
-                    .studies
+    /// `(pi, si)` of a study in browser tab `bi`, by UID.
+    fn locate_study_in(&self, bi: usize, study_uid: &str) -> Option<(usize, usize)> {
+        self.browser_tabs[bi]
+            .patients
+            .iter()
+            .enumerate()
+            .find_map(|(pi, p)| {
+                p.studies
                     .iter()
                     .position(|s| s.study_instance_uid == study_uid)
-                {
-                    return Some((bi, pi, si));
-                }
-            }
-        }
-        None
+                    .map(|si| (pi, si))
+            })
     }
+
+    /// `(browser, pi, si)` of a study, preferring the active browser tab.
+    fn locate_study(&self, study_uid: &str) -> Option<(usize, usize, usize)> {
+        std::iter::once(self.active_browser)
+            .chain((0..self.browser_tabs.len()).filter(|&b| b != self.active_browser))
+            .find_map(|bi| {
+                self.locate_study_in(bi, study_uid)
+                    .map(|(pi, si)| (bi, pi, si))
+            })
+    }
+}
+
+/// What an MPR tab needs to know about its series up front.
+struct SeriesHead {
+    study_uid: String,
+    series_uid: String,
+    description: String,
+    date: String,
+    time: String,
+    modality: String,
+    total_instances: usize,
 }

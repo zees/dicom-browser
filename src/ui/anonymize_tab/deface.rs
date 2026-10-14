@@ -34,6 +34,9 @@ pub struct DefineRequest {
     pub series_uid: String,
     /// Shown as the tab label until the viewer has its own.
     pub label: String,
+    /// For a viewer opened on a series the browser tree has not loaded.
+    pub modality: String,
+    pub description: String,
     /// The spec to start from, in patient mm of that frame.
     pub spec: Option<DefaceSpec>,
     /// Turn the preview on straight away (a *Registered* row's check).
@@ -401,6 +404,8 @@ impl DefaceSection {
                     study_uid: s.study_uid.clone(),
                     series_uid: s.series_uid.clone(),
                     label: s.label(),
+                    modality: s.modality.clone(),
+                    description: s.description.clone(),
                     spec,
                     preview,
                 }))
