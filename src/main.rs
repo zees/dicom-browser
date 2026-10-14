@@ -217,6 +217,9 @@ fn main() -> eframe::Result<()> {
             cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
             cc.egui_ctx
                 .set_visuals_of(egui::Theme::Dark, egui::Visuals::dark());
+            // egui's default Ctrl+Q quit ignores an extra Alt, so Ctrl+Alt+Q —
+            // `@` on a German layout — closed the window. Quit via File → Exit.
+            cc.egui_ctx.options_mut(|o| o.quit_shortcuts.clear());
             if let Some(path) = startup_single_file.as_deref() {
                 Ok(Box::new(app::DicomBrowserApp::new_with_options(
                     cc,
