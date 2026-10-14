@@ -1914,11 +1914,18 @@ fn strict_refuses_a_pseudonym_containing_the_original() {
 fn strict_strips_unlisted_names_and_text() {
     // TextValue is not in Table E.1-1. (0018,9506) stands in for a PN
     // attribute newer than the table: the engine goes by the element's VR.
+    // Retrieve URL is not listed either, and a URL can name the patient.
     let unlisted_pn = Tag(0x0018, 0x9506);
     let text_value = Tag(0x0040, 0xA160);
+    let retrieve_url = Tag(0x0008, 0x1190);
     let build = || {
         let mut obj = phi_object();
         obj.put(str_el(text_value, VR::UT, PHI_NAME));
+        obj.put(str_el(
+            retrieve_url,
+            VR::UR,
+            "https://pacs.example.org/studies/DOE^JOHN",
+        ));
         obj.put(seq_el(
             Tag(0x0008, 0x1115),
             vec![InMemDicomObject::from_element_iter(vec![str_el(
@@ -1939,10 +1946,12 @@ fn strict_strips_unlisted_names_and_text() {
         "a name survived Strict: {values:?}"
     );
     assert!(strict.element_opt(text_value).ok().flatten().is_none());
+    assert!(strict.element_opt(retrieve_url).ok().flatten().is_none());
 
     let mut full = build();
     engine(DeidConfig::preset(Preset::Full)).apply(&mut full);
     assert_eq!(text_at(&full, text_value).as_deref(), Some(PHI_NAME));
+    assert!(full.element_opt(retrieve_url).ok().flatten().is_some());
 }
 
 /// Burned In Annotation YES is refused; the object is not written.

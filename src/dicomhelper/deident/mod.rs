@@ -604,8 +604,9 @@ impl Deidentifier {
     /// Strict only. Table E.1-1 names the attributes the standard knew could
     /// carry identity, and the dictionary has moved on since; TextValue
     /// (0040,A160) is not listed at all. So every `PN` the table does not list
-    /// is emptied, and every free-text attribute (`LT`, `ST`, `UT`, `UC`) it
-    /// does not list is removed, at every depth.
+    /// is emptied, and every free-text attribute (`LT`, `ST`, `UT`, `UC`) and
+    /// every URL (`UR`, HIPAA Safe Harbor identifier N) it does not list is
+    /// removed, at every depth.
     ///
     /// The short text VRs are left alone: too many technical attributes are
     /// `LO`, `SH` or `CS` to remove the unlisted ones without breaking objects.
@@ -637,7 +638,7 @@ impl Deidentifier {
                     ds.put(DataElement::new(tag, vr, PrimitiveValue::Empty));
                     report.record(tag, depth, Action::Zero, before_len, 0);
                 }
-                VR::LT | VR::ST | VR::UT | VR::UC => {
+                VR::LT | VR::ST | VR::UT | VR::UC | VR::UR => {
                     ds.remove_element(tag);
                     report.record(tag, depth, Action::Remove, before_len, 0);
                 }

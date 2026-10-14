@@ -184,6 +184,12 @@ pub struct DefaceSummary {
     pub unmasked: std::collections::BTreeMap<String, usize>,
     /// Objects the defacing stage refused (also listed under Failures).
     pub failed: usize,
+    /// Frames of reference with a cut plane or block, authored or carried.
+    pub frames_defaced: usize,
+    /// Frames the operator confirmed in a viewer to show no face.
+    pub frames_confirmed_no_face: usize,
+    /// Frames whose Body Part Examined names a region without the face.
+    pub frames_no_face: usize,
 }
 
 impl DefaceSummary {
@@ -243,9 +249,15 @@ impl DefaceSummary {
                 }
             })
             .collect();
+        let count = |f: fn(&ForCoverage) -> bool| job.coverage.values().filter(|c| f(c)).count();
         Self {
             frames,
             codes,
+            frames_defaced: count(|c| c.spec().is_some()),
+            frames_confirmed_no_face: count(|c| {
+                matches!(c, ForCoverage::NoFace { confirmed: true })
+            }),
+            frames_no_face: count(|c| matches!(c, ForCoverage::NoFace { confirmed: false })),
             ..Default::default()
         }
     }
@@ -504,6 +516,10 @@ impl RunReport {
             }
         }
 
+        if let Some(audit) = &self.audit {
+            out.push_str(&self.regulatory_section(audit));
+        }
+
         out.push_str(
             "\n---\n\nThis report records tags, actions and counts only — never \
              attribute values. It is evidence of what was done, not a copy of what was \
@@ -522,6 +538,207 @@ impl RunReport {
                 "Pixel data is not examined for burned-in text: burned-in identity, if \
                  any, survives.\n",
             );
+        }
+        out
+    }
+
+    /// Failed instances whose error mentions `marker` — the Strict refusals
+    /// name their reason in fixed words.
+    fn failures_mentioning(&self, markers: &[&str]) -> usize {
+        self.failures
+            .iter()
+            .filter(|(_, e)| markers.iter().any(|m| e.contains(m)))
+            .count()
+    }
+
+    /// How the measures of a Strict run relate to HIPAA Safe Harbor and the
+    /// GDPR, with this run's numbers. Informative: it documents what the
+    /// software did and names what it cannot decide.
+    fn regulatory_section(&self, audit: &RunAudit) -> String {
+        let deface = self.deface.clone().unwrap_or_default();
+        let burned_in = self.failures_mentioning(&["Burned In Annotation"]);
+        let not_defaced = self.failures_mentioning(&["not defaced", "defacing: "]);
+        let pseudonym = self.failures_mentioning(&["replacement Patient ID"]);
+        let refused = self.failures.len();
+
+        let mut out = String::from("\n## Regulatory reference (informative)\n\n");
+        out.push_str(
+            "How the measures of this Strict run relate to the HIPAA Privacy Rule and the \
+             GDPR. This section documents the technical measures applied; it does not \
+             certify compliance. Whether the output is de-identified (HIPAA) or \
+             anonymous (GDPR) is decided by the covered entity or the controller, who \
+             must review what remains (last column).\n",
+        );
+
+        out.push_str("\n### HIPAA Safe Harbor, 45 CFR § 164.514(b)(2)\n\n");
+        out.push_str("| Identifier | Measure applied in this run | Remains for review |\n");
+        out.push_str("|---|---|---|\n");
+        let rows: Vec<(String, String, &str)> = vec![
+            (
+                "(A) Names".into(),
+                "Patient's Name replaced; names listed in PS3.15 Table E.1-1 emptied or \
+                 removed; names the table does not list emptied"
+                    .into(),
+                "Names in other short text attributes; burned-in text",
+            ),
+            (
+                "(B) Geographic subdivisions smaller than a state".into(),
+                "Patient's Address, Region and Country of Residence removed".into(),
+                "Free text",
+            ),
+            (
+                "(C) Dates (except year); ages over 89".into(),
+                "All dates removed or set to 19000101, the year included; birth date \
+                 and age removed"
+                    .into(),
+                "—",
+            ),
+            (
+                "(D) Telephone, (E) fax numbers, (F) e-mail addresses".into(),
+                "Patient's Telephone Numbers and Telecom Information removed".into(),
+                "Free text",
+            ),
+            (
+                "(G) Social security, (H) medical record, (I) health plan, (J) account \
+                 numbers"
+                    .into(),
+                format!(
+                    "Patient ID replaced and checked not to contain the original \
+                     ({pseudonym} instance(s) refused); Other Patient IDs, Accession \
+                     Number, Admission ID, Issuer of Patient ID and insurance plan \
+                     removed or emptied"
+                ),
+                "Free text",
+            ),
+            (
+                "(K) Certificate or license numbers, (L) vehicle identifiers".into(),
+                "Not DICOM attributes; all private attributes removed".into(),
+                "Free text",
+            ),
+            (
+                "(M) Device identifiers and serial numbers".into(),
+                "Device Serial Number, Station Name and Device UID replaced".into(),
+                "—",
+            ),
+            (
+                "(N) URLs".into(),
+                "URL attributes replaced or removed, including those the table does \
+                 not list"
+                    .into(),
+                "—",
+            ),
+            (
+                "(O) IP addresses".into(),
+                "Not DICOM attributes; all private attributes removed".into(),
+                "Free text",
+            ),
+            (
+                "(P) Biometric identifiers".into(),
+                "The face: see (Q)".into(),
+                "—",
+            ),
+            (
+                "(Q) Full-face photographs and comparable images".into(),
+                format!(
+                    "Defacing required for head and neck images. This run: {} frame(s) \
+                     of reference defaced ({} image(s) masked, {} RT Structure Set(s) \
+                     and {} Segmentation(s) clipped); {} confirmed in the viewer by the \
+                     operator to show no face; {} without a face by Body Part \
+                     Examined; {not_defaced} instance(s) not written because they were \
+                     not defaced",
+                    deface.frames_defaced,
+                    deface.images_masked,
+                    deface.rtstruct_clipped,
+                    deface.seg_clipped,
+                    deface.frames_confirmed_no_face,
+                    deface.frames_no_face,
+                ),
+                "Ears and other features; the operator's judgement of the 3-D preview \
+                 and of each confirmation",
+            ),
+            (
+                "(R) Any other unique identifying number, characteristic or code".into(),
+                "All UIDs replaced from a random seed that is not stored, so no \
+                 re-identification code is retained (§ 164.514(c)); private attributes \
+                 removed"
+                    .into(),
+                "—",
+            ),
+            (
+                "Burned-in text (any identifier)".into(),
+                format!(
+                    "Not written: instances declaring burned-in annotation, and \
+                     ultrasound, secondary capture, photographic and projection images \
+                     not declaring it ({burned_in} instance(s))"
+                ),
+                "Burned-in text in other images, e.g. CT or MR",
+            ),
+            (
+                "(b)(2)(ii) No actual knowledge of re-identifiability".into(),
+                "Cannot be established by software".into(),
+                "The covered entity",
+            ),
+        ];
+        for (identifier, measure, remains) in rows {
+            out.push_str(&format!("| {identifier} | {measure} | {remains} |\n"));
+        }
+
+        out.push_str("\n### GDPR (EU 2016/679) and BDSG\n\n");
+        out.push_str("| Reference | Relevance to this run |\n|---|---|\n");
+        let gdpr: Vec<(&str, String)> = vec![
+            (
+                "Art. 4(5), Recital 26 — pseudonymisation, anonymous information",
+                "Identity and UIDs replaced; the UID seed is not stored. Image content \
+                 (anatomy, implants, rare findings) may still allow identification; \
+                 whether the output is pseudonymised or anonymous is the controller's \
+                 decision."
+                    .into(),
+            ),
+            (
+                "Art. 5(1)(c) — data minimisation",
+                "PS3.15 Basic Application Level Confidentiality Profile without retain \
+                 options; all private attributes removed."
+                    .into(),
+            ),
+            (
+                "Art. 5(2), Art. 30 — accountability, records of processing",
+                format!(
+                    "This report: operator {}, workstation {}, run from {} to {}.",
+                    audit.operator, audit.workstation, self.started, audit.finished
+                ),
+            ),
+            (
+                "Art. 9 — health data",
+                "Unchanged by this run: if the output is personal data, it remains \
+                 health data."
+                    .into(),
+            ),
+            (
+                "Art. 25 — data protection by design and by default",
+                format!(
+                    "Locked preset; instances that could not be cleaned are not written \
+                     ({refused} instance(s))."
+                ),
+            ),
+            (
+                "Art. 32(1)(a) — security of processing",
+                "Pseudonymisation; this report, which names original UIDs of refused \
+                 instances, is kept beside the output, not in it."
+                    .into(),
+            ),
+            (
+                "Art. 89(1) — safeguards for research",
+                "Pseudonymisation, a safeguard the article names.".into(),
+            ),
+            (
+                "§ 22(2), § 27 BDSG",
+                "Pseudonymisation as a technical measure for health data; processing \
+                 for research."
+                    .into(),
+            ),
+        ];
+        for (reference, relevance) in gdpr {
+            out.push_str(&format!("| {reference} | {relevance} |\n"));
         }
         out
     }
@@ -870,6 +1087,56 @@ mod tests {
         let md = run.to_markdown();
         assert!(!md.contains("Operator"));
         assert!(md.contains("**Run:** 2026-10-14 09:00:00"));
+        assert!(!md.contains("Regulatory reference"));
+    }
+
+    /// The regulatory section maps the run onto HIPAA Safe Harbor and the
+    /// GDPR with this run's numbers, and says it certifies nothing.
+    #[test]
+    fn strict_report_has_the_regulatory_section() {
+        let mut run = RunReport::new(
+            "2026-10-14 09:00:00".into(),
+            "Strict (locked)".into(),
+            vec![],
+        );
+        run.audit = Some(RunAudit {
+            operator: r"CLINIC\jdoe".into(),
+            workstation: "WS-RT-07".into(),
+            finished: "2026-10-14 09:05:12 +02:00".into(),
+        });
+        let mut job = crate::model::deface::DefaceJob::default();
+        job.coverage.insert(
+            "1".into(),
+            crate::model::deface::ForCoverage::NoFace { confirmed: true },
+        );
+        run.deface = Some(DefaceSummary::new(&job, vec![]));
+        run.add_failure(
+            "1.2.5".into(),
+            "not written: Burned In Annotation is YES".into(),
+        );
+        run.add_failure(
+            "1.2.6".into(),
+            "not written: the image may show the face and was not defaced".into(),
+        );
+
+        let md = run.to_markdown();
+        let section = &md[md.find("## Regulatory reference").expect("section")..];
+        for expected in [
+            "164.514(b)(2)",
+            "(Q) Full-face photographs",
+            "1 confirmed in the viewer by the operator",
+            "1 instance(s) not written because they were not defaced",
+            "(1 instance(s))",
+            "Art. 25",
+            r"operator CLINIC\jdoe, workstation WS-RT-07",
+            "does not certify compliance",
+        ] {
+            assert!(
+                section.contains(expected),
+                "missing {expected:?} in {section}"
+            );
+        }
+        assert!(run.to_pdf().starts_with(b"%PDF-"));
     }
 
     #[test]

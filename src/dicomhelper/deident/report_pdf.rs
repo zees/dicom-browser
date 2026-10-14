@@ -2,7 +2,7 @@
 //!
 //! The PDF is rendered from the report's own Markdown ([`RunReport::to_markdown`])
 //! so the two can never say different things. Only the subset that report
-//! writes is understood: `#` / `##` headings, `- ` bullets, paragraphs, pipe
+//! writes is understood: `#` / `##` / `###` headings, `- ` bullets, paragraphs, pipe
 //! tables (with `<br>` inside cells), `---` rules, and `**bold**` / `` `code` ``
 //! markers, which are dropped.
 //!
@@ -24,6 +24,7 @@ const BODY: f32 = 9.5;
 const TABLE: f32 = 8.0;
 const H1: f32 = 16.0;
 const H2: f32 = 12.5;
+const H3: f32 = 10.5;
 const CELL_PAD: f32 = 3.0;
 
 const REGULAR: Name<'static> = Name(b"F1");
@@ -91,6 +92,9 @@ fn parse(markdown: &str) -> Vec<Block> {
         flush_table(&mut table, &mut blocks);
         if line.trim().is_empty() {
             flush_paragraph(&mut paragraph, &mut blocks);
+        } else if let Some(text) = line.strip_prefix("### ") {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            blocks.push(Block::Heading(3, inline(text)));
         } else if let Some(text) = line.strip_prefix("## ") {
             flush_paragraph(&mut paragraph, &mut blocks);
             blocks.push(Block::Heading(2, inline(text)));
@@ -197,7 +201,11 @@ impl Layout {
     fn block(&mut self, block: &Block) {
         match block {
             Block::Heading(level, text) => {
-                let (size, gap) = if *level == 1 { (H1, 4.0) } else { (H2, 10.0) };
+                let (size, gap) = match level {
+                    1 => (H1, 4.0),
+                    2 => (H2, 10.0),
+                    _ => (H3, 6.0),
+                };
                 // Keep a heading with at least two lines of what follows it.
                 self.ensure(gap + size * 1.3 + 3.0 * BODY * 1.3);
                 self.y -= gap;
@@ -327,18 +335,23 @@ fn column_widths(rows: &[Vec<String>], columns: usize) -> Vec<f32> {
         return natural;
     }
     // Columns that fit in their fair share keep their width; the rest share
-    // what is left in proportion to their content.
+    // what is left by the square root of their content, so one long column
+    // does not squeeze a label column into a word per line.
     let fair = TEXT_W / columns as f32;
     let small: f32 = natural.iter().filter(|w| **w <= fair).sum();
-    let large: f32 = natural.iter().filter(|w| **w > fair).sum();
-    let scale = ((TEXT_W - small) / large).max(0.1);
+    let weight: f32 = natural
+        .iter()
+        .filter(|w| **w > fair)
+        .map(|w| w.sqrt())
+        .sum();
+    let left = (TEXT_W - small).max(36.0);
     natural
         .iter()
         .map(|w| {
             if *w <= fair {
                 *w
             } else {
-                (w * scale).max(36.0)
+                (left * w.sqrt() / weight).max(36.0)
             }
         })
         .collect()
