@@ -627,3 +627,89 @@ fn dose_parametric_map_untouched() {
     dose.put(el(Tag(0x0008, 0x0060), VR::CS, "MR"));
     assert_eq!(classify(&dose), ObjectKind::Enhanced);
 }
+
+/// A Strict engine with `job`. The image fixture carries no Patient ID, so
+/// the pseudonym check has nothing to compare and stays out of the way.
+fn strict_engine(job: DefaceJob) -> Deidentifier {
+    engine_with(DeidConfig::preset(Preset::Strict), Some(job)).expect("engine")
+}
+
+/// Strict: a head CT that was masked is written; the same image in a frame
+/// written unmasked is refused; a pelvis CT written unmasked is fine.
+#[test]
+fn strict_requires_defacing_of_head_images() {
+    let head = || {
+        let mut inner = image("CT", SOP_CT, CT_UNSIGNED, [-4.0, -4.0, 0.0], AXIAL, 1064);
+        inner.put(el(Tag(0x0018, 0x0015), VR::CS, "HEAD"));
+        file(inner, SOP_CT, TS_EXPLICIT_LE)
+    };
+
+    let mut masked = head();
+    let report = strict_engine(plane_job(FillPolicy::Air)).apply(&mut masked);
+    assert!(matches!(report.deface, DefaceOutcome::Masked { .. }));
+    assert_eq!(report.refused, None);
+
+    let mut unmasked_job = DefaceJob::default();
+    unmasked_job
+        .coverage
+        .insert(FOR.into(), ForCoverage::WriteUnmasked);
+    let mut unmasked = head();
+    let report = strict_engine(unmasked_job.clone()).apply(&mut unmasked);
+    let why = report
+        .refused
+        .expect("a head image written unmasked is refused");
+    assert!(why.contains("may show the face"), "{why}");
+
+    let mut pelvis_inner = image("CT", SOP_CT, CT_UNSIGNED, [-4.0, -4.0, 0.0], AXIAL, 1064);
+    pelvis_inner.put(el(Tag(0x0018, 0x0015), VR::CS, "PELVIS"));
+    let mut pelvis = file(pelvis_inner, SOP_CT, TS_EXPLICIT_LE);
+    let report = strict_engine(unmasked_job).apply(&mut pelvis);
+    assert!(matches!(report.deface, DefaceOutcome::WrittenUnmasked(_)));
+    assert_eq!(report.refused, None);
+}
+
+/// Strict: an ultrasound image without Burned In Annotation is refused.
+#[test]
+fn strict_refuses_ultrasound_without_burned_in_annotation() {
+    let inner = image("US", SOP_SC, CT_UNSIGNED, [-4.0, -4.0, 0.0], AXIAL, 1064);
+    let mut obj = file(inner, SOP_SC, TS_EXPLICIT_LE);
+    let mut job = DefaceJob::default();
+    job.coverage.insert(FOR.into(), ForCoverage::WriteUnmasked);
+    let why = strict_engine(job).apply(&mut obj).refused.expect("refused");
+    assert!(why.contains("burned-in"), "{why}");
+}
+
+/// Strict: an image without Body Part Examined is written unmasked only when
+/// the job carries the operator's confirmation for its frame — not for a
+/// plain *write unmasked*, and not for an unconfirmed *no face*.
+#[test]
+fn strict_unknown_body_part_needs_a_confirmation() {
+    let plan_ct = || {
+        let inner = image("CT", SOP_CT, CT_UNSIGNED, [-4.0, -4.0, 0.0], AXIAL, 1064);
+        file(inner, SOP_CT, TS_EXPLICIT_LE)
+    };
+    let job_with = |coverage: ForCoverage| {
+        let mut job = DefaceJob::default();
+        job.coverage.insert(FOR.into(), coverage);
+        job
+    };
+
+    for refused in [
+        ForCoverage::WriteUnmasked,
+        ForCoverage::NoFace { confirmed: false },
+    ] {
+        let why = strict_engine(job_with(refused.clone()))
+            .apply(&mut plan_ct())
+            .refused
+            .unwrap_or_else(|| panic!("{refused:?} must not be enough"));
+        assert!(why.contains("Body Part Examined"), "{why}");
+    }
+
+    let report =
+        strict_engine(job_with(ForCoverage::NoFace { confirmed: true })).apply(&mut plan_ct());
+    assert_eq!(report.refused, None);
+    assert_eq!(
+        report.deface,
+        DefaceOutcome::WrittenUnmasked("no face, confirmed by the operator".into())
+    );
+}

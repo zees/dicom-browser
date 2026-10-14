@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use dicom_core::Tag;
 
 use crate::dicomhelper::deident::deface::{ObjectKind, classify};
+use crate::dicomhelper::deident::strict::{FaceRisk, face_risk};
 use crate::model::deface::{DefaceJob, DefaceSpec, FillPolicy, ForCoverage, Mat4d, carry};
 
 use super::for_graph::{ForGraph, RegItem, parse_registration_items};
@@ -44,6 +45,9 @@ pub struct HeaderInfo {
     pub modality: String,
     pub series_description: String,
     pub kind: ObjectKind,
+    /// Whether the image may show the face ([`face_risk`]). Decides what the
+    /// Strict preset lets through unmasked.
+    pub face: FaceRisk,
 }
 
 /// A rigid REG object in the scope: `(FoR UID, FoR → RCS matrix)` per item.
@@ -98,6 +102,7 @@ pub fn scan_headers(items: &[ScanItem]) -> HeaderScan {
             modality: item.modality.clone(),
             series_description: item.series_description.clone(),
             kind: classify(&obj),
+            face: face_risk(&obj),
         });
     }
     scan
@@ -119,6 +124,13 @@ pub struct CoverageChoices {
     /// Series without plane geometry the operator chose to write unmasked.
     pub unmasked_series: BTreeSet<String>,
     pub fill: FillPolicy,
+    /// The Strict preset is selected: rows that may show the face cannot be
+    /// written unmasked, and rows that cannot are written unmasked without
+    /// asking.
+    pub strict: bool,
+    /// Strict: frames whose images have no BodyPartExamined that the operator
+    /// looked at in a viewer and confirmed show no face.
+    pub no_face_fors: BTreeSet<String>,
 }
 
 impl CoverageChoices {
@@ -154,6 +166,8 @@ pub struct SeriesSummary {
     pub instances: usize,
     /// Plane images — a series a viewer can author a spec on.
     pub volumetric: bool,
+    /// The largest face risk of its instances ([`HeaderInfo::face`]).
+    pub face: FaceRisk,
 }
 
 impl SeriesSummary {
@@ -195,6 +209,12 @@ pub enum RowStatus {
         via_regs: Vec<String>,
     },
     WriteUnmasked,
+    /// Strict: no image here shows the face, so it is written unmasked — by
+    /// its BodyPartExamined, or `confirmed` by the operator where that is
+    /// missing.
+    NoFace {
+        confirmed: bool,
+    },
     NotCovered(String),
     CannotMask,
     Enhanced,
@@ -215,6 +235,9 @@ pub struct CoverageRow {
     pub kind: RowKind,
     pub objects: Vec<SeriesSummary>,
     pub status: RowStatus,
+    /// Whether the row's images may show the face. Under Strict, only an
+    /// `Unknown` row can be confirmed to show none.
+    pub face: FaceRisk,
 }
 
 impl CoverageRow {
@@ -256,6 +279,7 @@ pub fn compute(
         if let Some(s) = list.iter_mut().find(|s| s.series_uid == info.series_uid) {
             s.instances += 1;
             s.volumetric |= volumetric;
+            s.face = s.face.max(info.face);
         } else {
             list.push(summary(info, volumetric));
         }
@@ -282,7 +306,10 @@ pub fn compute(
             ObjectKind::Unmaskable { reason } => {
                 no_geometry
                     .entry(info.series_uid.clone())
-                    .and_modify(|(_, s)| s.instances += 1)
+                    .and_modify(|(_, s)| {
+                        s.instances += 1;
+                        s.face = s.face.max(info.face);
+                    })
                     .or_insert_with(|| (reason.clone(), summary(info, false)));
             }
             ObjectKind::Enhanced => {
@@ -322,13 +349,41 @@ pub fn compute(
 
     let mut coverage = Coverage::default();
     for (for_uid, objects) in frames {
+        // A frame with no image of its own (an RTSTRUCT or SEG whose images
+        // are not in the scope) cannot be judged — nor looked at to confirm
+        // anything — so it counts as a face.
+        let face = if objects.iter().any(|s| s.volumetric) {
+            objects
+                .iter()
+                .filter(|s| s.volumetric)
+                .map(|s| s.face)
+                .max()
+                .unwrap_or_default()
+        } else {
+            FaceRisk::Yes
+        };
         let status = if let Some(spec) = choices.authored_spec(&for_uid) {
             coverage
                 .job
                 .coverage
                 .insert(for_uid.clone(), ForCoverage::Authored(with_fill(spec)));
             RowStatus::Authored
-        } else if choices.unmasked_fors.contains(&for_uid) {
+        } else if choices.strict && face == FaceRisk::No {
+            coverage
+                .job
+                .coverage
+                .insert(for_uid.clone(), ForCoverage::NoFace { confirmed: false });
+            RowStatus::NoFace { confirmed: false }
+        } else if choices.strict
+            && face == FaceRisk::Unknown
+            && choices.no_face_fors.contains(&for_uid)
+        {
+            coverage
+                .job
+                .coverage
+                .insert(for_uid.clone(), ForCoverage::NoFace { confirmed: true });
+            RowStatus::NoFace { confirmed: true }
+        } else if !choices.strict && choices.unmasked_fors.contains(&for_uid) {
             coverage
                 .job
                 .coverage
@@ -361,26 +416,34 @@ pub fn compute(
             kind: RowKind::Frame(for_uid),
             objects,
             status,
+            face,
         });
     }
     for (series_uid, (reason, object)) in no_geometry {
-        let status = if choices.unmasked_series.contains(&series_uid) {
+        let status = if choices.strict && object.face == FaceRisk::No {
+            coverage.job.unmasked_series.insert(series_uid.clone());
+            RowStatus::NoFace { confirmed: false }
+        } else if !choices.strict && choices.unmasked_series.contains(&series_uid) {
             coverage.job.unmasked_series.insert(series_uid.clone());
             RowStatus::WriteUnmasked
         } else {
             RowStatus::CannotMask
         };
+        let face = object.face;
         coverage.rows.push(CoverageRow {
             kind: RowKind::NoGeometry { series_uid, reason },
             objects: vec![object],
             status,
+            face,
         });
     }
     for (series_uid, object) in enhanced {
+        let face = object.face;
         coverage.rows.push(CoverageRow {
             kind: RowKind::Enhanced { series_uid },
             objects: vec![object],
             status: RowStatus::Enhanced,
+            face,
         });
     }
     // An unreadable instance cannot be judged, so it blocks like any other.
@@ -406,6 +469,7 @@ fn summary(info: &HeaderInfo, volumetric: bool) -> SeriesSummary {
         description: info.series_description.clone(),
         instances: 1,
         volumetric,
+        face: info.face,
     }
 }
 
@@ -447,6 +511,15 @@ mod tests {
             modality: "CT".into(),
             series_description: String::new(),
             kind,
+            face: FaceRisk::Yes,
+        }
+    }
+
+    /// A pelvis image: nothing a face could be reconstructed from.
+    fn body_image(sop: &str, series: &str, for_uid: &str) -> HeaderInfo {
+        HeaderInfo {
+            face: FaceRisk::No,
+            ..image(sop, series, for_uid)
         }
     }
 
@@ -611,6 +684,157 @@ mod tests {
         assert!(other.status.unresolved());
         assert_eq!(other.objects[0].series_uid, "rs");
         assert_eq!(c.unresolved, 1);
+    }
+
+    /// Strict: a frame of body images is written unmasked without asking, a
+    /// frame that may show the face cannot be, and neither can a series
+    /// without geometry that may show it.
+    #[test]
+    fn strict_requires_defacing_where_a_face_may_be() {
+        let mut head_screenshot = info(
+            "sc1",
+            "sc",
+            ObjectKind::Unmaskable {
+                reason: "colour image".into(),
+            },
+        );
+        head_screenshot.face = FaceRisk::Yes;
+        let mut body_screenshot = info(
+            "sc2",
+            "sc_body",
+            ObjectKind::Unmaskable {
+                reason: "colour image".into(),
+            },
+        );
+        body_screenshot.face = FaceRisk::No;
+        let scan = HeaderScan {
+            instances: vec![
+                image("head1", "head", "HEAD"),
+                body_image("pelvis1", "pelvis", "PELVIS"),
+                head_screenshot,
+                body_screenshot,
+            ],
+            regs: vec![],
+            errors: vec![],
+        };
+        let mut choices = CoverageChoices {
+            strict: true,
+            ..Default::default()
+        };
+        // The operator's *write unmasked* choices do not count under Strict.
+        choices.unmasked_fors.insert("HEAD".into());
+        choices.unmasked_series.insert("sc".into());
+        let c = compute(&scan, &all(&scan), &choices);
+
+        assert!(matches!(status_of(&c, "HEAD"), RowStatus::NotCovered(_)));
+        assert_eq!(
+            status_of(&c, "PELVIS"),
+            &RowStatus::NoFace { confirmed: false }
+        );
+        assert_eq!(
+            c.job.get("PELVIS"),
+            Some(&ForCoverage::NoFace { confirmed: false })
+        );
+        let series_status = |uid: &str| {
+            &c.rows
+                .iter()
+                .find(|r| r.objects[0].series_uid == uid)
+                .unwrap()
+                .status
+        };
+        assert_eq!(series_status("sc"), &RowStatus::CannotMask);
+        assert_eq!(
+            series_status("sc_body"),
+            &RowStatus::NoFace { confirmed: false }
+        );
+        assert!(c.job.unmasked_series.contains("sc_body"));
+        assert!(!c.job.unmasked_series.contains("sc"));
+        assert_eq!(c.unresolved, 2, "the head frame and the head screenshot");
+
+        // Defining the head frame resolves it; the screenshot can only go.
+        choices.author(spec("HEAD"));
+        let mut without_sc = all(&scan);
+        without_sc.remove("sc1");
+        assert_eq!(compute(&scan, &without_sc, &choices).unresolved, 0);
+    }
+
+    /// Strict: an RTSTRUCT whose frame has no image in the scope cannot be
+    /// judged, so it needs defacing too.
+    #[test]
+    fn strict_frame_without_images_counts_as_a_face() {
+        let mut rtstruct = info(
+            "rs1",
+            "rs",
+            ObjectKind::Rtstruct {
+                roi_fors: vec!["ALONE".into()],
+            },
+        );
+        rtstruct.face = FaceRisk::No;
+        let scan = HeaderScan {
+            instances: vec![rtstruct],
+            regs: vec![],
+            errors: vec![],
+        };
+        let choices = CoverageChoices {
+            strict: true,
+            ..Default::default()
+        };
+        let c = compute(&scan, &all(&scan), &choices);
+        assert!(matches!(status_of(&c, "ALONE"), RowStatus::NotCovered(_)));
+    }
+
+    /// Strict: a frame whose images have no Body Part Examined blocks the run
+    /// until it is defined, left out, or confirmed in a viewer to show no
+    /// face. A head frame cannot be confirmed, whatever the choice says, and
+    /// neither can a series without plane geometry — no viewer shows it.
+    #[test]
+    fn strict_unknown_frames_can_be_confirmed() {
+        let unknown = HeaderInfo {
+            face: FaceRisk::Unknown,
+            ..image("ct1", "ct", "PLAN")
+        };
+        let mut unknown_screenshot = info(
+            "sc1",
+            "sc",
+            ObjectKind::Unmaskable {
+                reason: "colour image".into(),
+            },
+        );
+        unknown_screenshot.face = FaceRisk::Unknown;
+        let scan = HeaderScan {
+            instances: vec![unknown, unknown_screenshot, image("h1", "head", "HEAD")],
+            regs: vec![],
+            errors: vec![],
+        };
+        let mut choices = CoverageChoices {
+            strict: true,
+            ..Default::default()
+        };
+        let c = compute(&scan, &all(&scan), &choices);
+        assert!(matches!(status_of(&c, "PLAN"), RowStatus::NotCovered(_)));
+        assert_eq!(c.unresolved, 3);
+
+        choices.no_face_fors.insert("PLAN".into());
+        choices.no_face_fors.insert("HEAD".into());
+        let c = compute(&scan, &all(&scan), &choices);
+        assert_eq!(
+            status_of(&c, "PLAN"),
+            &RowStatus::NoFace { confirmed: true }
+        );
+        assert_eq!(
+            c.job.get("PLAN"),
+            Some(&ForCoverage::NoFace { confirmed: true })
+        );
+        assert!(c.job.confirmed_no_face("PLAN"));
+        assert!(!c.job.unmasked_series.contains("sc"));
+        // The head frame is not confirmable.
+        assert!(matches!(status_of(&c, "HEAD"), RowStatus::NotCovered(_)));
+        assert_eq!(c.unresolved, 2, "the head frame and the screenshot");
+
+        // Outside Strict the confirmations mean nothing.
+        choices.strict = false;
+        let c = compute(&scan, &all(&scan), &choices);
+        assert!(matches!(status_of(&c, "PLAN"), RowStatus::NotCovered(_)));
     }
 
     /// A non-rigid REG is not a carry path.

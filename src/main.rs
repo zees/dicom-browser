@@ -9,6 +9,7 @@ pub mod dicomhelper;
 mod instance_cache;
 mod logging;
 pub mod model;
+mod os_identity;
 mod preview_cache;
 mod reveal;
 mod rt_bundle_cache;

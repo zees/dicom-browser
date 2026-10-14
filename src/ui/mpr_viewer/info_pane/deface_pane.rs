@@ -24,6 +24,7 @@ enum Change {
     /// Set the block's size along its three axes (mm).
     BlockSize([f64; 3]),
     Send,
+    ConfirmNoFace,
 }
 
 pub(in crate::ui::mpr_viewer) fn show_deface_section(
@@ -207,6 +208,41 @@ pub(in crate::ui::mpr_viewer) fn show_deface_section(
         {
             changes.push(Change::Send);
         }
+        // Strict, frame without Body Part Examined: instead of defacing, the
+        // operator may confirm — here, with the images in front of them —
+        // that there is no face to remove.
+        if tool.offer_no_face {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "This series has no Body Part Examined, so the Strict preset cannot \
+                     tell whether it shows the face.",
+                )
+                .small(),
+            );
+            let can_confirm =
+                tool.target_open && tool.frame_of_reference_uid.is_some() && frame.is_some();
+            if ui
+                .add_enabled(
+                    can_confirm,
+                    egui::Button::new(
+                        RichText::new("Confirm: no face").color(Color32::from_rgb(230, 160, 70)),
+                    ),
+                )
+                .on_hover_text(
+                    "Check the views and the 3-D surface first. Confirm only if no part of \
+                     the face is in these images: the frame of reference is then written \
+                     without defacing, and the run report records your confirmation. Undo \
+                     it in the anonymize tab's coverage table.",
+                )
+                .on_disabled_hover_text(
+                    "wait until the series is loaded; the anonymize tab must still be open",
+                )
+                .clicked()
+            {
+                changes.push(Change::ConfirmNoFace);
+            }
+        }
         if let Some(status) = &tool.status {
             ui.label(
                 RichText::new(status)
@@ -248,6 +284,7 @@ pub(in crate::ui::mpr_viewer) fn show_deface_section(
                 }
             }
             Change::Send => viewer.deface_send(),
+            Change::ConfirmNoFace => viewer.deface_confirm_no_face(),
         }
     }
     if any {

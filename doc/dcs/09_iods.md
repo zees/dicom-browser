@@ -23,7 +23,7 @@ The only objects it writes are **de-identified copies** made by the anonymizer (
 | General Image – Longitudinal Temporal Information Modified | (0028,0303) | `REMOVED`, `MODIFIED` (shifted) or `UNMODIFIED` (kept), on objects with pixel data; removed from all others |
 | General Image – Recognizable Visual Features | (0028,0302) | Defacing only: `NO` on defaced images and Segmentations |
 | RT ROI Contour – Contour Sequence | (3006,0040) | Defacing only: contours cut; ROI Volume (3006,002C) removed from cut ROIs |
-| All other attributes | — | Per PS3.15 Table E.1-1 and the chosen options (detailed in 8.4.4.1–8.4.4.10) |
+| All other attributes | — | Per PS3.15 Table E.1-1 and the chosen options (detailed in 8.4.4.1–8.4.4.11) |
 
 The following attributes are read from all datasets for display, routing, and indexing:
 

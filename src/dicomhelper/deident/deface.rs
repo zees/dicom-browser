@@ -206,8 +206,20 @@ pub(super) fn prepare(job: &DefaceJob, obj: &DefaultDicomObject) -> Prepared {
                 "frame of reference …{} is not covered by the defacing job",
                 tail(for_uid)
             )),
-            Some(ForCoverage::WriteUnmasked) => Ok(None),
+            Some(ForCoverage::WriteUnmasked | ForCoverage::NoFace { .. }) => Ok(None),
             Some(c) => Ok(c.spec().map(|s| (s.clone(), c.is_registered()))),
+        }
+    };
+    // Why a frame is written unmasked, as the run report groups it.
+    let unmasked_reason = |for_uid: &str| -> String {
+        match job.get(for_uid) {
+            Some(ForCoverage::NoFace { confirmed: true }) => {
+                "no face, confirmed by the operator".to_owned()
+            }
+            Some(ForCoverage::NoFace { confirmed: false }) => {
+                "no face (Body Part Examined)".to_owned()
+            }
+            _ => "frame of reference written unmasked".to_owned(),
         }
     };
     match classify(obj) {
@@ -227,12 +239,12 @@ pub(super) fn prepare(job: &DefaceJob, obj: &DefaultDicomObject) -> Prepared {
         }
         ObjectKind::Image { for_uid } => match coverage(&for_uid) {
             Err(e) => Prepared::Fail(e),
-            Ok(None) => Prepared::Unmasked("frame of reference written unmasked".to_owned()),
+            Ok(None) => Prepared::Unmasked(unmasked_reason(&for_uid)),
             Ok(Some((spec, registered))) => Prepared::Image { spec, registered },
         },
         ObjectKind::Seg { for_uid } => match coverage(&for_uid) {
             Err(e) => Prepared::Fail(e),
-            Ok(None) => Prepared::Unmasked("frame of reference written unmasked".to_owned()),
+            Ok(None) => Prepared::Unmasked(unmasked_reason(&for_uid)),
             Ok(Some((spec, registered))) => Prepared::Seg { spec, registered },
         },
         ObjectKind::Rtstruct { .. } => {

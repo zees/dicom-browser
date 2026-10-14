@@ -435,6 +435,14 @@ impl AnonymizeTab {
             .receive(spec, viewer);
     }
 
+    /// A viewer's *Confirm: no face* (Strict): the operator looked at frame
+    /// `for_uid` there and found no face to remove.
+    pub fn confirm_no_face(&mut self, for_uid: String, viewer: TabId) {
+        if let Some(section) = self.deface.as_mut() {
+            section.confirm_no_face(for_uid, viewer);
+        }
+    }
+
     /// Opened from a viewer with *Anonymize study with defacing…*: start in
     /// de-identify mode with that viewer's geometry.
     pub fn seed_deface(&mut self, spec: DefaceSpec, viewer: TabId) {
@@ -611,6 +619,16 @@ impl AnonymizeTab {
                     .to_owned(),
             );
         };
+        if self.config.is_strict() {
+            if dest.is_replace() {
+                return Some(
+                    "Strict writes copies only: choose a folder or a zip archive.".to_owned(),
+                );
+            }
+            if let Some(problem) = self.strict_patient_id_problem() {
+                return Some(problem);
+            }
+        }
         if dest.is_replace() && !self.full_scope_selected() {
             return Some(
                 "Replacing the originals covers the whole scope; clear the pruned \
@@ -633,6 +651,24 @@ impl AnonymizeTab {
             {
                 return Some(reason);
             }
+        }
+        None
+    }
+
+    /// What is wrong with the Strict replacement Patient ID, if anything. The
+    /// engine checks every object as well; this catches it before the run.
+    fn strict_patient_id_problem(&self) -> Option<String> {
+        let id = match &self.config.patient_id {
+            ReplaceMode::Fixed(id) => id.trim(),
+            ReplaceMode::Remove | ReplaceMode::Keep => "",
+        };
+        if id.is_empty() {
+            return Some("Strict needs a replacement Patient ID.".to_owned());
+        }
+        if crate::dicomhelper::deident::strict::pseudonym_conflict(id, self.tree.patient_id()) {
+            return Some(
+                "The replacement Patient ID must not contain the original Patient ID.".to_owned(),
+            );
         }
         None
     }
@@ -1012,6 +1048,8 @@ impl AnonymizeTab {
     /// Replace the whole settings surface, keeping the rules editor in step
     /// with the config it now shows.
     fn apply_config(&mut self, config: DeidConfig, profile: Option<String>) {
+        // A saved or imported profile that claims Strict gets the lock back.
+        let config = config.enforce_strict();
         self.rules_text = config.rules.join("\n");
         self.rules_selection = (0, 0);
         self.config = config;
@@ -1181,6 +1219,10 @@ impl AnonymizeTab {
 
     fn show_settings(&mut self, ui: &mut Ui) {
         self.show_profile_row(ui);
+        if self.config.is_strict() {
+            self.show_strict_settings(ui);
+            return;
+        }
 
         ui.add_space(4.0);
         let deidentify = self.mode() == JobMode::Deidentify;
@@ -1224,6 +1266,63 @@ impl AnonymizeTab {
         self.show_change_table(ui);
         ui.add_space(4.0);
         self.show_rules(ui);
+    }
+
+    /// The Strict preset: the Patient ID is the one setting that can change,
+    /// and editing it keeps the preset. Everything else is listed, not offered.
+    fn show_strict_settings(&mut self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Patient ID:");
+            let mut id = match &self.config.patient_id {
+                ReplaceMode::Fixed(id) => id.clone(),
+                ReplaceMode::Remove | ReplaceMode::Keep => String::new(),
+            };
+            let edited = ui
+                .add(
+                    egui::TextEdit::singleline(&mut id)
+                        .id_salt("anon_strict_pid")
+                        .desired_width(160.0)
+                        .hint_text("SUBJ-001"),
+                )
+                .on_hover_text(
+                    "The pseudonym written as Patient ID. It must not contain the \
+                     original Patient ID.",
+                )
+                .changed();
+            let fresh = ui
+                .button("New random")
+                .on_hover_text("Draw a new ANON-xxxxxxxx pseudonym.")
+                .clicked();
+            if edited || fresh {
+                self.config.patient_id = ReplaceMode::Fixed(if fresh {
+                    crate::dicomhelper::deident::config::random_pseudonym()
+                } else {
+                    id
+                });
+                // Still Strict, but no longer the saved profile it came from.
+                self.active_profile = None;
+                self.profile_status = None;
+            }
+        });
+        if let Some(problem) = self.strict_patient_id_problem() {
+            ui.label(RichText::new(problem).color(Color32::RED));
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("Locked settings").strong());
+        for line in [
+            "Patient Name ANONYMOUS; Accession Number, Study ID and other IDs removed",
+            "Patient sex kept; birth date, age, size, weight and other characteristics removed",
+            "UIDs replaced from a random seed that is never saved",
+            "Dates removed, as the PS3.15 Basic Profile says",
+            "Private attributes, device and institution identity removed",
+            "Names and free text the PS3.15 table does not list removed",
+            "Not written: objects that may carry burned-in text, and head or neck \
+             images that were not defaced",
+            "Output to a folder or zip only; no change table, no rules",
+        ] {
+            ui.label(RichText::new(format!("• {line}")).small());
+        }
     }
 
     /// Any edit below moves the config off its preset — and off the saved
@@ -1884,6 +1983,14 @@ impl AnonymizeTab {
     // ── Defacing (plan-57) ────────────────────────────────────────────────
 
     fn show_deface(&mut self, ui: &mut Ui) -> Option<TabRequest> {
+        // Strict always defaces: the section is there and cannot be removed.
+        let strict = self.config.is_strict();
+        if strict && self.deface.is_none() {
+            self.deface = Some(deface::DefaceSection::new());
+        }
+        if let Some(section) = self.deface.as_mut() {
+            section.set_strict(strict);
+        }
         let Some(section) = self.deface.as_mut() else {
             if ui
                 .button("Add defacing…")
@@ -2007,7 +2114,9 @@ impl AnonymizeTab {
             );
         }
 
-        if self.source == SourceKind::Folder {
+        // Strict writes copies: a refused object must leave its original in
+        // place, never a gap where it was.
+        if self.source == SourceKind::Folder && !self.config.is_strict() {
             let selected = self.destination.as_ref().is_some_and(|d| d.is_replace());
             if ui
                 .radio(selected, "Replace the originals in this folder")
@@ -2288,6 +2397,25 @@ impl AnonymizeTab {
                 report.rows().len()
             ));
         });
+        // A Strict run saved its PDF on its own; say where, or why not.
+        match &report.saved_pdf {
+            Some(Ok(path)) => {
+                ui.label(
+                    RichText::new(format!("Report saved as PDF: {}", path.display()))
+                        .color(OK_COLOR),
+                );
+            }
+            Some(Err(e)) => {
+                ui.label(
+                    RichText::new(format!(
+                        "⚠ The PDF report could not be saved ({e}). Save it with the \
+                         button above."
+                    ))
+                    .color(Color32::RED),
+                );
+            }
+            None => {}
+        }
         if let Some(path) = save_to {
             let text = report.to_markdown();
             self.report_status = Some(match std::fs::write(&path, text) {

@@ -111,6 +111,10 @@ pub enum ForCoverage {
     },
     /// The operator chose to write this frame's images unmasked.
     WriteUnmasked,
+    /// Strict: written unmasked because no image here shows a face — by its
+    /// BodyPartExamined, or, where that is missing, because the operator
+    /// looked and `confirmed` it.
+    NoFace { confirmed: bool },
 }
 
 impl ForCoverage {
@@ -118,7 +122,7 @@ impl ForCoverage {
     pub fn spec(&self) -> Option<&DefaceSpec> {
         match self {
             ForCoverage::Authored(spec) | ForCoverage::Registered { spec, .. } => Some(spec),
-            ForCoverage::WriteUnmasked => None,
+            ForCoverage::WriteUnmasked | ForCoverage::NoFace { .. } => None,
         }
     }
 
@@ -130,6 +134,15 @@ impl ForCoverage {
 impl DefaceJob {
     pub fn get(&self, for_uid: &str) -> Option<&ForCoverage> {
         self.coverage.get(for_uid)
+    }
+
+    /// The operator looked at this frame in a viewer and confirmed it shows no
+    /// face.
+    pub fn confirmed_no_face(&self, for_uid: &str) -> bool {
+        matches!(
+            self.get(for_uid),
+            Some(ForCoverage::NoFace { confirmed: true })
+        )
     }
 }
 

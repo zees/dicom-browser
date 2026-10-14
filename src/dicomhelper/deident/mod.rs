@@ -6,7 +6,8 @@
 //!
 //! # What this is not
 //!
-//! Pixel data is **not** cleaned of burned-in text: annotations survive. A job
+//! Pixel data is **not** cleaned of burned-in text: annotations survive (the
+//! Strict preset refuses objects likely to carry them instead). A job
 //! with a [`DefaceJob`] removes the face (plan-57), nothing else. Structured
 //! content is treated as ordinary attributes, not parsed for free-text PHI.
 //! This is not a certified de-identifier — its output must be reviewed before
@@ -21,6 +22,8 @@
 //! 1. **Snapshot** the original identity
 //! 2. **Private attributes** — remove, or keep the Table E.3.10-1 safe blocks
 //! 3. **Profile actions** — walk depth-first, apply `X`/`Z`/`D`/`U`/`K`
+//!
+//!    3b. **Strict only** — empty unlisted `PN`, remove unlisted free text
 //! 4. **UID sweep** — map every remaining `UI` value the exclusions allow
 //! 5. **Dates** — shift `DA`/`DT` by the job offset
 //! 6. **Identity overrides** — name, id, birth date, other ids
@@ -28,6 +31,10 @@
 //!
 //!    7a. **Deface** — mask images, clip RTSTRUCT and SEG (plan-57), decided
 //!    from the original object at step 1
+//!
+//!    7b. **Strict only** — refuse an object whose Patient ID pseudonym
+//!    contains the original, that may carry burned-in text, or that may show
+//!    the face and was not defaced
 //! 8. **Provenance stamp**
 //! 9. **File meta**
 //! 10. **Report**
@@ -40,7 +47,9 @@ pub mod deface_rt;
 pub mod private;
 pub mod profile;
 pub mod report;
+pub mod report_pdf;
 pub mod rules;
+pub mod strict;
 pub mod uids;
 
 use std::sync::Arc;
@@ -62,7 +71,7 @@ pub use dates::DatePolicy;
 pub use private::SafePrivateList;
 pub use profile::{Action, ProfileOptions, ProfileTable};
 pub use report::{
-    AttributeSummary, DefaceOutcome, DefaceSummary, DeidChange, DeidReport, RunReport,
+    AttributeSummary, DefaceOutcome, DefaceSummary, DeidChange, DeidReport, RunAudit, RunReport,
 };
 pub use rules::{Rule, RuleError};
 pub use uids::UidMapper;
@@ -71,6 +80,8 @@ const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
 const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
 const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
 const TAG_PATIENT_BIRTH_DATE: Tag = Tag(0x0010, 0x0030);
+const TAG_PATIENT_SEX: Tag = Tag(0x0010, 0x0040);
+const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
 const TAG_ACCESSION_NUMBER: Tag = Tag(0x0008, 0x0050);
 const TAG_STUDY_ID: Tag = Tag(0x0020, 0x0010);
 const TAG_OTHER_PATIENT_IDS: Tag = Tag(0x0010, 0x1000);
@@ -94,8 +105,12 @@ const TAG_FLOAT_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0008);
 const TAG_DOUBLE_FLOAT_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0009);
 
 /// Guards against a pathologically nested dataset costing the worker its stack.
-/// Real objects nest a handful of levels; anything past this is malformed.
+/// Real objects nest a handful of levels; anything past this is malformed, and
+/// an object with anything past it is refused: what lies below was not looked
+/// at, so it cannot be written as de-identified.
 const MAX_SEQUENCE_DEPTH: u8 = 32;
+const TOO_DEEP: &str = "sequences are nested deeper than 32 levels; what lies below was not \
+                        processed";
 
 // ---------------------------------------------------------------------------
 // UID source
@@ -166,6 +181,16 @@ const EQUIPMENT_MODEL_NAME: &str = "DICOM Browser";
 struct Snapshot {
     sop_uid: String,
     birth_date: String,
+    patient_id: String,
+    /// The Strict preset's questions, answered before the profile rewrites
+    /// the attributes they read ([`strict`]).
+    face_risk: strict::FaceRisk,
+    burned_in_risk: Option<String>,
+    /// Anything defacing has a view on: an image, RTSTRUCT or SEG.
+    defaceable: bool,
+    /// The original frame of reference a defacing job is keyed by — the UID
+    /// sweep replaces it long before the Strict checks run.
+    for_uid: String,
 }
 
 impl Snapshot {
@@ -173,6 +198,11 @@ impl Snapshot {
         Self {
             sop_uid: string_at(obj, TAG_SOP_INSTANCE_UID),
             birth_date: string_at(obj, TAG_PATIENT_BIRTH_DATE),
+            patient_id: string_at(obj, TAG_PATIENT_ID),
+            face_risk: strict::face_risk(obj),
+            burned_in_risk: strict::burned_in_risk(obj),
+            defaceable: deface::classify(obj) != deface::ObjectKind::NotApplicable,
+            for_uid: string_at(obj, TAG_FRAME_OF_REFERENCE_UID),
         }
     }
 }
@@ -196,6 +226,9 @@ pub struct Deidentifier {
     job_date: String,
     /// The defacing geometry per frame of reference (plan-57), if any.
     deface: Option<DefaceJob>,
+    /// The locked preset is in effect: its checks run, and an object that
+    /// fails one is refused (see [`strict`]).
+    strict: bool,
 }
 
 impl Deidentifier {
@@ -211,6 +244,10 @@ impl Deidentifier {
         uids: Arc<dyn UidSource>,
         dates: DatePolicy,
     ) -> Result<Self, Vec<RuleError>> {
+        // The lock holds however the config got here — a saved profile or an
+        // edited export file can claim Strict with anything in it.
+        let config = config.enforce_strict();
+        let strict = config.is_strict();
         let (rules, rule_errors) = parse_job_rules(&config);
         if !rule_errors.is_empty() {
             return Err(rule_errors);
@@ -239,6 +276,7 @@ impl Deidentifier {
             rules,
             job_date: chrono::Local::now().format("%Y%m%d").to_string(),
             deface: None,
+            strict,
         })
     }
 
@@ -308,6 +346,11 @@ impl Deidentifier {
         // changes that the user did not configure (plan-56 §1.1).
         if self.mode == JobMode::Deidentify {
             self.apply_profile(obj, 0, &mut report);
+            // Step 3b — Strict: what the table does not list cannot carry a
+            // name or free text either.
+            if self.strict {
+                self.strip_unlisted_text(obj, 0, &mut report);
+            }
         }
 
         // Step 4 — UID sweep: anything with VR `UI` the table did not list.
@@ -334,6 +377,11 @@ impl Deidentifier {
             let (outcome, c) = deface::execute(prepared, obj);
             report.deface = outcome;
             claim = c;
+        }
+
+        // Step 7b — Strict refuses what it cannot vouch for.
+        if self.strict {
+            self.check_strict(&snapshot, &mut report);
         }
 
         report.new_sop_uid = string_at(obj, TAG_SOP_INSTANCE_UID);
@@ -374,6 +422,7 @@ impl Deidentifier {
     /// a vendor, and an unattributable private element can never be judged safe.
     fn remove_private(&self, ds: &mut InMemDicomObject, depth: u8, report: &mut DeidReport) {
         if depth > MAX_SEQUENCE_DEPTH {
+            report.refuse(TOO_DEEP);
             return;
         }
         let mode = self.config.private;
@@ -427,6 +476,7 @@ impl Deidentifier {
     fn apply_profile(&self, ds: &mut InMemDicomObject, depth: u8, report: &mut DeidReport) {
         if depth > MAX_SEQUENCE_DEPTH {
             log::warn!("de-identification stopped at nesting depth {depth}");
+            report.refuse(TOO_DEEP);
             return;
         }
         // Snapshot the tags: the dataset is mutated inside the loop.
@@ -446,6 +496,11 @@ impl Deidentifier {
                 });
             }
 
+            // Sex alone of the characteristics (Strict keeps it): a subset of
+            // the Retain Patient Characteristics column, applied as its `K`.
+            if tag == TAG_PATIENT_SEX && self.config.retain_patient_sex {
+                continue;
+            }
             let action = match self.table.action(tag, &self.options) {
                 Some(action) => action,
                 // Table E.1-1 lags the dictionary: newer date attributes are
@@ -550,6 +605,53 @@ impl Deidentifier {
         }
     }
 
+    // ── Step 3b ───────────────────────────────────────────────────────────
+
+    /// Strict only. Table E.1-1 names the attributes the standard knew could
+    /// carry identity, and the dictionary has moved on since; TextValue
+    /// (0040,A160) is not listed at all. So every `PN` the table does not list
+    /// is emptied, and every free-text attribute (`LT`, `ST`, `UT`, `UC`) it
+    /// does not list is removed, at every depth.
+    ///
+    /// The short text VRs are left alone: too many technical attributes are
+    /// `LO`, `SH` or `CS` to remove the unlisted ones without breaking objects.
+    fn strip_unlisted_text(&self, ds: &mut InMemDicomObject, depth: u8, report: &mut DeidReport) {
+        if depth > MAX_SEQUENCE_DEPTH {
+            report.refuse(TOO_DEEP);
+            return;
+        }
+        let tags: Vec<Tag> = ds.iter().map(|e| e.header().tag).collect();
+        for tag in tags {
+            let Some(element) = ds.get(tag) else { continue };
+            if matches!(element.value(), DicomValue::Sequence(_)) {
+                ds.update_value(tag, |value| {
+                    if let Some(items) = value.items_mut() {
+                        for item in items.iter_mut() {
+                            self.strip_unlisted_text(item, depth + 1, report);
+                        }
+                    }
+                });
+                continue;
+            }
+            if self.table.row(tag).is_some() {
+                continue;
+            }
+            let vr = element.header().vr();
+            let before_len = value_len(element.value());
+            match vr {
+                VR::PN if before_len > 0 => {
+                    ds.put(DataElement::new(tag, vr, PrimitiveValue::Empty));
+                    report.record(tag, depth, Action::Zero, before_len, 0);
+                }
+                VR::LT | VR::ST | VR::UT | VR::UC => {
+                    ds.remove_element(tag);
+                    report.record(tag, depth, Action::Remove, before_len, 0);
+                }
+                _ => {}
+            }
+        }
+    }
+
     // ── Step 4 ────────────────────────────────────────────────────────────
 
     /// Map every remaining `UI` value the exclusions allow.
@@ -561,6 +663,7 @@ impl Deidentifier {
     /// step 3 already mapped is harmless — the map is idempotent.
     fn sweep_uids(&self, ds: &mut InMemDicomObject, depth: u8, report: &mut DeidReport) {
         if depth > MAX_SEQUENCE_DEPTH {
+            report.refuse(TOO_DEEP);
             return;
         }
         let tags: Vec<Tag> = ds.iter().map(|e| e.header().tag).collect();
@@ -616,6 +719,7 @@ impl Deidentifier {
         report: &mut DeidReport,
     ) {
         if depth > MAX_SEQUENCE_DEPTH {
+            report.refuse(TOO_DEEP);
             return;
         }
         let tags: Vec<Tag> = ds.iter().map(|e| e.header().tag).collect();
@@ -836,6 +940,7 @@ impl Deidentifier {
             return;
         };
         if depth > MAX_SEQUENCE_DEPTH {
+            report.refuse(TOO_DEEP);
             return;
         }
         // Only these can create something: `?=` replaces what is there and a
@@ -1012,6 +1117,46 @@ impl Deidentifier {
         }
     }
 
+    // ── Step 7b ───────────────────────────────────────────────────────────
+
+    /// Strict only: refuse the object when one of the preset's checks fails.
+    /// Every answer comes from the snapshot of the object as it arrived. The
+    /// reasons name what failed, never a value.
+    fn check_strict(&self, snapshot: &Snapshot, report: &mut DeidReport) {
+        if let ReplaceMode::Fixed(id) = &self.config.patient_id
+            && strict::pseudonym_conflict(id, &snapshot.patient_id)
+        {
+            report.refuse("the replacement Patient ID contains the original Patient ID");
+        }
+        if let Some(why) = &snapshot.burned_in_risk {
+            report.refuse(why.clone());
+        }
+        // The tab always hands Strict a defacing job; an engine built without
+        // one cannot tell a frame without a face from one nobody looked at.
+        if snapshot.defaceable && self.deface.is_none() {
+            report.refuse("Strict requires a defacing job, and this run has none");
+        }
+        let masked = matches!(report.deface, DefaceOutcome::Masked { .. });
+        let confirmed = self
+            .deface
+            .as_ref()
+            .is_some_and(|job| job.confirmed_no_face(&snapshot.for_uid));
+        match snapshot.face_risk {
+            strict::FaceRisk::Yes if !masked => {
+                report.refuse("the image may show the face and was not defaced");
+            }
+            // No BodyPartExamined: written unmasked only on the operator's
+            // word, given in a viewer, that there is no face.
+            strict::FaceRisk::Unknown if !masked && !confirmed => {
+                report.refuse(
+                    "the image has no Body Part Examined, was not defaced, and was not \
+                     confirmed to show no face",
+                );
+            }
+            _ => {}
+        }
+    }
+
     // ── Step 8 ────────────────────────────────────────────────────────────
 
     /// Stamp what was done. `(0400,0561)` Original Attributes Sequence is
@@ -1122,7 +1267,7 @@ impl Deidentifier {
         if self.options.retain_longitudinal_modified_dates {
             codes.push(CODE_RETAIN_MODIF_DATES);
         }
-        if self.options.retain_patient_characteristics {
+        if self.options.retain_patient_characteristics || self.config.retain_patient_sex {
             codes.push(CODE_RETAIN_PAT_CHARS);
         }
         if self.options.retain_device_identity {

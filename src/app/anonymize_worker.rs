@@ -21,7 +21,7 @@ use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
 use crate::config::StoreLayout;
 use crate::dicomhelper::deident::{
     DatePolicy, DefaceOutcome, DefaceSummary, DeidReport, Deidentifier, JobMode, RetainUids,
-    RunReport, UidMapper, UidMode, UidSource,
+    RunAudit, RunReport, UidMapper, UidMode, UidSource,
 };
 use crate::dicomhelper::store_layout::{PathParts, relative_dirs, sanitize, sanitize_or};
 use crate::dicomhelper::write::write_atomic;
@@ -219,10 +219,88 @@ pub(super) fn run_anonymize_worker(
     }
 
     run.destination = destination_label;
+    // A Strict run leaves its report behind as evidence, without being asked.
+    if engine.config().is_strict() {
+        save_strict_report(&mut run, &request.destination);
+    }
     let _ = tab_tx.send(AnonMsg::Done {
         report: Box::new(run),
     });
     notify();
+}
+
+/// Stamp the Strict run's report with who ran it, where and when, and save it
+/// as a PDF **beside** the output — never inside it: the report names the
+/// original SOP Instance UID of every refused instance, which would link the
+/// de-identified copies back to the source. When the destination's folder
+/// cannot be written, the report goes to the configuration folder instead.
+fn save_strict_report(run: &mut RunReport, destination: &Destination) {
+    let now = chrono::Local::now();
+    run.audit = Some(RunAudit {
+        operator: crate::os_identity::operator_name(),
+        workstation: crate::os_identity::workstation_name(),
+        finished: now.format("%Y-%m-%d %H:%M:%S %:z").to_string(),
+    });
+    let stem = now
+        .format("deidentification-report_%Y%m%d-%H%M%S")
+        .to_string();
+    let bytes = run.to_pdf();
+    let fallback = crate::config::config_dir()
+        .join("deidentification-reports")
+        .join(format!("{stem}.pdf"));
+    let mut errors = Vec::new();
+    for path in report_beside(destination, &stem)
+        .into_iter()
+        .chain(std::iter::once(fallback))
+    {
+        match write_new_file(&path, &bytes) {
+            Ok(written) => {
+                log::info!("de-identification report saved to {}", written.display());
+                run.saved_pdf = Some(Ok(written));
+                return;
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    let error = errors.join("; ");
+    log::warn!("de-identification report could not be saved: {error}");
+    run.saved_pdf = Some(Err(error));
+}
+
+/// `<folder>_<stem>.pdf` next to a folder destination, `<zip stem>_<stem>.pdf`
+/// next to a zip. `None` for a folder at the root of a drive, which has no
+/// "beside".
+fn report_beside(destination: &Destination, stem: &str) -> Option<PathBuf> {
+    let (anchor, name) = match destination {
+        Destination::Folder(root) => (root.as_path(), root.file_name()?),
+        Destination::Zip(path) => (path.as_path(), path.file_stem()?),
+        Destination::ReplaceOriginals => return None,
+    };
+    let parent = anchor.parent()?;
+    Some(parent.join(format!("{}_{stem}.pdf", name.to_string_lossy())))
+}
+
+/// Write `bytes` to `path`, or beside it with a counter when a file of that
+/// name already exists — a report is never overwritten. Returns the path
+/// actually written.
+fn write_new_file(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let mut candidate = path.to_path_buf();
+    let mut n = 2;
+    while candidate.exists() {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        candidate = path.with_file_name(format!("{stem}-{n}.pdf"));
+        n += 1;
+    }
+    let tmp = candidate.with_extension("pdf.part");
+    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &candidate).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", candidate.display())
+    })?;
+    Ok(candidate)
 }
 
 /// Prefix of the error an instance fails with when the defacing stage refused
@@ -287,6 +365,9 @@ pub(super) fn run_preview(request: crate::ui::anonymize_tab::PreviewRequest, ctx
         let report = engine.apply(&mut obj);
         let after = build_tree(&obj);
         let mut notes = report.notes;
+        if let Some(why) = &report.refused {
+            notes.push(format!("the run would not write this object: {why}"));
+        }
         // The preview lists attributes, not pixels; say what defacing did.
         match &report.deface {
             DefaceOutcome::NotApplicable => {}
@@ -379,6 +460,11 @@ fn anonymize_one(
     // nor half-done (plan-57 §3.2).
     if let DefaceOutcome::Failed(why) = &report.deface {
         return Err(format!("{DEFACE_FAILURE}{why}"));
+    }
+    // Nor one the engine could not finish cleanly, or a check of the Strict
+    // preset refused.
+    if let Some(why) = &report.refused {
+        return Err(format!("not written: {why}"));
     }
 
     match (out_root, originals) {
@@ -569,6 +655,31 @@ mod tests {
     use super::*;
     use dicom_core::{DataElement, Tag, VR};
     use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
+
+    /// The report goes beside the output, never into it.
+    #[test]
+    fn strict_report_sits_beside_the_output() {
+        let base = std::env::temp_dir().join("anon_out");
+        let folder = report_beside(&Destination::Folder(base.join("trial")), "r").unwrap();
+        assert_eq!(folder, base.join("trial_r.pdf"));
+        let zip = report_beside(&Destination::Zip(base.join("trial.zip")), "r").unwrap();
+        assert_eq!(zip, base.join("trial_r.pdf"));
+        assert!(report_beside(&Destination::ReplaceOriginals, "r").is_none());
+    }
+
+    /// A report of the same name is never overwritten.
+    #[test]
+    fn reports_are_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("anon_report_{}", uuid::Uuid::new_v4()));
+        let path = dir.join("report.pdf");
+        let first = write_new_file(&path, b"one").unwrap();
+        let second = write_new_file(&path, b"two").unwrap();
+        assert_eq!(first, path);
+        assert_eq!(second, dir.join("report-2.pdf"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        assert!(!dir.join("report.pdf.part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn file(sop: &str, name: &str) -> dicom_object::DefaultDicomObject {
         let obj = InMemDicomObject::from_element_iter(vec![

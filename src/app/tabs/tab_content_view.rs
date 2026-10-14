@@ -188,6 +188,13 @@ pub(super) fn show_active_tab_content(
                             spec: Box::new(out.spec),
                         });
                     }
+                    if let Some(confirmed) = viewer.take_deface_no_face() {
+                        actions.push(TabAction::DefaceNoFace {
+                            tab_idx: active,
+                            target: confirmed.target,
+                            for_uid: confirmed.for_uid,
+                        });
+                    }
                     if let Some(inst) = viewer.pending_open_instance.take() {
                         actions.push(TabAction::OpenInstanceByUid {
                             tab_idx: active,

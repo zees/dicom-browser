@@ -53,6 +53,10 @@ pub struct DeidReport {
     pub notes: Vec<String>,
     /// What the defacing stage did (plan-57 §7).
     pub deface: DefaceOutcome,
+    /// Why the object must not be written, when the engine could not finish
+    /// it cleanly — a sequence nested too deep to walk, or a check of the
+    /// Strict preset that failed. The first reason wins. Carries no values.
+    pub refused: Option<String>,
 }
 
 /// What pipeline step 7a did to one object.
@@ -131,6 +135,23 @@ pub struct RunReport {
     pub failures: Vec<(String, String)>,
     /// The defacing section, when the job defaced (plan-57 §7).
     pub deface: Option<DefaceSummary>,
+    /// Who ran a Strict job, where and when — set only for the locked preset,
+    /// whose report is saved as evidence.
+    pub audit: Option<RunAudit>,
+    /// Where a Strict run saved its PDF report, or why it could not. Not part
+    /// of the report itself.
+    pub saved_pdf: Option<Result<std::path::PathBuf, String>>,
+}
+
+/// The accountability lines of a Strict run's report.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunAudit {
+    /// The logged-in operating-system user, `DOMAIN\user` where there is one.
+    pub operator: String,
+    /// The workstation's host name.
+    pub workstation: String,
+    /// Local time the job finished, with its UTC offset.
+    pub finished: String,
 }
 
 /// One frame of reference of a defacing job, as the report states it.
@@ -185,6 +206,12 @@ impl DefaceSummary {
                         via_regs.len()
                     ),
                     ForCoverage::WriteUnmasked => "Write unmasked".to_owned(),
+                    ForCoverage::NoFace { confirmed: false } => {
+                        "No face — Body Part Examined".to_owned()
+                    }
+                    ForCoverage::NoFace { confirmed: true } => {
+                        "No face — confirmed by the operator".to_owned()
+                    }
                 };
                 let mut geometry = Vec::new();
                 if let Some(spec) = coverage.spec() {
@@ -396,7 +423,15 @@ impl RunReport {
         }
         let mut out = String::new();
         out.push_str("# De-identification run report\n\n");
-        out.push_str(&format!("- **Run:** {}\n", self.started));
+        match &self.audit {
+            Some(audit) => {
+                out.push_str(&format!("- **Started:** {}\n", self.started));
+                out.push_str(&format!("- **Finished:** {}\n", audit.finished));
+                out.push_str(&format!("- **Operator:** {}\n", audit.operator));
+                out.push_str(&format!("- **Workstation:** {}\n", audit.workstation));
+            }
+            None => out.push_str(&format!("- **Run:** {}\n", self.started)),
+        }
         out.push_str(&format!("- **Profile:** {}\n", self.profile));
         out.push_str(&format!("- **Destination:** {}\n", self.destination));
         out.push_str(&format!(
@@ -472,10 +507,37 @@ impl RunReport {
         out.push_str(
             "\n---\n\nThis report records tags, actions and counts only — never \
              attribute values. It is evidence of what was done, not a copy of what was \
-             removed. Pixel data is not examined for burned-in text: burned-in identity, \
-             if any, survives.\n",
+             removed. ",
         );
+        if self.audit.is_some() {
+            out.push_str(
+                "Pixel data is not cleaned of burned-in text. The Strict preset did not \
+                 write instances that declare burned-in annotation, nor those of \
+                 ultrasound, secondary capture, photographic and projection images that \
+                 do not declare it either way; burned-in text in any other image would \
+                 survive.\n",
+            );
+        } else {
+            out.push_str(
+                "Pixel data is not examined for burned-in text: burned-in identity, if \
+                 any, survives.\n",
+            );
+        }
         out
+    }
+
+    /// The report as a PDF, rendered from [`Self::to_markdown`].
+    pub fn to_pdf(&self) -> Vec<u8> {
+        let author = self
+            .audit
+            .as_ref()
+            .map(|a| a.operator.as_str())
+            .unwrap_or("");
+        super::report_pdf::markdown_to_pdf(
+            &self.to_markdown(),
+            &format!("De-identification run report — {}", self.started),
+            author,
+        )
     }
 
     /// The Modify-mode report: what changed, with values (plan-56 §1.4).
@@ -631,6 +693,13 @@ impl DeidReport {
         self.notes.push(message);
     }
 
+    /// Refuse the object. A second reason does not replace the first.
+    pub fn refuse(&mut self, why: impl Into<String>) {
+        if self.refused.is_none() {
+            self.refused = Some(why.into());
+        }
+    }
+
     /// How many attributes were acted on with `action`.
     pub fn count(&self, action: Action) -> usize {
         self.changes.iter().filter(|c| c.action == action).count()
@@ -771,6 +840,38 @@ mod tests {
     /// The report must never carry a value. `DeidChange` has no field for one,
     /// so this pins the rendered output instead: a report built from changes
     /// whose lengths differ still shows only counts and lengths.
+    /// A Strict run's report names who ran it, where and when, says what the
+    /// preset refused, and renders as a PDF.
+    #[test]
+    fn strict_report_carries_the_audit_lines() {
+        let mut run = RunReport::new(
+            "2026-10-14 09:00:00".into(),
+            "Strict (locked)".into(),
+            vec![(
+                "113100".into(),
+                "Basic Application Confidentiality Profile".into(),
+            )],
+        );
+        run.add(&instance("1.2.3", &[(PATIENT_NAME, 0, Action::Zero)], &[]));
+        run.audit = Some(RunAudit {
+            operator: r"CLINIC\jdoe".into(),
+            workstation: "WS-RT-07".into(),
+            finished: "2026-10-14 09:05:12 +02:00".into(),
+        });
+        let md = run.to_markdown();
+        assert!(md.contains(r"**Operator:** CLINIC\jdoe"), "{md}");
+        assert!(md.contains("**Workstation:** WS-RT-07"));
+        assert!(md.contains("**Finished:** 2026-10-14 09:05:12 +02:00"));
+        assert!(md.contains("Strict preset did not write"));
+        assert!(run.to_pdf().starts_with(b"%PDF-"));
+
+        // Without the audit, none of it.
+        run.audit = None;
+        let md = run.to_markdown();
+        assert!(!md.contains("Operator"));
+        assert!(md.contains("**Run:** 2026-10-14 09:00:00"));
+    }
+
     #[test]
     fn markdown_has_the_sections_and_no_values() {
         let mut run = RunReport::new(

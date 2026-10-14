@@ -16,6 +16,7 @@ use crate::app::TabId;
 use crate::app::deface_coverage::{
     Coverage, CoverageChoices, CoverageRow, HeaderScan, RowKind, RowStatus, ScanItem, compute,
 };
+use crate::dicomhelper::deident::strict::FaceRisk;
 use crate::model::deface::{DefaceJob, DefaceSpec, FillPolicy, short_for_uid};
 use crate::ui::scope_tree::ScopeTree;
 
@@ -41,6 +42,9 @@ pub struct DefineRequest {
     pub spec: Option<DefaceSpec>,
     /// Turn the preview on straight away (a *Registered* row's check).
     pub preview: bool,
+    /// Strict, and the frame has no Body Part Examined: the viewer offers
+    /// *Confirm: no face* beside the defacing controls.
+    pub confirm_no_face: bool,
 }
 
 pub(super) struct DefaceSection {
@@ -87,6 +91,32 @@ impl DefaceSection {
         matches!(self.scan, ScanState::Done(_))
     }
 
+    /// Follow the Strict preset: no *write unmasked* where a face may be, and
+    /// none needed where none can be.
+    pub fn set_strict(&mut self, strict: bool) {
+        self.choices.strict = strict;
+    }
+
+    /// Strict, and nothing in the header says whether the frame shows a face:
+    /// the operator may look in a viewer and confirm it does not. A series
+    /// without plane geometry cannot be shown in one, so it never qualifies.
+    fn confirmable(&self, row: &CoverageRow) -> bool {
+        self.choices.strict
+            && row.face == FaceRisk::Unknown
+            && matches!(row.kind, RowKind::Frame(_))
+            && row.representative().is_some()
+    }
+
+    /// A viewer confirmed that frame `for_uid` shows no face (Strict). It
+    /// counts only for a frame whose images have no Body Part Examined;
+    /// [`compute`] ignores it anywhere else.
+    pub fn confirm_no_face(&mut self, for_uid: String, viewer: TabId) {
+        self.viewers.insert(for_uid.clone(), viewer);
+        self.notices
+            .insert(for_uid.clone(), "confirmed in the viewer".to_owned());
+        self.choices.no_face_fors.insert(for_uid);
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         if let ScanState::Running(rx) = &self.scan {
             match rx.try_recv() {
@@ -121,10 +151,14 @@ impl DefaceSection {
             return Some("Wait for the defacing header pass.".to_owned());
         }
         let coverage = self.coverage(tree)?;
+        let choices = if self.choices.strict {
+            "define the geometry or leave them out (Strict does not write a face unmasked)"
+        } else {
+            "define the geometry, leave them out, or write them unmasked"
+        };
         (coverage.unresolved > 0).then(|| {
             format!(
-                "{} object(s) that may show the face are not covered — define the \
-                 geometry, leave them out, or write them unmasked.",
+                "{} object(s) that may show the face are not covered — {choices}.",
                 coverage.unresolved
             )
         })
@@ -223,7 +257,7 @@ impl DefaceSection {
                 self.choices.fill = FillPolicy::Value(self.fill_value);
             }
             ui.separator();
-            if ui.button("Remove defacing").clicked() {
+            if !self.choices.strict && ui.button("Remove defacing").clicked() {
                 remove = true;
             }
             if cfg!(debug_assertions)
@@ -307,6 +341,7 @@ impl DefaceSection {
                 Some(RowAction::Undo(kind)) => match kind {
                     RowKind::Frame(f) => {
                         self.choices.unmasked_fors.remove(&f);
+                        self.choices.no_face_fors.remove(&f);
                     }
                     RowKind::NoGeometry { series_uid, .. } => {
                         self.choices.unmasked_series.remove(&series_uid);
@@ -398,6 +433,10 @@ impl DefaceSection {
         open_tabs: &HashSet<TabId>,
     ) -> Option<RowAction> {
         let mut action = None;
+        // Only where nothing covers the frame yet: geometry already defined
+        // or carried there takes precedence over a confirmation.
+        let confirm_no_face =
+            self.confirmable(row) && matches!(row.status, RowStatus::NotCovered(_));
         let define = |spec: Option<DefaceSpec>, preview: bool| {
             row.representative().map(|s| {
                 RowAction::Define(Box::new(DefineRequest {
@@ -408,6 +447,7 @@ impl DefaceSection {
                     description: s.description.clone(),
                     spec,
                     preview,
+                    confirm_no_face,
                 }))
             })
         };
@@ -466,20 +506,35 @@ impl DefaceSection {
                 if !replace && ui.button("Leave out").clicked() {
                     action = Some(RowAction::LeaveOut(series_of(row)));
                 }
-                if ui
-                    .button(RichText::new("Write unmasked").color(WARN_COLOR))
-                    .clicked()
+                if !self.choices.strict
+                    && ui
+                        .button(RichText::new("Write unmasked").color(WARN_COLOR))
+                        .clicked()
                 {
                     action = Some(RowAction::UnmaskFor(f.clone()));
+                }
+                if self.confirmable(row) {
+                    ui.label(
+                        RichText::new("no Body Part Examined: check it in the viewer")
+                            .small()
+                            .weak(),
+                    )
+                    .on_hover_text(
+                        "Strict cannot tell from the header whether these images show the \
+                         face. Open them with Define in viewer: deface them there or, if no \
+                         part of the face is in the images, confirm that in the viewer's \
+                         defacing section.",
+                    );
                 }
             }
             (RowKind::NoGeometry { series_uid, .. }, RowStatus::CannotMask) => {
                 if !replace && ui.button("Leave out").clicked() {
                     action = Some(RowAction::LeaveOut(series_of(row)));
                 }
-                if ui
-                    .button(RichText::new("Write unmasked").color(WARN_COLOR))
-                    .clicked()
+                if !self.choices.strict
+                    && ui
+                        .button(RichText::new("Write unmasked").color(WARN_COLOR))
+                        .clicked()
                 {
                     action = Some(RowAction::UnmaskSeries(series_uid.clone()));
                 }
@@ -495,7 +550,9 @@ impl DefaceSection {
                     action = Some(RowAction::LeaveOut(series_of(row)));
                 }
             }
-            (_, RowStatus::WriteUnmasked) if ui.button("Undo").clicked() => {
+            (_, RowStatus::WriteUnmasked | RowStatus::NoFace { confirmed: true })
+                if ui.button("Undo").clicked() =>
+            {
                 action = Some(RowAction::Undo(row.kind.clone()));
             }
             _ => {}
@@ -586,6 +643,22 @@ fn status_text(status: &RowStatus) -> (String, Color32, String) {
             WARN_COLOR,
             "You chose to write these objects without defacing. They carry no defacing \
              claim. Undo to decide otherwise."
+                .to_owned(),
+        ),
+        RowStatus::NoFace { confirmed: false } => (
+            "✔ no face — not defaced".to_owned(),
+            OK_COLOR,
+            "Strict: none of these images is a CT, MR or PET of the head or neck \
+             (Body Part Examined names another region), so there is no face to remove. \
+             They are written without defacing and carry no defacing claim."
+                .to_owned(),
+        ),
+        RowStatus::NoFace { confirmed: true } => (
+            "✔ no face — confirmed by you".to_owned(),
+            WARN_COLOR,
+            "Strict: these images have no Body Part Examined. You confirmed that they \
+             show no face, so they are written without defacing and carry no defacing \
+             claim. The run report records your confirmation. Undo to decide otherwise."
                 .to_owned(),
         ),
         RowStatus::NotCovered(why) => (

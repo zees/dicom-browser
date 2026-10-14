@@ -177,6 +177,7 @@ impl DicomBrowserApp {
             self.instance_tabs.get_mut(idx).map(|t| &mut t.content)
         {
             viewer.deface.attach(target, request.spec, request.preview);
+            viewer.deface.offer_no_face = request.confirm_no_face;
         }
     }
 
@@ -250,6 +251,28 @@ impl DicomBrowserApp {
             self.tab_by_id_mut(viewer_id).map(|t| &mut t.content)
         {
             viewer.deface.target = Some(new_id);
+        }
+    }
+
+    /// A viewer's *Confirm: no face* (Strict): hand it to the anonymize tab
+    /// that asked for it.
+    pub(in crate::app) fn deliver_no_face(
+        &mut self,
+        viewer_idx: usize,
+        target: TabId,
+        for_uid: String,
+    ) {
+        let Some(viewer_id) = self.instance_tabs.get(viewer_idx).map(|t| t.id) else {
+            return;
+        };
+        match self.tab_by_id_mut(target).map(|t| &mut t.content) {
+            Some(TabContent::Anonymize { viewer, .. }) => {
+                viewer.confirm_no_face(for_uid, viewer_id);
+                self.status = "Confirmed in the anonymize tab: no face in this frame.".to_owned();
+            }
+            _ => {
+                self.status = "The anonymize tab was closed.".to_owned();
+            }
         }
     }
 

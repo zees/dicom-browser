@@ -66,6 +66,15 @@ pub(crate) struct DefaceOutgoing {
     pub spec: DefaceSpec,
 }
 
+/// The operator looked at this viewer's series and confirmed it shows no
+/// face (Strict, a frame without Body Part Examined).
+pub(crate) struct NoFaceConfirmation {
+    /// The anonymize tab that asked.
+    pub target: TabId,
+    /// The primary series' original FrameOfReferenceUID.
+    pub for_uid: String,
+}
+
 pub(crate) struct DefaceTool {
     pub active: bool,
     /// Display frame (see the module docs).
@@ -76,6 +85,9 @@ pub(crate) struct DefaceTool {
     pub target: Option<TabId>,
     /// Whether `target` is still open, refreshed every frame by the tab view.
     pub target_open: bool,
+    /// The target runs the Strict preset and cannot tell from the header
+    /// whether this frame shows a face: offer *Confirm: no face*.
+    pub offer_no_face: bool,
     /// The primary series' FrameOfReferenceUID, from its first instance.
     pub frame_of_reference_uid: Option<String>,
     pub status: Option<String>,
@@ -90,6 +102,7 @@ pub(crate) struct DefaceTool {
     copy: Option<Arc<ImageVolume>>,
     building: Option<mpsc::Receiver<ImageVolume>>,
     outgoing: Option<DefaceOutgoing>,
+    no_face: Option<NoFaceConfirmation>,
 }
 
 impl DefaceTool {
@@ -101,6 +114,7 @@ impl DefaceTool {
             preview: false,
             target: None,
             target_open: false,
+            offer_no_face: false,
             frame_of_reference_uid: None,
             status: None,
             drag: None,
@@ -110,6 +124,7 @@ impl DefaceTool {
             copy: None,
             building: None,
             outgoing: None,
+            no_face: None,
         }
     }
 
@@ -139,6 +154,11 @@ impl DefaceTool {
     /// What the viewer asked the app for this frame.
     pub(crate) fn take_outgoing(&mut self) -> Option<DefaceOutgoing> {
         self.outgoing.take()
+    }
+
+    /// The *Confirm: no face* the operator gave this frame, if any.
+    pub(crate) fn take_no_face(&mut self) -> Option<NoFaceConfirmation> {
+        self.no_face.take()
     }
 
     /// The shapes, as one spec in the display frame — the predicate the
@@ -214,6 +234,28 @@ impl MprViewer {
         self.deface
             .preview_shown()
             .then(|| self.deface.display_spec())
+    }
+
+    /// Tell the anonymize tab this frame shows no face. Needs the target, the
+    /// frame of reference and the loaded volume the operator looked at.
+    pub(super) fn deface_confirm_no_face(&mut self) {
+        match (
+            self.deface.target,
+            self.deface.frame_of_reference_uid.clone(),
+            self.volume.is_some(),
+        ) {
+            (Some(target), Some(for_uid), true) => {
+                self.deface.no_face = Some(NoFaceConfirmation { target, for_uid });
+                self.deface.status = None;
+            }
+            _ => {
+                self.deface.status = Some(
+                    "Cannot confirm yet: wait until the series is loaded and its frame \
+                     of reference is known."
+                        .to_owned(),
+                );
+            }
+        }
     }
 
     /// Send the geometry to the anonymize tab (or open one).

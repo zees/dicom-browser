@@ -578,6 +578,11 @@ impl MprViewer {
         self.deface.take_outgoing()
     }
 
+    /// A *Confirm: no face* given this frame (Strict).
+    pub(crate) fn take_deface_no_face(&mut self) -> Option<deface::NoFaceConfirmation> {
+        self.deface.take_no_face()
+    }
+
     fn slice_texture_options(&self) -> TextureOptions {
         match self.image_interpolation {
             ImageInterpolation::Linear => TextureOptions::LINEAR,

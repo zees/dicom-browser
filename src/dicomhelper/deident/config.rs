@@ -115,6 +115,12 @@ pub enum Preset {
     Modify,
     /// Basic Profile, everything on.
     Full,
+    /// Full, locked: only the Patient ID can be edited, and only to a value
+    /// that does not contain the original. Patient sex is kept; defacing is
+    /// required for every series that may show the face; objects that may
+    /// carry burned-in text are refused. See [`DeidConfig::enforce_strict`]
+    /// and [`super::strict`].
+    Strict,
     /// Basic + Retain Longitudinal (Modified Dates) + Patient Characteristics
     /// + Device Identity.
     Research,
@@ -128,7 +134,12 @@ impl Preset {
     /// The presets offered in the tab, in the order they are shown. `Custom` is
     /// not offered: it is what the tab switches to when a setting is edited,
     /// never something the operator picks.
-    pub const OFFERED: [Preset; 3] = [Preset::Full, Preset::Research, Preset::Pseudonymize];
+    pub const OFFERED: [Preset; 4] = [
+        Preset::Full,
+        Preset::Strict,
+        Preset::Research,
+        Preset::Pseudonymize,
+    ];
 
     /// The presets offered for a job mode, in the order they are shown.
     pub fn offered(mode: JobMode) -> &'static [Preset] {
@@ -142,6 +153,7 @@ impl Preset {
         match self {
             Preset::Modify => "Modify only",
             Preset::Full => "Full de-identification",
+            Preset::Strict => "Strict (locked)",
             Preset::Research => "Research (retain dates & characteristics)",
             Preset::Pseudonymize => "Pseudonymize only (not a PS3.15 profile)",
             Preset::Custom => "Custom",
@@ -160,6 +172,12 @@ impl Preset {
                 "PS3.15 Basic Application Level Confidentiality Profile with no retain \
                  options: identity replaced, patient characteristics removed, UIDs \
                  replaced, dates removed, private attributes removed."
+            }
+            Preset::Strict => {
+                "Full de-identification that cannot be changed: only patient sex is \
+                 kept, and only the replacement Patient ID can be edited. Every \
+                 series that may show the face must be defaced, and objects that may \
+                 carry burned-in text are not written."
             }
             Preset::Research => {
                 "Basic Profile plus the Retain Longitudinal Temporal Information \
@@ -190,6 +208,11 @@ pub struct DeidConfig {
     pub other_ids: bool,
     // 2 — characteristics
     pub retain_patient_characteristics: bool,
+    /// Keep Patient's Sex (0010,0040) alone of the characteristics. A subset
+    /// of *Retain Patient Characteristics*, so it claims that option's code.
+    /// Absent in profiles saved before it existed.
+    #[serde(default)]
+    pub retain_patient_sex: bool,
     pub birth_date: BirthDateMode,
     // 3 — UIDs
     pub uids: UidMode,
@@ -230,6 +253,7 @@ impl DeidConfig {
             patient_id: ReplaceMode::Fixed("ANON001".to_owned()),
             other_ids: true,
             retain_patient_characteristics: false,
+            retain_patient_sex: false,
             birth_date: BirthDateMode::Remove,
             uids: UidMode::Remap { seed: None },
             dates: DateMode::Remove,
@@ -257,6 +281,12 @@ impl DeidConfig {
                 ..base
             },
             Preset::Full | Preset::Custom => base,
+            Preset::Strict => Self {
+                patient_id: ReplaceMode::Fixed(random_pseudonym()),
+                retain_patient_sex: true,
+                clean_descriptors: false,
+                ..base
+            },
             Preset::Research => Self {
                 retain_patient_characteristics: true,
                 retain_device_identity: true,
@@ -328,6 +358,32 @@ impl DeidConfig {
         self.profile_deviations().is_empty()
     }
 
+    /// True for the locked preset.
+    pub fn is_strict(&self) -> bool {
+        self.preset == Preset::Strict
+    }
+
+    /// The locked preset, whatever this config says besides its Patient ID.
+    ///
+    /// A config reaches the engine from the tab, a saved profile or an
+    /// imported file, and only the tab knows the controls are locked. So the
+    /// lock is applied again here: every setting is the preset's, the change
+    /// table and the rules are dropped, and only a non-empty fixed Patient ID
+    /// survives (anything else gets a fresh random one). Returns `self`
+    /// unchanged for any other preset.
+    pub fn enforce_strict(self) -> Self {
+        if !self.is_strict() {
+            return self;
+        }
+        let mut strict = Self::preset(Preset::Strict);
+        if let ReplaceMode::Fixed(id) = self.patient_id
+            && !id.trim().is_empty()
+        {
+            strict.patient_id = ReplaceMode::Fixed(id.trim().to_owned());
+        }
+        strict
+    }
+
     /// The UID seed this config would run with, when it has one.
     pub fn seed(&self) -> Option<&str> {
         match &self.uids {
@@ -342,6 +398,13 @@ impl DeidConfig {
             *seed = None;
         }
     }
+}
+
+/// A fresh replacement Patient ID, `ANON-` and eight hex digits. Random, so it
+/// carries nothing of the original and two jobs do not share one by accident.
+pub fn random_pseudonym() -> String {
+    let hex = uuid::Uuid::new_v4().simple().to_string();
+    format!("ANON-{}", hex[..8].to_uppercase())
 }
 
 // ---------------------------------------------------------------------------
@@ -712,6 +775,69 @@ mod tests {
             .replace("\"version\": 1", "\"version\": 99");
         let e = DeidProfile::from_export_json(&newer, "x").unwrap_err();
         assert!(e.contains("newer version"), "{e}");
+    }
+
+    /// Strict is Full with patient sex kept, claims the profile, and gets a
+    /// random pseudonym rather than the shared `ANON001`.
+    #[test]
+    fn strict_preset_settings() {
+        let strict = DeidConfig::preset(Preset::Strict);
+        assert!(strict.is_strict());
+        assert_eq!(strict.mode, JobMode::Deidentify);
+        assert!(strict.retain_patient_sex);
+        assert!(!strict.retain_patient_characteristics);
+        assert_eq!(strict.birth_date, BirthDateMode::Remove);
+        assert_eq!(strict.dates, DateMode::Remove);
+        assert_eq!(strict.private, PrivateMode::RemoveAll);
+        assert_eq!(strict.uids, UidMode::Remap { seed: None });
+        assert!(!strict.retain_device_identity && !strict.retain_institution_identity);
+        assert!(!strict.clean_descriptors);
+        assert!(strict.claims_basic_profile());
+        match &strict.patient_id {
+            ReplaceMode::Fixed(id) => assert!(id.starts_with("ANON-") && id.len() == 13),
+            other => panic!("{other:?}"),
+        }
+        assert_ne!(
+            DeidConfig::preset(Preset::Strict).patient_id,
+            DeidConfig::preset(Preset::Strict).patient_id
+        );
+    }
+
+    /// A Strict config edited anywhere but the Patient ID — by hand in a
+    /// profile file, say — is put back to the preset before it runs.
+    #[test]
+    fn strict_is_enforced_except_the_patient_id() {
+        let mut tampered = DeidConfig::preset(Preset::Strict);
+        tampered.patient_id = ReplaceMode::Fixed(" SUBJ-007 ".to_owned());
+        tampered.birth_date = BirthDateMode::Keep;
+        tampered.private = PrivateMode::Retain;
+        tampered.dates = DateMode::Keep;
+        tampered.uids = UidMode::Remap {
+            seed: Some("saved".to_owned()),
+        };
+        tampered.rules = vec!["(0010,0010)=DOE^JOHN".to_owned()];
+        let enforced = tampered.enforce_strict();
+        assert_eq!(
+            enforced.patient_id,
+            ReplaceMode::Fixed("SUBJ-007".to_owned())
+        );
+        assert_eq!(enforced.birth_date, BirthDateMode::Remove);
+        assert_eq!(enforced.private, PrivateMode::RemoveAll);
+        assert_eq!(enforced.dates, DateMode::Remove);
+        assert_eq!(enforced.uids, UidMode::Remap { seed: None });
+        assert!(enforced.rules.is_empty());
+
+        // An empty or removed ID gets a fresh pseudonym, never an empty value.
+        let mut blank = DeidConfig::preset(Preset::Strict);
+        blank.patient_id = ReplaceMode::Remove;
+        assert!(matches!(
+            blank.enforce_strict().patient_id,
+            ReplaceMode::Fixed(id) if id.starts_with("ANON-")
+        ));
+
+        // Other presets pass through untouched.
+        let research = DeidConfig::preset(Preset::Research);
+        assert_eq!(research.clone().enforce_strict(), research);
     }
 
     /// Full and Modified dates are mutually exclusive options.

@@ -74,7 +74,7 @@ The anonymizer implements the **Basic Application Level Confidentiality Profile*
 
 If the chosen settings deviate from the Basic Profile in a way no option covers (e.g. keeping all private attributes or the real birth date), Patient Identity Removed is set to `NO`. The code sequence is then omitted, and the method text names what was kept.
 
-**Not supported:** removal of burned-in annotations (*Clean Pixel Data*), *Clean Graphics*, *Clean Structured Content* and *Clean Descriptors*. *Clean Recognizable Visual Features* covers the face only (not ears or other features), and whether it is gone is the operator's judgement of the preview. Structured content is treated as ordinary attributes. The output is not certified and must be reviewed before release.
+**Not supported:** removal of burned-in annotations (*Clean Pixel Data*; the Strict preset refuses instances likely to carry them instead, 8.4.4.11), *Clean Graphics*, *Clean Structured Content* and *Clean Descriptors*. *Clean Recognizable Visual Features* covers the face only (not ears or other features), and whether it is gone is the operator's judgement of the preview. Structured content is treated as ordinary attributes. The output is not certified and must be reviewed before release.
 
 The subsections below describe the attribute handling in detail.
 
@@ -82,7 +82,7 @@ The subsections below describe the attribute handling in detail.
 
 The Table E.1-1 actions are compiled into the application. The table is generated from the online "current" edition of PS3.15 and has 655 rows. Three of them are repeating-group patterns: Curve Data (50xx,xxxx), Overlay Data (60xx,3000) and Overlay Comments (60xx,4000).
 
-- A row applies wherever its attribute occurs, at any sequence nesting level. The items of a sequence are processed before the action on the sequence itself.
+- A row applies wherever its attribute occurs, at any sequence nesting level. The items of a sequence are processed before the action on the sequence itself. An instance with sequences nested deeper than 32 levels is not written, because the levels below were not processed.
 - An attribute that is not in the table is **kept unchanged** by this step. UIDs, dates and private attributes are still handled by their own steps.
 - The application has no IOD type information for an attribute. Each compound action is therefore resolved to the least destructive alternative that still de-identifies, so that Type 1 attributes stay present.
 
@@ -197,20 +197,21 @@ The safe list ships with the application and has 479 entries. An entry is matche
 
 #### 8.4.4.8 Presets
 
-The anonymizer offers three presets. Changing any setting turns the preset into *Custom*.
+The anonymizer offers four presets. Changing any setting of Full, Research or Pseudonymize turns the preset into *Custom*. Strict cannot be changed except for its Patient ID (8.4.4.11).
 
-| Setting | Full de-identification | Research | Pseudonymize only |
-|---------|------------------------|----------|-------------------|
-| Patient's Name / Patient ID | `ANONYMOUS` / `ANON001` | `ANONYMOUS` / `ANON001` | `ANONYMOUS` / `ANON001` |
-| Other IDs | Replaced | Replaced | Replaced |
-| Birth Date | Zero-length | Zero-length | Kept |
-| Patient Characteristics | Per Table E.1-1 | Retained | Retained |
-| UIDs | Replaced | Replaced | Replaced |
-| Dates | Per Table E.1-1 | Shifted by −3650 days | Kept |
-| Private attributes | Removed | Removed | All kept |
-| Device Identity | Per Table E.1-1 | Retained | Retained |
-| Institution Identity | Per Table E.1-1 | Per Table E.1-1 | Retained |
-| Patient Identity Removed | `YES` | `YES` | `NO` |
+| Setting | Full de-identification | Strict (locked) | Research | Pseudonymize only |
+|---------|------------------------|-----------------|----------|-------------------|
+| Patient's Name / Patient ID | `ANONYMOUS` / `ANON001` | `ANONYMOUS` / editable, default `ANON-` + 8 random hex digits | `ANONYMOUS` / `ANON001` | `ANONYMOUS` / `ANON001` |
+| Other IDs | Replaced | Replaced | Replaced | Replaced |
+| Birth Date | Zero-length | Zero-length | Zero-length | Kept |
+| Patient Characteristics | Per Table E.1-1 | Patient's Sex kept, others per Table E.1-1 | Retained | Retained |
+| UIDs | Replaced | Replaced, seed never saved | Replaced | Replaced |
+| Dates | Per Table E.1-1 | Per Table E.1-1 | Shifted by −3650 days | Kept |
+| Private attributes | Removed | Removed | Removed | All kept |
+| Device Identity | Per Table E.1-1 | Per Table E.1-1 | Retained | Retained |
+| Institution Identity | Per Table E.1-1 | Per Table E.1-1 | Per Table E.1-1 | Retained |
+| Defacing | Optional | Required for head and neck images; images without Body Part Examined need defacing or an operator confirmation | Optional | Optional |
+| Patient Identity Removed | `YES` | `YES` | `YES` | `NO` |
 
 *Pseudonymize only* is not a PS3.15 profile, and is labelled as such in the application.
 
@@ -234,7 +235,37 @@ With no retain options selected, Table E.1-1 has the following results. They are
 | All | Protocol Name (0018,1030), Station Name (0008,1010), Institution Name (0008,0080) | `ANONYMIZED` (unless retained by an option) |
 | All | Overlay Data (60xx,3000), Curve Data (50xx,xxxx) | Removed |
 
-Pixel data is not changed except by defacing. Burned-in Annotation (0028,0301) is neither read nor changed.
+Pixel data is not changed except by defacing. Burned-in Annotation (0028,0301) is never changed; only the Strict preset reads it (8.4.4.11).
+
+#### 8.4.4.11 Strict Preset
+
+*Strict (locked)* is the Full de-identification preset with every setting fixed. The operator can change only the replacement Patient ID. The lock is applied again when the job starts, so a saved or imported profile marked Strict runs with the preset's settings whatever else it contains. Strict always writes to a new folder or a ZIP archive, never over the originals.
+
+Compared with *Full de-identification*:
+
+| Aspect | Strict behaviour |
+|--------|------------------|
+| Patient ID | Defaults to `ANON-` and 8 random hexadecimal digits. An entered value must not contain the original Patient ID, compared without regard to case. The run is blocked otherwise, and each instance is checked again. |
+| Patient's Sex (0010,0040) | Kept. This is a subset of *Retain Patient Characteristics*, so code `113108` is written. |
+| UIDs | Replaced from a random seed that is never shown, saved or exported. |
+| Change table, rules | Not available. |
+| Unlisted names and text | Every PN attribute that Table E.1-1 does not list is emptied, and every LT, ST, UT and UC attribute it does not list is removed, at every nesting level. This includes Text Value (0040,A160). |
+| Defacing | Always on, and *Write unmasked* is not offered. Each frame of reference is handled by the largest face risk of its images (below). **Yes:** the frame must be defaced or left out. **No:** the frame is written without defacing and without a defacing claim. **Unknown:** the frame must be defaced or left out, unless the operator opens it in the MPR viewer from the coverage table and confirms there, in the defacing section, that its images show no face. The frame is then written without defacing, and the run report lists it as "No face — confirmed by the operator". A frame that has only RT Structure Sets or Segmentations, and no image in the job, counts as Yes. Series without plane geometry cannot be shown in the viewer: with face risk No they are written without defacing; otherwise they must be left out. |
+| Burned-in text | An instance with pixel data is not written if Burned In Annotation (0028,0301) is `YES`. It is also not written if the attribute is missing and the instance is a Secondary Capture or a Visible Light image (SOP Class UID under `1.2.840.10008.5.1.4.1.1.7`), or has modality US, XA, RF, ES, XC, GM, OP, SM, OT, SC, CR, DX, IO or PX. |
+
+The **face risk** of an image is decided from its header:
+
+| Face risk | Image |
+|-----------|-------|
+| Yes | Modality CT, MR or PT, and Body Part Examined (0018,0015) is one of: HEAD, BRAIN, SKULL, FACE, HEADNECK, NECK, CSPINE, WHOLEBODY, EAR, IAC, EYE, ORBIT, NOSE, SINUS, JAW, MAXILLA, MANDIBLE, TMJ, PAROTID, PITUITARY, LARYNX, PHARYNX, NASOPHARYNX, OROPHARYNX, TONGUE, KOPF, SCHAEDEL, SCHÄDEL, HALS, GESICHT |
+| Unknown | Modality CT, MR or PT, and Body Part Examined is missing or empty |
+| No | Any other image, including CT, MR or PT with any other Body Part Examined |
+
+Body Part Examined is compared as a whole word, without regard to case. All of these checks use the instance as received, before any attribute is changed. When writing, an image with face risk Yes that was not defaced is refused; so is an image with face risk Unknown that was not defaced and whose frame or series was not confirmed by the operator.
+
+An instance that fails a check is not written, and the run report lists it with the reason. Strict never writes a copy marked Patient Identity Removed = `NO` in place of one it refused.
+
+**Run report.** At the end of every Strict run the run report is saved automatically as a PDF. In addition to the content of the run report of any other job (options claimed, defacing coverage per frame of reference including operator confirmations, attribute actions, refused instances), it states the operating-system account the application runs under, as reported by the operating system (Windows: `DOMAIN\user` from `GetUserNameExW`; Linux and macOS: the login name of the real user ID from the password database, with the invoking user added when run through `sudo`; only if the system cannot answer, the name from the environment, marked as such), the workstation's host name, and the start and end time of the run with the UTC offset. The PDF is written **beside** the output, never into it, because it names the original SOP Instance UIDs of the refused instances: `<folder>_deidentification-report_<YYYYMMDD-HHMMSS>.pdf` next to an output folder, `<zip name>_deidentification-report_<YYYYMMDD-HHMMSS>.pdf` next to a ZIP archive. If that location cannot be written, the report goes to `deidentification-reports/` in the configuration directory (8.7.3). An existing report is never overwritten. The report records no attribute values.
 
 ### 8.4.5 Digital Signature Profiles
 
@@ -290,6 +321,7 @@ The browser keeps the following data in the configuration directory. The directo
 | `rt_bundle_cache.db` | Header attributes of RT Plan, RT Structure Set and RT Dose objects | Yes |
 | `recent_items.db`, `workspaces/` | Recently opened items and saved workspaces (UIDs, labels) | Yes |
 | `logs/` | Operation logs with peer addresses and UIDs; at `debug`/`trace` level also attribute values | Possibly |
+| `deidentification-reports/` | PDF run reports of Strict de-identification runs whose output location could not be written (8.4.4.11). Names the operator and the original SOP Instance UIDs of refused instances | UIDs, operator name |
 | `trusted_certs.pem` | Trusted server certificates | No |
 
 Retrieved instances are not otherwise written to disk, except for temporary folders used for exports, which are cleaned up afterwards. Files are only kept permanently where the user asks for them (Trans-Move, Download, ZIP, anonymizer).
