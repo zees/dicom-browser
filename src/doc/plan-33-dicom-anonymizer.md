@@ -36,7 +36,8 @@ which runs **after** the profile so the user can always override it.
 ### 1.2 Non-goals (must be stated in UI, docs and conformance statement)
 
 - **Pixel data is not cleaned.** *Clean Pixel Data*, *Clean Recognizable Visual
-  Features* and *Clean Graphics* are out of scope, and burned-in annotations
+  Features* and *Clean Graphics* are out of scope (*Clean Recognizable Visual
+  Features* has since been retired in part by plan-57, defacing), and burned-in annotations
   survive. The tool does not detect them either: an automatic
   `BurnedInAnnotation` warning was considered and dropped, so knowing whether a
   series carries burned-in identity is the operator's job. Say so in the docs

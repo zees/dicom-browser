@@ -249,7 +249,10 @@ impl MprViewer {
     /// Select a workspace-saved set, or hold it until the candidate list
     /// contains it.
     pub fn set_pending_base_selection(&mut self, series_uid: Option<String>) {
-        match series_uid.as_deref().and_then(|uid| self.base_index_of(uid)) {
+        match series_uid
+            .as_deref()
+            .and_then(|uid| self.base_index_of(uid))
+        {
             Some(idx) => {
                 self.pending_base_selection = None;
                 self.select_base(idx);
@@ -415,7 +418,10 @@ mod tests {
         assert_eq!(v.apply_base_set_loaded("mr", loaded(7.0)), Some(Ok(())));
         assert_eq!(v.selected_base, 1);
         assert_eq!(v.window_center, 7.0);
-        assert_eq!(v.bev_state.window_center, 7.0, "the MLC view's image follows");
+        assert_eq!(
+            v.bev_state.window_center, 7.0,
+            "the MLC view's image follows"
+        );
         assert!(v.base_override_params().is_some());
 
         v.select_base(0);

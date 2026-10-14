@@ -8,10 +8,10 @@ use super::super::body_region;
 use super::super::linac_room;
 use super::super::orientation_figure::FigureBody;
 use super::super::rt_images::BeamRtImage;
-use crate::model::{RtImage2d, rt_image_to_iso_plane};
 use super::super::structure_cache;
 use super::super::types::{MlcBackground, PaneDirtyFlags, RoiShadowCache, RoiShadowMsg, ShadowKey};
 use super::{TAB_STROKE, TEXT_PRIMARY, TEXT_SECONDARY};
+use crate::model::{RtImage2d, rt_image_to_iso_plane};
 
 pub(super) fn show_mlc_beam_selector(viewer: &mut MprViewer, ui: &mut Ui) {
     let Some(rt_plan) = viewer.rt_plan.as_ref() else {

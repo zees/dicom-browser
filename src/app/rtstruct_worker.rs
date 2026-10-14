@@ -682,10 +682,7 @@ pub(super) fn decode_reference_images(
             wl_sent = true;
         }
         if !spacing_sent && let Some(spacing_mm) = decoded.spacing_mm {
-            let _ = tx.send(TaskResult::SeriesViewerSpacing {
-                tab_id,
-                spacing_mm,
-            });
+            let _ = tx.send(TaskResult::SeriesViewerSpacing { tab_id, spacing_mm });
             spacing_sent = true;
         }
         if !iop_sent && let Some(iop) = decoded.iop {
@@ -720,6 +717,7 @@ pub(super) fn decode_reference_images(
                 sop_uid: img_ref.sop_instance_uid.clone(),
                 sop_class_uid: img_ref.sop_class_uid.clone(),
                 modality: decoded.modality.clone().unwrap_or_default(),
+                frame_of_reference_uid: decoded.frame_of_reference_uid.clone(),
             });
             native_ref_sent = true;
         }

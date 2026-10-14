@@ -11,6 +11,7 @@ use crate::model::{Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, Struct
 mod bev;
 mod body_region;
 mod conformity;
+mod deface;
 mod dose_layer;
 mod dvh;
 mod field_layer;
@@ -57,14 +58,13 @@ type RegMatrixPair = ([[f32; 4]; 4], [[f32; 4]; 4]);
 // Public types (defined in types.rs, re-exported here)
 // ---------------------------------------------------------------------------
 
+pub use image_sets::{
+    BaseImageSet, BaseSetState, BundleImageSets, BundleImageSetsStatus, LoadedBaseSet,
+};
 pub use orientation_figure::{draw_patient_badge, set_hand_colors as set_figure_hand_colors};
 pub use types::{
     GeometryItem, GeometryTool, LoadedInstanceRef, PatientInfo, PendingVolumeMeta, PointMarker,
     RtBundleDisplayInfo, RtDoseSelection,
-};
-pub use image_sets::{
-    BaseImageSet, BaseSetState, BundleImageSets, BundleImageSetsStatus,
-    LoadedBaseSet,
 };
 pub use viewport_render::labels::anatomical_edge_labels;
 
@@ -443,6 +443,10 @@ pub struct MprViewer {
     /// the image series' progress: over a slow link a dose lands minutes after
     /// the last image, and the tab must not look finished meanwhile.
     pub object_downloads: std::collections::BTreeMap<String, crate::model::ObjectDownload>,
+
+    /// The defacing tool (plan-57): cut plane, dental block, preview and the
+    /// hand-off to an anonymize tab.
+    pub(crate) deface: deface::DefaceTool,
 }
 
 impl MprViewer {
@@ -565,7 +569,18 @@ impl MprViewer {
             maximized_quadrant: None,
             app_fullscreen: false,
             object_downloads: std::collections::BTreeMap::new(),
+            deface: deface::DefaceTool::new(),
         }
+    }
+
+    /// What the defacing tool asks the app for this frame (plan-57 §6).
+    pub(crate) fn take_deface_outgoing(&mut self) -> Option<deface::DefaceOutgoing> {
+        self.deface.take_outgoing()
+    }
+
+    /// A *Confirm: no face* given this frame (Strict).
+    pub(crate) fn take_deface_no_face(&mut self) -> Option<deface::NoFaceConfirmation> {
+        self.deface.take_no_face()
     }
 
     fn slice_texture_options(&self) -> TextureOptions {
@@ -654,6 +669,7 @@ impl MprViewer {
         }
 
         self.poll_structure_cache_build(ui.ctx());
+        self.sync_deface(ui.ctx());
         self.show_warning_banner(ui);
 
         // ── Layout ────────────────────────────────────────────────────────────

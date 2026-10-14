@@ -186,10 +186,11 @@ pub(in crate::app) fn parse_deformable(obj: &InMemDicomObject) -> Result<ParsedD
             "Registered item's Registration Type Code is not 125021 (Frame of Reference Identity)"
                 .to_owned(),
         ),
-        Some(r) if sequence_items(r, TAG_PRE_DEFORMATION_MATRIX_REG_SEQ)
-            .first()
-            .and_then(|it| read_matrix(it, "").ok())
-            .is_some_and(|m| !is_identity(&m)) =>
+        Some(r)
+            if sequence_items(r, TAG_PRE_DEFORMATION_MATRIX_REG_SEQ)
+                .first()
+                .and_then(|it| read_matrix(it, "").ok())
+                .is_some_and(|m| !is_identity(&m)) =>
         {
             warnings.push("Registered item has a non-identity pre-deformation matrix".to_owned());
         }
@@ -222,7 +223,13 @@ pub(in crate::app) fn parse_deformable(obj: &InMemDicomObject) -> Result<ParsedD
         description,
         registration_type: source_codes
             .iter()
-            .map(|(v, m)| if m.is_empty() { v.clone() } else { format!("{m} ({v})") })
+            .map(|(v, m)| {
+                if m.is_empty() {
+                    v.clone()
+                } else {
+                    format!("{m} ({v})")
+                }
+            })
             .collect::<Vec<_>>()
             .join(", "),
         pre,
@@ -261,15 +268,19 @@ pub(in crate::app) fn series_outside(
 
 fn parse_grid(item: &InMemDicomObject) -> Result<DeformationGrid, String> {
     let floats = |tag: Tag, name: &str, n: usize| -> Result<Vec<f32>, String> {
-        let v = numbers(item, tag)
-            .ok_or_else(|| format!("Deformation grid has no readable {name}"))?;
+        let v =
+            numbers(item, tag).ok_or_else(|| format!("Deformation grid has no readable {name}"))?;
         if v.len() < n || v.iter().take(n).any(|x| !x.is_finite()) {
             return Err(format!("Deformation grid {name} needs {n} finite values"));
         }
         Ok(v.into_iter().map(|x| x as f32).collect())
     };
     let ipp = floats(TAG_IMAGE_POSITION_PATIENT, "Image Position (Patient)", 3)?;
-    let iop = floats(TAG_IMAGE_ORIENTATION_PATIENT, "Image Orientation (Patient)", 6)?;
+    let iop = floats(
+        TAG_IMAGE_ORIENTATION_PATIENT,
+        "Image Orientation (Patient)",
+        6,
+    )?;
     let res = floats(TAG_GRID_RESOLUTION, "Grid Resolution", 3)?;
     let dims = numbers(item, TAG_GRID_DIMENSIONS)
         .filter(|d| d.len() >= 3 && d.iter().take(3).all(|x| x.is_finite() && *x >= 0.0))
@@ -282,9 +293,7 @@ fn parse_grid(item: &InMemDicomObject) -> Result<DeformationGrid, String> {
         [res[0], res[1], res[2]],
     )
     .ok_or_else(|| {
-        format!(
-            "Deformation grid geometry is degenerate (dimensions {dims:?}, resolution {res:?})"
-        )
+        format!("Deformation grid geometry is degenerate (dimensions {dims:?}, resolution {res:?})")
     })
 }
 
@@ -342,7 +351,9 @@ fn read_matrix(item: &InMemDicomObject, what: &str) -> Result<Mat4, String> {
     let vals = numbers(item, TAG_FOR_TRANSFORMATION_MATRIX)
         .filter(|v| v.len() >= 16 && v.iter().take(16).all(|x| x.is_finite()))
         .ok_or_else(|| format!("{what} matrix has no 16 readable values"))?;
-    Ok(std::array::from_fn(|i| std::array::from_fn(|j| vals[i * 4 + j] as f32)))
+    Ok(std::array::from_fn(|i| {
+        std::array::from_fn(|j| vals[i * 4 + j] as f32)
+    }))
 }
 
 /// `(code value, code meaning)` of an item's Registration Type Code Sequence.
@@ -433,7 +444,12 @@ pub(in crate::app) mod tests {
     fn grid_item(n_values: usize, value: f32) -> InMemDicomObject {
         let mut g = InMemDicomObject::new_empty();
         put_str(&mut g, TAG_IMAGE_POSITION_PATIENT, VR::DS, "0\\0\\0");
-        put_str(&mut g, TAG_IMAGE_ORIENTATION_PATIENT, VR::DS, "1\\0\\0\\0\\1\\0");
+        put_str(
+            &mut g,
+            TAG_IMAGE_ORIENTATION_PATIENT,
+            VR::DS,
+            "1\\0\\0\\0\\1\\0",
+        );
         g.put(DataElement::new(
             TAG_GRID_DIMENSIONS,
             VR::UL,
@@ -458,16 +474,32 @@ pub(in crate::app) mod tests {
     pub(in crate::app) fn registered_item(frame: &str, sops: &[&str]) -> InMemDicomObject {
         let mut it = InMemDicomObject::new_empty();
         put_str(&mut it, TAG_SOURCE_FRAME_OF_REFERENCE_UID, VR::UI, frame);
-        put_seq(&mut it, TAG_REGISTRATION_TYPE_CODE_SEQ, vec![code(CODE_FOR_IDENTITY)]);
+        put_seq(
+            &mut it,
+            TAG_REGISTRATION_TYPE_CODE_SEQ,
+            vec![code(CODE_FOR_IDENTITY)],
+        );
         put_refs(&mut it, sops);
         it
     }
 
-    pub(in crate::app) fn source_item(frame: &str, sops: &[&str], shift_x: f32) -> InMemDicomObject {
+    pub(in crate::app) fn source_item(
+        frame: &str,
+        sops: &[&str],
+        shift_x: f32,
+    ) -> InMemDicomObject {
         let mut it = InMemDicomObject::new_empty();
         put_str(&mut it, TAG_SOURCE_FRAME_OF_REFERENCE_UID, VR::UI, frame);
-        put_seq(&mut it, TAG_REGISTRATION_TYPE_CODE_SEQ, vec![code("125024")]);
-        put_seq(&mut it, TAG_DEFORMABLE_REGISTRATION_GRID_SEQ, vec![grid_item(24, shift_x)]);
+        put_seq(
+            &mut it,
+            TAG_REGISTRATION_TYPE_CODE_SEQ,
+            vec![code("125024")],
+        );
+        put_seq(
+            &mut it,
+            TAG_DEFORMABLE_REGISTRATION_GRID_SEQ,
+            vec![grid_item(24, shift_x)],
+        );
         put_refs(&mut it, sops);
         it
     }
@@ -491,7 +523,12 @@ pub(in crate::app) mod tests {
         let mut obj = InMemDicomObject::new_empty();
         put_str(&mut obj, TAG_FRAME_OF_REFERENCE_UID, VR::UI, own_frame);
         put_str(&mut obj, TAG_CONTENT_LABEL, VR::CS, "DIR");
-        put_str(&mut obj, TAG_CONTENT_DESCRIPTION, VR::LO, "CBCT to planning CT");
+        put_str(
+            &mut obj,
+            TAG_CONTENT_DESCRIPTION,
+            VR::LO,
+            "CBCT to planning CT",
+        );
         put_seq(&mut obj, TAG_DEFORMABLE_REGISTRATION_SEQ, items);
         obj
     }
@@ -535,7 +572,10 @@ pub(in crate::app) mod tests {
     fn two_source_items_are_an_error() {
         let obj = drro(
             "FOR-CT",
-            vec![source_item("FOR-A", &[], 1.0), source_item("FOR-B", &[], 1.0)],
+            vec![
+                source_item("FOR-A", &[], 1.0),
+                source_item("FOR-B", &[], 1.0),
+            ],
         );
         let err = parse_deformable(&obj).unwrap_err();
         assert!(err.contains("2 source item"), "{err}");
@@ -544,7 +584,11 @@ pub(in crate::app) mod tests {
     #[test]
     fn vector_length_mismatch_is_an_error() {
         let mut src = source_item("FOR-CB", &[], 0.0);
-        put_seq(&mut src, TAG_DEFORMABLE_REGISTRATION_GRID_SEQ, vec![grid_item(23, 0.0)]);
+        put_seq(
+            &mut src,
+            TAG_DEFORMABLE_REGISTRATION_GRID_SEQ,
+            vec![grid_item(23, 0.0)],
+        );
         let obj = drro("FOR-CT", vec![registered_item("FOR-CT", &[]), src]);
         let err = parse_deformable(&obj).unwrap_err();
         assert!(err.contains("23 values"), "{err}");
@@ -556,12 +600,19 @@ pub(in crate::app) mod tests {
         put_seq(
             &mut src,
             TAG_POST_DEFORMATION_MATRIX_REG_SEQ,
-            vec![matrix_item("1\\0\\0\\0\\0\\1\\0\\7\\0\\0\\1\\0\\0\\0\\0\\1")],
+            vec![matrix_item(
+                "1\\0\\0\\0\\0\\1\\0\\7\\0\\0\\1\\0\\0\\0\\0\\1",
+            )],
         );
         let obj = drro("FOR-CT", vec![registered_item("FOR-CT", &[]), src]);
         let p = parse_deformable(&obj).unwrap();
         assert!(p.info.post_applied);
-        assert!(p.info.warnings.iter().any(|w| w.contains("Post-deformation")));
+        assert!(
+            p.info
+                .warnings
+                .iter()
+                .any(|w| w.contains("Post-deformation"))
+        );
         assert!((p.mapping.map([1.0, 1.0, 1.0]).unwrap()[1] - 8.0).abs() < 1e-4);
     }
 
@@ -571,7 +622,9 @@ pub(in crate::app) mod tests {
         put_seq(
             &mut src,
             TAG_PRE_DEFORMATION_MATRIX_REG_SEQ,
-            vec![matrix_item("1\\0\\0\\4\\0\\1\\0\\0\\0\\0\\1\\0\\0\\0\\0\\1")],
+            vec![matrix_item(
+                "1\\0\\0\\4\\0\\1\\0\\0\\0\\0\\1\\0\\0\\0\\0\\1",
+            )],
         );
         let obj = drro("FOR-CT", vec![registered_item("FOR-CT", &[]), src.clone()]);
         let p = parse_deformable(&obj).unwrap();

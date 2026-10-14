@@ -257,10 +257,11 @@ impl DicomBackend for FilesystemBackend {
         let root_path_str = normalize_path_sep(self.root_path.to_string_lossy().into_owned());
         let prefer = Some((study_instance_uid, series_instance_uid));
         self.with_db_connection(|conn| {
-            let path_str = file_path_for_sop_in_root(conn, sop_instance_uid, &root_path_str, prefer)?
-                .ok_or_else(|| {
-                    BackendError(format!("Instance not found in cache: {sop_instance_uid}"))
-                })?;
+            let path_str =
+                file_path_for_sop_in_root(conn, sop_instance_uid, &root_path_str, prefer)?
+                    .ok_or_else(|| {
+                        BackendError(format!("Instance not found in cache: {sop_instance_uid}"))
+                    })?;
 
             let path = PathBuf::from(&path_str);
             if !path.exists() {

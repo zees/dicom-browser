@@ -51,6 +51,34 @@ pub struct DeidReport {
     /// intermediate sequence, an out-of-range item index, a value that does not
     /// fit the attribute's VR. Carries tags and reasons, never values.
     pub notes: Vec<String>,
+    /// What the defacing stage did (plan-57 §7).
+    pub deface: DefaceOutcome,
+    /// Why the object must not be written, when the engine could not finish
+    /// it cleanly — a sequence nested too deep to walk, or a check of the
+    /// Strict preset that failed. The first reason wins. Carries no values.
+    pub refused: Option<String>,
+}
+
+/// What pipeline step 7a did to one object.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DefaceOutcome {
+    /// No defacing job, or an object it does not touch (RTDOSE, RTPLAN, …).
+    #[default]
+    NotApplicable,
+    /// An image, with the number of pixels removed (0 is a valid answer: the
+    /// image was checked and had nothing to remove).
+    Masked { pixels: usize },
+    /// An RTSTRUCT: contour items cut, and items removed outright.
+    Clipped {
+        contours_cut: usize,
+        contours_removed: usize,
+    },
+    /// A SEG: frames that lost voxels, and the voxels cleared.
+    SegClipped { frames: usize, voxels: usize },
+    /// Written as it was, by the operator's choice; the reason says why.
+    WrittenUnmasked(String),
+    /// Not written.
+    Failed(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -79,9 +107,9 @@ pub struct AttributeSummary {
 /// Per-instance detail is deliberately **not** kept: 500 CT slices produce 500
 /// near-identical rows per tag, and the useful statement is "PatientName was
 /// removed from 500 objects", not the same line 500 times. Aggregating also
-/// keeps the report from becoming a UID map — it carries no
-/// original→new UID pairs at all, and names an original SOP Instance UID only
-/// for an instance that *failed*, which the operator needs in order to act on
+/// keeps the report from becoming a UID map — the de-identification report
+/// names no UID at all, since a Strict run's travels with the output. Which
+/// instances failed is the tab's to show, where the operator can still act on
 /// it.
 #[derive(Debug, Clone, Default)]
 pub struct RunReport {
@@ -104,7 +132,225 @@ pub struct RunReport {
     /// Engine notes, deduplicated with the number of instances that hit them.
     notes: HashMap<String, usize>,
     /// `(original SOP Instance UID, error)` for the instances that failed.
+    /// The de-identification report states only [`failure_reason`]s.
     pub failures: Vec<(String, String)>,
+    /// The defacing section, when the job defaced (plan-57 §7).
+    pub deface: Option<DefaceSummary>,
+    /// Who ran a Strict job, where and when — set only for the locked preset,
+    /// whose report is saved as evidence.
+    pub audit: Option<RunAudit>,
+    /// Where a Strict run put its PDF report — a path, or a file name in the
+    /// zip — or why it could not. Not part of the report itself.
+    pub saved_pdf: Option<Result<String, String>>,
+}
+
+/// The accountability lines of a Strict run's report.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunAudit {
+    /// The logged-in operating-system user, `DOMAIN\user` where there is one.
+    pub operator: String,
+    /// The workstation's host name.
+    pub workstation: String,
+    /// Local time the job finished, with its UTC offset.
+    pub finished: String,
+}
+
+/// One frame of reference of a defacing job, as the report states it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DefaceFrameRow {
+    /// Its position in the job, from 1 — never the UID.
+    pub number: String,
+    /// *Authored* / *Registered via …* / *Write unmasked*.
+    pub coverage: String,
+    /// Plane, block and fill in that frame's patient mm; empty when unmasked.
+    pub geometry: Vec<String>,
+}
+
+/// The defacing part of a run, aggregated (plan-57 §7).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DefaceSummary {
+    pub frames: Vec<DefaceFrameRow>,
+    /// The codes a defaced object claims; the rest claim
+    /// [`RunReport::method_codes`].
+    pub codes: Vec<(String, String)>,
+    pub images_masked: usize,
+    pub pixels_masked: usize,
+    pub rtstruct_clipped: usize,
+    pub contours_cut: usize,
+    pub contours_removed: usize,
+    pub seg_clipped: usize,
+    pub seg_frames: usize,
+    pub seg_voxels: usize,
+    /// Objects written unmasked, by reason.
+    pub unmasked: std::collections::BTreeMap<String, usize>,
+    /// Objects the defacing stage refused (also listed under Failures).
+    pub failed: usize,
+    /// Frames of reference with a cut plane or block, authored or carried.
+    pub frames_defaced: usize,
+    /// Frames the operator confirmed in a viewer to show no face.
+    pub frames_confirmed_no_face: usize,
+    /// Frames whose Body Part Examined names a region without the face.
+    pub frames_no_face: usize,
+}
+
+impl DefaceSummary {
+    /// The report's frame rows for `job`, with the codes defaced objects claim.
+    pub fn new(job: &crate::model::deface::DefaceJob, codes: Vec<(String, String)>) -> Self {
+        use crate::model::deface::ForCoverage;
+        let v = |p: [f64; 3]| format!("({:.1}, {:.1}, {:.1})", p[0], p[1], p[2]);
+        let d = |p: [f64; 3]| format!("({:.3}, {:.3}, {:.3})", p[0], p[1], p[2]);
+        // Frames are numbered, not named: the report travels with the output,
+        // and an original UID — even a shortened one — leads back to the source.
+        let number = |uid: &str| {
+            job.coverage
+                .keys()
+                .position(|k| k == uid)
+                .map(|i| (i + 1).to_string())
+                .unwrap_or_else(|| "outside this job".to_owned())
+        };
+        let frames = job
+            .coverage
+            .iter()
+            .map(|(uid, coverage)| {
+                let kind = match coverage {
+                    ForCoverage::Authored(_) => "Authored".to_owned(),
+                    ForCoverage::Registered {
+                        from_for, via_regs, ..
+                    } => format!(
+                        "Registered from frame {} via {} rigid REG(s)",
+                        number(from_for),
+                        via_regs.len()
+                    ),
+                    ForCoverage::WriteUnmasked => "Write unmasked".to_owned(),
+                    ForCoverage::NoFace { confirmed: false } => {
+                        "No face — Body Part Examined".to_owned()
+                    }
+                    ForCoverage::NoFace { confirmed: true } => {
+                        "No face — confirmed by the operator".to_owned()
+                    }
+                };
+                let mut geometry = Vec::new();
+                if let Some(spec) = coverage.spec() {
+                    if let Some(p) = &spec.plane {
+                        geometry.push(format!(
+                            "cut plane: point {} mm, normal {}",
+                            v(p.point),
+                            d(p.normal)
+                        ));
+                    }
+                    if let Some(b) = &spec.block {
+                        geometry.push(format!(
+                            "dental block: centre {} mm, axes {} {} {}, size {:.1} × {:.1} × {:.1} mm",
+                            v(b.center),
+                            d(b.axes[0]),
+                            d(b.axes[1]),
+                            d(b.axes[2]),
+                            2.0 * b.half[0],
+                            2.0 * b.half[1],
+                            2.0 * b.half[2]
+                        ));
+                    }
+                    geometry.push(format!("fill: {}", spec.fill.label()));
+                }
+                DefaceFrameRow {
+                    number: number(uid),
+                    coverage: kind,
+                    geometry,
+                }
+            })
+            .collect();
+        let count = |f: fn(&ForCoverage) -> bool| job.coverage.values().filter(|c| f(c)).count();
+        Self {
+            frames,
+            codes,
+            frames_defaced: count(|c| c.spec().is_some()),
+            frames_confirmed_no_face: count(|c| {
+                matches!(c, ForCoverage::NoFace { confirmed: true })
+            }),
+            frames_no_face: count(|c| matches!(c, ForCoverage::NoFace { confirmed: false })),
+            ..Default::default()
+        }
+    }
+
+    /// The *Defacing* section. `other_codes` is what every object that was
+    /// not defaced claims.
+    pub fn to_markdown(&self, other_codes: &[(String, String)]) -> String {
+        let mut out = String::from("\n## Defacing\n\n");
+        out.push_str(
+            "Operator-positioned cut plane and dental block, applied to every image \
+             with plane geometry in each frame of reference below, and to the \
+             RTSTRUCT contours and SEG frames in it. Frames of reference are \
+             numbered; their UIDs are not stated.\n\n",
+        );
+        out.push_str("| Frame of reference | Coverage | Geometry (patient mm) |\n");
+        out.push_str("|---:|---|---|\n");
+        for row in &self.frames {
+            let geometry = if row.geometry.is_empty() {
+                "—".to_owned()
+            } else {
+                row.geometry.join("<br>")
+            };
+            out.push_str(&format!(
+                "| {} | {} | {} |\n",
+                row.number, row.coverage, geometry
+            ));
+        }
+
+        out.push_str("\n| Objects | Count |\n|---|---:|\n");
+        out.push_str(&format!(
+            "| Images masked | {} ({} pixels) |\n",
+            self.images_masked, self.pixels_masked
+        ));
+        out.push_str(&format!(
+            "| RTSTRUCT clipped | {} ({} contours cut, {} removed) |\n",
+            self.rtstruct_clipped, self.contours_cut, self.contours_removed
+        ));
+        out.push_str(&format!(
+            "| SEG clipped | {} ({} frames touched, {} voxels) |\n",
+            self.seg_clipped, self.seg_frames, self.seg_voxels
+        ));
+        for (reason, count) in &self.unmasked {
+            out.push_str(&format!("| Written unmasked — {reason} | {count} |\n"));
+        }
+        out.push_str(&format!("| Refused by defacing | {} |\n", self.failed));
+
+        out.push_str("\n**Codes claimed by defaced objects:** ");
+        out.push_str(&codes_line(&self.codes));
+        out.push_str("\n\n**Codes claimed by all other objects:** ");
+        out.push_str(&codes_line(other_codes));
+        out.push_str(
+            "\n\nWhether the face is gone is the operator's judgement of the 3-D \
+             preview; ears and other features are not covered.\n",
+        );
+        out
+    }
+
+    fn add(&mut self, outcome: &DefaceOutcome) {
+        match outcome {
+            DefaceOutcome::NotApplicable => {}
+            DefaceOutcome::Masked { pixels } => {
+                self.images_masked += 1;
+                self.pixels_masked += pixels;
+            }
+            DefaceOutcome::Clipped {
+                contours_cut,
+                contours_removed,
+            } => {
+                self.rtstruct_clipped += 1;
+                self.contours_cut += contours_cut;
+                self.contours_removed += contours_removed;
+            }
+            DefaceOutcome::SegClipped { frames, voxels } => {
+                self.seg_clipped += 1;
+                self.seg_frames += frames;
+                self.seg_voxels += voxels;
+            }
+            DefaceOutcome::WrittenUnmasked(reason) => {
+                *self.unmasked.entry(reason.clone()).or_default() += 1;
+            }
+            DefaceOutcome::Failed(_) => self.failed += 1,
+        }
+    }
 }
 
 impl RunReport {
@@ -145,11 +391,36 @@ impl RunReport {
         for note in &report.notes {
             *self.notes.entry(note.clone()).or_default() += 1;
         }
+        if let Some(deface) = &mut self.deface {
+            deface.add(&report.deface);
+        }
     }
 
     pub fn add_failure(&mut self, sop_uid: String, error: String) {
         self.instances_failed += 1;
         self.failures.push((sop_uid, error));
+    }
+
+    /// The destination as the de-identification report states it: the folder
+    /// or archive name without its path, which may name the patient or the
+    /// operator's folders. The tab keeps showing the full path.
+    fn destination_name(&self) -> String {
+        std::path::Path::new(&self.destination)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.destination.clone())
+    }
+
+    /// Why instances were not written, as [`failure_reason`] states it, most
+    /// frequent first.
+    pub fn failure_reasons(&self) -> Vec<(String, usize)> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for (_, error) in &self.failures {
+            *counts.entry(failure_reason(error)).or_default() += 1;
+        }
+        let mut rows: Vec<(String, usize)> = counts.into_iter().collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        rows
     }
 
     /// Attribute rows, most-affected first, then by tag so the order is stable.
@@ -196,9 +467,20 @@ impl RunReport {
         }
         let mut out = String::new();
         out.push_str("# De-identification run report\n\n");
-        out.push_str(&format!("- **Run:** {}\n", self.started));
+        match &self.audit {
+            Some(audit) => {
+                out.push_str(&format!("- **Started:** {}\n", self.started));
+                out.push_str(&format!("- **Finished:** {}\n", audit.finished));
+                out.push_str(&format!("- **Operator:** {}\n", audit.operator));
+                out.push_str(&format!("- **Workstation:** {}\n", audit.workstation));
+            }
+            None => out.push_str(&format!("- **Run:** {}\n", self.started)),
+        }
         out.push_str(&format!("- **Profile:** {}\n", self.profile));
-        out.push_str(&format!("- **Destination:** {}\n", self.destination));
+        out.push_str(&format!(
+            "- **Destination:** {}\n",
+            self.destination_name()
+        ));
         out.push_str(&format!(
             "- **Instances:** {} written, {} failed\n",
             self.instances_written, self.instances_failed
@@ -224,6 +506,10 @@ impl RunReport {
             for (value, meaning) in &self.method_codes {
                 out.push_str(&format!("- `{value}` {meaning}\n"));
             }
+        }
+
+        if let Some(deface) = &self.deface {
+            out.push_str(&deface.to_markdown(&self.method_codes));
         }
 
         out.push_str("\n## Attributes\n\n");
@@ -255,22 +541,266 @@ impl RunReport {
         }
 
         if !self.failures.is_empty() {
-            out.push_str("\n## Failures\n\n");
-            out.push_str(
-                "These instances were **not** written. The SOP Instance UID is the \
-                 original one, so they can be found in the source archive.\n\n",
-            );
-            for (sop_uid, error) in &self.failures {
-                out.push_str(&format!("- `{sop_uid}` — {error}\n"));
+            out.push_str("\n## Not included\n\n");
+            out.push_str(&format!(
+                "{} instance(s) were **not** written, for the reasons below. The \
+                 report does not name them: it travels with the output, and an \
+                 original UID leads back to the source. The application listed \
+                 them when the run finished.\n\n",
+                self.failures.len()
+            ));
+            out.push_str("| Reason | Instances |\n|---|---:|\n");
+            for (reason, count) in self.failure_reasons() {
+                out.push_str(&format!("| {reason} | {count} |\n"));
             }
+        }
+
+        if let Some(audit) = &self.audit {
+            out.push_str(&self.regulatory_section(audit));
         }
 
         out.push_str(
             "\n---\n\nThis report records tags, actions and counts only — never \
              attribute values. It is evidence of what was done, not a copy of what was \
-             removed. Pixel data is not examined: burned-in identity, if any, survives.\n",
+             removed. ",
         );
+        if self.audit.is_some() {
+            out.push_str(
+                "Pixel data is not cleaned of burned-in text. The Strict preset did not \
+                 write instances that declare burned-in annotation, nor those of \
+                 ultrasound, secondary capture, photographic and projection images that \
+                 do not declare it either way; burned-in text in any other image would \
+                 survive.\n",
+            );
+        } else {
+            out.push_str(
+                "Pixel data is not examined for burned-in text: burned-in identity, if \
+                 any, survives.\n",
+            );
+        }
         out
+    }
+
+    /// Failed instances whose error mentions `marker` — the Strict refusals
+    /// name their reason in fixed words.
+    fn failures_mentioning(&self, markers: &[&str]) -> usize {
+        self.failures
+            .iter()
+            .filter(|(_, e)| markers.iter().any(|m| e.contains(m)))
+            .count()
+    }
+
+    /// How the measures of a Strict run relate to HIPAA Safe Harbor and the
+    /// GDPR, with this run's numbers. Informative: it documents what the
+    /// software did and names what it cannot decide.
+    fn regulatory_section(&self, audit: &RunAudit) -> String {
+        let deface = self.deface.clone().unwrap_or_default();
+        let burned_in = self.failures_mentioning(&["Burned In Annotation"]);
+        let not_defaced = self.failures_mentioning(&["not defaced", DEFACE_PREFIX]);
+        let pseudonym = self.failures_mentioning(&["replacement Patient ID"]);
+        let refused = self.failures.len();
+
+        let mut out = String::from("\n## Regulatory reference (informative)\n\n");
+        out.push_str(
+            "How the measures of this Strict run relate to the HIPAA Privacy Rule and the \
+             GDPR. This section documents the technical measures applied; it does not \
+             certify compliance. Whether the output is de-identified (HIPAA) or \
+             anonymous (GDPR) is decided by the covered entity or the controller, who \
+             must review what remains (last column).\n",
+        );
+
+        out.push_str("\n### HIPAA Safe Harbor, 45 CFR § 164.514(b)(2)\n\n");
+        out.push_str("| Identifier | Measure applied in this run | Remains for review |\n");
+        out.push_str("|---|---|---|\n");
+        let rows: Vec<(String, String, &str)> = vec![
+            (
+                "(A) Names".into(),
+                "Patient's Name replaced; names listed in PS3.15 Table E.1-1 emptied or \
+                 removed; names the table does not list emptied"
+                    .into(),
+                "Names in other short text attributes; burned-in text",
+            ),
+            (
+                "(B) Geographic subdivisions smaller than a state".into(),
+                "Patient's Address, Region and Country of Residence removed".into(),
+                "Free text",
+            ),
+            (
+                "(C) Dates (except year); ages over 89".into(),
+                "All dates removed or set to 19000101, the year included; birth date \
+                 and age removed"
+                    .into(),
+                "—",
+            ),
+            (
+                "(D) Telephone, (E) fax numbers, (F) e-mail addresses".into(),
+                "Patient's Telephone Numbers and Telecom Information removed".into(),
+                "Free text",
+            ),
+            (
+                "(G) Social security, (H) medical record, (I) health plan, (J) account \
+                 numbers"
+                    .into(),
+                format!(
+                    "Patient ID replaced and checked not to contain the original \
+                     ({pseudonym} instance(s) refused); Other Patient IDs, Accession \
+                     Number, Admission ID, Issuer of Patient ID and insurance plan \
+                     removed or emptied"
+                ),
+                "Free text",
+            ),
+            (
+                "(K) Certificate or license numbers, (L) vehicle identifiers".into(),
+                "Not DICOM attributes; all private attributes removed".into(),
+                "Free text",
+            ),
+            (
+                "(M) Device identifiers and serial numbers".into(),
+                "Device Serial Number, Station Name and Device UID replaced".into(),
+                "—",
+            ),
+            (
+                "(N) URLs".into(),
+                "URL attributes replaced or removed, including those the table does \
+                 not list"
+                    .into(),
+                "—",
+            ),
+            (
+                "(O) IP addresses".into(),
+                "Not DICOM attributes; all private attributes removed".into(),
+                "Free text",
+            ),
+            (
+                "(P) Biometric identifiers".into(),
+                "The face: see (Q)".into(),
+                "—",
+            ),
+            (
+                "(Q) Full-face photographs and comparable images".into(),
+                format!(
+                    "Defacing required for head and neck images. This run: {} frame(s) \
+                     of reference defaced ({} image(s) masked, {} RT Structure Set(s) \
+                     and {} Segmentation(s) clipped); {} confirmed in the viewer by the \
+                     operator to show no face; {} without a face by Body Part \
+                     Examined; {not_defaced} instance(s) not written because they were \
+                     not defaced",
+                    deface.frames_defaced,
+                    deface.images_masked,
+                    deface.rtstruct_clipped,
+                    deface.seg_clipped,
+                    deface.frames_confirmed_no_face,
+                    deface.frames_no_face,
+                ),
+                "Ears and other features; the operator's judgement of the 3-D preview \
+                 and of each confirmation",
+            ),
+            (
+                "(R) Any other unique identifying number, characteristic or code".into(),
+                "All UIDs replaced from a random seed that is not stored, so no \
+                 re-identification code is retained (§ 164.514(c)); private attributes \
+                 removed; this report names no original UID"
+                    .into(),
+                "—",
+            ),
+            (
+                "Burned-in text (any identifier)".into(),
+                format!(
+                    "Not written: instances declaring burned-in annotation, and \
+                     ultrasound, secondary capture, photographic and projection images \
+                     not declaring it ({burned_in} instance(s))"
+                ),
+                "Burned-in text in other images, e.g. CT or MR",
+            ),
+            (
+                "(b)(2)(ii) No actual knowledge of re-identifiability".into(),
+                "Cannot be established by software".into(),
+                "The covered entity",
+            ),
+        ];
+        for (identifier, measure, remains) in rows {
+            out.push_str(&format!("| {identifier} | {measure} | {remains} |\n"));
+        }
+
+        out.push_str("\n### GDPR (EU 2016/679) and BDSG\n\n");
+        out.push_str("| Reference | Relevance to this run |\n|---|---|\n");
+        let gdpr: Vec<(&str, String)> = vec![
+            (
+                "Art. 4(5), Recital 26 — pseudonymisation, anonymous information",
+                "Identity and UIDs replaced; the UID seed is not stored. Image content \
+                 (anatomy, implants, rare findings) may still allow identification; \
+                 whether the output is pseudonymised or anonymous is the controller's \
+                 decision."
+                    .into(),
+            ),
+            (
+                "Art. 5(1)(c) — data minimisation",
+                "PS3.15 Basic Application Level Confidentiality Profile without retain \
+                 options; all private attributes removed."
+                    .into(),
+            ),
+            (
+                "Art. 5(2), Art. 30 — accountability, records of processing",
+                format!(
+                    "This report: operator {}, workstation {}, run from {} to {}.",
+                    audit.operator, audit.workstation, self.started, audit.finished
+                ),
+            ),
+            (
+                "Art. 9 — health data",
+                "Unchanged by this run: if the output is personal data, it remains \
+                 health data."
+                    .into(),
+            ),
+            (
+                "Art. 25 — data protection by design and by default",
+                format!(
+                    "Locked preset; instances that could not be cleaned are not written \
+                     ({refused} instance(s))."
+                ),
+            ),
+            (
+                "Art. 32(1)(a) — security of processing",
+                "Pseudonymisation, one of the security measures the article names. \
+                 The output is not encrypted: protect it in transit and at rest."
+                    .into(),
+            ),
+            (
+                "Art. 89(1) — safeguards for research",
+                "Pseudonymisation, which the article names as a safeguard for research. \
+                 Other safeguards (ethics approval, contracts, access control) are the \
+                 controller's."
+                    .into(),
+            ),
+            (
+                "§ 22(2), § 27 BDSG",
+                "Pseudonymisation is one of the measures § 22(2) no. 6 requires for \
+                 health data, on which § 27(1) makes research without consent depend. \
+                 § 27(3) asks for anonymisation as soon as the research purpose allows, \
+                 and for anything that links back to a person to be kept apart from the \
+                 data: this report, which travels with the output, names no original \
+                 UID, and the UID seed is not stored."
+                    .into(),
+            ),
+        ];
+        for (reference, relevance) in gdpr {
+            out.push_str(&format!("| {reference} | {relevance} |\n"));
+        }
+        out
+    }
+
+    /// The report as a PDF, rendered from [`Self::to_markdown`].
+    pub fn to_pdf(&self) -> Vec<u8> {
+        let author = self
+            .audit
+            .as_ref()
+            .map(|a| a.operator.as_str())
+            .unwrap_or("");
+        super::report_pdf::markdown_to_pdf(
+            &self.to_markdown(),
+            &format!("De-identification run report — {}", self.started),
+            author,
+        )
     }
 
     /// The Modify-mode report: what changed, with values (plan-56 §1.4).
@@ -346,6 +876,76 @@ impl RunReport {
     }
 }
 
+/// How an instance's error starts when the engine or a Strict check refused
+/// it.
+pub const REFUSED_PREFIX: &str = "not written: ";
+/// How it starts when the defacing stage refused it.
+pub const DEFACE_PREFIX: &str = "defacing: ";
+
+/// Why an instance was not written, in words the report may carry into the
+/// output: the refusal's reason without any UID, and no file path — an I/O
+/// error names only what went wrong.
+pub fn failure_reason(error: &str) -> String {
+    if let Some(why) = error.strip_prefix(REFUSED_PREFIX) {
+        redact_uids(why)
+    } else if let Some(why) = error.strip_prefix(DEFACE_PREFIX) {
+        format!("defacing: {}", redact_uids(why))
+    } else if error.starts_with("open ") {
+        "the retrieved copy could not be read".to_owned()
+    } else {
+        "the file could not be written".to_owned()
+    }
+}
+
+/// Replace every UID-like run in `text` — three or more dotted numbers, or a
+/// shortened tail after `…` — with `(UID)`.
+fn redact_uids(text: &str) -> String {
+    // A run is digits and dots, optionally led by `…`.
+    fn flush(out: &mut String, run: &mut String) {
+        let tail = run.strip_prefix('…');
+        let body = tail.unwrap_or(run);
+        let has_digit = body.chars().any(|c| c.is_ascii_digit());
+        if has_digit && (tail.is_some() || body.matches('.').count() >= 2) {
+            out.push_str("(UID)");
+            // A sentence's full stop is not part of the UID.
+            if body.ends_with('.') {
+                out.push('.');
+            }
+        } else {
+            out.push_str(run);
+        }
+        run.clear();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut run = String::new();
+    for c in text.chars() {
+        if c.is_ascii_digit() || c == '.' {
+            run.push(c);
+        } else {
+            flush(&mut out, &mut run);
+            if c == '…' {
+                run.push(c);
+            } else {
+                out.push(c);
+            }
+        }
+    }
+    flush(&mut out, &mut run);
+    out
+}
+
+fn codes_line(codes: &[(String, String)]) -> String {
+    if codes.is_empty() {
+        "none".to_owned()
+    } else {
+        codes
+            .iter()
+            .map(|(value, _)| format!("`{value}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 /// A value for the report: at most [`MAX_REPORT_VALUE_CHARS`] characters.
 fn short(value: &str) -> String {
     let value = value.trim_end_matches(['\0', ' ']);
@@ -412,6 +1012,13 @@ impl DeidReport {
     pub fn note(&mut self, message: String) {
         log::debug!("de-identification: {message}");
         self.notes.push(message);
+    }
+
+    /// Refuse the object. A second reason does not replace the first.
+    pub fn refuse(&mut self, why: impl Into<String>) {
+        if self.refused.is_none() {
+            self.refused = Some(why.into());
+        }
     }
 
     /// How many attributes were acted on with `action`.
@@ -554,6 +1161,92 @@ mod tests {
     /// The report must never carry a value. `DeidChange` has no field for one,
     /// so this pins the rendered output instead: a report built from changes
     /// whose lengths differ still shows only counts and lengths.
+    /// A Strict run's report names who ran it, where and when, says what the
+    /// preset refused, and renders as a PDF.
+    #[test]
+    fn strict_report_carries_the_audit_lines() {
+        let mut run = RunReport::new(
+            "2026-10-14 09:00:00".into(),
+            "Strict (locked)".into(),
+            vec![(
+                "113100".into(),
+                "Basic Application Confidentiality Profile".into(),
+            )],
+        );
+        run.add(&instance("1.2.3", &[(PATIENT_NAME, 0, Action::Zero)], &[]));
+        run.audit = Some(RunAudit {
+            operator: r"CLINIC\jdoe".into(),
+            workstation: "WS-RT-07".into(),
+            finished: "2026-10-14 09:05:12 +02:00".into(),
+        });
+        let md = run.to_markdown();
+        assert!(md.contains(r"**Operator:** CLINIC\jdoe"), "{md}");
+        assert!(md.contains("**Workstation:** WS-RT-07"));
+        assert!(md.contains("**Finished:** 2026-10-14 09:05:12 +02:00"));
+        assert!(md.contains("Strict preset did not write"));
+        assert!(run.to_pdf().starts_with(b"%PDF-"));
+
+        // Without the audit, none of it.
+        run.audit = None;
+        let md = run.to_markdown();
+        assert!(!md.contains("Operator"));
+        assert!(md.contains("**Run:** 2026-10-14 09:00:00"));
+        assert!(!md.contains("Regulatory reference"));
+    }
+
+    /// The regulatory section maps the run onto HIPAA Safe Harbor and the
+    /// GDPR with this run's numbers, and says it certifies nothing.
+    #[test]
+    fn strict_report_has_the_regulatory_section() {
+        let mut run = RunReport::new(
+            "2026-10-14 09:00:00".into(),
+            "Strict (locked)".into(),
+            vec![],
+        );
+        run.audit = Some(RunAudit {
+            operator: r"CLINIC\jdoe".into(),
+            workstation: "WS-RT-07".into(),
+            finished: "2026-10-14 09:05:12 +02:00".into(),
+        });
+        let mut job = crate::model::deface::DefaceJob::default();
+        job.coverage.insert(
+            "1".into(),
+            crate::model::deface::ForCoverage::NoFace { confirmed: true },
+        );
+        run.deface = Some(DefaceSummary::new(&job, vec![]));
+        run.add_failure(
+            "1.2.5".into(),
+            "not written: Burned In Annotation is YES".into(),
+        );
+        run.add_failure(
+            "1.2.6".into(),
+            "not written: the image may show the face and was not defaced".into(),
+        );
+
+        let md = run.to_markdown();
+        let section = &md[md.find("## Regulatory reference").expect("section")..];
+        for expected in [
+            "164.514(b)(2)",
+            "(Q) Full-face photographs",
+            "1 confirmed in the viewer by the operator",
+            "1 instance(s) not written because they were not defaced",
+            "(1 instance(s))",
+            "Art. 25",
+            r"operator CLINIC\jdoe, workstation WS-RT-07",
+            "does not certify compliance",
+        ] {
+            assert!(
+                section.contains(expected),
+                "missing {expected:?} in {section}"
+            );
+        }
+        assert!(
+            !md.contains("1.2.5") && !md.contains("1.2.6"),
+            "the report travels with the output and names no UID"
+        );
+        assert!(run.to_pdf().starts_with(b"%PDF-"));
+    }
+
     #[test]
     fn markdown_has_the_sections_and_no_values() {
         let mut run = RunReport::new(
@@ -569,8 +1262,18 @@ mod tests {
             &[(PATIENT_NAME, 0, Action::Zero)],
             &["rule line 2: no such sequence"],
         ));
-        run.add_failure("1.2.4".into(), "open: no such file".into());
+        run.add_failure(
+            "1.2.840.99.4".into(),
+            r"open C:\temp\1.2.840.99.4.dcm: no such file".into(),
+        );
+        run.destination = std::path::Path::new("exports")
+            .join("Doe_John")
+            .join("study.zip")
+            .display()
+            .to_string();
         let md = run.to_markdown();
+        assert!(md.contains("- **Destination:** study.zip\n"), "{md}");
+        assert!(!md.contains("Doe_John"), "no path: {md}");
 
         assert!(md.contains("# De-identification run report"));
         assert!(md.contains("2026-09-02 17:00:00"));
@@ -580,11 +1283,49 @@ mod tests {
         assert!(md.contains("PatientName"), "keywords are resolved: {md}");
         assert!(md.contains("## Notes"));
         assert!(md.contains("rule line 2: no such sequence"));
-        assert!(md.contains("## Failures"));
-        assert!(md.contains("1.2.4"));
+        assert!(md.contains("## Not included"));
+        assert!(md.contains("| the retrieved copy could not be read | 1 |"));
+        assert!(!md.contains("1.2.840.99.4"), "no UID: {md}");
+        assert!(!md.contains(r"C:\temp"), "no path: {md}");
         assert!(
             md.contains("never"),
             "the closing caveat is part of the report"
+        );
+    }
+
+    /// The reasons the report may carry into the output name no UID and no
+    /// path, and refusals with the same reason are counted together.
+    #[test]
+    fn failure_reasons_carry_no_uid() {
+        assert_eq!(
+            failure_reason("not written: Burned In Annotation is YES"),
+            "Burned In Annotation is YES"
+        );
+        assert_eq!(
+            failure_reason(
+                "defacing: frame of reference …99.7 is not covered by the defacing job"
+            ),
+            "defacing: frame of reference (UID) is not covered by the defacing job"
+        );
+        assert_eq!(
+            failure_reason("not written: see 1.2.840.10008.5.1.4.1.1.7."),
+            "see (UID)."
+        );
+        assert_eq!(
+            failure_reason("defacing: ROI 3: plane at 1.5 mm …"),
+            "defacing: ROI 3: plane at 1.5 mm …"
+        );
+        assert_eq!(
+            failure_reason(r"writing D:\out\x.dcm.part: disk full"),
+            "the file could not be written"
+        );
+
+        let mut run = RunReport::new("now".into(), "Strict (locked)".into(), vec![]);
+        run.add_failure("1.2.5".into(), "not written: Burned In Annotation is YES".into());
+        run.add_failure("1.2.6".into(), "not written: Burned In Annotation is YES".into());
+        assert_eq!(
+            run.failure_reasons(),
+            vec![("Burned In Annotation is YES".to_owned(), 2)]
         );
     }
 
@@ -596,6 +1337,81 @@ mod tests {
         run.add(&instance("1.2.3", &[(PATIENT_NAME, 0, Action::Zero)], &[]));
         let md = run.to_markdown();
         assert!(!md.contains("## Notes"));
-        assert!(!md.contains("## Failures"));
+        assert!(!md.contains("## Not included"));
+    }
+
+    /// Test 30 (plan-57): the defacing section lists coverage, geometry and
+    /// counts, shortens FoR UIDs, and quotes no attribute values.
+    #[test]
+    fn report_section() {
+        use crate::model::deface::{CutPlane, DefaceJob, DefaceSpec, FillPolicy, ForCoverage};
+
+        let spec = DefaceSpec {
+            frame_of_reference_uid: "1.2.840.10008.99.3.7".into(),
+            plane: Some(CutPlane {
+                point: [0.0, -80.0, 10.0],
+                normal: [0.0, -1.0, 0.0],
+            }),
+            block: None,
+            fill: FillPolicy::Air,
+        };
+        let mut job = DefaceJob::default();
+        job.coverage.insert(
+            "1.2.840.10008.99.3.7".into(),
+            ForCoverage::Authored(spec.clone()),
+        );
+        job.coverage.insert(
+            "1.2.840.10008.99.9.1".into(),
+            ForCoverage::Registered {
+                spec,
+                from_for: "1.2.840.10008.99.3.7".into(),
+                via_regs: vec!["1.2.3".into()],
+            },
+        );
+        job.coverage
+            .insert("1.2.840.10008.99.4.4".into(), ForCoverage::WriteUnmasked);
+
+        let codes = vec![
+            ("113100".to_owned(), "Basic".to_owned()),
+            (
+                "113102".to_owned(),
+                "Clean Recognizable Visual Features".to_owned(),
+            ),
+        ];
+        let mut run = RunReport::new("now".into(), "Full".into(), vec![codes[0].clone()]);
+        run.deface = Some(DefaceSummary::new(&job, codes));
+        let mut masked = instance("1.2.1", &[(PATIENT_NAME, 0, Action::Zero)], &[]);
+        masked.deface = DefaceOutcome::Masked { pixels: 1234 };
+        run.add(&masked);
+        let mut clipped = instance("1.2.2", &[], &[]);
+        clipped.deface = DefaceOutcome::Clipped {
+            contours_cut: 7,
+            contours_removed: 2,
+        };
+        run.add(&clipped);
+        let mut seg = instance("1.2.3", &[], &[]);
+        seg.deface = DefaceOutcome::SegClipped {
+            frames: 12,
+            voxels: 900,
+        };
+        run.add(&seg);
+        let mut unmasked = instance("1.2.4", &[], &[]);
+        unmasked.deface = DefaceOutcome::WrittenUnmasked("no plane geometry".into());
+        run.add(&unmasked);
+
+        let md = run.to_markdown();
+        assert!(md.contains("## Defacing"), "{md}");
+        assert!(!md.contains("3.7") && !md.contains("9.1"), "FoR UIDs are not named");
+        assert!(md.contains("| 1 | Authored |"));
+        assert!(md.contains("| 2 | Write unmasked |"));
+        assert!(md.contains("| 3 | Registered from frame 1 via 1 rigid REG(s) |"));
+        assert!(md.contains("Write unmasked"));
+        assert!(md.contains("cut plane: point (0.0, -80.0, 10.0) mm"));
+        assert!(md.contains("| Images masked | 1 (1234 pixels) |"));
+        assert!(md.contains("7 contours cut, 2 removed"));
+        assert!(md.contains("12 frames touched, 900 voxels"));
+        assert!(md.contains("Written unmasked — no plane geometry | 1"));
+        assert!(md.contains("**Codes claimed by defaced objects:** `113100`, `113102`"));
+        assert!(md.contains("**Codes claimed by all other objects:** `113100`"));
     }
 }

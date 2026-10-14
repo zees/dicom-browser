@@ -4,6 +4,7 @@ use super::MprViewer;
 use super::types::{InfoPaneKind, MaximizedQuadrant, PaneDirtyFlags};
 
 // Submodule declarations
+mod deface_pane;
 mod dose_wash;
 mod dvh_pane;
 mod geometry_pane;
@@ -188,6 +189,14 @@ pub(super) fn show_info_sidebar(
             .show(ui, |ui| {
                 show_cursor_coordinates(viewer, ui, vol_dims, spacing, dirty);
             });
+
+        ui.separator();
+        // Open by default when the viewer was opened to author for an
+        // anonymize tab.
+        egui::CollapsingHeader::new(RichText::new("Defacing").strong().color(TEXT_PRIMARY))
+            .id_salt("mpr_sidebar_deface")
+            .default_open(viewer.deface.active)
+            .show(ui, |ui| deface_pane::show_deface_section(viewer, ui, dirty));
 
         section_divider(ui);
         ui.label(RichText::new("View Panes").strong().color(TEXT_PRIMARY));

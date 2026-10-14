@@ -1,4 +1,5 @@
 pub mod cursor;
+pub mod deface;
 pub mod deformation_field;
 pub mod extract_data;
 pub mod fluence;

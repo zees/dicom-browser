@@ -313,6 +313,9 @@ pub(super) enum TaskResult {
         sop_uid:      String,
         sop_class_uid: String,
         modality:     String,
+        /// The series' FrameOfReferenceUID, read from the same first
+        /// instance; empty when it has none (plan-57 §5.1).
+        frame_of_reference_uid: String,
     },
     /// Slice-by-slice progress while the MPR volume is being assembled.
     MprBuildProgress {
@@ -1115,8 +1118,11 @@ impl TabGroup {
 /// Stable identity of a viewer tab, never reused. Everything that refers to a
 /// tab across frames (task results, pending per-tab state) holds this, never
 /// a position in `instance_tabs`, which shifts when a tab is closed.
+///
+/// `pub(crate)` so a view can remember which tab it talks to (the defacing
+/// hand-off of plan-57 §6); only the app can make one or resolve it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(super) struct TabId(u64);
+pub(crate) struct TabId(u64);
 
 impl TabId {
     /// The first id handed out.
@@ -1128,7 +1134,7 @@ impl TabId {
     }
 
     #[cfg(test)]
-    pub(super) fn for_test(n: u64) -> TabId {
+    pub(crate) fn for_test(n: u64) -> TabId {
         TabId(n)
     }
 }
@@ -1151,8 +1157,22 @@ pub(super) struct ViewerTabInit {
 
 impl ViewerTabInit {
     pub(super) fn into_tab(self, id: TabId) -> ViewerTab {
-        let ViewerTabInit { label, detail, content, origin_address, group } = self;
-        ViewerTab { id, label, detail, content, origin_address, group, source_changed: false }
+        let ViewerTabInit {
+            label,
+            detail,
+            content,
+            origin_address,
+            group,
+        } = self;
+        ViewerTab {
+            id,
+            label,
+            detail,
+            content,
+            origin_address,
+            group,
+            source_changed: false,
+        }
     }
 }
 

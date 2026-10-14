@@ -35,7 +35,6 @@ use crate::model::{Structure3D, StructureSource};
 
 use super::dose_worker::{load_dose_as_primary, load_dose_overlay};
 use super::for_graph::{ForGraph, RegItem, parse_registration_items};
-use crate::model::matrix4::identity4;
 use super::reg_worker::build_series_volume;
 use super::rtstruct_worker::{
     ReferenceOrigin, ReferencedImage, decode_reference_images, materialize_structures,
@@ -46,6 +45,7 @@ use super::seg_worker::{
     synthesize_empty_volume,
 };
 use super::types::{BaseImageSetMsg, TaskResult};
+use crate::model::matrix4::identity4;
 
 // ── DICOM tags ────────────────────────────────────────────────────────────────
 const TAG_EVIDENCE_SEQ: Tag = Tag(0x0040, 0xA375); // CurrentRequestedProcedureEvidenceSequence

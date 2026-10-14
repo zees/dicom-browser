@@ -20,11 +20,12 @@ use crate::backend::DicomBackend;
 use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
 use crate::config::StoreLayout;
 use crate::dicomhelper::deident::{
-    DatePolicy, DeidReport, Deidentifier, JobMode, RetainUids, RunReport, UidMapper, UidMode,
-    UidSource,
+    DatePolicy, DefaceOutcome, DefaceSummary, DeidReport, Deidentifier, JobMode, RetainUids,
+    RunAudit, RunReport, UidMapper, UidMode, UidSource,
 };
 use crate::dicomhelper::store_layout::{PathParts, relative_dirs, sanitize, sanitize_or};
 use crate::dicomhelper::write::write_atomic;
+use crate::model::deface::DefaceJob;
 use crate::ui::anonymize_tab::{AnonMsg, AnonymizeItem, AnonymizeRequest, Destination};
 
 use super::types::{Rewrite, RewriteTargets, TaskResult};
@@ -57,6 +58,7 @@ pub(super) fn run_anonymize_worker(
         &request.config,
         request.earliest_study_date.as_deref(),
         &request.patient_id,
+        request.deface.clone(),
     ) {
         Ok(engine) => engine,
         Err(e) => {
@@ -110,6 +112,16 @@ pub(super) fn run_anonymize_worker(
             .collect(),
     );
     run.mode = engine.mode();
+    if let Some(job) = engine.deface_job() {
+        run.deface = Some(DefaceSummary::new(
+            job,
+            engine
+                .deface_method_codes()
+                .into_iter()
+                .map(|(value, meaning)| (value.to_owned(), meaning.to_owned()))
+                .collect(),
+        ));
+    }
     let mut zip_entries: Vec<ZipEntry> = Vec::new();
     // Files a *replace* run removed or wrote, and the SOP UIDs involved, for
     // the targeted re-index afterwards.
@@ -140,8 +152,14 @@ pub(super) fn run_anonymize_worker(
             }
             Err(e) => {
                 log::warn!("anonymize {}: {e}", item.sop_uid);
+                if e.starts_with(DEFACE_FAILURE)
+                    && let Some(deface) = run.deface.as_mut()
+                {
+                    deface.failed += 1;
+                }
                 run.add_failure(item.sop_uid.clone(), e.clone());
                 let _ = tab_tx.send(AnonMsg::InstanceError {
+                    series_uid: item.series_uid.clone(),
                     sop_uid: item.sop_uid.clone(),
                     error: e,
                 });
@@ -154,29 +172,48 @@ pub(super) fn run_anonymize_worker(
         notify();
     }
 
-    // ── Zip, if that is the destination ───────────────────────────────────
-    let destination_label = match (&request.destination, zip_dest) {
-        (Destination::ReplaceOriginals, _) => "the source folder".to_owned(),
-        (Destination::Folder(root), _) => root.display().to_string(),
-        (Destination::Zip(_), Some(dest)) => {
-            let (zip_tx, zip_rx) = std::sync::mpsc::channel::<ZipResult>();
-            let label = dest.display().to_string();
-            run_zip(zip_entries, dest, zip_tx, notify);
-            // `run_zip` is synchronous here, so its messages are all waiting.
-            let mut zip_error = None;
-            while let Ok(msg) = zip_rx.try_recv() {
-                if let ZipResult::Error(e) = msg {
-                    zip_error = Some(e);
-                }
-            }
-            if let Some(e) = zip_error {
-                fail(format!("writing the archive: {e}"));
-                return;
-            }
-            label
-        }
-        (Destination::Zip(dest), None) => dest.display().to_string(),
+    run.destination = match &request.destination {
+        Destination::ReplaceOriginals => "the source folder".to_owned(),
+        Destination::Folder(root) => root.display().to_string(),
+        Destination::Zip(dest) => dest.display().to_string(),
     };
+
+    // ── A Strict run's report goes with the output ───────────────────────
+    // Into the folder, or into the zip as one more entry — without being
+    // asked. Strict never replaces the originals, so there is always a root.
+    let strict_pdf = engine.config().is_strict().then(|| strict_report(&mut run));
+    if let (Some(report), Some(root)) = (&strict_pdf, out_root.as_deref()) {
+        let entries = zip_dest.is_some().then_some(&mut zip_entries);
+        place_strict_report(&mut run, report, root, entries);
+    }
+
+    // ── Zip, if that is the destination ───────────────────────────────────
+    if let Some(dest) = zip_dest {
+        let (zip_tx, zip_rx) = std::sync::mpsc::channel::<ZipResult>();
+        run_zip(zip_entries, dest, zip_tx, notify);
+        // `run_zip` is synchronous here, so its messages are all waiting.
+        let mut zip_error = None;
+        while let Ok(msg) = zip_rx.try_recv() {
+            if let ZipResult::Error(e) = msg {
+                zip_error = Some(e);
+            }
+        }
+        // The staged copies are in the archive now, or the archive failed:
+        // either way they must not stay behind in the temp folder.
+        if let Some(stage) = &out_root {
+            let _ = std::fs::remove_dir_all(stage);
+        }
+        if let Some(e) = zip_error {
+            // The report must not be lost with the archive.
+            let saved = strict_pdf
+                .as_ref()
+                .and_then(|(name, bytes)| save_report_fallback(name, bytes).ok())
+                .map(|path| format!(" The run report was saved to {}.", path.display()))
+                .unwrap_or_default();
+            fail(format!("writing the archive: {e}.{saved}"));
+            return;
+        }
+    }
 
     // Replacing rewrote the archive under the browser's feet: the index still
     // holds the original patient name and id until it learns otherwise, so it
@@ -201,12 +238,101 @@ pub(super) fn run_anonymize_worker(
         });
     }
 
-    run.destination = destination_label;
     let _ = tab_tx.send(AnonMsg::Done {
         report: Box::new(run),
     });
     notify();
 }
+
+/// Stamp the Strict run's report with who ran it, where and when, and render
+/// it. Returns the PDF's file name and bytes.
+fn strict_report(run: &mut RunReport) -> (String, Vec<u8>) {
+    let now = chrono::Local::now();
+    run.audit = Some(RunAudit {
+        operator: crate::os_identity::operator_name(),
+        workstation: crate::os_identity::workstation_name(),
+        finished: now.format("%Y-%m-%d %H:%M:%S %:z").to_string(),
+    });
+    let name = now
+        .format("deidentification-report_%Y%m%d-%H%M%S.pdf")
+        .to_string();
+    (name, run.to_pdf())
+}
+
+/// Where a Strict report goes when the output cannot take it: the
+/// configuration folder, so the evidence of a run is never lost.
+fn save_report_fallback(name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let path = crate::config::config_dir()
+        .join("deidentification-reports")
+        .join(name);
+    let written = write_new_file(&path, bytes)?;
+    log::info!("de-identification report saved to {}", written.display());
+    Ok(written)
+}
+
+/// Put a Strict run's report into the output: into the folder, or into the
+/// zip's staging folder with an entry for the archive. Records where it went
+/// in `run.saved_pdf`; the configuration folder catches a failure.
+fn place_strict_report(
+    run: &mut RunReport,
+    report: &(String, Vec<u8>),
+    out_root: &Path,
+    zip_entries: Option<&mut Vec<ZipEntry>>,
+) {
+    let (name, bytes) = report;
+    run.saved_pdf = Some(match write_new_file(&out_root.join(name), bytes) {
+        Ok(written) => {
+            let file_name = written
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| name.clone());
+            match zip_entries {
+                Some(entries) => {
+                    entries.push(ZipEntry {
+                        archive_path: file_name.clone(),
+                        source: written,
+                    });
+                    Ok(format!("{file_name} in {}", run.destination))
+                }
+                None => Ok(written.display().to_string()),
+            }
+        }
+        Err(e) => match save_report_fallback(name, bytes) {
+            Ok(path) => Ok(format!(
+                "{} (the output could not take it: {e})",
+                path.display()
+            )),
+            Err(e2) => Err(format!("{e}; {e2}")),
+        },
+    });
+}
+
+/// Write `bytes` to `path`, or beside it with a counter when a file of that
+/// name already exists — a report is never overwritten. Returns the path
+/// actually written.
+fn write_new_file(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let mut candidate = path.to_path_buf();
+    let mut n = 2;
+    while candidate.exists() {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        candidate = path.with_file_name(format!("{stem}-{n}.pdf"));
+        n += 1;
+    }
+    let tmp = candidate.with_extension("pdf.part");
+    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &candidate).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", candidate.display())
+    })?;
+    Ok(candidate)
+}
+
+/// Prefix of the error an instance fails with when the defacing stage refused
+/// it; the run report counts those apart.
+const DEFACE_FAILURE: &str = crate::dicomhelper::deident::report::DEFACE_PREFIX;
 
 /// One engine for a job. `ShiftToAnchor` needs the scope's earliest study date
 /// and `ShiftRandom` the patient id; neither is knowable from one object, so
@@ -215,6 +341,7 @@ fn build_engine(
     config: &crate::dicomhelper::deident::DeidConfig,
     earliest_study_date: Option<&str>,
     patient_id: &str,
+    deface: Option<DefaceJob>,
 ) -> Result<Deidentifier, String> {
     let uids: Arc<dyn UidSource> = match &config.uids {
         UidMode::Retain => Arc::new(RetainUids),
@@ -229,16 +356,20 @@ fn build_engine(
     // The tab disables the run button while a rule fails to parse, so this is
     // a belt-and-braces path; report it rather than running a job that
     // quietly ignores a rule the operator wrote.
-    Deidentifier::new(config.clone(), uids, dates).map_err(|errors| {
-        format!(
-            "rules do not parse: {}",
-            errors
-                .iter()
-                .map(|e| e.to_string())
-                .collect::<Vec<_>>()
-                .join("; ")
-        )
-    })
+    Deidentifier::new(config.clone(), uids, dates)
+        .map_err(|errors| {
+            format!(
+                "rules do not parse: {}",
+                errors
+                    .iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        })?
+        // The tab disables the run while defacing meets Retain UIDs; this is
+        // the engine refusing it anyway.
+        .with_deface(deface)
 }
 
 /// Run the job's engine on one retrieved instance and report what it would
@@ -253,18 +384,41 @@ pub(super) fn run_preview(request: crate::ui::anonymize_tab::PreviewRequest, ctx
             &request.config,
             request.earliest_study_date.as_deref(),
             &request.patient_id,
+            request.deface.clone(),
         )?;
         let mut obj = crate::dicomhelper::open::open_lenient(&request.item.path)
             .map_err(|e| format!("open {}: {e}", request.item.path.display()))?;
         let before = build_tree(&obj);
         let report = engine.apply(&mut obj);
         let after = build_tree(&obj);
+        let mut notes = report.notes;
+        if let Some(why) = &report.refused {
+            notes.push(format!("the run would not write this object: {why}"));
+        }
+        // The preview lists attributes, not pixels; say what defacing did.
+        match &report.deface {
+            DefaceOutcome::NotApplicable => {}
+            DefaceOutcome::Failed(why) => notes.push(format!("defacing would refuse it: {why}")),
+            other => notes.push(format!("defacing: {other:?}")),
+        }
         Ok(PreviewOutcome {
             lines: crate::dicomhelper::diff::change_lines(&before, &after),
-            notes: report.notes,
+            notes,
         })
     })();
     let _ = request.tx.send(result);
+    ctx.request_repaint();
+}
+
+/// The defacing header pass (plan-57 §4.2): classify every retrieved instance
+/// and read the REGs in the scope, without decoding any pixels.
+pub(super) fn run_header_scan(
+    request: crate::ui::anonymize_tab::HeaderScanRequest,
+    ctx: egui::Context,
+) {
+    let _guard = Arc::clone(&request.temp_guard);
+    let scan = super::deface_coverage::scan_headers(&request.items);
+    let _ = request.tx.send(scan);
     ctx.request_repaint();
 }
 
@@ -329,6 +483,19 @@ fn anonymize_one(
     let mut obj = crate::dicomhelper::open::open_lenient(&item.path)
         .map_err(|e| format!("open {}: {e}", item.path.display()))?;
     let report = engine.apply(&mut obj);
+    // An object the defacing stage refused is not written — neither as it was
+    // nor half-done (plan-57 §3.2).
+    if let DefaceOutcome::Failed(why) = &report.deface {
+        return Err(format!("{DEFACE_FAILURE}{why}"));
+    }
+    // Nor one the engine could not finish cleanly, or a check of the Strict
+    // preset refused.
+    if let Some(why) = &report.refused {
+        return Err(format!(
+            "{}{why}",
+            crate::dicomhelper::deident::report::REFUSED_PREFIX
+        ));
+    }
 
     match (out_root, originals) {
         // Replace. With new UIDs the file is renamed (a file named after a UID
@@ -518,6 +685,43 @@ mod tests {
     use super::*;
     use dicom_core::{DataElement, Tag, VR};
     use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
+
+    /// Into a folder, the report is a file in it; into a zip, it is also an
+    /// entry at the archive's root.
+    #[test]
+    fn strict_report_goes_with_the_output() {
+        let dir = std::env::temp_dir().join(format!("anon_place_{}", uuid::Uuid::new_v4()));
+        let report = ("report.pdf".to_owned(), b"%PDF-".to_vec());
+
+        let mut run = RunReport::default();
+        run.destination = dir.display().to_string();
+        place_strict_report(&mut run, &report, &dir, None);
+        assert!(dir.join("report.pdf").exists());
+        assert!(matches!(&run.saved_pdf, Some(Ok(p)) if p.ends_with("report.pdf")));
+
+        let mut entries = Vec::new();
+        let mut zipped = RunReport::default();
+        zipped.destination = "trial.zip".into();
+        place_strict_report(&mut zipped, &report, &dir, Some(&mut entries));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].archive_path, "report-2.pdf", "never overwritten");
+        assert!(matches!(&zipped.saved_pdf, Some(Ok(p)) if p == "report-2.pdf in trial.zip"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A report of the same name is never overwritten.
+    #[test]
+    fn reports_are_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("anon_report_{}", uuid::Uuid::new_v4()));
+        let path = dir.join("report.pdf");
+        let first = write_new_file(&path, b"one").unwrap();
+        let second = write_new_file(&path, b"two").unwrap();
+        assert_eq!(first, path);
+        assert_eq!(second, dir.join("report-2.pdf"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        assert!(!dir.join("report.pdf.part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn file(sop: &str, name: &str) -> dicom_object::DefaultDicomObject {
         let obj = InMemDicomObject::from_element_iter(vec![

@@ -341,6 +341,157 @@ fn provenance_stamp() {
     assert!(method.contains("Basic Application Confidentiality Profile"));
 }
 
+/// The `(code value, purpose code)` of each Contributing Equipment item.
+fn contributing_equipment(obj: &DefaultDicomObject) -> Vec<(String, Vec<String>)> {
+    let text = |item: &InMemDicomObject, tag| {
+        item.element_opt(tag)
+            .ok()
+            .flatten()
+            .and_then(|e| e.value().to_str().ok())
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default()
+    };
+    obj.element_opt(Tag(0x0018, 0xA001))
+        .ok()
+        .flatten()
+        .and_then(|e| e.value().items().map(|items| items.to_vec()))
+        .unwrap_or_default()
+        .iter()
+        .map(|item| {
+            let purposes = item
+                .element_opt(Tag(0x0040, 0xA170))
+                .ok()
+                .flatten()
+                .and_then(|e| e.value().items())
+                .unwrap_or_default()
+                .iter()
+                .map(|code| text(code, Tag(0x0008, 0x0100)))
+                .collect();
+            (text(item, Tag(0x0008, 0x1090)), purposes)
+        })
+        .collect()
+}
+
+/// PS3.15 E.1.1: the de-identifying equipment is recorded in the Contributing
+/// Equipment Sequence — appended, so earlier contributors and earlier runs stay.
+#[test]
+fn records_deidentifying_equipment() {
+    let mut obj = phi_object();
+    engine(DeidConfig::default()).apply(&mut obj);
+    let ours = ("DICOM Browser".to_owned(), vec!["109104".to_owned()]);
+    assert_eq!(contributing_equipment(&obj), vec![ours.clone()]);
+
+    // Even settings that claim no profile still de-identified something.
+    engine(DeidConfig::preset(Preset::Pseudonymize)).apply(&mut obj);
+    assert_eq!(contributing_equipment(&obj), vec![ours.clone(), ours]);
+
+    // Modify claims nothing, so it records nothing.
+    let mut obj = phi_object();
+    engine(DeidConfig::preset(Preset::Modify)).apply(&mut obj);
+    assert!(contributing_equipment(&obj).is_empty());
+}
+
+/// Date attributes Table E.1-1 does not list — StudyUpdateDateTime (0008,041F),
+/// ExpiryDate (0014,1020) — must not keep their real values when no temporal
+/// option is in effect. With one they follow it like every other date.
+#[test]
+fn unlisted_dates_follow_the_date_policy() {
+    let with_unlisted = || {
+        let mut obj = phi_object();
+        obj.put(str_el(Tag(0x0008, 0x041F), VR::DT, "20240115101530"));
+        obj.put(seq_el(
+            Tag(0x0008, 0x1115),
+            vec![InMemDicomObject::from_element_iter(vec![str_el(
+                Tag(0x0014, 0x1020),
+                VR::DA,
+                "20240115",
+            )])],
+        ));
+        obj
+    };
+    let nested_date = |obj: &DefaultDicomObject| {
+        obj.get(Tag(0x0008, 0x1115))
+            .and_then(|e| e.items())
+            .and_then(|items| items.first())
+            .and_then(|item| item.get(Tag(0x0014, 0x1020)))
+            .and_then(|e| e.to_str().ok())
+            .map(|s| s.trim().to_owned())
+    };
+
+    let mut obj = with_unlisted();
+    engine(DeidConfig::default()).apply(&mut obj);
+    assert_eq!(
+        text_at(&obj, Tag(0x0008, 0x041F)).as_deref(),
+        Some("19000101000000")
+    );
+    assert_eq!(nested_date(&obj).as_deref(), Some("19000101"));
+
+    let mut obj = with_unlisted();
+    engine(DeidConfig {
+        dates: DateMode::Keep,
+        ..Default::default()
+    })
+    .apply(&mut obj);
+    assert_eq!(
+        text_at(&obj, Tag(0x0008, 0x041F)).as_deref(),
+        Some("20240115101530")
+    );
+    assert_eq!(nested_date(&obj).as_deref(), Some("20240115"));
+
+    let mut obj = with_unlisted();
+    engine(DeidConfig {
+        dates: DateMode::ShiftFixed { days: -30 },
+        ..Default::default()
+    })
+    .apply(&mut obj);
+    assert_eq!(
+        text_at(&obj, Tag(0x0008, 0x041F)).as_deref(),
+        Some("20231216101530")
+    );
+    assert_eq!(nested_date(&obj).as_deref(), Some("20231216"));
+}
+
+/// (0028,0303) states what happened to the dates, on objects with pixel data
+/// only, and a stale value from the source never survives.
+#[test]
+fn longitudinal_temporal_information_modified() {
+    const TAG: Tag = Tag(0x0028, 0x0303);
+    let image = || {
+        let mut obj = phi_object();
+        obj.put(DataElement::new(
+            Tag(0x7FE0, 0x0010),
+            VR::OB,
+            PrimitiveValue::from(vec![0u8; 8]),
+        ));
+        obj.put(str_el(TAG, VR::CS, "UNMODIFIED"));
+        obj
+    };
+    for (dates, expected) in [
+        (DateMode::Remove, "REMOVED"),
+        (DateMode::ShiftFixed { days: -30 }, "MODIFIED"),
+        (DateMode::Keep, "UNMODIFIED"),
+    ] {
+        let mut obj = image();
+        engine(DeidConfig {
+            dates,
+            ..Default::default()
+        })
+        .apply(&mut obj);
+        assert_eq!(text_at(&obj, TAG).as_deref(), Some(expected), "{dates:?}");
+    }
+
+    // No pixel data, no General Image module: nothing is claimed.
+    let mut obj = phi_object();
+    obj.put(str_el(TAG, VR::CS, "UNMODIFIED"));
+    engine(DeidConfig::default()).apply(&mut obj);
+    assert!(obj.get(TAG).is_none());
+
+    // Modify claims nothing about dates and leaves the attribute as read.
+    let mut obj = image();
+    engine(DeidConfig::preset(Preset::Modify)).apply(&mut obj);
+    assert_eq!(text_at(&obj, TAG).as_deref(), Some("UNMODIFIED"));
+}
+
 /// Settings that keep every private attribute, or the real birth date, do not
 /// implement the Basic Profile — and the objects must not say they do.
 #[test]
@@ -1707,5 +1858,151 @@ fn rule_text_runs_after_the_table() {
     assert_eq!(
         text_at(&obj, Tag(0x0008, 0x1030)).as_deref(),
         Some("from text")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Strict preset
+// ---------------------------------------------------------------------------
+
+/// A Strict engine with an (empty) defacing job, as the tab always provides.
+fn strict_engine(patient_id: &str) -> Deidentifier {
+    let mut config = DeidConfig::preset(Preset::Strict);
+    config.patient_id = ReplaceMode::Fixed(patient_id.to_owned());
+    engine(config)
+        .with_deface(Some(DefaceJob::default()))
+        .expect("Strict defaces")
+}
+
+/// Strict retains nothing beyond the Basic Profile: sex goes with the other
+/// characteristics, and the only code claimed is the profile's own.
+#[test]
+fn strict_claims_the_basic_profile_alone() {
+    let mut obj = phi_object();
+    strict_engine("SUBJ-001").apply(&mut obj);
+
+    assert_eq!(text_at(&obj, Tag(0x0010, 0x0040)).as_deref(), Some(""));
+    assert!(
+        obj.element_opt(Tag(0x0010, 0x1010))
+            .ok()
+            .flatten()
+            .is_none()
+    );
+    assert_eq!(text_at(&obj, Tag(0x0010, 0x0030)).as_deref(), Some(""));
+    assert_eq!(
+        text_at(&obj, Tag(0x0010, 0x0020)).as_deref(),
+        Some("SUBJ-001")
+    );
+    // The fixture is not defaced (it has no plane geometry), so no 113102.
+    assert_eq!(method_codes(&obj), vec!["113100".to_owned()]);
+    assert_eq!(text_at(&obj, Tag(0x0012, 0x0062)).as_deref(), Some("YES"));
+}
+
+/// A pseudonym that still carries the original Patient ID is refused, so the
+/// object is not written.
+#[test]
+fn strict_refuses_a_pseudonym_containing_the_original() {
+    let mut obj = phi_object();
+    let report = strict_engine(&format!("trial-{}", PHI_ID.to_lowercase())).apply(&mut obj);
+    let why = report.refused.expect("refused");
+    assert!(why.contains("contains the original"), "{why}");
+}
+
+/// Names and free text the table does not list are gone under Strict, at any
+/// depth, and kept by Full, which follows the table alone.
+#[test]
+fn strict_strips_unlisted_names_and_text() {
+    // TextValue is not in Table E.1-1. (0018,9506) stands in for a PN
+    // attribute newer than the table: the engine goes by the element's VR.
+    // Retrieve URL is not listed either, and a URL can name the patient.
+    let unlisted_pn = Tag(0x0018, 0x9506);
+    let text_value = Tag(0x0040, 0xA160);
+    let retrieve_url = Tag(0x0008, 0x1190);
+    let build = || {
+        let mut obj = phi_object();
+        obj.put(str_el(text_value, VR::UT, PHI_NAME));
+        obj.put(str_el(
+            retrieve_url,
+            VR::UR,
+            "https://pacs.example.org/studies/DOE^JOHN",
+        ));
+        obj.put(seq_el(
+            Tag(0x0008, 0x1115),
+            vec![InMemDicomObject::from_element_iter(vec![str_el(
+                unlisted_pn,
+                VR::PN,
+                PHI_NAME,
+            )])],
+        ));
+        obj
+    };
+
+    let mut strict = build();
+    strict_engine("SUBJ-001").apply(&mut strict);
+    let mut values = Vec::new();
+    all_values(&strict, &mut values);
+    assert!(
+        !values.iter().any(|v| v.contains("DOE")),
+        "a name survived Strict: {values:?}"
+    );
+    assert!(strict.element_opt(text_value).ok().flatten().is_none());
+    assert!(strict.element_opt(retrieve_url).ok().flatten().is_none());
+
+    let mut full = build();
+    engine(DeidConfig::preset(Preset::Full)).apply(&mut full);
+    assert_eq!(text_at(&full, text_value).as_deref(), Some(PHI_NAME));
+    assert!(full.element_opt(retrieve_url).ok().flatten().is_some());
+}
+
+/// Burned In Annotation YES is refused; the object is not written.
+#[test]
+fn strict_refuses_burned_in_annotation() {
+    let mut obj = phi_object();
+    obj.put(str_el(Tag(0x0028, 0x0301), VR::CS, "YES"));
+    obj.put(DataElement::new(
+        Tag(0x7FE0, 0x0010),
+        VR::OW,
+        PrimitiveValue::U16(vec![0u16; 4].into()),
+    ));
+    let report = strict_engine("SUBJ-001").apply(&mut obj);
+    assert_eq!(
+        report.refused.as_deref(),
+        Some("Burned In Annotation is YES")
+    );
+}
+
+/// Strict without a defacing job refuses anything defacing has a view on.
+#[test]
+fn strict_without_a_defacing_job_refuses_images() {
+    let mut config = DeidConfig::preset(Preset::Strict);
+    config.patient_id = ReplaceMode::Fixed("SUBJ-001".to_owned());
+    let mut obj = phi_object();
+    let report = engine(config).apply(&mut obj);
+    let why = report.refused.expect("refused");
+    assert!(why.contains("defacing job"), "{why}");
+}
+
+/// Past the nesting limit, an object is refused in every mode: what lies
+/// below was not processed.
+#[test]
+fn nesting_past_the_limit_is_refused() {
+    let mut item =
+        InMemDicomObject::from_element_iter(vec![str_el(Tag(0x0010, 0x0010), VR::PN, PHI_NAME)]);
+    for _ in 0..40 {
+        item = InMemDicomObject::from_element_iter(vec![seq_el(Tag(0x0008, 0x1115), vec![item])]);
+    }
+    let mut obj = phi_object();
+    obj.put(seq_el(Tag(0x0008, 0x1115), vec![item]));
+    let report = engine(DeidConfig::preset(Preset::Full)).apply(&mut obj);
+    let why = report.refused.expect("refused");
+    assert!(why.contains("nested deeper"), "{why}");
+
+    // An ordinary object is not.
+    let mut plain = phi_object();
+    assert!(
+        engine(DeidConfig::preset(Preset::Full))
+            .apply(&mut plain)
+            .refused
+            .is_none()
     );
 }

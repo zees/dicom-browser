@@ -45,6 +45,9 @@ pub(super) struct InstanceResult {
     /// What kind of MR acquisition this is (plan-38) — `None` for every other
     /// modality, where the question does not arise.
     pub mr: Option<MrAcquisition>,
+    /// FrameOfReferenceUID (0020,0052); empty when absent. The defacing tool
+    /// (plan-57) names the frame its geometry is in.
+    pub frame_of_reference_uid: String,
 }
 
 /// Decode all frames from an in-memory DICOM object.
@@ -189,6 +192,13 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
 
     let mr = (modality.as_deref() == Some("MR")).then(|| mr_acquisition(&obj));
 
+    let frame_of_reference_uid = obj
+        .element_opt(Tag(0x0020, 0x0052))
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
+        .unwrap_or_default();
+
     Ok(InstanceResult {
         instance_number,
         frames,
@@ -200,6 +210,7 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
         sop_uid,
         sop_class_uid,
         mr,
+        frame_of_reference_uid,
     })
 }
 
@@ -334,6 +345,7 @@ pub(super) fn decode_series_frames(
                 sop_uid,
                 sop_class_uid,
                 mr,
+                frame_of_reference_uid,
             }) => {
                 retrieved += 1;
                 let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
@@ -355,6 +367,7 @@ pub(super) fn decode_series_frames(
                         sop_uid: sop_uid.clone(),
                         sop_class_uid: sop_class_uid.clone(),
                         modality: modality.clone().unwrap_or_default(),
+                        frame_of_reference_uid: frame_of_reference_uid.clone(),
                     });
                     native_ref_sent = true;
                 }
@@ -419,10 +432,7 @@ pub(super) fn decode_series_frames(
                 ctx.request_repaint();
             }
             Err(err) => {
-                let _ = tx.send(TaskResult::SeriesViewerError {
-                    tab_id,
-                    error: err,
-                });
+                let _ = tx.send(TaskResult::SeriesViewerError { tab_id, error: err });
                 ctx.request_repaint();
                 return;
             }

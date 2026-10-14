@@ -182,7 +182,10 @@ fn rt_image_from_object(sop_uid: &str, obj: &DefaultDicomObject) -> Result<RtIma
         ),
     };
 
-    let plane = match str_at(obj, TAG_RT_IMAGE_PLANE).to_ascii_uppercase().as_str() {
+    let plane = match str_at(obj, TAG_RT_IMAGE_PLANE)
+        .to_ascii_uppercase()
+        .as_str()
+    {
         "NON_NORMAL" => RtImagePlane::NonNormal,
         "NORMAL" | "" => RtImagePlane::Normal,
         other => {
@@ -190,8 +193,8 @@ fn rt_image_from_object(sop_uid: &str, obj: &DefaultDicomObject) -> Result<RtIma
             RtImagePlane::Normal
         }
     };
-    let window = super::frame_decode::window_from_header(obj)
-        .unwrap_or_else(|| percentile_window(&pixels));
+    let window =
+        super::frame_decode::window_from_header(obj).unwrap_or_else(|| percentile_window(&pixels));
     // −1: higher values mean less beam intensity. Applied on top of the
     // photometric interpretation, so the two cancel when both say "invert".
     let negative_sign = obj

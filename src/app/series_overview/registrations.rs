@@ -27,8 +27,8 @@ use crate::preview_cache::{CachedRegistration, PreviewCache};
 use crate::app::deformable_reg::{series_outside, split_items};
 use crate::app::for_graph::read_item_matrix;
 use crate::app::reg_worker::build_reference_maps;
-use crate::model::matrix4::is_identity;
 use crate::app::types::TaskResult;
+use crate::model::matrix4::is_identity;
 
 const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
 const TAG_SERIES_DATE: Tag = Tag(0x0008, 0x0021);
@@ -360,7 +360,11 @@ fn deformable_sides(
     sop_to_series: &HashMap<String, String>,
 ) -> Result<(RegSide, RegSide), String> {
     let items = split_items(obj, own_frame)?;
-    let moving = side_of(items.source, TAG_SOURCE_FRAME_OF_REFERENCE_UID, sop_to_series);
+    let moving = side_of(
+        items.source,
+        TAG_SOURCE_FRAME_OF_REFERENCE_UID,
+        sop_to_series,
+    );
     let fixed = items
         .registered
         .map(|it| side_of(it, TAG_SOURCE_FRAME_OF_REFERENCE_UID, sop_to_series));

@@ -1,4 +1,5 @@
 mod anonymize_actions;
+mod deface_actions;
 mod delete_actions;
 mod download_actions;
 mod fhir_actions;
@@ -20,18 +21,16 @@ use crate::backend::LoadState;
 use crate::backend::references::RefsLoadState;
 use crate::model::RtDoseInfo;
 use crate::ui::attribute_editor::AttributeEditorDialog;
-use crate::ui::mpr_viewer::{LoadedInstanceRef, MprViewer};
+use crate::ui::mpr_viewer::LoadedInstanceRef;
 use crate::ui::structure_view::StructureViewContent;
 use crate::ui::tree_view::{TreeAction, TreeSelection};
 
 use super::DicomBrowserApp;
 use super::dose_worker::{FirstImageGate, load_dose_selection};
-use super::series_worker::decode_series_frames;
 use super::tree_update::StudyKey;
 use super::types::{
     DiffSelection, DiffSource, SpecializedViewAction, TabContent, TaskResult, ViewerTabInit,
 };
-use viewer_open::patient_info_of;
 
 /// The instance-level action that opens `viewer` for one instance of a series.
 /// `None` for the whole-series viewers, which are not addressed per instance.
@@ -147,77 +146,7 @@ impl DicomBrowserApp {
                             continue;
                         }
                     }
-                    let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
-                    let study_uid = study.study_instance_uid.clone();
-                    let series = &study.series[ri];
-                    let series_uid = series.series_instance_uid.clone();
-                    let series_desc = series.series_description.clone();
-                    let series_date = series.series_date.clone();
-                    let series_time = series.series_time.clone();
-                    let modality = series.modality.clone();
-
-                    // Deduplicate by series UID
-                    let already_open = self.instance_tabs.iter().position(|t| {
-                        matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == series_uid)
-                    });
-                    if let Some(idx) = already_open {
-                        self.active_tab = idx;
-                        self.show_viewer = true;
-                        continue;
-                    }
-
-                    let tab_label = if series_desc.is_empty() {
-                        modality.clone()
-                    } else {
-                        series_desc.clone()
-                    };
-                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
-                    let mut mpr_viewer = MprViewer::new(patient_info_of(patient));
-                    // The series-metadata modality is also a fine hint for the
-                    // streaming-build path; the worker will also send a
-                    // SeriesViewerModality message but seeding here avoids the
-                    // race when the build kicks off before the message lands.
-                    if !modality.is_empty() {
-                        mpr_viewer.pending.modality = Some(modality.clone());
-                    }
-                    if !series_desc.is_empty() {
-                        mpr_viewer.series_description = Some(series_desc.clone());
-                    }
-                    mpr_viewer.series_date = series_date;
-                    mpr_viewer.series_time = series_time;
-                    // Use the known count if instances are already loaded;
-                    // otherwise 0 (updated as frames arrive).
-                    let total_instances = series.instances.len();
-
-                    let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
-                        origin_address: self.active_origin_address(),
-                        group: self.patient_group(pi),
-                        label: tab_label,
-                        detail: None,
-                        content: TabContent::Mpr {
-                            series_uid: series_uid.clone(),
-                            viewer: Box::new(mpr_viewer),
-                            loading: true,
-                            total_frames: 0,
-                            retrieved_instances: 0,
-                            total_instances,
-                            reg_sop_uid: None,
-                        },
-                    });
-                    self.active_tab = tab_idx;
-                    self.show_viewer = true;
-
-                    let tx = self.task_tx.clone();
-                    let ctx = ui.ctx().clone();
-                    let backend = Arc::clone(
-                        self.browser_tabs[self.active_browser]
-                            .backend
-                            .as_ref()
-                            .unwrap(),
-                    );
-                    std::thread::spawn(move || {
-                        decode_series_frames(backend, study_uid, series_uid, tab_id, tx, ctx);
-                    });
+                    self.open_series_mpr(pi, si, ri, ui.ctx());
                 }
                 TreeAction::LoadSeries(pi, si) => {
                     if self.browser_tabs[self.active_browser].patients[pi].studies[si].load_state
@@ -814,8 +743,7 @@ impl DicomBrowserApp {
                         let selection = initial_selection;
                         // With a structure set its CT loads alongside: hold the
                         // dose's pixel conversion until the first image is up.
-                        let gate = match self.tab_by_id_mut(tab_id).map(|t| &mut t.content)
-                        {
+                        let gate = match self.tab_by_id_mut(tab_id).map(|t| &mut t.content) {
                             Some(TabContent::Mpr { viewer, .. })
                                 if has_rtstruct && viewer.volume.is_none() =>
                             {

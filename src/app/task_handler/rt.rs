@@ -11,7 +11,9 @@ use crate::ui::mpr_viewer::{BaseImageSet, BaseSetState};
 
 use super::super::DicomBrowserApp;
 use super::super::tab_ids::tab_mut;
-use super::super::types::{BaseImageSetMsg, PatientTag, RtBundleUpdate, TabContent, TabGroup, TabId};
+use super::super::types::{
+    BaseImageSetMsg, PatientTag, RtBundleUpdate, TabContent, TabGroup, TabId,
+};
 
 impl DicomBrowserApp {
     pub(super) fn on_structures3d_ready(

@@ -87,6 +87,12 @@ pub(super) fn draw_structure_hover_overlay(
     let Some(t) = transform else {
         return OverlayHover::default();
     };
+    // While the defacing preview is on, contours are drawn through the same
+    // clip as the image (display only; `structures` is untouched).
+    let clip_spec = viewer.deface_preview_display_spec();
+    let clip = clip_spec
+        .as_ref()
+        .map(|spec| move |p: [f32; 3]| super::super::deface::display_masks(spec, p));
     draw_structure_overlays(
         painter,
         &viewer.structures,
@@ -110,6 +116,7 @@ pub(super) fn draw_structure_hover_overlay(
         viewer.hovered_structure,
         viewer.hovered_vertex,
         &viewer.structure_volume_mm3,
+        clip.as_ref().map(|f| f as &dyn Fn([f32; 3]) -> bool),
     )
 }
 

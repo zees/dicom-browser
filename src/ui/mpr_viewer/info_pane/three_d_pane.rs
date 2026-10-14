@@ -437,6 +437,11 @@ pub(super) fn render_three_d(
         }
     } // end if viewer.show_beams
 
+    // ── Defacing plane and block (plan-57) ─────────────────────────────────
+    super::super::deface::draw_overlay_3d(viewer, &painter, |p| {
+        world_to_screen(p, view_proj, rect)
+    });
+
     // ── Border on top of the 3D viewport ────────────────────────────────────
     painter.rect_stroke(
         rect,
@@ -960,16 +965,34 @@ pub(super) fn collect_structure_uploads(
         .as_ref()
         .map(|v| v.origin)
         .unwrap_or([0.0, 0.0, 0.0]);
+    // The defacing preview cuts the meshes the way it cuts the image: a
+    // triangle whose centre it removes is not drawn (display only).
+    let clip = viewer.deface_preview_patient_spec();
     let mut out = Vec::new();
     for (i, structure) in viewer.structures.iter().enumerate() {
         if !structure.visible {
             continue;
         }
         if let Some(Some(mesh)) = cache.per_structure.get(i) {
-            out.push((
-                three_d::structure_to_surface_with_offset(mesh, origin),
-                structure.color,
-            ));
+            let mut surface = three_d::structure_to_surface_with_offset(mesh, origin);
+            if let Some(spec) = &clip {
+                let v = &surface.vertices;
+                let indices: Vec<u32> = surface
+                    .indices
+                    .chunks_exact(3)
+                    .filter(|t| {
+                        let c: [f64; 3] = std::array::from_fn(|k| {
+                            (v[t[0] as usize][k] + v[t[1] as usize][k] + v[t[2] as usize][k]) as f64
+                                / 3.0
+                        });
+                        !crate::model::deface::masks(spec, c)
+                    })
+                    .flatten()
+                    .copied()
+                    .collect();
+                surface.indices = indices;
+            }
+            out.push((surface, structure.color));
         }
     }
     out

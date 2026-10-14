@@ -43,6 +43,21 @@ pub(in crate::app) enum TabAction {
         tab_idx: usize,
         request: Box<crate::ui::anonymize_tab::AnonymizeRequest>,
     },
+    /// An MPR viewer hands its defacing geometry over (plan-57 §6): to the
+    /// anonymize tab `target`, or — without one — to a new anonymize tab on
+    /// its study.
+    DefaceSpec {
+        tab_idx: usize,
+        target: Option<crate::app::TabId>,
+        spec: Box<crate::model::deface::DefaceSpec>,
+    },
+    /// An MPR viewer's *Confirm: no face* for the Strict preset: frame
+    /// `for_uid` of the anonymize tab `target` shows no face.
+    DefaceNoFace {
+        tab_idx: usize,
+        target: crate::app::TabId,
+        for_uid: String,
+    },
     /// A *Modify / Anonymize* tab asks for a preview, a reference check or a
     /// wider scope (plan-56).
     ModifyTool {

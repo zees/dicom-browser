@@ -6,7 +6,9 @@
 //!
 //! # What this is not
 //!
-//! Pixel data is **not** cleaned: burned-in annotations survive. Structured
+//! Pixel data is **not** cleaned of burned-in text: annotations survive (the
+//! Strict preset refuses objects likely to carry them instead). A job
+//! with a [`DefaceJob`] removes the face (plan-57), nothing else. Structured
 //! content is treated as ordinary attributes, not parsed for free-text PHI.
 //! This is not a certified de-identifier — its output must be reviewed before
 //! release.
@@ -20,10 +22,19 @@
 //! 1. **Snapshot** the original identity
 //! 2. **Private attributes** — remove, or keep the Table E.3.10-1 safe blocks
 //! 3. **Profile actions** — walk depth-first, apply `X`/`Z`/`D`/`U`/`K`
+//!
+//!    3b. **Strict only** — empty unlisted `PN`, remove unlisted free text
 //! 4. **UID sweep** — map every remaining `UI` value the exclusions allow
 //! 5. **Dates** — shift `DA`/`DT` by the job offset
 //! 6. **Identity overrides** — name, id, birth date, other ids
 //! 7. **Custom rules** — the path language of §6, in file order
+//!
+//!    7a. **Deface** — mask images, clip RTSTRUCT and SEG (plan-57), decided
+//!    from the original object at step 1
+//!
+//!    7b. **Strict only** — refuse an object whose Patient ID pseudonym
+//!    contains the original, that may carry burned-in text, or that may show
+//!    the face and was not defaced
 //! 8. **Provenance stamp**
 //! 9. **File meta**
 //! 10. **Report**
@@ -31,10 +42,14 @@
 pub mod changes;
 pub mod config;
 pub mod dates;
+pub mod deface;
+pub mod deface_rt;
 pub mod private;
 pub mod profile;
 pub mod report;
+pub mod report_pdf;
 pub mod rules;
+pub mod strict;
 pub mod uids;
 
 use std::sync::Arc;
@@ -45,6 +60,8 @@ use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_object::mem::{InMemDicomObject, InMemFragment};
 use dicom_object::{DefaultDicomObject, FileMetaTable};
 
+use crate::model::deface::DefaceJob;
+
 pub use changes::{ChangeAction, ChangeRow};
 pub use config::{
     BirthDateMode, DateMode, DeidConfig, DeidProfile, DeidProfiles, JobMode, Preset, PrivateMode,
@@ -53,7 +70,9 @@ pub use config::{
 pub use dates::DatePolicy;
 pub use private::SafePrivateList;
 pub use profile::{Action, ProfileOptions, ProfileTable};
-pub use report::{AttributeSummary, DeidChange, DeidReport, RunReport};
+pub use report::{
+    AttributeSummary, DefaceOutcome, DefaceSummary, DeidChange, DeidReport, RunAudit, RunReport,
+};
 pub use rules::{Rule, RuleError};
 pub use uids::UidMapper;
 
@@ -61,6 +80,7 @@ const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
 const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
 const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
 const TAG_PATIENT_BIRTH_DATE: Tag = Tag(0x0010, 0x0030);
+const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
 const TAG_ACCESSION_NUMBER: Tag = Tag(0x0008, 0x0050);
 const TAG_STUDY_ID: Tag = Tag(0x0020, 0x0010);
 const TAG_OTHER_PATIENT_IDS: Tag = Tag(0x0010, 0x1000);
@@ -72,10 +92,24 @@ const TAG_ORIGINAL_ATTRIBUTES_SEQ: Tag = Tag(0x0400, 0x0561);
 const TAG_CODE_VALUE: Tag = Tag(0x0008, 0x0100);
 const TAG_CODING_SCHEME_DESIGNATOR: Tag = Tag(0x0008, 0x0102);
 const TAG_CODE_MEANING: Tag = Tag(0x0008, 0x0104);
+const TAG_CONTRIBUTING_EQUIPMENT_SEQ: Tag = Tag(0x0018, 0xA001);
+const TAG_MANUFACTURER: Tag = Tag(0x0008, 0x0070);
+const TAG_MANUFACTURER_MODEL_NAME: Tag = Tag(0x0008, 0x1090);
+const TAG_SOFTWARE_VERSIONS: Tag = Tag(0x0018, 0x1020);
+const TAG_CONTRIBUTION_DESCRIPTION: Tag = Tag(0x0018, 0xA003);
+const TAG_PURPOSE_OF_REFERENCE_CODE_SEQ: Tag = Tag(0x0040, 0xA170);
+const TAG_LONGITUDINAL_TEMPORAL_INFO_MODIFIED: Tag = Tag(0x0028, 0x0303);
+const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
+const TAG_FLOAT_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0008);
+const TAG_DOUBLE_FLOAT_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0009);
 
 /// Guards against a pathologically nested dataset costing the worker its stack.
-/// Real objects nest a handful of levels; anything past this is malformed.
+/// Real objects nest a handful of levels; anything past this is malformed, and
+/// an object with anything past it is refused: what lies below was not looked
+/// at, so it cannot be written as de-identified.
 const MAX_SEQUENCE_DEPTH: u8 = 32;
+const TOO_DEEP: &str = "sequences are nested deeper than 32 levels; what lies below was not \
+                        processed";
 
 // ---------------------------------------------------------------------------
 // UID source
@@ -127,6 +161,12 @@ const CODE_RETAIN_UIDS: (&str, &str) = ("113110", "Retain UIDs Option");
 const CODE_RETAIN_SAFE_PRIVATE: (&str, &str) = ("113111", "Retain Safe Private Option");
 const CODE_RETAIN_INST_ID: (&str, &str) = ("113112", "Retain Institution Identity Option");
 
+/// Purpose of Reference for this engine's Contributing Equipment item
+/// (PS3.15 E.1.1, CID 7005).
+const CODE_DEIDENTIFYING_EQUIPMENT: (&str, &str) = ("109104", "De-identifying Equipment");
+const EQUIPMENT_MANUFACTURER: &str = "IHE-RO Tooling";
+const EQUIPMENT_MODEL_NAME: &str = "DICOM Browser";
+
 // ---------------------------------------------------------------------------
 // Engine
 // ---------------------------------------------------------------------------
@@ -140,6 +180,16 @@ const CODE_RETAIN_INST_ID: (&str, &str) = ("113112", "Retain Institution Identit
 struct Snapshot {
     sop_uid: String,
     birth_date: String,
+    patient_id: String,
+    /// The Strict preset's questions, answered before the profile rewrites
+    /// the attributes they read ([`strict`]).
+    face_risk: strict::FaceRisk,
+    burned_in_risk: Option<String>,
+    /// Anything defacing has a view on: an image, RTSTRUCT or SEG.
+    defaceable: bool,
+    /// The original frame of reference a defacing job is keyed by — the UID
+    /// sweep replaces it long before the Strict checks run.
+    for_uid: String,
 }
 
 impl Snapshot {
@@ -147,6 +197,11 @@ impl Snapshot {
         Self {
             sop_uid: string_at(obj, TAG_SOP_INSTANCE_UID),
             birth_date: string_at(obj, TAG_PATIENT_BIRTH_DATE),
+            patient_id: string_at(obj, TAG_PATIENT_ID),
+            face_risk: strict::face_risk(obj),
+            burned_in_risk: strict::burned_in_risk(obj),
+            defaceable: deface::classify(obj) != deface::ObjectKind::NotApplicable,
+            for_uid: string_at(obj, TAG_FRAME_OF_REFERENCE_UID),
         }
     }
 }
@@ -168,6 +223,11 @@ pub struct Deidentifier {
     rules: Vec<Rule>,
     /// `${today}` — fixed when the job starts so every instance agrees.
     job_date: String,
+    /// The defacing geometry per frame of reference (plan-57), if any.
+    deface: Option<DefaceJob>,
+    /// The locked preset is in effect: its checks run, and an object that
+    /// fails one is refused (see [`strict`]).
+    strict: bool,
 }
 
 impl Deidentifier {
@@ -183,6 +243,10 @@ impl Deidentifier {
         uids: Arc<dyn UidSource>,
         dates: DatePolicy,
     ) -> Result<Self, Vec<RuleError>> {
+        // The lock holds however the config got here — a saved profile or an
+        // edited export file can claim Strict with anything in it.
+        let config = config.enforce_strict();
+        let strict = config.is_strict();
         let (rules, rule_errors) = parse_job_rules(&config);
         if !rule_errors.is_empty() {
             return Err(rule_errors);
@@ -210,7 +274,32 @@ impl Deidentifier {
             remap_uids,
             rules,
             job_date: chrono::Local::now().format("%Y%m%d").to_string(),
+            deface: None,
+            strict,
         })
+    }
+
+    /// Add a defacing job (plan-57). Refused with *Retain UIDs* — changed
+    /// pixels and contours need a new SOP Instance UID, and silently forcing
+    /// one would break that option's meaning (§4.1) — and in Modify mode,
+    /// where nothing is claimed and a pixel edit without provenance has no
+    /// place (§4.5).
+    pub fn with_deface(mut self, job: Option<DefaceJob>) -> Result<Self, String> {
+        if job.is_some() {
+            if !self.remap_uids {
+                return Err("defacing cannot be combined with Retain UIDs".to_owned());
+            }
+            if self.mode != JobMode::Deidentify {
+                return Err("defacing is only available when de-identifying".to_owned());
+            }
+        }
+        self.deface = job;
+        Ok(self)
+    }
+
+    /// The defacing job, if any.
+    pub fn deface_job(&self) -> Option<&DefaceJob> {
+        self.deface.as_ref()
     }
 
     /// The parsed rules, for the tab to show what will run.
@@ -239,8 +328,11 @@ impl Deidentifier {
 
     /// De-identify `obj` in place, returning what changed.
     pub fn apply(&self, obj: &mut DefaultDicomObject) -> DeidReport {
-        // Step 1 — snapshot, before anything is touched.
+        // Step 1 — snapshot, before anything is touched. Defacing is decided
+        // here too: it is keyed by the original FrameOfReferenceUID, which the
+        // UID sweep is about to replace.
         let snapshot = Snapshot::of(obj);
+        let deface = self.deface.as_ref().map(|job| deface::prepare(job, obj));
         let mut report = DeidReport {
             original_sop_uid: snapshot.sop_uid.clone(),
             ..Default::default()
@@ -253,6 +345,11 @@ impl Deidentifier {
         // changes that the user did not configure (plan-56 §1.1).
         if self.mode == JobMode::Deidentify {
             self.apply_profile(obj, 0, &mut report);
+            // Step 3b — Strict: what the table does not list cannot carry a
+            // name or free text either.
+            if self.strict {
+                self.strip_unlisted_text(obj, 0, &mut report);
+            }
         }
 
         // Step 4 — UID sweep: anything with VR `UI` the table did not list.
@@ -271,11 +368,26 @@ impl Deidentifier {
         // Step 7 — custom rules, last, so a rule always wins.
         self.apply_rules(obj, &mut report);
 
+        // Step 7a — deface. A failure is reported and the caller must not
+        // write the object: unmasked under a job that claims defacing is the
+        // worst outcome there is.
+        let mut claim = None;
+        if let Some(prepared) = &deface {
+            let (outcome, c) = deface::execute(prepared, obj);
+            report.deface = outcome;
+            claim = c;
+        }
+
+        // Step 7b — Strict refuses what it cannot vouch for.
+        if self.strict {
+            self.check_strict(&snapshot, &mut report);
+        }
+
         report.new_sop_uid = string_at(obj, TAG_SOP_INSTANCE_UID);
         match self.mode {
             JobMode::Deidentify => {
                 // Step 8 — provenance.
-                self.stamp_provenance(obj);
+                self.stamp_provenance(obj, claim.as_ref());
                 // Step 9 — file meta follows the (possibly new) SOP Instance
                 // UID, and the fields that can carry site information go.
                 update_file_meta(obj.meta_mut(), &report.new_sop_uid);
@@ -309,6 +421,7 @@ impl Deidentifier {
     /// a vendor, and an unattributable private element can never be judged safe.
     fn remove_private(&self, ds: &mut InMemDicomObject, depth: u8, report: &mut DeidReport) {
         if depth > MAX_SEQUENCE_DEPTH {
+            report.refuse(TOO_DEEP);
             return;
         }
         let mode = self.config.private;
@@ -362,6 +475,7 @@ impl Deidentifier {
     fn apply_profile(&self, ds: &mut InMemDicomObject, depth: u8, report: &mut DeidReport) {
         if depth > MAX_SEQUENCE_DEPTH {
             log::warn!("de-identification stopped at nesting depth {depth}");
+            report.refuse(TOO_DEEP);
             return;
         }
         // Snapshot the tags: the dataset is mutated inside the loop.
@@ -381,8 +495,20 @@ impl Deidentifier {
                 });
             }
 
-            let Some(action) = self.table.action(tag, &self.options) else {
-                continue;
+            let action = match self.table.action(tag, &self.options) {
+                Some(action) => action,
+                // Table E.1-1 lags the dictionary: newer date attributes are
+                // not listed and would keep their real values. With no
+                // temporal option in effect they are treated as `X/D`, the way
+                // the UID sweep covers unlisted UIDs. A retained safe private
+                // block is kept as the operator chose.
+                None if matches!(vr, VR::DA | VR::DT)
+                    && !self.dates.retains_dates()
+                    && !private::is_private_group(tag.group()) =>
+                {
+                    Action::Dummy
+                }
+                None => continue,
             };
             let Some(element) = ds.get(tag) else { continue };
             let before_len = value_len(element.value());
@@ -473,6 +599,54 @@ impl Deidentifier {
         }
     }
 
+    // ── Step 3b ───────────────────────────────────────────────────────────
+
+    /// Strict only. Table E.1-1 names the attributes the standard knew could
+    /// carry identity, and the dictionary has moved on since; TextValue
+    /// (0040,A160) is not listed at all. So every `PN` the table does not list
+    /// is emptied, and every free-text attribute (`LT`, `ST`, `UT`, `UC`) and
+    /// every URL (`UR`, HIPAA Safe Harbor identifier N) it does not list is
+    /// removed, at every depth.
+    ///
+    /// The short text VRs are left alone: too many technical attributes are
+    /// `LO`, `SH` or `CS` to remove the unlisted ones without breaking objects.
+    fn strip_unlisted_text(&self, ds: &mut InMemDicomObject, depth: u8, report: &mut DeidReport) {
+        if depth > MAX_SEQUENCE_DEPTH {
+            report.refuse(TOO_DEEP);
+            return;
+        }
+        let tags: Vec<Tag> = ds.iter().map(|e| e.header().tag).collect();
+        for tag in tags {
+            let Some(element) = ds.get(tag) else { continue };
+            if matches!(element.value(), DicomValue::Sequence(_)) {
+                ds.update_value(tag, |value| {
+                    if let Some(items) = value.items_mut() {
+                        for item in items.iter_mut() {
+                            self.strip_unlisted_text(item, depth + 1, report);
+                        }
+                    }
+                });
+                continue;
+            }
+            if self.table.row(tag).is_some() {
+                continue;
+            }
+            let vr = element.header().vr();
+            let before_len = value_len(element.value());
+            match vr {
+                VR::PN if before_len > 0 => {
+                    ds.put(DataElement::new(tag, vr, PrimitiveValue::Empty));
+                    report.record(tag, depth, Action::Zero, before_len, 0);
+                }
+                VR::LT | VR::ST | VR::UT | VR::UC | VR::UR => {
+                    ds.remove_element(tag);
+                    report.record(tag, depth, Action::Remove, before_len, 0);
+                }
+                _ => {}
+            }
+        }
+    }
+
     // ── Step 4 ────────────────────────────────────────────────────────────
 
     /// Map every remaining `UI` value the exclusions allow.
@@ -484,6 +658,7 @@ impl Deidentifier {
     /// step 3 already mapped is harmless — the map is idempotent.
     fn sweep_uids(&self, ds: &mut InMemDicomObject, depth: u8, report: &mut DeidReport) {
         if depth > MAX_SEQUENCE_DEPTH {
+            report.refuse(TOO_DEEP);
             return;
         }
         let tags: Vec<Tag> = ds.iter().map(|e| e.header().tag).collect();
@@ -539,6 +714,7 @@ impl Deidentifier {
         report: &mut DeidReport,
     ) {
         if depth > MAX_SEQUENCE_DEPTH {
+            report.refuse(TOO_DEEP);
             return;
         }
         let tags: Vec<Tag> = ds.iter().map(|e| e.header().tag).collect();
@@ -759,6 +935,7 @@ impl Deidentifier {
             return;
         };
         if depth > MAX_SEQUENCE_DEPTH {
+            report.refuse(TOO_DEEP);
             return;
         }
         // Only these can create something: `?=` replaces what is there and a
@@ -935,13 +1112,63 @@ impl Deidentifier {
         }
     }
 
+    // ── Step 7b ───────────────────────────────────────────────────────────
+
+    /// Strict only: refuse the object when one of the preset's checks fails.
+    /// Every answer comes from the snapshot of the object as it arrived. The
+    /// reasons name what failed, never a value.
+    fn check_strict(&self, snapshot: &Snapshot, report: &mut DeidReport) {
+        if let ReplaceMode::Fixed(id) = &self.config.patient_id
+            && strict::pseudonym_conflict(id, &snapshot.patient_id)
+        {
+            report.refuse("the replacement Patient ID contains the original Patient ID");
+        }
+        if let Some(why) = &snapshot.burned_in_risk {
+            report.refuse(why.clone());
+        }
+        // The tab always hands Strict a defacing job; an engine built without
+        // one cannot tell a frame without a face from one nobody looked at.
+        if snapshot.defaceable && self.deface.is_none() {
+            report.refuse("Strict requires a defacing job, and this run has none");
+        }
+        let masked = matches!(report.deface, DefaceOutcome::Masked { .. });
+        let confirmed = self
+            .deface
+            .as_ref()
+            .is_some_and(|job| job.confirmed_no_face(&snapshot.for_uid));
+        match snapshot.face_risk {
+            strict::FaceRisk::Yes if !masked => {
+                report.refuse("the image may show the face and was not defaced");
+            }
+            // No BodyPartExamined: written unmasked only on the operator's
+            // word, given in a viewer, that there is no face.
+            strict::FaceRisk::Unknown if !masked && !confirmed => {
+                report.refuse(
+                    "the image has no Body Part Examined, was not defaced, and was not \
+                     confirmed to show no face",
+                );
+            }
+            _ => {}
+        }
+    }
+
     // ── Step 8 ────────────────────────────────────────────────────────────
 
     /// Stamp what was done. `(0400,0561)` Original Attributes Sequence is
     /// **removed, never written** — it would carry the original values straight
     /// back into the de-identified object.
-    fn stamp_provenance(&self, obj: &mut DefaultDicomObject) {
+    ///
+    /// `deface` is what a defaced object may add (plan-57 §3.6): the `113102`
+    /// code — only when the Basic Profile is claimed at all — a
+    /// `(0012,0063)` component naming the shapes, and RecognizableVisualFeatures
+    /// on an IOD that has it.
+    fn stamp_provenance(&self, obj: &mut DefaultDicomObject, deface: Option<&deface::Claim>) {
         obj.remove_element(TAG_ORIGINAL_ATTRIBUTES_SEQ);
+        if let Some(claim) = deface
+            && claim.image_module
+        {
+            deface::stamp_visual_features(obj);
+        }
 
         obj.put(DataElement::new(
             TAG_PATIENT_IDENTITY_REMOVED,
@@ -952,8 +1179,13 @@ impl Deidentifier {
                 "NO"
             }),
         ));
+        stamp_contributing_equipment(obj);
+        self.stamp_temporal_information(obj);
 
-        let codes = self.method_codes();
+        let mut codes = self.method_codes();
+        if deface.is_some() && !codes.is_empty() {
+            codes.push(deface::CODE_CLEAN_VISUAL);
+        }
 
         // An empty code list means the settings do not implement the Basic
         // Profile (config::profile_deviations). Three things follow, and all
@@ -969,7 +1201,7 @@ impl Deidentifier {
         //    birth date still in place this engine cannot assert that the
         //    identity is gone — and a consumer trusting a false YES is worse off
         //    than one that sees NO and looks.
-        let summary: String = if codes.is_empty() {
+        let mut summary: String = if codes.is_empty() {
             let mut parts = vec![
                 "No PS3.15 confidentiality profile applied".to_owned(),
                 "Patient identity replaced or removed".to_owned(),
@@ -988,6 +1220,10 @@ impl Deidentifier {
                 .collect::<Vec<_>>()
                 .join("\\")
         };
+        if let Some(claim) = deface {
+            summary.push('\\');
+            summary.push_str(&claim.method_text());
+        }
         obj.put(DataElement::new(
             TAG_DEIDENTIFICATION_METHOD,
             VR::LO,
@@ -999,20 +1235,7 @@ impl Deidentifier {
             return;
         }
 
-        let items: Vec<InMemDicomObject> = codes
-            .iter()
-            .map(|(value, meaning)| {
-                InMemDicomObject::from_element_iter(vec![
-                    DataElement::new(TAG_CODE_VALUE, VR::SH, PrimitiveValue::from(*value)),
-                    DataElement::new(
-                        TAG_CODING_SCHEME_DESIGNATOR,
-                        VR::SH,
-                        PrimitiveValue::from("DCM"),
-                    ),
-                    DataElement::new(TAG_CODE_MEANING, VR::LO, PrimitiveValue::from(*meaning)),
-                ])
-            })
-            .collect();
+        let items: Vec<InMemDicomObject> = codes.iter().copied().map(dcm_code_item).collect();
         obj.put(DataElement::new(
             TAG_DEIDENTIFICATION_METHOD_CODE_SEQ,
             VR::SQ,
@@ -1062,6 +1285,112 @@ impl Deidentifier {
         // object. See `DeidConfig::clean_descriptors`.
         codes
     }
+
+    /// The codes a **defaced** object claims: [`Self::method_codes`] plus
+    /// `113102`, or nothing when the profile itself is not claimed. Empty for
+    /// a job without defacing.
+    pub fn deface_method_codes(&self) -> Vec<(&'static str, &'static str)> {
+        if self.deface.is_none() {
+            return Vec::new();
+        }
+        let mut codes = self.method_codes();
+        if !codes.is_empty() {
+            codes.push(deface::CODE_CLEAN_VISUAL);
+        }
+        codes
+    }
+
+    /// `(0028,0303) LongitudinalTemporalInformationModified` from the resolved
+    /// date policy. The attribute belongs to the General Image module, so it is
+    /// only written on an object with pixel data; on any other object a value
+    /// the source carried is removed rather than left to make a claim about
+    /// dates this run handled differently.
+    fn stamp_temporal_information(&self, obj: &mut DefaultDicomObject) {
+        let has_pixels = [
+            TAG_PIXEL_DATA,
+            TAG_FLOAT_PIXEL_DATA,
+            TAG_DOUBLE_FLOAT_PIXEL_DATA,
+        ]
+        .into_iter()
+        .any(|tag| obj.get(tag).is_some());
+        if !has_pixels {
+            obj.remove_element(TAG_LONGITUDINAL_TEMPORAL_INFO_MODIFIED);
+            return;
+        }
+        let value = match self.dates {
+            DatePolicy::Profile => "REMOVED",
+            DatePolicy::Shift(_) => "MODIFIED",
+            DatePolicy::Keep => "UNMODIFIED",
+        };
+        obj.put(DataElement::new(
+            TAG_LONGITUDINAL_TEMPORAL_INFO_MODIFIED,
+            VR::CS,
+            PrimitiveValue::from(value),
+        ));
+    }
+}
+
+/// Add this engine as an item of Contributing Equipment Sequence (0018,A001)
+/// with Purpose of Reference `(109104, DCM, "De-identifying Equipment")`, as
+/// PS3.15 E.1.1 proposes. Items already present — earlier contributors, or a
+/// previous de-identification run — are kept and this one is appended.
+///
+/// No Contribution DateTime: under date shifting the real time of the run would
+/// sit next to shifted study dates and bound the offset. No operator: the
+/// operator's name would put a person's identity back into the object.
+fn stamp_contributing_equipment(obj: &mut DefaultDicomObject) {
+    let mut items: Vec<InMemDicomObject> = obj
+        .get(TAG_CONTRIBUTING_EQUIPMENT_SEQ)
+        .and_then(|e| e.items())
+        .map(<[InMemDicomObject]>::to_vec)
+        .unwrap_or_default();
+    items.push(InMemDicomObject::from_element_iter(vec![
+        DataElement::new(
+            TAG_MANUFACTURER,
+            VR::LO,
+            PrimitiveValue::from(EQUIPMENT_MANUFACTURER),
+        ),
+        DataElement::new(
+            TAG_MANUFACTURER_MODEL_NAME,
+            VR::LO,
+            PrimitiveValue::from(EQUIPMENT_MODEL_NAME),
+        ),
+        DataElement::new(
+            TAG_SOFTWARE_VERSIONS,
+            VR::LO,
+            PrimitiveValue::from(env!("CARGO_PKG_VERSION")),
+        ),
+        DataElement::new(
+            TAG_CONTRIBUTION_DESCRIPTION,
+            VR::ST,
+            PrimitiveValue::from("De-identification"),
+        ),
+        DataElement::new(
+            TAG_PURPOSE_OF_REFERENCE_CODE_SEQ,
+            VR::SQ,
+            DicomValue::Sequence(DataSetSequence::from(vec![dcm_code_item(
+                CODE_DEIDENTIFYING_EQUIPMENT,
+            )])),
+        ),
+    ]));
+    obj.put(DataElement::new(
+        TAG_CONTRIBUTING_EQUIPMENT_SEQ,
+        VR::SQ,
+        DicomValue::Sequence(DataSetSequence::from(items)),
+    ));
+}
+
+/// A Code Sequence item with coding scheme `DCM`.
+fn dcm_code_item((value, meaning): (&str, &str)) -> InMemDicomObject {
+    InMemDicomObject::from_element_iter(vec![
+        DataElement::new(TAG_CODE_VALUE, VR::SH, PrimitiveValue::from(value)),
+        DataElement::new(
+            TAG_CODING_SCHEME_DESIGNATOR,
+            VR::SH,
+            PrimitiveValue::from("DCM"),
+        ),
+        DataElement::new(TAG_CODE_MEANING, VR::LO, PrimitiveValue::from(meaning)),
+    ])
 }
 
 // ---------------------------------------------------------------------------

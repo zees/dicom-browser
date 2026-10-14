@@ -98,7 +98,13 @@ impl DeformationGrid {
     /// at the far end of axis `k` when bit `k` of `c` is set.
     pub fn corners(&self) -> [[f32; 3]; 8] {
         std::array::from_fn(|c| {
-            let at = |k: usize| if c & (1 << k) != 0 { self.dims[k] - 1 } else { 0 };
+            let at = |k: usize| {
+                if c & (1 << k) != 0 {
+                    self.dims[k] - 1
+                } else {
+                    0
+                }
+            };
             self.point(at(0), at(1), at(2))
         })
     }
@@ -166,11 +172,23 @@ impl DeformationField {
         let hi = |a: usize| (lo[a] + 1).min(self.grid.dims[a] - 1);
         let mut out = [0f32; 3];
         for dk in 0..2 {
-            let (k, wk) = if dk == 0 { (lo[2], 1.0 - t[2]) } else { (hi(2), t[2]) };
+            let (k, wk) = if dk == 0 {
+                (lo[2], 1.0 - t[2])
+            } else {
+                (hi(2), t[2])
+            };
             for dj in 0..2 {
-                let (j, wj) = if dj == 0 { (lo[1], 1.0 - t[1]) } else { (hi(1), t[1]) };
+                let (j, wj) = if dj == 0 {
+                    (lo[1], 1.0 - t[1])
+                } else {
+                    (hi(1), t[1])
+                };
                 for di in 0..2 {
-                    let (i, wi) = if di == 0 { (lo[0], 1.0 - t[0]) } else { (hi(0), t[0]) };
+                    let (i, wi) = if di == 0 {
+                        (lo[0], 1.0 - t[0])
+                    } else {
+                        (hi(0), t[0])
+                    };
                     let w = wi * wj * wk;
                     let v = self.at(i, j, k);
                     // A NaN corner poisons the sample even at weight 0: the
@@ -207,7 +225,11 @@ impl DeformationField {
         }
         FieldStats {
             max_mm: max,
-            mean_mm: if finite > 0 { (sum / finite as f64) as f32 } else { 0.0 },
+            mean_mm: if finite > 0 {
+                (sum / finite as f64) as f32
+            } else {
+                0.0
+            },
             nan_count,
         }
     }
@@ -271,7 +293,10 @@ pub struct DeformableInfo {
 pub enum RegMapping {
     /// `fwd`: secondary → primary (the REG matrix); `inv`: primary →
     /// secondary, used for the per-pixel lookup.
-    Rigid { fwd: Mat4, inv: Mat4 },
+    Rigid {
+        fwd: Mat4,
+        inv: Mat4,
+    },
     Deformable(Arc<DeformableMapping>, Arc<DeformableInfo>),
 }
 
@@ -391,8 +416,14 @@ mod tests {
     fn trilinear_midpoint() {
         let g = grid([0.0; 3], AXIAL, [2, 1, 1], [10.0; 3]);
         let f = DeformationField::new(g, vec![[0.0, 0.0, 0.0], [4.0, -2.0, 8.0]]).unwrap();
-        assert!(close(f.displacement([5.0, 0.0, 0.0]).unwrap(), [2.0, -1.0, 4.0]));
-        assert!(close(f.displacement([7.5, 0.0, 0.0]).unwrap(), [3.0, -1.5, 6.0]));
+        assert!(close(
+            f.displacement([5.0, 0.0, 0.0]).unwrap(),
+            [2.0, -1.0, 4.0]
+        ));
+        assert!(close(
+            f.displacement([7.5, 0.0, 0.0]).unwrap(),
+            [3.0, -1.5, 6.0]
+        ));
     }
 
     #[test]
@@ -400,11 +431,20 @@ mod tests {
         let g = grid([0.0; 3], AXIAL, [3, 2, 2], [10.0; 3]);
         let mut f = field_with(g, |_| [1.0; 3]);
         f.vectors[0] = [f32::NAN, 0.0, 0.0];
-        assert!(f.displacement([5.0, 5.0, 5.0]).is_none(), "cell touching NaN");
-        assert!(f.displacement([15.0, 5.0, 5.0]).is_some(), "neighbouring cell");
+        assert!(
+            f.displacement([5.0, 5.0, 5.0]).is_none(),
+            "cell touching NaN"
+        );
+        assert!(
+            f.displacement([15.0, 5.0, 5.0]).is_some(),
+            "neighbouring cell"
+        );
         assert!(f.displacement([-0.5, 5.0, 5.0]).is_none());
         assert!(f.displacement([20.5, 5.0, 5.0]).is_none());
-        assert!(f.displacement([20.0, 10.0, 10.0]).is_some(), "far corner is inside");
+        assert!(
+            f.displacement([20.0, 10.0, 10.0]).is_some(),
+            "far corner is inside"
+        );
         let s = f.stats();
         assert_eq!(s.nan_count, 1);
         assert!((s.max_mm - 3f32.sqrt()).abs() < 1e-5);
@@ -436,9 +476,15 @@ mod tests {
             field: Arc::new(field_with(g, |_| [1.0, 0.0, 0.0])),
         };
         let u = m.undeformed_matrix();
-        assert!(close(transform_point(&u, [1.0, 2.0, 3.0]), [41.0, 2.0, -2.0]));
+        assert!(close(
+            transform_point(&u, [1.0, 2.0, 3.0]),
+            [41.0, 2.0, -2.0]
+        ));
         // Defined outside the grid too.
-        assert!(close(transform_point(&u, [-100.0, 0.0, 0.0]), [-60.0, 0.0, -5.0]));
+        assert!(close(
+            transform_point(&u, [-100.0, 0.0, 0.0]),
+            [-60.0, 0.0, -5.0]
+        ));
     }
 
     #[test]
@@ -451,7 +497,10 @@ mod tests {
         );
         let c = g.corners();
         assert!(close(c[0], [100.0, 0.0, 0.0]));
-        assert!(close(c[1], [90.0, 0.0, 0.0]), "bit 0 = far end of i, towards −x");
+        assert!(
+            close(c[1], [90.0, 0.0, 0.0]),
+            "bit 0 = far end of i, towards −x"
+        );
         assert!(close(c[2], [100.0, 4.0, 0.0]));
         assert!(close(c[4], [100.0, 0.0, -2.0]), "normal = (−x) × y = −z");
         assert!(close(c[7], g.far_corner()));

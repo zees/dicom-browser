@@ -9,6 +9,7 @@ mod attr_edit;
 mod browser_tab;
 mod bundle_image_sets;
 pub(crate) mod change_poll;
+pub(crate) mod deface_coverage;
 mod deformable_reg;
 mod delete_worker;
 mod diff;
@@ -32,10 +33,10 @@ mod rtplan_worker;
 mod rtstruct_worker;
 mod scope_fetch_worker;
 mod search;
-mod tab_ids;
 mod seg_worker;
 mod series_overview;
 mod series_worker;
+mod tab_ids;
 mod tabs;
 mod task_handler;
 pub(crate) mod temp_dir;
@@ -52,6 +53,7 @@ mod zip_extract;
 
 pub(crate) use rtstruct_worker::structures_from_rtstruct_standalone;
 pub(crate) use temp_dir::TempDirGuard;
+pub(crate) use types::TabId;
 
 use crate::config::{AppSettings, Config};
 use crate::ui::{
@@ -62,7 +64,7 @@ use crate::ui::{
 
 use self::browser_tab::BrowserTab;
 use self::recent_items::RecentItemsStore;
-use self::types::{DiffSource, PatientTag, TabGroup, TabId, TaskResult, ViewerTab};
+use self::types::{DiffSource, PatientTag, TabGroup, TaskResult, ViewerTab};
 
 #[derive(Clone)]
 pub(super) struct TlsCertPromptState {

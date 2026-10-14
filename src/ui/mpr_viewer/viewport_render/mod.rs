@@ -315,11 +315,16 @@ pub(super) fn render_viewport_cells(
         // ── Geometry items (distance, angle) and rubber-band preview ──────────
         // Populated during rendering so drag-start can reuse it without a
         // second hit-test against a stale pointer position.
+        // Defacing shapes (plan-57) go on top; their handles win a press.
+        let deface_hit = plane_transform.and_then(|transform| {
+            super::deface::draw_overlay(&painter, ui, rect, viewer, plane, transform)
+        });
         if let Some(transform) = plane_transform {
             let hover_endpoint =
                 cells::draw_geometry_overlay(&painter, ui, rect, viewer, plane, transform);
-            // Edit mode owns the left button: no endpoint grabs.
-            if !viewer.reg_edit_active() {
+            // Edit mode owns the left button: no endpoint grabs, and neither
+            // do the defacing handles.
+            if !viewer.reg_edit_active() && deface_hit.is_none() {
                 input::handle_geometry_drag_claim(ui, viewer, rect, hover_endpoint);
             }
         }
@@ -344,8 +349,21 @@ pub(super) fn render_viewport_cells(
         )
         .on_hover_text(&title.detail);
 
-        // ── Left-drag: registration edit, endpoint move OR pan ────────────────
-        if !input::handle_reg_edit_drag(
+        // ── Left-drag: registration edit, defacing handle, endpoint move OR pan
+        let deface_owns = !viewer.reg_edit_active()
+            && super::deface::handle_drag(
+                ui,
+                &response,
+                viewer,
+                rect,
+                plane,
+                plane_transform,
+                deface_hit,
+                &mut dirty,
+            );
+        if deface_owns {
+            // The tool moved its shapes; nothing else takes the drag.
+        } else if !input::handle_reg_edit_drag(
             ui,
             &response,
             viewer,

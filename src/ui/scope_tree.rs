@@ -507,6 +507,18 @@ impl ScopeTree {
         (checked, ready)
     }
 
+    /// Check or clear every instance of a series — the defacing table's
+    /// *Leave out* (plan-57 §4.4).
+    pub fn set_series_checked(&mut self, series_uid: &str, val: bool) {
+        for st in &mut self.studies {
+            for s in &mut st.series {
+                if s.series_uid == series_uid {
+                    set_series_checked(s, val);
+                }
+            }
+        }
+    }
+
     /// Visit every instance that is both checked and retrieved, in tree order.
     pub fn for_each_selected(&self, mut f: impl FnMut(SelectedInstance<'_>)) {
         for st in &self.studies {

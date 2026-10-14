@@ -17,8 +17,13 @@ The only objects it writes are **de-identified copies** made by the anonymizer (
 | Patient – Patient Identity Removed | (0012,0062) | `YES`, or `NO` if the settings deviate from the Basic Profile |
 | Patient – De-identification Method | (0012,0063) | Text naming the profile and options, or the deviations |
 | Patient – De-identification Method Code Sequence | (0012,0064) | CID 7050 codes (9.1.4), omitted when `NO` |
+| SOP Common – Contributing Equipment Sequence | (0018,A001) | Item appended: DICOM Browser, Purpose of Reference (109104, DCM, "De-identifying Equipment") |
 | SOP Common – Original Attributes Sequence | (0400,0561) | Removed |
-| All other attributes | — | Per PS3.15 Table E.1-1 and the chosen options |
+| Image Pixel – Pixel Data | (7FE0,0010) | Defacing only: region removed, written native; transfer syntax Explicit VR Little Endian |
+| General Image – Longitudinal Temporal Information Modified | (0028,0303) | `REMOVED`, `MODIFIED` (shifted) or `UNMODIFIED` (kept), on objects with pixel data; removed from all others |
+| General Image – Recognizable Visual Features | (0028,0302) | Defacing only: `NO` on defaced images and Segmentations |
+| RT ROI Contour – Contour Sequence | (3006,0040) | Defacing only: contours cut; ROI Volume (3006,002C) removed from cut ROIs |
+| All other attributes | — | Per PS3.15 Table E.1-1 and the chosen options (detailed in 8.4.4.1–8.4.4.11) |
 
 The following attributes are read from all datasets for display, routing, and indexing:
 
@@ -57,8 +62,9 @@ De-identified copies carry De-identification Method Code Sequence (0012,0064) it
 | 113110 | Retain UIDs Option | Option selected |
 | 113111 | Retain Safe Private Option | Safe private blocks kept |
 | 113112 | Retain Institution Identity Option | Option selected |
+| 113102 | Clean Recognizable Visual Features Option | Defaced objects only, with the Basic Profile |
 
-113105 (Clean Descriptors Option) is never written. The anonymizer applies the stricter Basic Profile action to descriptors instead of cleaning them.
+113101 (Clean Pixel Data Option) and 113105 (Clean Descriptors Option) are never written. The anonymizer applies the stricter Basic Profile action to descriptors instead of cleaning them.
 
 ## 9.2 Supported Storage SOP Classes
 

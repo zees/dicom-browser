@@ -102,7 +102,7 @@ The anonymizer implements the **Basic Application Level Confidentiality Profile*
 | Option | Supported |
 |--------|-----------|
 | Clean Pixel Data | No |
-| Clean Recognizable Visual Features | No |
+| Clean Recognizable Visual Features | Yes, operator-positioned (cut plane and dental block); images with plane geometry, RT Structure Set, Segmentation (8.4.4) |
 | Clean Graphics | No |
 | Clean Structured Content | No |
 | Clean Descriptors | No (the stricter Basic Profile action is applied instead, see 9.1.4) |

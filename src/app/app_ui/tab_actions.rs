@@ -676,6 +676,20 @@ impl DicomBrowserApp {
                 TabAction::ModifyTool { tab_idx, request } => {
                     self.handle_modify_tool(tab_idx, *request, ui);
                 }
+                TabAction::DefaceSpec {
+                    tab_idx,
+                    target,
+                    spec,
+                } => {
+                    self.deliver_deface_spec(tab_idx, target, *spec, ui);
+                }
+                TabAction::DefaceNoFace {
+                    tab_idx,
+                    target,
+                    for_uid,
+                } => {
+                    self.deliver_no_face(tab_idx, target, for_uid);
+                }
                 TabAction::AttributeEdit { tab_idx, request } => {
                     self.handle_attribute_edit_request(tab_idx, request, ui.ctx());
                 }

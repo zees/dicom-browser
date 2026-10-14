@@ -22,14 +22,18 @@ use std::sync::mpsc::{Receiver, Sender};
 use dicom_core::Tag;
 use egui::{Color32, RichText, Ui};
 
-use crate::app::TempDirGuard;
+use crate::app::{TabId, TempDirGuard};
 use crate::backend::scope_fetch::ScopeFetchMsg;
 use crate::dicomhelper::deident::{
     BirthDateMode, ChangeAction, ChangeRow, DateMode, DeidConfig, DeidProfiles, JobMode, Preset,
     PrivateMode, ReplaceMode, RunReport, UidMode, parse_job_rules, rules,
 };
+use crate::model::deface::{DefaceJob, DefaceSpec};
 use crate::ui::attribute_lookup_dialog::AttributeLookupDialog;
 use crate::ui::scope_tree::ScopeTree;
+
+mod deface;
+pub use deface::DefineRequest;
 
 /// The hierarchy level the tab was opened on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,11 +77,26 @@ pub enum TabRequest {
     CheckReferences(RefCheckRequest),
     /// Open a new tab on a wider scope, carrying these settings.
     Widen(WidenRequest),
+    /// Run the defacing header pass (plan-57 §4.2).
+    HeaderScan(HeaderScanRequest),
+    /// Open an MPR viewer to author defacing geometry for this tab (§6).
+    DefineInViewer(DefineRequest),
+    /// Bring the viewer that authored a frame's geometry to the front.
+    ShowViewer(TabId),
+}
+
+/// Classify every retrieved instance for the defacing coverage table.
+pub struct HeaderScanRequest {
+    pub items: Vec<crate::app::deface_coverage::ScanItem>,
+    pub tx: Sender<crate::app::deface_coverage::HeaderScan>,
+    /// Keeps the retrieved copies alive while the pass reads them.
+    pub temp_guard: Arc<TempDirGuard>,
 }
 
 /// A preview of the job on one retrieved instance (plan-56 §5).
 pub struct PreviewRequest {
     pub config: DeidConfig,
+    pub deface: Option<DefaceJob>,
     pub item: AnonymizeItem,
     pub earliest_study_date: Option<String>,
     pub patient_id: String,
@@ -199,6 +218,8 @@ pub struct AnonymizeItem {
 /// Everything `app::anonymize_worker` needs once the user confirms.
 pub struct AnonymizeRequest {
     pub config: DeidConfig,
+    /// The defacing job (plan-57), resolved from the coverage table.
+    pub deface: Option<DefaceJob>,
     pub destination: Destination,
     pub items: Vec<AnonymizeItem>,
     /// Earliest StudyDate in the scope — `DateMode::ShiftToAnchor` resolves
@@ -230,6 +251,7 @@ pub enum AnonMsg {
         changed: usize,
     },
     InstanceError {
+        series_uid: String,
         sop_uid: String,
         error: String,
     },
@@ -252,6 +274,51 @@ enum RunStatus {
         destination: String,
     },
     Error(String),
+}
+
+/// One instance the run did not write.
+struct FailedInstance {
+    series_uid: String,
+    sop_uid: String,
+    error: String,
+}
+
+/// The instances of one series the run did not write, as the tab shows them
+/// once the run is done: the report in the output does not name them, so this
+/// is where the operator learns which they are and can still fix it.
+struct NotIncludedSeries {
+    series_uid: String,
+    /// Modality and description, from the scope tree.
+    label: String,
+    /// `(reason, count)`, most frequent first — the report's wording.
+    reasons: Vec<(String, usize)>,
+    /// `(original SOP Instance UID, full error)`.
+    instances: Vec<(String, String)>,
+}
+
+/// What the operator can do about a reason the run gave.
+fn fix_hint(reason: &str) -> Option<&'static str> {
+    if reason.contains("Burned In Annotation") || reason.contains("burned-in") {
+        Some(
+            "Check the images for burned-in text. Leave the series out, or correct \
+             Burned In Annotation (0028,0301) in the source if it is wrong.",
+        )
+    } else if reason.contains("confirmed to show no face") {
+        Some(
+            "Open the series in a viewer and, in its defacing options, confirm that \
+             it shows no face — or deface it.",
+        )
+    } else if reason.contains("not defaced") || reason.contains("not covered by the defacing") {
+        Some("Deface this frame of reference in the Defacing section.")
+    } else if reason.contains("replacement Patient ID") {
+        Some("Choose a Patient ID that does not contain the original one.")
+    } else if reason.contains("defacing job") {
+        Some("Add the Defacing section and cover every frame of reference.")
+    } else if reason.contains("could not be") {
+        Some("See the log for the error; then run again.")
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -328,13 +395,21 @@ pub struct AnonymizeTab {
     run_report: Option<Box<RunReport>>,
     /// Outcome of the last report save, shown beside the button.
     report_status: Option<String>,
-    errors: Vec<String>,
+    /// Instances that failed, as the run reports them.
+    errors: Vec<FailedInstance>,
+    /// [`Self::errors`] grouped by series, once the run is done.
+    not_included: Vec<NotIncludedSeries>,
 
     /// Shared handle to the temp folder; removed once both this and the worker
     /// have released it.
     temp_guard: Arc<TempDirGuard>,
     /// Set on drop so the background fetch stops early.
     cancel: Arc<AtomicBool>,
+
+    /// The Defacing section (plan-57), once added.
+    deface: Option<deface::DefaceSection>,
+    /// Viewer tabs open right now, so *Show in viewer* can tell a closed one.
+    open_tabs: HashSet<TabId>,
 }
 
 impl AnonymizeTab {
@@ -390,9 +465,181 @@ impl AnonymizeTab {
             run_report: None,
             report_status: None,
             errors: Vec::new(),
+            not_included: Vec::new(),
             temp_guard,
             cancel,
+            deface: None,
+            open_tabs: HashSet::new(),
         }
+    }
+
+    /// Which viewer tabs are open this frame (plan-57 §6).
+    pub fn set_open_tabs(&mut self, ids: HashSet<TabId>) {
+        self.open_tabs = ids;
+    }
+
+    /// A viewer sent defacing geometry for this tab (*Use for anonymization*).
+    pub fn receive_deface_spec(&mut self, spec: DefaceSpec, viewer: TabId) {
+        self.deface
+            .get_or_insert_with(deface::DefaceSection::new)
+            .receive(spec, viewer);
+    }
+
+    /// A viewer's *Confirm: no face* (Strict): the operator looked at frame
+    /// `for_uid` there and found no face to remove.
+    pub fn confirm_no_face(&mut self, for_uid: String, viewer: TabId) {
+        if let Some(section) = self.deface.as_mut() {
+            section.confirm_no_face(for_uid, viewer);
+        }
+    }
+
+    /// Opened from a viewer with *Anonymize study with defacing…*: start in
+    /// de-identify mode with that viewer's geometry.
+    pub fn seed_deface(&mut self, spec: DefaceSpec, viewer: TabId) {
+        if self.mode() != JobMode::Deidentify {
+            let mut config = DeidConfig::preset(Preset::offered(JobMode::Deidentify)[0]);
+            config.changes = std::mem::take(&mut self.config.changes);
+            config.rules = std::mem::take(&mut self.config.rules);
+            self.apply_config(config, None);
+        }
+        self.receive_deface_spec(spec, viewer);
+    }
+
+    /// The failed instances by series, in scope-tree order, each labelled as
+    /// the tree shows it.
+    fn group_not_included(&self) -> Vec<NotIncludedSeries> {
+        use crate::dicomhelper::deident::report::failure_reason;
+        let mut labels: Vec<(String, String)> = Vec::new();
+        self.tree.for_each_selected(|inst| {
+            if labels.last().is_none_or(|(uid, _)| uid != inst.series_uid) {
+                let label = match (inst.modality, inst.series_description) {
+                    (m, "") => format!("{m} series"),
+                    (m, d) => format!("{m} — {d}"),
+                };
+                labels.push((inst.series_uid.to_owned(), label));
+            }
+        });
+        let mut groups: Vec<NotIncludedSeries> = Vec::new();
+        for failed in &self.errors {
+            let idx = match groups.iter().position(|g| g.series_uid == failed.series_uid) {
+                Some(idx) => idx,
+                None => {
+                    let label = labels
+                        .iter()
+                        .find(|(uid, _)| *uid == failed.series_uid)
+                        .map(|(_, label)| label.clone())
+                        .unwrap_or_else(|| "Series".to_owned());
+                    groups.push(NotIncludedSeries {
+                        series_uid: failed.series_uid.clone(),
+                        label,
+                        reasons: Vec::new(),
+                        instances: Vec::new(),
+                    });
+                    groups.len() - 1
+                }
+            };
+            let group = &mut groups[idx];
+            let reason = failure_reason(&failed.error);
+            match group.reasons.iter_mut().find(|(r, _)| *r == reason) {
+                Some((_, count)) => *count += 1,
+                None => group.reasons.push((reason, 1)),
+            }
+            group
+                .instances
+                .push((failed.sop_uid.clone(), failed.error.clone()));
+        }
+        let order = |uid: &str| labels.iter().position(|(u, _)| u == uid);
+        groups.sort_by_key(|g| order(&g.series_uid));
+        for group in &mut groups {
+            group.reasons.sort_by_key(|r| std::cmp::Reverse(r.1));
+        }
+        groups
+    }
+
+    /// What the run left out, by series, with what to do about it — and a way
+    /// to leave those series out of the next run.
+    fn show_not_included(&mut self, ui: &mut Ui) {
+        if self.not_included.is_empty() {
+            return;
+        }
+        let total: usize = self.not_included.iter().map(|g| g.instances.len()).sum();
+        let mut deselect: Vec<String> = Vec::new();
+        egui::Frame::group(ui.style())
+            .stroke(egui::Stroke::new(1.0, WARN_COLOR))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "⚠ {total} instance(s) in {} series were not included in the output",
+                        self.not_included.len()
+                    ))
+                    .color(WARN_COLOR)
+                    .strong(),
+                );
+                ui.label(
+                    RichText::new(
+                        "The report in the output states only why and how many, never \
+                         which. Fix the cause and run again, or deselect the series to \
+                         leave them out knowingly.",
+                    )
+                    .weak(),
+                );
+                for group in &self.not_included {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} — {} instance(s)",
+                                group.label,
+                                group.instances.len()
+                            ))
+                            .strong(),
+                        );
+                        if ui
+                            .small_button("Deselect series")
+                            .on_hover_text("Untick this series in the scope for the next run")
+                            .clicked()
+                        {
+                            deselect.push(group.series_uid.clone());
+                        }
+                    });
+                    for (reason, count) in &group.reasons {
+                        ui.label(format!("• {reason} ({count})"));
+                        if let Some(hint) = fix_hint(reason) {
+                            ui.indent(("anon_fix_hint", &group.series_uid, reason), |ui| {
+                                ui.label(RichText::new(format!("→ {hint}")).weak());
+                            });
+                        }
+                    }
+                    egui::CollapsingHeader::new("Instances")
+                        .id_salt(("anon_not_included", &group.series_uid))
+                        .show(ui, |ui| {
+                            for (sop_uid, error) in &group.instances {
+                                ui.label(
+                                    RichText::new(format!("{sop_uid}: {error}"))
+                                        .small()
+                                        .color(Color32::RED),
+                                );
+                            }
+                        });
+                }
+            });
+        for uid in deselect {
+            self.tree.set_series_checked(&uid, false);
+            self.not_included.retain(|g| g.series_uid != uid);
+        }
+    }
+
+    /// Defacing applies to this run: added, and de-identifying.
+    fn deface_active(&self) -> bool {
+        self.deface.is_some() && self.mode() == JobMode::Deidentify
+    }
+
+    /// The defacing job the next run carries.
+    fn deface_job(&self) -> Option<DefaceJob> {
+        if !self.deface_active() {
+            return None;
+        }
+        self.deface.as_ref().and_then(|d| d.job(&self.tree))
     }
 
     /// Hand the tab the channel the worker reports on.
@@ -401,6 +648,7 @@ impl AnonymizeTab {
         self.status = RunStatus::Running { done: 0, total };
         self.notes.clear();
         self.errors.clear();
+        self.not_included.clear();
         self.attrs_changed = 0;
         self.run_report = None;
         self.report_status = None;
@@ -439,10 +687,19 @@ impl AnonymizeTab {
                     Ok(AnonMsg::InstanceDone { changed }) => {
                         self.attrs_changed += changed;
                     }
-                    Ok(AnonMsg::InstanceError { sop_uid, error }) => {
-                        self.errors.push(format!("{sop_uid}: {error}"));
+                    Ok(AnonMsg::InstanceError {
+                        series_uid,
+                        sop_uid,
+                        error,
+                    }) => {
+                        self.errors.push(FailedInstance {
+                            series_uid,
+                            sop_uid,
+                            error,
+                        });
                     }
                     Ok(AnonMsg::Done { report }) => {
+                        self.not_included = self.group_not_included();
                         self.notes = report
                             .note_rows()
                             .into_iter()
@@ -546,11 +803,55 @@ impl AnonymizeTab {
                     .to_owned(),
             );
         };
+        if self.config.is_strict() {
+            if dest.is_replace() {
+                return Some(
+                    "Strict writes copies only: choose a folder or a zip archive.".to_owned(),
+                );
+            }
+            if let Some(problem) = self.strict_patient_id_problem() {
+                return Some(problem);
+            }
+        }
         if dest.is_replace() && !self.full_scope_selected() {
             return Some(
                 "Replacing the originals covers the whole scope; clear the pruned \
                  selection or choose another destination."
                     .to_owned(),
+            );
+        }
+        if self.deface_active() {
+            if matches!(self.config.uids, UidMode::Retain) {
+                return Some(
+                    "Defacing cannot be combined with Retain UIDs: changed pixels and \
+                     contours need new UIDs."
+                        .to_owned(),
+                );
+            }
+            if let Some(reason) = self
+                .deface
+                .as_ref()
+                .and_then(|d| d.blocked_reason(&self.tree))
+            {
+                return Some(reason);
+            }
+        }
+        None
+    }
+
+    /// What is wrong with the Strict replacement Patient ID, if anything. The
+    /// engine checks every object as well; this catches it before the run.
+    fn strict_patient_id_problem(&self) -> Option<String> {
+        let id = match &self.config.patient_id {
+            ReplaceMode::Fixed(id) => id.trim(),
+            ReplaceMode::Remove | ReplaceMode::Keep => "",
+        };
+        if id.is_empty() {
+            return Some("Strict needs a replacement Patient ID.".to_owned());
+        }
+        if crate::dicomhelper::deident::strict::pseudonym_conflict(id, self.tree.patient_id()) {
+            return Some(
+                "The replacement Patient ID must not contain the original Patient ID.".to_owned(),
             );
         }
         None
@@ -608,6 +909,7 @@ impl AnonymizeTab {
     fn build_request(&self) -> AnonymizeRequest {
         AnonymizeRequest {
             config: self.config.clone(),
+            deface: self.deface_job(),
             destination: self
                 .destination
                 .clone()
@@ -657,6 +959,12 @@ impl AnonymizeTab {
                 self.show_settings(ui);
                 if let Some(r) = self.show_scope_warnings(ui) {
                     request = Some(r);
+                }
+                if self.mode() == JobMode::Deidentify {
+                    ui.separator();
+                    if let Some(r) = self.show_deface(ui) {
+                        request = Some(r);
+                    }
                 }
                 ui.separator();
                 if let Some(r) = self.show_preview(ui) {
@@ -924,6 +1232,8 @@ impl AnonymizeTab {
     /// Replace the whole settings surface, keeping the rules editor in step
     /// with the config it now shows.
     fn apply_config(&mut self, config: DeidConfig, profile: Option<String>) {
+        // A saved or imported profile that claims Strict gets the lock back.
+        let config = config.enforce_strict();
         self.rules_text = config.rules.join("\n");
         self.rules_selection = (0, 0);
         self.config = config;
@@ -1093,6 +1403,10 @@ impl AnonymizeTab {
 
     fn show_settings(&mut self, ui: &mut Ui) {
         self.show_profile_row(ui);
+        if self.config.is_strict() {
+            self.show_strict_settings(ui);
+            return;
+        }
 
         ui.add_space(4.0);
         let deidentify = self.mode() == JobMode::Deidentify;
@@ -1136,6 +1450,64 @@ impl AnonymizeTab {
         self.show_change_table(ui);
         ui.add_space(4.0);
         self.show_rules(ui);
+    }
+
+    /// The Strict preset: the Patient ID is the one setting that can change,
+    /// and editing it keeps the preset. Everything else is listed, not offered.
+    fn show_strict_settings(&mut self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Patient ID:");
+            let mut id = match &self.config.patient_id {
+                ReplaceMode::Fixed(id) => id.clone(),
+                ReplaceMode::Remove | ReplaceMode::Keep => String::new(),
+            };
+            let edited = ui
+                .add(
+                    egui::TextEdit::singleline(&mut id)
+                        .id_salt("anon_strict_pid")
+                        .desired_width(160.0)
+                        .hint_text("SUBJ-001"),
+                )
+                .on_hover_text(
+                    "The pseudonym written as Patient ID. It must not contain the \
+                     original Patient ID.",
+                )
+                .changed();
+            let fresh = ui
+                .button("New random")
+                .on_hover_text("Draw a new ANON-xxxxxxxx pseudonym.")
+                .clicked();
+            if edited || fresh {
+                self.config.patient_id = ReplaceMode::Fixed(if fresh {
+                    crate::dicomhelper::deident::config::random_pseudonym()
+                } else {
+                    id
+                });
+                // Still Strict, but no longer the saved profile it came from.
+                self.active_profile = None;
+                self.profile_status = None;
+            }
+        });
+        if let Some(problem) = self.strict_patient_id_problem() {
+            ui.label(RichText::new(problem).color(Color32::RED));
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("Locked settings").strong());
+        for line in [
+            "Patient Name ANONYMOUS; Accession Number, Study ID and other IDs removed",
+            "No PS3.15 retain option: birth date, sex, age, size, weight and other \
+             characteristics removed",
+            "UIDs replaced from a random seed that is never saved",
+            "Dates removed, as the PS3.15 Basic Profile says",
+            "Private attributes, device and institution identity removed",
+            "Names and free text the PS3.15 table does not list removed",
+            "Not written: objects that may carry burned-in text, and head or neck \
+             images that were not defaced",
+            "Output to a folder or zip only; no change table, no rules",
+        ] {
+            ui.label(RichText::new(format!("• {line}")).small());
+        }
     }
 
     /// Any edit below moves the config off its preset — and off the saved
@@ -1793,6 +2165,47 @@ impl AnonymizeTab {
         })
     }
 
+    // ── Defacing (plan-57) ────────────────────────────────────────────────
+
+    fn show_deface(&mut self, ui: &mut Ui) -> Option<TabRequest> {
+        // Strict always defaces: the section is there and cannot be removed.
+        let strict = self.config.is_strict();
+        if strict && self.deface.is_none() {
+            self.deface = Some(deface::DefaceSection::new());
+        }
+        if let Some(section) = self.deface.as_mut() {
+            section.set_strict(strict);
+        }
+        let Some(section) = self.deface.as_mut() else {
+            if ui
+                .button("Add defacing…")
+                .on_hover_text(
+                    "Remove the face from every image of the job with a cut plane and \
+                     a dental block positioned in an MPR viewer, and cut the RTSTRUCT \
+                     contours and SEG masks the same way.",
+                )
+                .clicked()
+            {
+                self.deface = Some(deface::DefaceSection::new());
+            }
+            return None;
+        };
+        let replace = self.destination.as_ref().is_some_and(|d| d.is_replace());
+        let retain = matches!(self.config.uids, UidMode::Retain);
+        let (request, remove) = section.show(
+            ui,
+            &mut self.tree,
+            &self.temp_guard,
+            replace,
+            retain,
+            &self.open_tabs,
+        );
+        if remove {
+            self.deface = None;
+        }
+        request
+    }
+
     // ── Preview (plan-56 §5) ──────────────────────────────────────────────
 
     fn show_preview(&mut self, ui: &mut Ui) -> Option<TabRequest> {
@@ -1831,6 +2244,7 @@ impl AnonymizeTab {
                 self.preview = PreviewState::Running(rx);
                 request = Some(TabRequest::Preview(PreviewRequest {
                     config: self.config.clone(),
+                    deface: self.deface_job(),
                     item,
                     earliest_study_date: self.earliest_study_date(),
                     patient_id: self.tree.patient_id().to_owned(),
@@ -1885,7 +2299,9 @@ impl AnonymizeTab {
             );
         }
 
-        if self.source == SourceKind::Folder {
+        // Strict writes copies: a refused object must leave its original in
+        // place, never a gap where it was.
+        if self.source == SourceKind::Folder && !self.config.is_strict() {
             let selected = self.destination.as_ref().is_some_and(|d| d.is_replace());
             if ui
                 .radio(selected, "Replace the originals in this folder")
@@ -1979,11 +2395,14 @@ impl AnonymizeTab {
                 None => resp,
             };
             if resp.clicked() {
-                if self
+                let replace_pending = self
                     .destination
                     .as_ref()
-                    .is_some_and(|d| d.is_replace() && !self.replace_confirmed)
-                {
+                    .is_some_and(|d| d.is_replace() && !self.replace_confirmed);
+                // Objects written unmasked are repeated in a confirmation
+                // before every run (plan-57 §4.4).
+                let unmasked_pending = !self.unmasked_listing().is_empty();
+                if replace_pending || unmasked_pending {
                     self.confirm_open = true;
                 } else {
                     request = Some(self.build_request());
@@ -2011,11 +2430,24 @@ impl AnonymizeTab {
         {
             self.confirm_open = false;
             if confirmed {
-                self.replace_confirmed = true;
+                if self.destination.as_ref().is_some_and(|d| d.is_replace()) {
+                    self.replace_confirmed = true;
+                }
                 request = Some(self.build_request());
             }
         }
         request
+    }
+
+    /// The *write unmasked* rows of an active defacing job.
+    fn unmasked_listing(&self) -> Vec<String> {
+        if !self.deface_active() {
+            return Vec::new();
+        }
+        self.deface
+            .as_ref()
+            .map(|d| d.unmasked_summary(&self.tree))
+            .unwrap_or_default()
     }
 
     /// The replace confirmation. Returns `Some(true)` on confirm, `Some(false)`
@@ -2023,7 +2455,15 @@ impl AnonymizeTab {
     fn show_confirm(&mut self, ui: &mut Ui) -> Option<bool> {
         let (checked, _) = self.tree.selection_counts();
         let mut answer = None;
-        egui::Window::new("Replace the originals?")
+        let replace = self.destination.as_ref().is_some_and(|d| d.is_replace());
+        let unmasked = self.unmasked_listing();
+        let defacing = self.deface_active();
+        let title = if replace {
+            "Replace the originals?"
+        } else {
+            "Write objects unmasked?"
+        };
+        egui::Window::new(title)
             .id(egui::Id::new("anon_confirm"))
             .collapsible(false)
             .resizable(false)
@@ -2033,6 +2473,43 @@ impl AnonymizeTab {
                     JobMode::Modify => "modified",
                     JobMode::Deidentify => "de-identified",
                 };
+                if !unmasked.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "These objects may show the face and will be written \
+                             unmasked, without a defacing claim:",
+                        )
+                        .color(WARN_COLOR)
+                        .strong(),
+                    );
+                    for line in &unmasked {
+                        ui.label(RichText::new(format!("  • {line}")).color(WARN_COLOR));
+                    }
+                    ui.add_space(6.0);
+                }
+                if !replace {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(RichText::new("Run anyway").color(WARN_COLOR))
+                            .clicked()
+                        {
+                            answer = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                    return;
+                }
+                if defacing {
+                    ui.label(
+                        RichText::new(
+                            "Pixel data and contours will be overwritten; the originals \
+                             go to the recycle bin.",
+                        )
+                        .color(WARN_COLOR),
+                    );
+                }
                 ui.label(
                     RichText::new(format!(
                         "{checked} file(s) in this folder connection will be replaced \
@@ -2105,6 +2582,22 @@ impl AnonymizeTab {
                 report.rows().len()
             ));
         });
+        // A Strict run saved its PDF on its own; say where, or why not.
+        match &report.saved_pdf {
+            Some(Ok(path)) => {
+                ui.label(RichText::new(format!("Report saved as PDF: {path}")).color(OK_COLOR));
+            }
+            Some(Err(e)) => {
+                ui.label(
+                    RichText::new(format!(
+                        "⚠ The PDF report could not be saved ({e}). Save it with the \
+                         button above."
+                    ))
+                    .color(Color32::RED),
+                );
+            }
+            None => {}
+        }
         if let Some(path) = save_to {
             let text = report.to_markdown();
             self.report_status = Some(match std::fs::write(&path, text) {
@@ -2150,7 +2643,8 @@ impl AnonymizeTab {
                 } else {
                     format!(
                         "{written} instance(s) written to {destination} \
-                         ({changed} attribute(s) changed); {failed} failed"
+                         ({changed} attribute(s) changed); {failed} not included — \
+                         see below"
                     )
                 };
                 let color = if *failed == 0 { OK_COLOR } else { WARN_COLOR };
@@ -2171,13 +2665,7 @@ impl AnonymizeTab {
                 },
             );
         }
-        if !self.errors.is_empty() {
-            ui.collapsing(format!("{} error(s)", self.errors.len()), |ui| {
-                for err in &self.errors {
-                    ui.label(RichText::new(err).color(Color32::RED));
-                }
-            });
-        }
+        self.show_not_included(ui);
     }
 }
 

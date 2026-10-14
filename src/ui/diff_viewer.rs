@@ -59,8 +59,8 @@ impl DicomDiffViewer {
                     .small(),
             );
             ui.label(
-                RichText::new("Missing")
-                    .color(Color32::from_gray(160))
+                RichText::new("Present in one only")
+                    .color(Color32::from_rgb(200, 160, 30))
                     .small(),
             );
         });
@@ -150,7 +150,7 @@ fn show_row(body: &mut egui_extras::TableBody<'_>, row: &mut DiffRow, depth: usi
             cell_label(
                 ui,
                 shared.map(|v| v.name.as_str()),
-                shared_status(row.name_status),
+                row.name_status,
                 false,
                 None,
             );
@@ -159,7 +159,7 @@ fn show_row(body: &mut egui_extras::TableBody<'_>, row: &mut DiffRow, depth: usi
             cell_label(
                 ui,
                 shared.map(|v| v.vr.as_str()),
-                shared_status(row.vr_status),
+                row.vr_status,
                 true,
                 None,
             );
@@ -171,7 +171,7 @@ fn show_row(body: &mut egui_extras::TableBody<'_>, row: &mut DiffRow, depth: usi
             cell_label(
                 ui,
                 row.left.as_ref().map(|v| v.vm.as_str()),
-                per_side_status(row.vm_status, row.left.is_some()),
+                row.vm_status,
                 true,
                 None,
             );
@@ -180,7 +180,7 @@ fn show_row(body: &mut egui_extras::TableBody<'_>, row: &mut DiffRow, depth: usi
             cell_label(
                 ui,
                 row.left.as_ref().map(|v| v.value.as_str()),
-                per_side_status(row.value_status, row.left.is_some()),
+                row.value_status,
                 true,
                 Some(VALUE_PREVIEW_MAX_CHARS),
             );
@@ -192,7 +192,7 @@ fn show_row(body: &mut egui_extras::TableBody<'_>, row: &mut DiffRow, depth: usi
             cell_label(
                 ui,
                 row.right.as_ref().map(|v| v.vm.as_str()),
-                per_side_status(row.vm_status, row.right.is_some()),
+                row.vm_status,
                 true,
                 None,
             );
@@ -201,7 +201,7 @@ fn show_row(body: &mut egui_extras::TableBody<'_>, row: &mut DiffRow, depth: usi
             cell_label(
                 ui,
                 row.right.as_ref().map(|v| v.value.as_str()),
-                per_side_status(row.value_status, row.right.is_some()),
+                row.value_status,
                 true,
                 Some(VALUE_PREVIEW_MAX_CHARS),
             );
@@ -259,9 +259,15 @@ fn cell_label(
         }
         FieldStatus::Missing => {
             if dark_mode {
-                (Color32::from_gray(190), Color32::from_gray(58))
+                (
+                    Color32::from_rgb(240, 215, 120),
+                    Color32::from_rgb(78, 66, 20),
+                )
             } else {
-                (Color32::from_gray(110), Color32::from_gray(232))
+                (
+                    Color32::from_rgb(120, 90, 0),
+                    Color32::from_rgb(255, 244, 190),
+                )
             }
         }
     };
@@ -286,24 +292,6 @@ fn truncate_preview(value: &str, max_chars: usize) -> (String, bool) {
         (format!("{preview}..."), true)
     } else {
         (preview, false)
-    }
-}
-
-fn per_side_status(shared: FieldStatus, present: bool) -> FieldStatus {
-    if !present {
-        FieldStatus::Missing
-    } else if shared == FieldStatus::Missing {
-        FieldStatus::Same
-    } else {
-        shared
-    }
-}
-
-fn shared_status(status: FieldStatus) -> FieldStatus {
-    if status == FieldStatus::Missing {
-        FieldStatus::Same
-    } else {
-        status
     }
 }
 
