@@ -1874,14 +1874,14 @@ fn strict_engine(patient_id: &str) -> Deidentifier {
         .expect("Strict defaces")
 }
 
-/// Strict is Full with patient sex kept, which claims the Retain Patient
-/// Characteristics option; every other characteristic still goes.
+/// Strict retains nothing beyond the Basic Profile: sex goes with the other
+/// characteristics, and the only code claimed is the profile's own.
 #[test]
-fn strict_keeps_sex_only() {
+fn strict_claims_the_basic_profile_alone() {
     let mut obj = phi_object();
     strict_engine("SUBJ-001").apply(&mut obj);
 
-    assert_eq!(text_at(&obj, Tag(0x0010, 0x0040)).as_deref(), Some("M"));
+    assert_eq!(text_at(&obj, Tag(0x0010, 0x0040)).as_deref(), Some(""));
     assert!(
         obj.element_opt(Tag(0x0010, 0x1010))
             .ok()
@@ -1893,9 +1893,8 @@ fn strict_keeps_sex_only() {
         text_at(&obj, Tag(0x0010, 0x0020)).as_deref(),
         Some("SUBJ-001")
     );
-    let codes = method_codes(&obj);
-    assert!(codes.contains(&"113100".to_owned()), "{codes:?}");
-    assert!(codes.contains(&"113108".to_owned()), "{codes:?}");
+    // The fixture is not defaced (it has no plane geometry), so no 113102.
+    assert_eq!(method_codes(&obj), vec!["113100".to_owned()]);
     assert_eq!(text_at(&obj, Tag(0x0012, 0x0062)).as_deref(), Some("YES"));
 }
 

@@ -116,8 +116,9 @@ pub enum Preset {
     /// Basic Profile, everything on.
     Full,
     /// Full, locked: only the Patient ID can be edited, and only to a value
-    /// that does not contain the original. Patient sex is kept; defacing is
-    /// required for every series that may show the face; objects that may
+    /// that does not contain the original. Nothing is retained beyond the
+    /// Basic Profile; defacing is required for every series that may show the
+    /// face; objects that may
     /// carry burned-in text are refused. See [`DeidConfig::enforce_strict`]
     /// and [`super::strict`].
     Strict,
@@ -174,10 +175,10 @@ impl Preset {
                  replaced, dates removed, private attributes removed."
             }
             Preset::Strict => {
-                "Full de-identification that cannot be changed: only patient sex is \
-                 kept, and only the replacement Patient ID can be edited. Every \
-                 series that may show the face must be defaced, and objects that may \
-                 carry burned-in text are not written."
+                "Full de-identification that cannot be changed: the PS3.15 Basic \
+                 Profile with no retain option, and only the replacement Patient ID \
+                 can be edited. Every series that may show the face must be defaced, \
+                 and objects that may carry burned-in text are not written."
             }
             Preset::Research => {
                 "Basic Profile plus the Retain Longitudinal Temporal Information \
@@ -208,11 +209,6 @@ pub struct DeidConfig {
     pub other_ids: bool,
     // 2 — characteristics
     pub retain_patient_characteristics: bool,
-    /// Keep Patient's Sex (0010,0040) alone of the characteristics. A subset
-    /// of *Retain Patient Characteristics*, so it claims that option's code.
-    /// Absent in profiles saved before it existed.
-    #[serde(default)]
-    pub retain_patient_sex: bool,
     pub birth_date: BirthDateMode,
     // 3 — UIDs
     pub uids: UidMode,
@@ -253,7 +249,6 @@ impl DeidConfig {
             patient_id: ReplaceMode::Fixed("ANON001".to_owned()),
             other_ids: true,
             retain_patient_characteristics: false,
-            retain_patient_sex: false,
             birth_date: BirthDateMode::Remove,
             uids: UidMode::Remap { seed: None },
             dates: DateMode::Remove,
@@ -283,7 +278,6 @@ impl DeidConfig {
             Preset::Full | Preset::Custom => base,
             Preset::Strict => Self {
                 patient_id: ReplaceMode::Fixed(random_pseudonym()),
-                retain_patient_sex: true,
                 clean_descriptors: false,
                 ..base
             },
@@ -777,14 +771,14 @@ mod tests {
         assert!(e.contains("newer version"), "{e}");
     }
 
-    /// Strict is Full with patient sex kept, claims the profile, and gets a
-    /// random pseudonym rather than the shared `ANON001`.
+    /// Strict is Full with no retain option at all, claims the profile, and
+    /// gets a random pseudonym rather than the shared `ANON001`.
     #[test]
     fn strict_preset_settings() {
         let strict = DeidConfig::preset(Preset::Strict);
         assert!(strict.is_strict());
         assert_eq!(strict.mode, JobMode::Deidentify);
-        assert!(strict.retain_patient_sex);
+        assert_eq!(strict.profile_options(), ProfileOptions::default());
         assert!(!strict.retain_patient_characteristics);
         assert_eq!(strict.birth_date, BirthDateMode::Remove);
         assert_eq!(strict.dates, DateMode::Remove);

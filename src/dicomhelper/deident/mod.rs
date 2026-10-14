@@ -80,7 +80,6 @@ const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
 const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
 const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
 const TAG_PATIENT_BIRTH_DATE: Tag = Tag(0x0010, 0x0030);
-const TAG_PATIENT_SEX: Tag = Tag(0x0010, 0x0040);
 const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
 const TAG_ACCESSION_NUMBER: Tag = Tag(0x0008, 0x0050);
 const TAG_STUDY_ID: Tag = Tag(0x0020, 0x0010);
@@ -496,11 +495,6 @@ impl Deidentifier {
                 });
             }
 
-            // Sex alone of the characteristics (Strict keeps it): a subset of
-            // the Retain Patient Characteristics column, applied as its `K`.
-            if tag == TAG_PATIENT_SEX && self.config.retain_patient_sex {
-                continue;
-            }
             let action = match self.table.action(tag, &self.options) {
                 Some(action) => action,
                 // Table E.1-1 lags the dictionary: newer date attributes are
@@ -1267,7 +1261,7 @@ impl Deidentifier {
         if self.options.retain_longitudinal_modified_dates {
             codes.push(CODE_RETAIN_MODIF_DATES);
         }
-        if self.options.retain_patient_characteristics || self.config.retain_patient_sex {
+        if self.options.retain_patient_characteristics {
             codes.push(CODE_RETAIN_PAT_CHARS);
         }
         if self.options.retain_device_identity {

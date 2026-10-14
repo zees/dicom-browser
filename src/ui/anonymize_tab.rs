@@ -1312,7 +1312,8 @@ impl AnonymizeTab {
         ui.label(RichText::new("Locked settings").strong());
         for line in [
             "Patient Name ANONYMOUS; Accession Number, Study ID and other IDs removed",
-            "Patient sex kept; birth date, age, size, weight and other characteristics removed",
+            "No PS3.15 retain option: birth date, sex, age, size, weight and other \
+             characteristics removed",
             "UIDs replaced from a random seed that is never saved",
             "Dates removed, as the PS3.15 Basic Profile says",
             "Private attributes, device and institution identity removed",

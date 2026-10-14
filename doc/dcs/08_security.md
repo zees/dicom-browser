@@ -204,7 +204,7 @@ The anonymizer offers four presets. Changing any setting of Full, Research or Ps
 | Patient's Name / Patient ID | `ANONYMOUS` / `ANON001` | `ANONYMOUS` / editable, default `ANON-` + 8 random hex digits | `ANONYMOUS` / `ANON001` | `ANONYMOUS` / `ANON001` |
 | Other IDs | Replaced | Replaced | Replaced | Replaced |
 | Birth Date | Zero-length | Zero-length | Zero-length | Kept |
-| Patient Characteristics | Per Table E.1-1 | Patient's Sex kept, others per Table E.1-1 | Retained | Retained |
+| Patient Characteristics | Per Table E.1-1 | Per Table E.1-1 | Retained | Retained |
 | UIDs | Replaced | Replaced, seed never saved | Replaced | Replaced |
 | Dates | Per Table E.1-1 | Per Table E.1-1 | Shifted by −3650 days | Kept |
 | Private attributes | Removed | Removed | Removed | All kept |
@@ -246,7 +246,7 @@ Compared with *Full de-identification*:
 | Aspect | Strict behaviour |
 |--------|------------------|
 | Patient ID | Defaults to `ANON-` and 8 random hexadecimal digits. An entered value must not contain the original Patient ID, compared without regard to case. The run is blocked otherwise, and each instance is checked again. |
-| Patient's Sex (0010,0040) | Kept. This is a subset of *Retain Patient Characteristics*, so code `113108` is written. |
+| Retain options | None. The objects claim `113100` only, plus `113102` when defaced. |
 | UIDs | Replaced from a random seed that is never shown, saved or exported. |
 | Change table, rules | Not available. |
 | Unlisted names and text | Every PN attribute that Table E.1-1 does not list is emptied, and every LT, ST, UT and UC attribute it does not list is removed, at every nesting level. This includes Text Value (0040,A160). |
