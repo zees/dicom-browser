@@ -9,7 +9,9 @@ See also: `plan-57-defacing.md` (the phantom's face is a fixture for it),
 `plan-38-mr-surface-extraction.md` (MR envelope, later MR phantom),
 `plan-48-contour-xor-holes.md` (hole convention for RTSTRUCT export),
 `plan-11-roi-source-grouping.md` (grouping ~100 ROIs in the ROI table),
-`plan-54-stable-viewer-tab-ids.md` (how the worker addresses its tab).
+`plan-54-stable-viewer-tab-ids.md` (how the worker addresses its tab),
+`plan-59-phantom-cortical-folding.md` (sulci, GM/WM ribbon and cerebellar
+folia for P5/P6).
 
 ---
 
@@ -53,7 +55,7 @@ This sets the effort ceiling for the cortex and the skull base (§11, R1).
 | — | The repo becomes a cargo workspace (root package + `crates/phantom`) | Three reasons. (a) `[profile.dev.package.phantom] opt-level = 3`: voxelising 17 M voxels × 27 samples in an unoptimised debug build takes minutes, not seconds, and the app is normally run and tested in debug. This override works only for a separate crate. (b) The "no egui/dicom-rs" rule is then enforced by `Cargo.toml`, not by review. (c) It can still be split out later. |
 | NRRD example + 3D Slicer for checking | The app's MPR/3D viewer is the inspection loop. NRRD is dropped. | Tuning the anatomy is the long, hard part. Doing it in the app's own viewer (ROI overlay, 3D mesh, windowing) gives a faster loop than exporting files. |
 | DICOM export out of scope | **In scope (P2)** | It is cheap here: `DicomBackend::store_instance_object`, `dicomhelper::write::write_atomic`, the zip writer and the `2.25.` UID scheme already exist. |
-| RTSTRUCT export "later" | SEG and RTSTRUCT in P6. The ROI list is extended with **head-and-neck OARs** (§4.3). | The app is an RT viewer. A phantom without parotids, chiasm, cochleae or pituitary is of little use for RT test data. |
+| RTSTRUCT export "later" | SEG and RTSTRUCT in P3, right after CT export. The ROI list is extended with **head-and-neck OARs** (§4.3). | The app is an RT viewer. A phantom without parotids, chiasm, cochleae or pituitary is of little use for RT test data. |
 | Labels = deepest structure only | Labels stay "deepest node". **ROIs are subtree closures** (§4.2). | An RT "Brain" contains the ventricles; "BODY" is everything that is not air. The raw label volume cannot express this, but the containment tree gives it for free. |
 | Render 1 mm iso once, resample at export | **Render directly onto the export grid** (§5.3). The 1 mm grid is only the preview. | A real head CT is 512² at ~0.49 mm in-plane with 0.6–5 mm slices. Upsampling a 1 mm volume to 0.49 mm looks soft and wrong. Textures depend only on world position, so grids stay consistent anyway (the original plan already relies on this). Thick slices integrate over the slab (slice sensitivity profile) instead of being resampled. |
 | "Byte-identical hash on every platform" | Byte-identical **per platform and toolchain**. The cross-platform guarantee covers labels only (§8). | `f64::sin`/`exp` go to the platform libm and are not bit-identical across OSes. The noise code avoids transcendentals, but SDF warps (bend, torus) use them. |
@@ -195,7 +197,7 @@ Anatomy + Grid ─► voxelize (bricks, rayon) ─► labels: Volume<u16>
   from the voxel index), not free random draws. This keeps results independent
   of thread scheduling.
 - Target: ≤ 15 s for the 1 mm preview grid and ≤ 60 s for a 512² × 0.5 mm CT,
-  on an 8-core desktop, release or `opt-level = 3`. Measured in P1, and the
+  on an 8-core desktop, release or `opt-level = 3`. Measured in P0 (step 0.6), and the
   sampling strategy is adjusted if the target is missed.
 
 ### 5.3 Grids
@@ -274,7 +276,7 @@ without instances. They work on the exported series.
 
 ### 6.3 Workspaces
 
-Later (P7): a phantom tab is restored from its recipe (`params + grid +
+Later (P8): a phantom tab is restored from its recipe (`params + grid +
 ct_params + anatomy version`) instead of from archive UIDs. This fits the JSON
 recipe design of the workspace feature without storing pixel data.
 
@@ -327,7 +329,7 @@ The same choices as the anonymizer's `Destination` (minus
   does not collide in an archive. An option "deterministic UIDs" (salt = 0) is
   there for test fixtures. Same scheme as `deident/uids.rs`.
 
-### 7.3 SEG and RTSTRUCT (P6)
+### 7.3 SEG and RTSTRUCT (P3)
 
 - **SEG**: one segment per ROI (§4.2), binary, bit-packed, frames for the
   occupied slices only, referencing the CT series. TG-263 names and the
@@ -377,27 +379,82 @@ Within the repo's rule: machine-independent, no fixture paths.
   - Same with one slice removed, which exercises `slice_lattice`/missing-slice
     handling.
   - Same with a tilted grid.
-  - P6: SEG and RTSTRUCT round trips.
+  - P3: SEG and RTSTRUCT round trips.
 - **Manual GUI checklist** per milestone (preview tab, ROI overlay, 3D,
   export to the folder connection, reopen from the tree).
 
 ---
 
-## 10. Milestones
+## 10. Implementation order
 
-Anatomy work starts **after** the viewer integration, so every anatomy
-milestone is tuned in the app.
+Three rules set the order:
 
-| # | Content | Result |
+1. **Infrastructure before anatomy.** All plumbing (render, preview, CT, SEG,
+   RTSTRUCT export) is done on the placeholder head first. The anatomy phases
+   are open-ended and timeboxed. Whenever they stop, everything they produced
+   can already be viewed and exported.
+2. **Anatomy from the outside in**, along the containment tree. A child is
+   shaped from its parent. For example, the brain is the intracranial cavity
+   offset inward by the CSF layer, so the two cannot collide, and tuning the
+   brain cannot break the skull.
+3. **Parameters grow with the anatomy.** `PhantomParams` exists from step 0.5
+   on. Each region adds its fields when it is built, instead of hardcoding
+   constants and retrofitting variation at the end.
+
+Each step ends green (`cargo build`, `clippy --all-targets`, `test
+--workspace`) and is its own commit. Steps marked 👁 end with a manual GUI
+check by the user.
+
+### P0: library core (no app changes except the workspace)
+
+| Step | Content | Done when |
 |---|---|---|
-| P0 | Workspace + `crates/phantom` skeleton. `Grid`/`Volume`, SDF library with Lipschitz tracking, noise, tree, voxeliser, CT pipeline, placeholder head (skin, skull, brain, CSF, eyes) | `cargo test -p phantom` green, timing measured |
-| P1 | `phantom_tab`, `phantom_worker` preview → in-memory MPR with ROIs, cancel, progress | Placeholder head visible in the app |
-| P2 | CT DICOM export (folder / zip / connection), UIDs, round-trip app tests | Phantom CT in the archive tree, reopenable |
-| P3 | Scalp, 3-layer vault, face, orbits, eyes, nose, maxilla, mandible, teeth, sinuses, ears | Recognisable head, defacing (plan-57) testable on it |
-| P4 | Cerebrum: lobes, cortex folding, WM, deep GM, CC, ventricles, CSF, falx, hippocampi | Plausible axial brain slices |
-| P5 | Skull base, mastoids, cochleae, pituitary/chiasm, posterior fossa, tentorium, cisterns | Plausible midline sagittal slice |
-| P6 | C1–C7, discs, cord, neck muscles, airway, vessels, glands. **SEG + RTSTRUCT export** | Complete FOV + RT-usable structure set |
-| P7 | Variation presets, `#[ignore]` sanity suite, performance pass, recipe in workspaces, rustdoc, user doc in `doc/` | Feature complete |
+| 0.1 | Turn the repo into a workspace: empty `crates/phantom`, profile override, `CLAUDE.md` line. Check `build.rs`, CI and the `run`/`verify` skills (R4) | App builds and runs unchanged |
+| 0.2 | `Grid`, `Volume<T>`, index ↔ world, `slice_z` | Tests incl. oblique and tilted grids |
+| 0.3 | SDF primitives, operations, warps, **Lipschitz tracking** | Distance/gradient tests, sampled \|∇f\| ≤ L |
+| 0.4 | Integer-hash noise (value, gradient, ridged, fBm) | Determinism + range tests |
+| 0.5 | Structure tree (deepest wins, bbox pruning), `StructureInfo`, subtree-closure ROIs, `PhantomParams` skeleton | Containment tests |
+| 0.6 | Voxeliser: brute force first, then adaptive supersampling, then brick culling. Placeholder head (skin, skull, CSF, brain, eyes) | Culled == brute force on 4 mm. **Timing measured: decision point for §5.2's targets** |
+| 0.7 | CT stage: tissue table, textures, PSF, correlated noise, i16 clamp | Determinism hash test |
+
+### P1: preview in the app 👁
+
+| Step | Content | Done when |
+|---|---|---|
+| 1.1 | `Volume<i16>` → `ImageVolume` conversion. `phantom_worker` with a hardcoded seed. *Tools → Generate Phantom* opens the MPR tab directly | Placeholder head scrolls in MPR, correct orientation labels |
+| 1.2 | Cropped ROI masks → `Structures3DReady`, default visibility | ROIs overlay correctly in all three planes and in 3D |
+| 1.3 | Progress + cancel on tab close | Closing mid-render frees the worker |
+| 1.4 | `phantom_tab` form: seed, presets, grid presets, kernel, noise, recipe load/save | Form drives the preview |
+
+### P2: CT export 👁
+
+| Step | Content | Done when |
+|---|---|---|
+| 2.1 | `phantom_export`: CT objects, scanner-like headers, `SyntheticData`, UIDs, to a folder | App test: export → `FilesystemBackend` → load → equals the render |
+| 2.2 | Missing-slice and tilted-grid round-trip tests | Tests green |
+| 2.3 | Zip and connection destinations | Export appears in the tree and reopens |
+
+### P3: SEG and RTSTRUCT export 👁
+
+| Step | Content | Done when |
+|---|---|---|
+| 3.1 | SEG writer | Round trip through `seg_worker` parsing equals the ROI masks |
+| 3.2 | Marching squares + plan-48 holes, RTSTRUCT writer | Round trip through `rtstruct_worker` within ½ voxel |
+
+### P4–P7: anatomy 👁 (each step: build, tune in the preview, add its params and 4 mm sanity checks)
+
+| Phase | Steps in order | Result |
+|---|---|---|
+| P4 Head envelope | skin/fat/scalp → 3-layer vault **plus a coarse skull base** (closes the intracranial cavity) → orbits + globes → nose, maxilla, mandible, teeth → sinuses → ears | Recognisable head, defacing testable |
+| P5 Cerebrum | brain = cavity − CSF layer → hemispheres → **cortical folding + WM/GM split + landmark fissures as one unit (plan 59 §5, steps 1–5, timeboxed)** → ventricles → deep GM, CC, hippocampi → falx | Plausible axial slices |
+| P6 Skull base + posterior fossa | refine fossae, petrous ridges, clivus, sella → mastoids, cochleae → pituitary, chiasm → tentorium → cerebellum (folia: plan 59 §3.7), brainstem → cisterns | Plausible midline sagittal |
+| P7 Neck | C1–C7 + discs → canal + cord → airway → muscles → vessels → glands, larynx, oesophagus | Complete FOV, full OAR list |
+
+### P8: polish
+
+Variation presets, `#[ignore]` 100-seed suite, performance pass, recipe in
+workspaces (§6.3), manufacturer string as a setting, rustdoc, user
+documentation in `doc/`.
 
 Later, each its own plan: MR (`phantom::mr`, tissue → T1/T2/PD + signal
 equation from TR/TE/TI, bias field, so `model::mr_acquisition` can be tested on
@@ -409,10 +466,11 @@ export.
 
 ## 11. Risks
 
-- **R1: cortex and skull base realism (P4/P5).** Ridged-noise displacement
+- **R1: cortex and skull base realism (P5/P6).** Ridged-noise displacement
   gives "folded", not "gyral": it has no consistent sulcal depth and no
-  recognisable central sulcus. Under §1.1's purpose that is acceptable.
-  Timebox P4 and P5. Do not start chasing photorealism.
+  recognisable central sulcus. Plan 59 replaces it with sulci carved as
+  depth-banded sheets into a smooth hull, plus explicit landmark sulci, which
+  addresses both. Still timebox P5 and P6. Do not start chasing photorealism.
 - **R2: performance in debug builds.** Mitigated by the per-package
   opt-level. If P0 timing misses §5.2's targets, reduce the supersampling
   first and parallelise second.
@@ -422,7 +480,7 @@ export.
   (`CLAUDE.md`) applies: the phantom sends structures in one fixed order and
   never reorders them.
 - **R4: the workspace switch.** Paths in CI, `build.rs` and the `run`/`verify`
-  skills assume a single package. Check them in P0.
+  skills assume a single package. Check them first, in step 0.1.
 
 ---
 
