@@ -401,6 +401,16 @@ impl RunReport {
         self.failures.push((sop_uid, error));
     }
 
+    /// The destination as the de-identification report states it: the folder
+    /// or archive name without its path, which may name the patient or the
+    /// operator's folders. The tab keeps showing the full path.
+    fn destination_name(&self) -> String {
+        std::path::Path::new(&self.destination)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.destination.clone())
+    }
+
     /// Why instances were not written, as [`failure_reason`] states it, most
     /// frequent first.
     pub fn failure_reasons(&self) -> Vec<(String, usize)> {
@@ -467,7 +477,10 @@ impl RunReport {
             None => out.push_str(&format!("- **Run:** {}\n", self.started)),
         }
         out.push_str(&format!("- **Profile:** {}\n", self.profile));
-        out.push_str(&format!("- **Destination:** {}\n", self.destination));
+        out.push_str(&format!(
+            "- **Destination:** {}\n",
+            self.destination_name()
+        ));
         out.push_str(&format!(
             "- **Instances:** {} written, {} failed\n",
             self.instances_written, self.instances_failed
@@ -1253,7 +1266,14 @@ mod tests {
             "1.2.840.99.4".into(),
             r"open C:\temp\1.2.840.99.4.dcm: no such file".into(),
         );
+        run.destination = std::path::Path::new("exports")
+            .join("Doe_John")
+            .join("study.zip")
+            .display()
+            .to_string();
         let md = run.to_markdown();
+        assert!(md.contains("- **Destination:** study.zip\n"), "{md}");
+        assert!(!md.contains("Doe_John"), "no path: {md}");
 
         assert!(md.contains("# De-identification run report"));
         assert!(md.contains("2026-09-02 17:00:00"));
