@@ -1,0 +1,433 @@
+# Plan 58 — Procedural head phantom (synthetic CT, later MR)
+
+Status: **proposed**. Replaces the stand-alone "image-data-generator" plan
+(three `phantom-*` crates, NRRD output, 3D Slicer for inspection). The
+generator is built **inside this repository**. The MPR viewer, the structure
+display, the DICOM writer paths and the backends it needs already exist here.
+
+See also: `plan-57-defacing.md` (the phantom's face is a fixture for it),
+`plan-38-mr-surface-extraction.md` (MR envelope, later MR phantom),
+`plan-48-contour-xor-holes.md` (hole convention for RTSTRUCT export),
+`plan-11-roi-source-grouping.md` (grouping ~100 ROIs in the ROI table),
+`plan-54-stable-viewer-tab-ids.md` (how the worker addresses its tab).
+
+---
+
+## 1. Goal and non-goals
+
+### 1.1 Goal
+
+Generate a randomised but anatomically plausible head and neck, render it as CT
+and use it in three ways:
+
+| # | Use | How |
+|---|---|---|
+| 1 | Look at it right away | in-memory MPR tab: volume + every structure as a voxel-mask ROI, no DICOM round trip (§6.2) |
+| 2 | Produce DICOM test data | CT Image Storage series → folder, zip or any open connection (§7) |
+| 3 | Test the app itself | small deterministic phantoms as `cargo test` fixtures, so tests that now need real clinical files (`SEG_TEST_FILE`, …) get a machine-independent counterpart (§9) |
+
+**Purpose, stated once:** the phantom is **test data for software** (viewers,
+anonymizer, defacing, contouring, RT tooling). It must look plausible on a
+normal head window and have correct topology and plausible sizes. It is *not*
+training data for image-analysis ML and does not need to fool a radiologist.
+This sets the effort ceiling for the cortex and the skull base (§11, R1).
+
+### 1.2 Non-goals (v1)
+
+- No MR, no lesions/metastases, no contrast phase.
+  Extension points exist for each (§4.5, §5.4, §12).
+- No body regions outside head and neck.
+- No RT Plan or RT Dose generation. The RT objects that are exported are SEG and
+  RTSTRUCT (§7.3), and nothing more.
+- No scanner simulation (projections, reconstruction, beam hardening, metal
+  artefacts). The image model is "ground truth → partial volume → PSF → noise".
+- No GUI editor for the anatomy. Parameters come from a form and a seed.
+
+---
+
+## 2. Evaluation of the original plan: what changes and why
+
+| Original plan | Here | Reason |
+|---|---|---|
+| Separate repo, 3 crates (`phantom-core/-anatomy/-ct`) | **One** workspace member crate `crates/phantom` with modules `core`, `anatomy`, `ct` | Three crates add publishing and versioning overhead and give no benefit while the only consumer is this app. The modality split stays as modules. A `mr` module comes later. |
+| — | The repo becomes a cargo workspace (root package + `crates/phantom`) | Three reasons. (a) `[profile.dev.package.phantom] opt-level = 3`: voxelising 17 M voxels × 27 samples in an unoptimised debug build takes minutes, not seconds, and the app is normally run and tested in debug. This override works only for a separate crate. (b) The "no egui/dicom-rs" rule is then enforced by `Cargo.toml`, not by review. (c) It can still be split out later. |
+| NRRD example + 3D Slicer for checking | The app's MPR/3D viewer is the inspection loop. NRRD is dropped. | Tuning the anatomy is the long, hard part. Doing it in the app's own viewer (ROI overlay, 3D mesh, windowing) gives a faster loop than exporting files. |
+| DICOM export out of scope | **In scope (P2)** | It is cheap here: `DicomBackend::store_instance_object`, `dicomhelper::write::write_atomic`, the zip writer and the `2.25.` UID scheme already exist. |
+| RTSTRUCT export "later" | SEG and RTSTRUCT in P6. The ROI list is extended with **head-and-neck OARs** (§4.3). | The app is an RT viewer. A phantom without parotids, chiasm, cochleae or pituitary is of little use for RT test data. |
+| Labels = deepest structure only | Labels stay "deepest node". **ROIs are subtree closures** (§4.2). | An RT "Brain" contains the ventricles; "BODY" is everything that is not air. The raw label volume cannot express this, but the containment tree gives it for free. |
+| Render 1 mm iso once, resample at export | **Render directly onto the export grid** (§5.3). The 1 mm grid is only the preview. | A real head CT is 512² at ~0.49 mm in-plane with 0.6–5 mm slices. Upsampling a 1 mm volume to 0.49 mm looks soft and wrong. Textures depend only on world position, so grids stay consistent anyway (the original plan already relies on this). Thick slices integrate over the slab (slice sensitivity profile) instead of being resampled. |
+| "Byte-identical hash on every platform" | Byte-identical **per platform and toolchain**. The cross-platform guarantee covers labels only (§8). | `f64::sin`/`exp` go to the platform libm and are not bit-identical across OSes. The noise code avoids transcendentals, but SDF warps (bend, torus) use them. |
+| Brick culling from "a quick distance bound" | Needs explicit **Lipschitz bookkeeping** per node (§5.2) | Smooth union, noise displacement and warps turn exact SDFs into bounds with Lipschitz constant > 1. Without tracking it, culling skips thin structures (dura, cortex, lens). |
+| Sanity tests: 100 seeds at 1 mm in `cargo test` | 2–3 seeds at 4 mm in `cargo test`. The 100-seed run is `#[ignore]` (§9). | 100 × 17 M voxels does not fit a normal test run, even at opt-level 3. |
+| `Volume<i16>`, x fastest, `f64` geometry | Kept. The app converts once to `ImageVolume` (`Array3<f32>`, `[nz, ny, nx]`, `(dz, dy, dx)`). | The memory layouts already match (x fastest = last index). i16 is what goes into the DICOM pixel data. The f32 copy is what every other volume in the app becomes too. No reason to bend the library to f32. (Answers open point 3.) |
+
+Kept unchanged: SDF + containment tree, two-level labels (`StructureId` /
+`Tissue`), seeded `PhantomParams` with serde, partial volume by supersampling,
+separable Gaussian PSF, world-space textures, the `Feature` hook, in-house
+noise, `rayon`, a cancellable progress callback, LPS + head-first-supine
+default, origin at the AC–PC midpoint.
+
+**Answers to the original open points:**
+1. *Noise default:* **on, 4 HU** (decided), because it adds realism. It must
+   be **correlated** noise: white noise filtered with the kernel PSF, not white
+   per-voxel noise (§5.4). Tests that need clean images set it to 0.
+2. *Ears:* keep the simple shell. It is cheap. Without it the 3D skin render
+   looks wrong, and the defacing preview (plan-57) should see ears it does not
+   cover.
+3. *Data types:* see the last table row: i16 HU + u16 labels. No change.
+4. *Crate naming:* a single crate `phantom`, no feature flags (§3).
+
+---
+
+## 3. Layout
+
+```
+Cargo.toml                    [workspace] members = [".", "crates/phantom"]
+                              [profile.dev.package.phantom] opt-level = 3
+crates/phantom/
+  src/lib.rs
+  src/core/      grid.rs volume.rs sdf/{prim,ops,warp}.rs noise.rs tree.rs
+  src/anatomy/   params.rs build.rs  region/{scalp,skull,face,orbit,sinus,
+                 brain,ventricles,fossa,spine,neck,vessels}.rs  ids.rs
+  src/ct/        tissue_table.rs voxelize.rs psf.rs noise.rs render.rs
+src/app/phantom_worker.rs     render on a worker thread → TaskResults
+src/app/phantom_export.rs     Volume<i16> + Grid → DICOM objects (CT, later SEG/RTSTRUCT)
+src/ui/phantom_tab.rs         form, presets, buttons
+```
+
+- `crates/phantom` depends only on `glam`, `rayon`, `rand` + `rand_chacha`,
+  `serde`, `thiserror`. It has no `ndarray`, `egui` or `dicom-*`, and
+  `cargo test -p phantom` runs on its own.
+- Everything DICOM-specific (attributes, UIDs, SEG/RTSTRUCT encoding) lives in
+  the app (`src/app/phantom_export.rs`), next to the existing writers.
+- `CLAUDE.md` gets a line on the new workspace member, its no-GUI/no-DICOM rule
+  and `cargo test --workspace`.
+
+---
+
+## 4. Anatomy model (`phantom::anatomy`)
+
+### 4.1 Representation
+
+As in the original plan: SDF primitives (ellipsoid, superquadric, capsule,
+rounded box, torus segment, swept tube with varying radius), operations
+(smooth union/intersection/subtraction, shell, noise displacement, bend/
+taper/mirror), and a containment tree `{ id, name, tissue, sdf, children,
+bbox, lipschitz }`. The deepest containing node wins. Siblings resolve in
+declaration order.
+
+New per node: **`lipschitz: f32`**, computed when the tree is built (×1 for
+exact primitives, ×(1+k) for smooth blends, + the gradient bound of a noise
+displacement, the warp's Jacobian bound). The voxeliser divides the SDF by it
+to get a safe distance (§5.2).
+
+### 4.2 Labels and ROIs
+
+- `labels: Volume<u16>`: the deepest `StructureId` at the voxel centre, 0 = air
+  outside the body.
+- `StructureInfo { id, name, tg263_name, tissue, color, parent, roi: bool }`.
+- **ROI masks are subtree closures.** The ROI for node N is the set of voxels
+  whose label is in subtree(N). One label volume therefore yields BODY, Brain
+  (with ventricles), Eye_L (with lens and vitreous), etc. `roi: false` hides
+  pure modelling nodes (diploë, galea, …) from the ROI list. They stay labels.
+- Names follow **TG-263** wherever such a name exists (`Brainstem`,
+  `OpticNrv_L`, `Parotid_R`, `SpinalCord`, `Lens_L`, …). Both RTSTRUCT export
+  and DVH tests need standard names.
+
+### 4.3 Structures
+
+The original plan's table (§4.2) is kept, with these additions, all needed as
+head-and-neck OARs:
+
+| Region | Added |
+|---|---|
+| Glands | parotid L/R, submandibular L/R, lacrimal L/R, pituitary, thyroid (upper pole only, if in FOV) |
+| Neural | optic chiasm, optic tracts (short), cochlea L/R (small ellipsoid in the petrous bone), hippocampus L/R |
+| Oral | oral cavity (as an RT ROI: union of tongue, floor of mouth, palate soft tissue), lips |
+| Neck | larynx (glottic/supraglottic as one ROI), constrictor muscles (one ROI), esophagus (upper part) |
+
+### 4.4 Variation (`PhantomParams`)
+
+As in the original plan: `from_seed(u64)`, every field overridable, serde
+(JSON). Two additions:
+- **`version: u32`** in the parameter file. A change to the anatomy code that
+  alters the output for an existing seed bumps it, so a saved recipe can say
+  "made with anatomy v3".
+- **Named presets**: `adult_average`, `elderly_atrophy` (large ventricles,
+  wide sulci), `young_adult`. Ranges stay tight enough that every seed is still
+  a plausible adult.
+
+### 4.5 Feature hook
+
+Kept as in the original plan (`trait Feature { bounds, sdf, structure_id,
+tissue, texture }`, inserted under its containing node, takes priority there).
+Only the trait and its insertion into the tree are built now, with one test
+feature (a sphere).
+
+---
+
+## 5. CT renderer (`phantom::ct`)
+
+### 5.1 Pipeline
+
+```
+Anatomy + Grid ─► voxelize (bricks, rayon) ─► labels: Volume<u16>
+                     │  adaptive supersampling near boundaries
+                     └─► mean HU of the samples = partial volume (in-plane + slab)
+                              ─► PSF (separable Gaussian, σxy, σz)
+                              ─► + correlated noise (default 4 HU, 0 = off)
+                              ─► round, clamp [-1024, 3071] ─► Volume<i16>
+```
+
+### 5.2 Voxelisation
+
+- 8³ bricks in parallel. For each brick: evaluate the tree at the brick centre.
+  If the safe distance (|SDF| / Lipschitz) of the deepest node and its
+  siblings exceeds the brick's half-diagonal, fill the brick in one step.
+- Otherwise, per voxel: evaluate at the centre. **Supersample only when the
+  voxel lies near a boundary** (safe distance < half voxel diagonal), with 3×3
+  in-plane × *k* along z. *k* follows the slice thickness (§5.3). Most voxels
+  lie deep inside one tissue and need a single evaluation, which is what makes
+  the time target reachable.
+- Tree evaluation is pruned top-down by `bbox`: children are visited only when
+  the parent contains the point.
+- Sample offsets are a fixed stratified pattern (jittered with a seed derived
+  from the voxel index), not free random draws. This keeps results independent
+  of thread scheduling.
+- Target: ≤ 15 s for the 1 mm preview grid and ≤ 60 s for a 512² × 0.5 mm CT,
+  on an 8-core desktop, release or `opt-level = 3`. Measured in P1, and the
+  sampling strategy is adjusted if the target is missed.
+
+### 5.3 Grids
+
+- `Grid { dims, spacing, origin, direction }` as in the original plan, plus
+  **`slab_thickness_mm`** (≥ slice spacing allowed: e.g. 3 mm slices every
+  2 mm). The z-samples of a voxel cover the slab, not just the spacing.
+- Grid presets in the UI:
+  - *Preview*: 1 mm isotropic, axis-aligned.
+  - *Head CT*: 512², FOV 250 mm, 0.625 mm slices.
+  - *Thick*: 512², 5 mm slices.
+  - *Custom*: matrix, FOV, thickness, increment, and gantry tilt / oblique
+    IOP. Tilted and oblique stacks are a known source of geometry bugs, so the
+    generator should be able to produce them.
+
+### 5.4 Tissue table, PSF, noise
+
+- Tissue table as in the original plan (overridable, serde).
+- Textures are world-space noise fields depending on the seed only.
+- PSF presets `Soft` / `Standard` / `Bone` as σ in mm. The kernel is applied in
+  voxel units derived from the grid spacing. Below ~0.3 voxel it is skipped
+  (a no-op at 1 mm).
+- Noise (`CtParams::noise_sigma_hu`, **default 4 HU**, on by default for
+  realism): Gaussian white noise from `rand_chacha` seeded by `(seed, grid
+  hash)`, filtered in-plane with the kernel's PSF, then rescaled to the
+  requested σ. Noise belongs to the acquisition, so unlike the textures it may
+  depend on the grid. It is seeded, so a noisy render is still deterministic
+  (§8). `0` switches it off. Tests that need clean intensities (thresholds,
+  exact HU per tissue) set it to `0` explicitly.
+
+---
+
+## 6. Integration into the app
+
+### 6.1 Entry point and tab
+
+- *Tools → Generate Phantom…* opens a `TabContent::Phantom` tab
+  (`src/ui/phantom_tab.rs`), in the style of the anonymize tab:
+  - Seed (with a 🎲 button) and preset.
+  - A collapsible "Parameters" block (the `PhantomParams` fields, with "reset to
+    seed value").
+  - Grid preset, kernel and noise.
+  - Load/Save recipe (JSON).
+  - Buttons **Preview** and **Export…**.
+- Patient identity is fixed and clearly synthetic: `PatientName =
+  "PHANTOM^SEED_<seed>"`, `PatientID = "PH-<seed>"`, editable in the export
+  dialog.
+
+### 6.2 Preview: in-memory MPR tab
+
+`phantom_worker::preview(params, grid, ct_params, tab_id, tx, ctx, cancel)`
+follows the in-memory contract that `seg_worker` already uses:
+
+1. `push_tab` a `TabContent::Mpr` with a synthetic `series_uid`
+   (`phantom:<recipe hash>`), labelled `Phantom <seed>`.
+2. Render, reporting progress as `MprBuildProgress { done: bricks, total }`.
+   Cancel through an `Arc<AtomicBool>` checked in the progress callback; it
+   is set when the tab closes.
+3. `Volume<i16>` → `ImageVolume` (`Array3<f32>` `[nz, ny, nx]`, spacing
+   `(dz, dy, dx)`, `origin` = centre of voxel 0, `iop` from `direction`,
+   `modality = "CT"`, `slice_source = None`).
+4. Send `SeriesViewerWl` (40/80 brain window), then `MprVolumeReady`.
+5. Build ROI masks (§4.2) **cropped to each ROI's bounding box** (`SegMask`
+   supports this). Uncropped, ~100 full-grid `Vec<bool>` would take ~1.7 GB at
+   1 mm. Shift into MPR-local mm (patient − volume origin) **exactly once,
+   here**. Send `Structures3DReady` with `StructureSource { modality:
+   "PHANTOM", label: "Phantom <seed>", key: <recipe hash> }`, colours from
+   `StructureInfo`. All ROIs start hidden except BODY, Brain, Eyes and
+   SpinalCord, so ~100 meshes are not built at once
+   (`structure_deferred_large` takes care of the big ones).
+6. Do **not** send `SeriesViewerDone` (in-memory contract, see `CLAUDE.md`).
+
+The preview tab has no SOP Instance UIDs, so instance-bound features (eye
+button, defacing, "open attributes") are disabled there, as for any volume
+without instances. They work on the exported series.
+
+### 6.3 Workspaces
+
+Later (P7): a phantom tab is restored from its recipe (`params + grid +
+ct_params + anatomy version`) instead of from archive UIDs. This fits the JSON
+recipe design of the workspace feature without storing pixel data.
+
+---
+
+## 7. DICOM export (`src/app/phantom_export.rs`)
+
+### 7.1 Destinations
+
+The same choices as the anonymizer's `Destination` (minus
+`ReplaceOriginals`):
+
+- **Folder**: `write_atomic`.
+- **Zip**: the existing zip writer.
+- **A connection**: `Arc<dyn DicomBackend>::store_instance_object`. This
+  covers the folder store, C-STORE and STOW. After a store into the open
+  folder connection, the tree refreshes through the existing change feed.
+
+### 7.2 CT series
+
+- SOP class CT Image Storage, one instance per slice, uncompressed explicit
+  VR little endian.
+- Pixel data as **unsigned 16-bit** (`PixelRepresentation 0`) with
+  `RescaleIntercept −1024`, slope 1. This is the most common vendor
+  convention and the one most likely to break naïve readers. An option offers
+  signed with intercept 0.
+- Geometry from the `Grid`: IPP per slice, IOP from `direction`,
+  PixelSpacing, SliceThickness = slab thickness, SpacingBetweenSlices,
+  SliceLocation, PatientPosition `HFS`, FrameOfReferenceUID shared by
+  everything exported from one recipe.
+- **Scanner-like headers.** The series should look like what a CT scanner
+  writes, so software that expects acquired data accepts it:
+  - `ImageType = ORIGINAL\PRIMARY\AXIAL`.
+  - The CT Image and General Equipment attributes a scanner fills: KVP,
+    XRayTubeCurrent/Exposure, ConvolutionKernel (generic names `SOFT` /
+    `STANDARD` / `BONE` from the PSF preset), DataCollectionDiameter,
+    ReconstructionDiameter (= FOV), GantryDetectorTilt (from the grid),
+    TableHeight, Rows/Columns, window presets (brain, bone), AcquisitionNumber
+    and InstanceNumber.
+  - `Manufacturer = "IHERO"`, `ManufacturerModelName = "Phantom"`,
+    `SoftwareVersions = <app version>, anatomy v<n>`. No brand names. The
+    manufacturer string becomes a setting later.
+- **Synthetic flag.** `SyntheticData (0008,001C) = YES` in every instance (SOP
+  Common module, the standard's attribute for "not a faithful representation
+  of acquired data"). This flag, the `PHANTOM^…` patient name and the
+  `SeriesDescription "Phantom seed <n>"` keep a phantom from being mistaken
+  for a patient in a real archive. Everything else looks acquired.
+- **UIDs:** `2.25.` from `sha256(recipe hash ‖ export salt ‖ role ‖ index)`.
+  The salt is random per export by default, so exporting the same seed twice
+  does not collide in an archive. An option "deterministic UIDs" (salt = 0) is
+  there for test fixtures. Same scheme as `deident/uids.rs`.
+
+### 7.3 SEG and RTSTRUCT (P6)
+
+- **SEG**: one segment per ROI (§4.2), binary, bit-packed, frames for the
+  occupied slices only, referencing the CT series. TG-263 names and the
+  `StructureInfo` colours (CIELab conversion).
+- **RTSTRUCT**: contours per slice from each ROI mask by marching squares on
+  the label slice, with holes encoded per plan-48. One ROI per `roi: true`
+  node, `RTROIInterpretedType` (EXTERNAL for BODY, ORGAN otherwise).
+- Both are checked by round trip (§9): export → read with the app's own
+  `seg_worker`/`rtstruct_worker` parsers → compare against the label volume.
+
+---
+
+## 8. Determinism
+
+- Same platform + toolchain + seed + params + grid ⇒ byte-identical
+  `Volume<i16>` and `Volume<u16>`. Hashes are asserted per platform in tests.
+- Noise and sample patterns use only integer hashing and polynomial
+  interpolation, never `sin`/`exp`. Warps that need trigonometry evaluate it
+  once at tree build time (rotation matrices), not per sample.
+- No dependence on thread scheduling (per-voxel purity, §5.2).
+- Labels are expected to match across platforms. A one-voxel difference on a
+  knife-edge boundary is tolerated in that cross-platform check, and only
+  there.
+
+---
+
+## 9. Testing
+
+Within the repo's rule: machine-independent, no fixture paths.
+
+- **`cargo test -p phantom`** (fast because of opt-level 3):
+  - SDF primitives (distance and gradient correctness) and the Lipschitz
+    bounds (sampled: |∇f| ≤ L).
+  - Grid index ↔ world conversions, including oblique and tilted grids.
+  - Containment: a child's samples always lie inside the parent.
+  - Determinism hash for one seed at 4 mm.
+  - Brick culling equals brute force on a 4 mm grid.
+  - Anatomical sanity for 2–3 seeds at 4 mm, with wide tolerances
+    (intracranial volume, brain volume, globe diameter, cord diameter).
+- **`#[ignore]` sanity suite**: 100 seeds at 1 mm, measuring the ranges of the
+  original plan's table (plus parotid 15–35 ml, brainstem 20–35 ml). Run
+  before a release or after anatomy changes: `cargo test --release -p phantom
+  -- --ignored`.
+- **App tests** (`cargo test`), using a 4 mm phantom as fixture:
+  - Export → `FilesystemBackend` in a temp dir → series load path →
+    `ImageVolume` equals the rendered volume (geometry and HU within rounding).
+  - Same with one slice removed, which exercises `slice_lattice`/missing-slice
+    handling.
+  - Same with a tilted grid.
+  - P6: SEG and RTSTRUCT round trips.
+- **Manual GUI checklist** per milestone (preview tab, ROI overlay, 3D,
+  export to the folder connection, reopen from the tree).
+
+---
+
+## 10. Milestones
+
+Anatomy work starts **after** the viewer integration, so every anatomy
+milestone is tuned in the app.
+
+| # | Content | Result |
+|---|---|---|
+| P0 | Workspace + `crates/phantom` skeleton. `Grid`/`Volume`, SDF library with Lipschitz tracking, noise, tree, voxeliser, CT pipeline, placeholder head (skin, skull, brain, CSF, eyes) | `cargo test -p phantom` green, timing measured |
+| P1 | `phantom_tab`, `phantom_worker` preview → in-memory MPR with ROIs, cancel, progress | Placeholder head visible in the app |
+| P2 | CT DICOM export (folder / zip / connection), UIDs, round-trip app tests | Phantom CT in the archive tree, reopenable |
+| P3 | Scalp, 3-layer vault, face, orbits, eyes, nose, maxilla, mandible, teeth, sinuses, ears | Recognisable head, defacing (plan-57) testable on it |
+| P4 | Cerebrum: lobes, cortex folding, WM, deep GM, CC, ventricles, CSF, falx, hippocampi | Plausible axial brain slices |
+| P5 | Skull base, mastoids, cochleae, pituitary/chiasm, posterior fossa, tentorium, cisterns | Plausible midline sagittal slice |
+| P6 | C1–C7, discs, cord, neck muscles, airway, vessels, glands. **SEG + RTSTRUCT export** | Complete FOV + RT-usable structure set |
+| P7 | Variation presets, `#[ignore]` sanity suite, performance pass, recipe in workspaces, rustdoc, user doc in `doc/` | Feature complete |
+
+Later, each its own plan: MR (`phantom::mr`, tissue → T1/T2/PD + signal
+equation from TR/TE/TI, bias field, so `model::mr_acquisition` can be tested on
+it, including **radial acquisitions** as fixtures for `detect_radial`),
+lesions through the `Feature` hook, contrast phases, multi-frame (Enhanced) CT
+export.
+
+---
+
+## 11. Risks
+
+- **R1: cortex and skull base realism (P4/P5).** Ridged-noise displacement
+  gives "folded", not "gyral": it has no consistent sulcal depth and no
+  recognisable central sulcus. Under §1.1's purpose that is acceptable.
+  Timebox P4 and P5. Do not start chasing photorealism.
+- **R2: performance in debug builds.** Mitigated by the per-package
+  opt-level. If P0 timing misses §5.2's targets, reduce the supersampling
+  first and parallelise second.
+- **R3: ~100 ROIs in the viewer.** Mesh building, the ROI table and the DVH
+  side-arrays all scale with the structure count. Default visibility (§6.2)
+  and plan-11 grouping keep it usable. The structure-index invariant
+  (`CLAUDE.md`) applies: the phantom sends structures in one fixed order and
+  never reorders them.
+- **R4: the workspace switch.** Paths in CI, `build.rs` and the `run`/`verify`
+  skills assume a single package. Check them in P0.
+
+---
+
+## 12. Open points
+
+None at the moment. Decided: no RT Plan/Dose (§1.2); scanner-like CT headers
+with `SyntheticData = YES` and `Manufacturer = "IHERO"` (§7.2); noise on by
+default (§5.4).
