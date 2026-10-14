@@ -2401,10 +2401,7 @@ impl AnonymizeTab {
         // A Strict run saved its PDF on its own; say where, or why not.
         match &report.saved_pdf {
             Some(Ok(path)) => {
-                ui.label(
-                    RichText::new(format!("Report saved as PDF: {}", path.display()))
-                        .color(OK_COLOR),
-                );
+                ui.label(RichText::new(format!("Report saved as PDF: {path}")).color(OK_COLOR));
             }
             Some(Err(e)) => {
                 ui.label(

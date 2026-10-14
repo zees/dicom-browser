@@ -138,9 +138,9 @@ pub struct RunReport {
     /// Who ran a Strict job, where and when — set only for the locked preset,
     /// whose report is saved as evidence.
     pub audit: Option<RunAudit>,
-    /// Where a Strict run saved its PDF report, or why it could not. Not part
-    /// of the report itself.
-    pub saved_pdf: Option<Result<std::path::PathBuf, String>>,
+    /// Where a Strict run put its PDF report — a path, or a file name in the
+    /// zip — or why it could not. Not part of the report itself.
+    pub saved_pdf: Option<Result<String, String>>,
 }
 
 /// The accountability lines of a Strict run's report.
@@ -662,7 +662,12 @@ impl RunReport {
                  re-identification code is retained (§ 164.514(c)); private attributes \
                  removed"
                     .into(),
-                "—",
+                if refused == 0 {
+                    "—"
+                } else {
+                    "This report, included in the output, names the original SOP \
+                     Instance UIDs of the refused instances (Failures)"
+                },
             ),
             (
                 "Burned-in text (any identifier)".into(),
@@ -722,9 +727,15 @@ impl RunReport {
             ),
             (
                 "Art. 32(1)(a) — security of processing",
-                "Pseudonymisation; this report, which names original UIDs of refused \
-                 instances, is kept beside the output, not in it."
-                    .into(),
+                if refused == 0 {
+                    "Pseudonymisation. This report is included with the output.".to_owned()
+                } else {
+                    format!(
+                        "Pseudonymisation. This report is included with the output and \
+                         names the original SOP Instance UIDs of the {refused} refused \
+                         instance(s), which link back to the source archive."
+                    )
+                },
             ),
             (
                 "Art. 89(1) — safeguards for research",

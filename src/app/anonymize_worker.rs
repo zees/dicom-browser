@@ -171,29 +171,48 @@ pub(super) fn run_anonymize_worker(
         notify();
     }
 
-    // ── Zip, if that is the destination ───────────────────────────────────
-    let destination_label = match (&request.destination, zip_dest) {
-        (Destination::ReplaceOriginals, _) => "the source folder".to_owned(),
-        (Destination::Folder(root), _) => root.display().to_string(),
-        (Destination::Zip(_), Some(dest)) => {
-            let (zip_tx, zip_rx) = std::sync::mpsc::channel::<ZipResult>();
-            let label = dest.display().to_string();
-            run_zip(zip_entries, dest, zip_tx, notify);
-            // `run_zip` is synchronous here, so its messages are all waiting.
-            let mut zip_error = None;
-            while let Ok(msg) = zip_rx.try_recv() {
-                if let ZipResult::Error(e) = msg {
-                    zip_error = Some(e);
-                }
-            }
-            if let Some(e) = zip_error {
-                fail(format!("writing the archive: {e}"));
-                return;
-            }
-            label
-        }
-        (Destination::Zip(dest), None) => dest.display().to_string(),
+    run.destination = match &request.destination {
+        Destination::ReplaceOriginals => "the source folder".to_owned(),
+        Destination::Folder(root) => root.display().to_string(),
+        Destination::Zip(dest) => dest.display().to_string(),
     };
+
+    // ── A Strict run's report goes with the output ───────────────────────
+    // Into the folder, or into the zip as one more entry — without being
+    // asked. Strict never replaces the originals, so there is always a root.
+    let strict_pdf = engine.config().is_strict().then(|| strict_report(&mut run));
+    if let (Some(report), Some(root)) = (&strict_pdf, out_root.as_deref()) {
+        let entries = zip_dest.is_some().then_some(&mut zip_entries);
+        place_strict_report(&mut run, report, root, entries);
+    }
+
+    // ── Zip, if that is the destination ───────────────────────────────────
+    if let Some(dest) = zip_dest {
+        let (zip_tx, zip_rx) = std::sync::mpsc::channel::<ZipResult>();
+        run_zip(zip_entries, dest, zip_tx, notify);
+        // `run_zip` is synchronous here, so its messages are all waiting.
+        let mut zip_error = None;
+        while let Ok(msg) = zip_rx.try_recv() {
+            if let ZipResult::Error(e) = msg {
+                zip_error = Some(e);
+            }
+        }
+        // The staged copies are in the archive now, or the archive failed:
+        // either way they must not stay behind in the temp folder.
+        if let Some(stage) = &out_root {
+            let _ = std::fs::remove_dir_all(stage);
+        }
+        if let Some(e) = zip_error {
+            // The report must not be lost with the archive.
+            let saved = strict_pdf
+                .as_ref()
+                .and_then(|(name, bytes)| save_report_fallback(name, bytes).ok())
+                .map(|path| format!(" The run report was saved to {}.", path.display()))
+                .unwrap_or_default();
+            fail(format!("writing the archive: {e}.{saved}"));
+            return;
+        }
+    }
 
     // Replacing rewrote the archive under the browser's feet: the index still
     // holds the original patient name and id until it learns otherwise, so it
@@ -218,66 +237,73 @@ pub(super) fn run_anonymize_worker(
         });
     }
 
-    run.destination = destination_label;
-    // A Strict run leaves its report behind as evidence, without being asked.
-    if engine.config().is_strict() {
-        save_strict_report(&mut run, &request.destination);
-    }
     let _ = tab_tx.send(AnonMsg::Done {
         report: Box::new(run),
     });
     notify();
 }
 
-/// Stamp the Strict run's report with who ran it, where and when, and save it
-/// as a PDF **beside** the output — never inside it: the report names the
-/// original SOP Instance UID of every refused instance, which would link the
-/// de-identified copies back to the source. When the destination's folder
-/// cannot be written, the report goes to the configuration folder instead.
-fn save_strict_report(run: &mut RunReport, destination: &Destination) {
+/// Stamp the Strict run's report with who ran it, where and when, and render
+/// it. Returns the PDF's file name and bytes.
+fn strict_report(run: &mut RunReport) -> (String, Vec<u8>) {
     let now = chrono::Local::now();
     run.audit = Some(RunAudit {
         operator: crate::os_identity::operator_name(),
         workstation: crate::os_identity::workstation_name(),
         finished: now.format("%Y-%m-%d %H:%M:%S %:z").to_string(),
     });
-    let stem = now
-        .format("deidentification-report_%Y%m%d-%H%M%S")
+    let name = now
+        .format("deidentification-report_%Y%m%d-%H%M%S.pdf")
         .to_string();
-    let bytes = run.to_pdf();
-    let fallback = crate::config::config_dir()
-        .join("deidentification-reports")
-        .join(format!("{stem}.pdf"));
-    let mut errors = Vec::new();
-    for path in report_beside(destination, &stem)
-        .into_iter()
-        .chain(std::iter::once(fallback))
-    {
-        match write_new_file(&path, &bytes) {
-            Ok(written) => {
-                log::info!("de-identification report saved to {}", written.display());
-                run.saved_pdf = Some(Ok(written));
-                return;
-            }
-            Err(e) => errors.push(e),
-        }
-    }
-    let error = errors.join("; ");
-    log::warn!("de-identification report could not be saved: {error}");
-    run.saved_pdf = Some(Err(error));
+    (name, run.to_pdf())
 }
 
-/// `<folder>_<stem>.pdf` next to a folder destination, `<zip stem>_<stem>.pdf`
-/// next to a zip. `None` for a folder at the root of a drive, which has no
-/// "beside".
-fn report_beside(destination: &Destination, stem: &str) -> Option<PathBuf> {
-    let (anchor, name) = match destination {
-        Destination::Folder(root) => (root.as_path(), root.file_name()?),
-        Destination::Zip(path) => (path.as_path(), path.file_stem()?),
-        Destination::ReplaceOriginals => return None,
-    };
-    let parent = anchor.parent()?;
-    Some(parent.join(format!("{}_{stem}.pdf", name.to_string_lossy())))
+/// Where a Strict report goes when the output cannot take it: the
+/// configuration folder, so the evidence of a run is never lost.
+fn save_report_fallback(name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let path = crate::config::config_dir()
+        .join("deidentification-reports")
+        .join(name);
+    let written = write_new_file(&path, bytes)?;
+    log::info!("de-identification report saved to {}", written.display());
+    Ok(written)
+}
+
+/// Put a Strict run's report into the output: into the folder, or into the
+/// zip's staging folder with an entry for the archive. Records where it went
+/// in `run.saved_pdf`; the configuration folder catches a failure.
+fn place_strict_report(
+    run: &mut RunReport,
+    report: &(String, Vec<u8>),
+    out_root: &Path,
+    zip_entries: Option<&mut Vec<ZipEntry>>,
+) {
+    let (name, bytes) = report;
+    run.saved_pdf = Some(match write_new_file(&out_root.join(name), bytes) {
+        Ok(written) => {
+            let file_name = written
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| name.clone());
+            match zip_entries {
+                Some(entries) => {
+                    entries.push(ZipEntry {
+                        archive_path: file_name.clone(),
+                        source: written,
+                    });
+                    Ok(format!("{file_name} in {}", run.destination))
+                }
+                None => Ok(written.display().to_string()),
+            }
+        }
+        Err(e) => match save_report_fallback(name, bytes) {
+            Ok(path) => Ok(format!(
+                "{} (the output could not take it: {e})",
+                path.display()
+            )),
+            Err(e2) => Err(format!("{e}; {e2}")),
+        },
+    });
 }
 
 /// Write `bytes` to `path`, or beside it with a counter when a file of that
@@ -656,15 +682,27 @@ mod tests {
     use dicom_core::{DataElement, Tag, VR};
     use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
 
-    /// The report goes beside the output, never into it.
+    /// Into a folder, the report is a file in it; into a zip, it is also an
+    /// entry at the archive's root.
     #[test]
-    fn strict_report_sits_beside_the_output() {
-        let base = std::env::temp_dir().join("anon_out");
-        let folder = report_beside(&Destination::Folder(base.join("trial")), "r").unwrap();
-        assert_eq!(folder, base.join("trial_r.pdf"));
-        let zip = report_beside(&Destination::Zip(base.join("trial.zip")), "r").unwrap();
-        assert_eq!(zip, base.join("trial_r.pdf"));
-        assert!(report_beside(&Destination::ReplaceOriginals, "r").is_none());
+    fn strict_report_goes_with_the_output() {
+        let dir = std::env::temp_dir().join(format!("anon_place_{}", uuid::Uuid::new_v4()));
+        let report = ("report.pdf".to_owned(), b"%PDF-".to_vec());
+
+        let mut run = RunReport::default();
+        run.destination = dir.display().to_string();
+        place_strict_report(&mut run, &report, &dir, None);
+        assert!(dir.join("report.pdf").exists());
+        assert!(matches!(&run.saved_pdf, Some(Ok(p)) if p.ends_with("report.pdf")));
+
+        let mut entries = Vec::new();
+        let mut zipped = RunReport::default();
+        zipped.destination = "trial.zip".into();
+        place_strict_report(&mut zipped, &report, &dir, Some(&mut entries));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].archive_path, "report-2.pdf", "never overwritten");
+        assert!(matches!(&zipped.saved_pdf, Some(Ok(p)) if p == "report-2.pdf in trial.zip"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A report of the same name is never overwritten.
