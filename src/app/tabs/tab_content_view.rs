@@ -273,6 +273,12 @@ pub(super) fn show_active_tab_content(
             TabContent::CreateZip { viewer } => {
                 viewer.show_inline(ui);
             }
+            TabContent::Phantom { viewer } => {
+                use crate::ui::phantom_tab::PhantomRequest;
+                if let Some(PhantomRequest::Preview(recipe)) = viewer.show_inline(ui) {
+                    actions.push(TabAction::PhantomPreview(Box::new(recipe)));
+                }
+            }
             TabContent::Anonymize { viewer, .. } => {
                 use crate::ui::anonymize_tab::TabRequest;
                 viewer.set_open_tabs(open_ids);

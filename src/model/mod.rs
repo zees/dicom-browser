@@ -11,6 +11,7 @@ pub mod object_download;
 pub mod overlay;
 pub mod overview_view;
 pub mod patient_position;
+pub mod phantom;
 pub mod radial_series;
 pub mod raw_frame;
 pub mod registration_graph;

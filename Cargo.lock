@@ -1229,6 +1229,7 @@ dependencies = [
  "notify",
  "notify-debouncer-mini",
  "pdf-writer",
+ "phantom",
  "rayon",
  "rcgen",
  "reqwest",
@@ -1975,6 +1976,15 @@ dependencies = [
  "khronos_api",
  "log",
  "xml-rs",
+]
+
+[[package]]
+name = "glam"
+version = "0.30.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19fc433e8437a212d1b6f1e68c7824af3aed907da60afa994e7f542d18d12aa9"
+dependencies = [
+ "serde_core",
 ]
 
 [[package]]
@@ -3802,6 +3812,18 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
+name = "phantom"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "image",
+ "rayon",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
 
 [[package]]
 name = "phf"

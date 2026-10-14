@@ -535,6 +535,9 @@ impl DicomBrowserApp {
                         self.start_rt_image_loads(tab_id, images, ui.ctx());
                     }
                 }
+                TabAction::PhantomPreview(recipe) => {
+                    self.open_phantom_preview(*recipe, ui.ctx());
+                }
                 TabAction::StartExtraction { tab_idx, request } => {
                     use crate::app::extract_data_worker::{
                         ScopeRequest, parse_tag_string, run_extraction,

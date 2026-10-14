@@ -916,6 +916,10 @@ pub(super) enum TabContent {
     ExtractData {
         viewer: Box<ExtractDataTab>,
     },
+    /// *Tools → Generate Phantom…*: the synthetic-phantom form (plan-58).
+    Phantom {
+        viewer: Box<crate::ui::phantom_tab::PhantomTab>,
+    },
     CreateZip {
         viewer: Box<CreateZipTab>,
     },

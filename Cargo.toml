@@ -8,7 +8,11 @@ description = "A browser for DICOM messages and files."
 license = "AGPL"
 repository = "https://git.christofschadt.de/IHE-RO-Tooling/dicom-browser/"
 
+[workspace]
+members = [".", "crates/phantom"]
+
 [dependencies]
+phantom = { path = "crates/phantom" }
 eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "persistence", "wgpu"] }
 egui = "0.36"
 egui_extras = { version = "0.36" }
@@ -63,3 +67,8 @@ winresource = "0.1"
 
 [dev-dependencies]
 rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs", "pem"] }
+
+# The phantom renderer voxelises tens of millions of samples; unoptimised it
+# takes minutes instead of seconds, in debug runs and in `cargo test` alike.
+[profile.dev.package.phantom]
+opt-level = 3

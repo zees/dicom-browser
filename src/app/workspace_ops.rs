@@ -236,6 +236,14 @@ impl DicomBrowserApp {
     fn tab_to_recipe_kind(&self, tab: &ViewerTab) -> Option<TabRecipe> {
         let origin = tab.origin_address.clone();
         match &tab.content {
+            // A phantom lives only in memory; restoring it from its recipe is
+            // plan-58 P8.
+            TabContent::Mpr { series_uid, .. }
+                if series_uid.starts_with(super::phantom_worker::PHANTOM_TAB_PREFIX) =>
+            {
+                log::debug!("[WORKSPACE] skipping phantom tab '{}'", tab.label);
+                None
+            }
             TabContent::Mpr {
                 series_uid,
                 viewer,

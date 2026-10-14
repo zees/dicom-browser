@@ -9,9 +9,12 @@ description: How to verify a change in this repo — build/clippy/test plus a ma
 
 ```
 cargo build
-cargo clippy --all-targets
-cargo test
+cargo clippy --workspace --all-targets
+cargo test --workspace
 ```
+
+`--workspace` includes `crates/phantom` (plan-58); without it only the app is
+checked.
 
 - **Known pre-existing failures on the Windows machine** (not a regression, don't chase them):
   - `backend::filesystem::db::tests::insert_then_load_roundtrips_all_columns`

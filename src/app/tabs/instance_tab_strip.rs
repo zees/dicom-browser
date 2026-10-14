@@ -35,6 +35,8 @@ pub(in crate::app) enum TabAction {
         tab_idx: usize,
         request: ExtractionRequest,
     },
+    /// Render a phantom into a new MPR tab (plan-58 §6.2).
+    PhantomPreview(Box<crate::model::phantom::PhantomRecipe>),
     StartDelete {
         tab_idx: usize,
         request: crate::ui::delete_tab::ConfirmedDelete,
@@ -696,6 +698,7 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         TabContent::StructuredReport { loading, .. } => *loading,
         TabContent::ExtractData { .. } => false,
         TabContent::CreateZip { .. } => false,
+        TabContent::Phantom { .. } => false,
         TabContent::Anonymize { .. } => false,
         TabContent::Delete { .. } => false,
         TabContent::DoseReference { loading, .. } => *loading,
@@ -746,6 +749,7 @@ fn tab_hover_base(tab: &ViewerTab) -> String {
         TabContent::StructuredReport { sop_uid, .. } => sop_uid.clone(),
         TabContent::ExtractData { viewer } => viewer.context_label.clone(),
         TabContent::CreateZip { viewer } => viewer.context_label.clone(),
+        TabContent::Phantom { viewer } => viewer.context_label(),
         TabContent::Anonymize { viewer, .. } => viewer.context_label.clone(),
         TabContent::Delete { viewer, .. } => viewer.context_label.clone(),
         TabContent::DoseReference { sop_uid, .. } => sop_uid.clone(),

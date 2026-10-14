@@ -1,6 +1,6 @@
 # Plan 58 — Procedural head phantom (synthetic CT, later MR)
 
-Status: **proposed**. Replaces the stand-alone "image-data-generator" plan
+Status: **P0 and P1 implemented** (see §13 for where the code departs from the text). Replaces the stand-alone "image-data-generator" plan
 (three `phantom-*` crates, NRRD output, 3D Slicer for inspection). The
 generator is built **inside this repository**. The MPR viewer, the structure
 display, the DICOM writer paths and the backends it needs already exist here.
@@ -489,3 +489,39 @@ export.
 None at the moment. Decided: no RT Plan/Dose (§1.2); scanner-like CT headers
 with `SyntheticData = YES` and `Manufacturer = "IHERO"` (§7.2); noise on by
 default (§5.4).
+
+---
+
+## 13. Implementation notes (P0, P1)
+
+Where the code departs from the text above:
+
+- **Module layout.** `crates/phantom/src` is flat (`aabb`, `grid`, `volume`,
+  `sdf`, `noise`, `rng`, `tree`, `tissue`, `anatomy`, `ct`, `roi`) instead of
+  `core/ anatomy/ ct/` folders. A module named `core` would shadow the `core`
+  crate.
+- **No `rand`/`rand_chacha`.** Parameters are drawn with an in-house
+  SplitMix64 (`rng.rs`). It is integer-only, so it is platform-independent and
+  no dependency update can change a phantom. Gaussian noise is an Irwin–Hall
+  sum, so it needs no transcendental functions either.
+- **Exact ellipsoid distance.** The usual closed-form ellipsoid SDF has
+  gradients up to ~30 inside eccentric ellipsoids, which breaks the Lipschitz
+  culling (§5.2). `sdf::ellipsoid_distance` solves for the exact distance
+  (Newton on Eberly's root function, in f64), so its Lipschitz constant is 1
+  and offsets (skull, CSF, cortex) are true distances.
+- **Supersampling is 2 × 2 × k**, not 3 × 3 × k (§5.2). At 1 mm the render
+  takes 3.5–4.5 s with 2³ samples and 18 s with 3³. With jitter, PSF and noise
+  on top, the coarser partial-volume steps are not visible.
+- **Bounds by sampling.** `Anatomy::bounds` samples the label field on a 3 mm
+  lattice. Node boxes are loose: a smooth union grows its box by the full
+  blend width, which rendered 29 M voxels instead of 12 M.
+- **Skull is a solid node behind the intracranial node.** The intracranial
+  node is an earlier sibling and claims the inside. A shell `outer − cavity`
+  left a measure-zero gap where both distances are exactly 0.
+- **Cancel on tab close.** `tab_pending.workers` holds a `CancelOnDrop` per
+  phantom tab. Every path that forgets a closed tab drops it, which sets the
+  worker's flag.
+- **Workspaces skip phantom tabs** until P8 restores them from the recipe.
+- **Grid presets.** P1 already has Preview (1 mm), Quick (2 mm), Head CT
+  (512², 0.625 mm) and Thick (512², 5 mm). Custom and tilted grids follow with
+  export (P2).
