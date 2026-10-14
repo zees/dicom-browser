@@ -341,6 +341,157 @@ fn provenance_stamp() {
     assert!(method.contains("Basic Application Confidentiality Profile"));
 }
 
+/// The `(code value, purpose code)` of each Contributing Equipment item.
+fn contributing_equipment(obj: &DefaultDicomObject) -> Vec<(String, Vec<String>)> {
+    let text = |item: &InMemDicomObject, tag| {
+        item.element_opt(tag)
+            .ok()
+            .flatten()
+            .and_then(|e| e.value().to_str().ok())
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default()
+    };
+    obj.element_opt(Tag(0x0018, 0xA001))
+        .ok()
+        .flatten()
+        .and_then(|e| e.value().items().map(|items| items.to_vec()))
+        .unwrap_or_default()
+        .iter()
+        .map(|item| {
+            let purposes = item
+                .element_opt(Tag(0x0040, 0xA170))
+                .ok()
+                .flatten()
+                .and_then(|e| e.value().items())
+                .unwrap_or_default()
+                .iter()
+                .map(|code| text(code, Tag(0x0008, 0x0100)))
+                .collect();
+            (text(item, Tag(0x0008, 0x1090)), purposes)
+        })
+        .collect()
+}
+
+/// PS3.15 E.1.1: the de-identifying equipment is recorded in the Contributing
+/// Equipment Sequence — appended, so earlier contributors and earlier runs stay.
+#[test]
+fn records_deidentifying_equipment() {
+    let mut obj = phi_object();
+    engine(DeidConfig::default()).apply(&mut obj);
+    let ours = ("DICOM Browser".to_owned(), vec!["109104".to_owned()]);
+    assert_eq!(contributing_equipment(&obj), vec![ours.clone()]);
+
+    // Even settings that claim no profile still de-identified something.
+    engine(DeidConfig::preset(Preset::Pseudonymize)).apply(&mut obj);
+    assert_eq!(contributing_equipment(&obj), vec![ours.clone(), ours]);
+
+    // Modify claims nothing, so it records nothing.
+    let mut obj = phi_object();
+    engine(DeidConfig::preset(Preset::Modify)).apply(&mut obj);
+    assert!(contributing_equipment(&obj).is_empty());
+}
+
+/// Date attributes Table E.1-1 does not list — StudyUpdateDateTime (0008,041F),
+/// ExpiryDate (0014,1020) — must not keep their real values when no temporal
+/// option is in effect. With one they follow it like every other date.
+#[test]
+fn unlisted_dates_follow_the_date_policy() {
+    let with_unlisted = || {
+        let mut obj = phi_object();
+        obj.put(str_el(Tag(0x0008, 0x041F), VR::DT, "20240115101530"));
+        obj.put(seq_el(
+            Tag(0x0008, 0x1115),
+            vec![InMemDicomObject::from_element_iter(vec![str_el(
+                Tag(0x0014, 0x1020),
+                VR::DA,
+                "20240115",
+            )])],
+        ));
+        obj
+    };
+    let nested_date = |obj: &DefaultDicomObject| {
+        obj.get(Tag(0x0008, 0x1115))
+            .and_then(|e| e.items())
+            .and_then(|items| items.first())
+            .and_then(|item| item.get(Tag(0x0014, 0x1020)))
+            .and_then(|e| e.to_str().ok())
+            .map(|s| s.trim().to_owned())
+    };
+
+    let mut obj = with_unlisted();
+    engine(DeidConfig::default()).apply(&mut obj);
+    assert_eq!(
+        text_at(&obj, Tag(0x0008, 0x041F)).as_deref(),
+        Some("19000101000000")
+    );
+    assert_eq!(nested_date(&obj).as_deref(), Some("19000101"));
+
+    let mut obj = with_unlisted();
+    engine(DeidConfig {
+        dates: DateMode::Keep,
+        ..Default::default()
+    })
+    .apply(&mut obj);
+    assert_eq!(
+        text_at(&obj, Tag(0x0008, 0x041F)).as_deref(),
+        Some("20240115101530")
+    );
+    assert_eq!(nested_date(&obj).as_deref(), Some("20240115"));
+
+    let mut obj = with_unlisted();
+    engine(DeidConfig {
+        dates: DateMode::ShiftFixed { days: -30 },
+        ..Default::default()
+    })
+    .apply(&mut obj);
+    assert_eq!(
+        text_at(&obj, Tag(0x0008, 0x041F)).as_deref(),
+        Some("20231216101530")
+    );
+    assert_eq!(nested_date(&obj).as_deref(), Some("20231216"));
+}
+
+/// (0028,0303) states what happened to the dates, on objects with pixel data
+/// only, and a stale value from the source never survives.
+#[test]
+fn longitudinal_temporal_information_modified() {
+    const TAG: Tag = Tag(0x0028, 0x0303);
+    let image = || {
+        let mut obj = phi_object();
+        obj.put(DataElement::new(
+            Tag(0x7FE0, 0x0010),
+            VR::OB,
+            PrimitiveValue::from(vec![0u8; 8]),
+        ));
+        obj.put(str_el(TAG, VR::CS, "UNMODIFIED"));
+        obj
+    };
+    for (dates, expected) in [
+        (DateMode::Remove, "REMOVED"),
+        (DateMode::ShiftFixed { days: -30 }, "MODIFIED"),
+        (DateMode::Keep, "UNMODIFIED"),
+    ] {
+        let mut obj = image();
+        engine(DeidConfig {
+            dates,
+            ..Default::default()
+        })
+        .apply(&mut obj);
+        assert_eq!(text_at(&obj, TAG).as_deref(), Some(expected), "{dates:?}");
+    }
+
+    // No pixel data, no General Image module: nothing is claimed.
+    let mut obj = phi_object();
+    obj.put(str_el(TAG, VR::CS, "UNMODIFIED"));
+    engine(DeidConfig::default()).apply(&mut obj);
+    assert!(obj.get(TAG).is_none());
+
+    // Modify claims nothing about dates and leaves the attribute as read.
+    let mut obj = image();
+    engine(DeidConfig::preset(Preset::Modify)).apply(&mut obj);
+    assert_eq!(text_at(&obj, TAG).as_deref(), Some("UNMODIFIED"));
+}
+
 /// Settings that keep every private attribute, or the real birth date, do not
 /// implement the Basic Profile — and the objects must not say they do.
 #[test]

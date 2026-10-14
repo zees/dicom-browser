@@ -20,6 +20,7 @@ The only objects it writes are **de-identified copies** made by the anonymizer (
 | SOP Common – Contributing Equipment Sequence | (0018,A001) | Item appended: DICOM Browser, Purpose of Reference (109104, DCM, "De-identifying Equipment") |
 | SOP Common – Original Attributes Sequence | (0400,0561) | Removed |
 | Image Pixel – Pixel Data | (7FE0,0010) | Defacing only: region removed, written native; transfer syntax Explicit VR Little Endian |
+| General Image – Longitudinal Temporal Information Modified | (0028,0303) | `REMOVED`, `MODIFIED` (shifted) or `UNMODIFIED` (kept), on objects with pixel data; removed from all others |
 | General Image – Recognizable Visual Features | (0028,0302) | Defacing only: `NO` on defaced images and Segmentations |
 | RT ROI Contour – Contour Sequence | (3006,0040) | Defacing only: contours cut; ROI Volume (3006,002C) removed from cut ROIs |
 | All other attributes | — | Per PS3.15 Table E.1-1 and the chosen options (detailed in 8.4.4.1–8.4.4.10) |

@@ -82,6 +82,16 @@ const TAG_ORIGINAL_ATTRIBUTES_SEQ: Tag = Tag(0x0400, 0x0561);
 const TAG_CODE_VALUE: Tag = Tag(0x0008, 0x0100);
 const TAG_CODING_SCHEME_DESIGNATOR: Tag = Tag(0x0008, 0x0102);
 const TAG_CODE_MEANING: Tag = Tag(0x0008, 0x0104);
+const TAG_CONTRIBUTING_EQUIPMENT_SEQ: Tag = Tag(0x0018, 0xA001);
+const TAG_MANUFACTURER: Tag = Tag(0x0008, 0x0070);
+const TAG_MANUFACTURER_MODEL_NAME: Tag = Tag(0x0008, 0x1090);
+const TAG_SOFTWARE_VERSIONS: Tag = Tag(0x0018, 0x1020);
+const TAG_CONTRIBUTION_DESCRIPTION: Tag = Tag(0x0018, 0xA003);
+const TAG_PURPOSE_OF_REFERENCE_CODE_SEQ: Tag = Tag(0x0040, 0xA170);
+const TAG_LONGITUDINAL_TEMPORAL_INFO_MODIFIED: Tag = Tag(0x0028, 0x0303);
+const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
+const TAG_FLOAT_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0008);
+const TAG_DOUBLE_FLOAT_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0009);
 
 /// Guards against a pathologically nested dataset costing the worker its stack.
 /// Real objects nest a handful of levels; anything past this is malformed.
@@ -136,6 +146,12 @@ const CODE_RETAIN_DEV_ID: (&str, &str) = ("113109", "Retain Device Identity Opti
 const CODE_RETAIN_UIDS: (&str, &str) = ("113110", "Retain UIDs Option");
 const CODE_RETAIN_SAFE_PRIVATE: (&str, &str) = ("113111", "Retain Safe Private Option");
 const CODE_RETAIN_INST_ID: (&str, &str) = ("113112", "Retain Institution Identity Option");
+
+/// Purpose of Reference for this engine's Contributing Equipment item
+/// (PS3.15 E.1.1, CID 7005).
+const CODE_DEIDENTIFYING_EQUIPMENT: (&str, &str) = ("109104", "De-identifying Equipment");
+const EQUIPMENT_MANUFACTURER: &str = "IHE-RO Tooling";
+const EQUIPMENT_MODEL_NAME: &str = "DICOM Browser";
 
 // ---------------------------------------------------------------------------
 // Engine
@@ -430,8 +446,20 @@ impl Deidentifier {
                 });
             }
 
-            let Some(action) = self.table.action(tag, &self.options) else {
-                continue;
+            let action = match self.table.action(tag, &self.options) {
+                Some(action) => action,
+                // Table E.1-1 lags the dictionary: newer date attributes are
+                // not listed and would keep their real values. With no
+                // temporal option in effect they are treated as `X/D`, the way
+                // the UID sweep covers unlisted UIDs. A retained safe private
+                // block is kept as the operator chose.
+                None if matches!(vr, VR::DA | VR::DT)
+                    && !self.dates.retains_dates()
+                    && !private::is_private_group(tag.group()) =>
+                {
+                    Action::Dummy
+                }
+                None => continue,
             };
             let Some(element) = ds.get(tag) else { continue };
             let before_len = value_len(element.value());
@@ -1011,6 +1039,8 @@ impl Deidentifier {
                 "NO"
             }),
         ));
+        stamp_contributing_equipment(obj);
+        self.stamp_temporal_information(obj);
 
         let mut codes = self.method_codes();
         if deface.is_some() && !codes.is_empty() {
@@ -1065,20 +1095,7 @@ impl Deidentifier {
             return;
         }
 
-        let items: Vec<InMemDicomObject> = codes
-            .iter()
-            .map(|(value, meaning)| {
-                InMemDicomObject::from_element_iter(vec![
-                    DataElement::new(TAG_CODE_VALUE, VR::SH, PrimitiveValue::from(*value)),
-                    DataElement::new(
-                        TAG_CODING_SCHEME_DESIGNATOR,
-                        VR::SH,
-                        PrimitiveValue::from("DCM"),
-                    ),
-                    DataElement::new(TAG_CODE_MEANING, VR::LO, PrimitiveValue::from(*meaning)),
-                ])
-            })
-            .collect();
+        let items: Vec<InMemDicomObject> = codes.iter().copied().map(dcm_code_item).collect();
         obj.put(DataElement::new(
             TAG_DEIDENTIFICATION_METHOD_CODE_SEQ,
             VR::SQ,
@@ -1142,6 +1159,98 @@ impl Deidentifier {
         }
         codes
     }
+
+    /// `(0028,0303) LongitudinalTemporalInformationModified` from the resolved
+    /// date policy. The attribute belongs to the General Image module, so it is
+    /// only written on an object with pixel data; on any other object a value
+    /// the source carried is removed rather than left to make a claim about
+    /// dates this run handled differently.
+    fn stamp_temporal_information(&self, obj: &mut DefaultDicomObject) {
+        let has_pixels = [
+            TAG_PIXEL_DATA,
+            TAG_FLOAT_PIXEL_DATA,
+            TAG_DOUBLE_FLOAT_PIXEL_DATA,
+        ]
+        .into_iter()
+        .any(|tag| obj.get(tag).is_some());
+        if !has_pixels {
+            obj.remove_element(TAG_LONGITUDINAL_TEMPORAL_INFO_MODIFIED);
+            return;
+        }
+        let value = match self.dates {
+            DatePolicy::Profile => "REMOVED",
+            DatePolicy::Shift(_) => "MODIFIED",
+            DatePolicy::Keep => "UNMODIFIED",
+        };
+        obj.put(DataElement::new(
+            TAG_LONGITUDINAL_TEMPORAL_INFO_MODIFIED,
+            VR::CS,
+            PrimitiveValue::from(value),
+        ));
+    }
+}
+
+/// Add this engine as an item of Contributing Equipment Sequence (0018,A001)
+/// with Purpose of Reference `(109104, DCM, "De-identifying Equipment")`, as
+/// PS3.15 E.1.1 proposes. Items already present — earlier contributors, or a
+/// previous de-identification run — are kept and this one is appended.
+///
+/// No Contribution DateTime: under date shifting the real time of the run would
+/// sit next to shifted study dates and bound the offset. No operator: the
+/// operator's name would put a person's identity back into the object.
+fn stamp_contributing_equipment(obj: &mut DefaultDicomObject) {
+    let mut items: Vec<InMemDicomObject> = obj
+        .get(TAG_CONTRIBUTING_EQUIPMENT_SEQ)
+        .and_then(|e| e.items())
+        .map(<[InMemDicomObject]>::to_vec)
+        .unwrap_or_default();
+    items.push(InMemDicomObject::from_element_iter(vec![
+        DataElement::new(
+            TAG_MANUFACTURER,
+            VR::LO,
+            PrimitiveValue::from(EQUIPMENT_MANUFACTURER),
+        ),
+        DataElement::new(
+            TAG_MANUFACTURER_MODEL_NAME,
+            VR::LO,
+            PrimitiveValue::from(EQUIPMENT_MODEL_NAME),
+        ),
+        DataElement::new(
+            TAG_SOFTWARE_VERSIONS,
+            VR::LO,
+            PrimitiveValue::from(env!("CARGO_PKG_VERSION")),
+        ),
+        DataElement::new(
+            TAG_CONTRIBUTION_DESCRIPTION,
+            VR::ST,
+            PrimitiveValue::from("De-identification"),
+        ),
+        DataElement::new(
+            TAG_PURPOSE_OF_REFERENCE_CODE_SEQ,
+            VR::SQ,
+            DicomValue::Sequence(DataSetSequence::from(vec![dcm_code_item(
+                CODE_DEIDENTIFYING_EQUIPMENT,
+            )])),
+        ),
+    ]));
+    obj.put(DataElement::new(
+        TAG_CONTRIBUTING_EQUIPMENT_SEQ,
+        VR::SQ,
+        DicomValue::Sequence(DataSetSequence::from(items)),
+    ));
+}
+
+/// A Code Sequence item with coding scheme `DCM`.
+fn dcm_code_item((value, meaning): (&str, &str)) -> InMemDicomObject {
+    InMemDicomObject::from_element_iter(vec![
+        DataElement::new(TAG_CODE_VALUE, VR::SH, PrimitiveValue::from(value)),
+        DataElement::new(
+            TAG_CODING_SCHEME_DESIGNATOR,
+            VR::SH,
+            PrimitiveValue::from("DCM"),
+        ),
+        DataElement::new(TAG_CODE_MEANING, VR::LO, PrimitiveValue::from(meaning)),
+    ])
 }
 
 // ---------------------------------------------------------------------------
