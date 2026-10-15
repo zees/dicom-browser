@@ -25,6 +25,7 @@
 
 pub mod aabb;
 pub mod anatomy;
+pub mod bound_grid;
 pub mod contour;
 pub mod ct;
 pub mod grid;

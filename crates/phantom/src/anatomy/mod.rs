@@ -315,6 +315,35 @@ mod tests {
         );
     }
 
+    /// The bound grids only skip work: labels and culling decisions are the
+    /// same as without them, everywhere.
+    #[test]
+    fn acceleration_changes_nothing() {
+        use crate::rng::SplitMix64;
+        let p = PhantomParams::from_seed(3);
+        let fast = StructureTree::build(vec![head::head(&p)]);
+        let plain = StructureTree::build_unaccelerated(vec![head::head(&p)]);
+        let b = Anatomy::build(&p).bounds();
+        let mut rng = SplitMix64::new(11);
+        for _ in 0..200_000 {
+            let q = Vec3::new(
+                rng.range_f32(b.min.x, b.max.x),
+                rng.range_f32(b.min.y, b.max.y),
+                rng.range_f32(b.min.z, b.max.z),
+            );
+            assert_eq!(fast.label_at(q), plain.label_at(q), "at {q}");
+            let r = rng.range_f32(0.3, 8.0);
+            match (fast.classify(q, r), plain.classify(q, r)) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "at {q} r {r}"),
+                (Err(a), Err(b)) => {
+                    let s = q + Vec3::splat(r * 0.4);
+                    assert_eq!(fast.label_in(&a, s), plain.label_in(&b, s), "at {q} r {r}");
+                }
+                (a, b) => panic!("at {q} r {r}: {:?} vs {:?}", a.ok(), b.ok()),
+            }
+        }
+    }
+
     #[test]
     fn missing_teeth_are_one_bit_each() {
         let mut all = 0u32;

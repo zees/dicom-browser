@@ -150,11 +150,18 @@ fn corner_hash(seed: u32, x: i32, y: i32, z: i32) -> u32 {
     )
 }
 
+/// `floor` as an integer without a libm call (the baseline target has no
+/// rounding instruction). Exact for |x| < 2³¹.
+#[inline]
+fn fast_floor(x: f32) -> i32 {
+    let i = x as i32;
+    if (i as f32) > x { i - 1 } else { i }
+}
+
 /// Improved Perlin noise at `p` (lattice units), roughly in `[-1, 1]`.
 pub fn perlin(p: Vec3, seed: u32) -> f32 {
-    let f = p.floor();
-    let (x0, y0, z0) = (f.x as i32, f.y as i32, f.z as i32);
-    let (x, y, z) = (p.x - f.x, p.y - f.y, p.z - f.z);
+    let (x0, y0, z0) = (fast_floor(p.x), fast_floor(p.y), fast_floor(p.z));
+    let (x, y, z) = (p.x - x0 as f32, p.y - y0 as f32, p.z - z0 as f32);
     let (u, v, w) = (fade(x), fade(y), fade(z));
     let seed = mix32(seed ^ 0x9E37_79B9);
     let g = |dx: i32, dy: i32, dz: i32| {

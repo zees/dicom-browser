@@ -1039,3 +1039,66 @@ Plan 59 steps 1–5, plus the rest of the P5 row. `anatomy/brain.rs`;
    place; Brain still includes brainstem and cerebellum.
 5. Form: *Cerebellar folia period* changes the lamellae.
 6. Export SEG/RTSTRUCT with the new ROIs; reopen on the CT.
+
+### 13.13 P7 step 0: performance pass
+
+Profiled with `perf` (§13.14). Before: 11 s at 1 mm, 60.5 s for Head CT,
+with the skin envelope alone a third of the tree's time. Bounding boxes were
+the weak point: near the scalp a point lies inside the box of nearly every
+part of the envelope (cranium, temples, face bones, jaw, ears), so almost
+all of them were evaluated, each with several ellipsoid solves.
+
+- **Bound grids** (`bound_grid.rs`). An expensive shape (cost ≥ 8, see
+  `Sdf::cost`) gets a 3 mm grid of its exact values over its box. Its
+  lower bound `f(nearest corner) − L · |p − corner|` is far tighter than
+  the box distance.
+  - `Part::floor` uses it inside the box, so unions and subtractions skip
+    more operands.
+  - Expensive tree nodes have one too: `label_at`, `label_in` and
+    `classify` skip a node where it proves the point outside.
+  - Bounds only decide what need not be computed, never a value. Tests: an
+    accelerated shape's values equal the plain ones bit for bit (including
+    clamped), the grids bound from below, and an accelerated head's labels
+    and culling decisions equal an unaccelerated one at 200 000 points.
+  - `GridCache` builds one grid per distinct shape, box and spacing: the
+    cavity alone is cloned into five places.
+  - Cost: 114 grids, about 1 s per anatomy build, a few MB.
+- **Smaller fixes:**
+  - Clamped evaluation handles smooth subtraction. The envelope ends with
+    one (the mouth line), and the whole envelope fell back to unclamped
+    evaluation.
+  - Smooth unions pick their nearer operand by box distance (cheap); the
+    grid is only consulted for the skip.
+  - The grid lookup and Perlin's `floor` avoid libm `round`/`floor` calls:
+    the baseline x86-64 target has no rounding instruction.
+- **Tried and dropped:** a constant-slack bound without the square root
+  (more instructions overall: looser bounds cost more evaluations); 2 mm
+  grids (no gain); a better Newton start for the ellipsoid (no gain); higher
+  cost thresholds (slower).
+- **Result:** 1 mm about 6 s; Head CT 50.7 s, from a quiet start. What
+  remains is spread out: the SDF interpreter's own overhead (~25 %),
+  ellipsoid solves (~17 %), Perlin noise (~12 %), grid lookups.
+
+### 13.14 Profiling
+
+`perf` needs `kernel.perf_event_paranoid ≤ 1`. Build with frame pointers
+into a separate target directory, so the normal build stays untouched:
+
+```
+CARGO_TARGET_DIR=<scratch>/target-prof RUSTFLAGS="-C force-frame-pointers=yes" \
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+cargo build --release -p phantom --example render_slices
+perf record -e instructions --call-graph fp -c 2000000 \
+  <scratch>/target-prof/release/examples/render_slices 0 1 <out>
+perf report --no-children --sort symbol --stdio -g none
+```
+
+- **Compare instruction counts** (`perf stat -e instructions`), not wall or
+  CPU time. Instruction counts repeat to within 0.01 %; wall and CPU time
+  swung by 50 % with other load on the desktop (browser video decoding,
+  the editor).
+- DWARF call graphs came back empty here; frame pointers work.
+- Callers inside inlined leaf code are attributed poorly. Per-symbol self
+  time is reliable.
+- For attribution per structure, temporarily count `Built::value` calls per
+  node id during a render.

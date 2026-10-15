@@ -12,7 +12,8 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::aabb::Aabb;
-use crate::sdf::Sdf;
+use crate::bound_grid::{BoundGrid, GridCache};
+use crate::sdf::{ACCELERATE_COST, Sdf};
 use crate::tissue::Tissue;
 
 /// Anatomical instance id. `0` is [`OUTSIDE`]: air around the body.
@@ -77,6 +78,9 @@ pub trait Field: Send + Sync {
 /// How much deeper than its dependants need a node's value stays exact:
 /// room for the culling's largest balls (a brick of 8 slices of 5 mm).
 const CULLING_DEPTH_MM: f32 = 24.0;
+
+/// Spacing of the [`BoundGrid`]s the tree builds, mm.
+const BOUND_GRID_MM: f32 = 3.0;
 
 /// A node as the anatomy code builds it.
 pub struct Node {
@@ -158,10 +162,20 @@ struct Built {
     /// Its own SDF is evaluated as `max(f, −clamp)`
     /// ([`Sdf::eval_clamped`]): exact where anything depends on it.
     clamp: f32,
+    /// For an expensive own SDF: a lower bound that proves points outside
+    /// without evaluating it.
+    grid: Option<std::sync::Arc<BoundGrid>>,
     children: Vec<Built>,
 }
 
 impl Built {
+    /// Whether `p` is certainly outside this node: outside its box, or its
+    /// own SDF's lower bound is positive there.
+    #[inline]
+    fn surely_outside(&self, p: Vec3) -> bool {
+        !self.bbox.contains(p) || self.grid.as_ref().is_some_and(|g| g.lower(p) > 0.0)
+    }
+
     /// The node's value at `p`, given its parent's value there.
     #[inline]
     fn value(&self, p: Vec3, parent: f32) -> f32 {
@@ -194,15 +208,32 @@ pub struct StructureTree {
 impl StructureTree {
     /// Assign ids in depth-first order and precompute bounds.
     pub fn build(roots: Vec<Node>) -> Self {
+        Self::build_with(roots, true)
+    }
+
+    /// Without the [`BoundGrid`]s: the same labels, only slower. For
+    /// checking exactly that.
+    #[cfg(test)]
+    pub(crate) fn build_unaccelerated(roots: Vec<Node>) -> Self {
+        Self::build_with(roots, false)
+    }
+
+    fn build_with(roots: Vec<Node>, accelerate: bool) -> Self {
         let mut infos = Vec::new();
+        let mut cache = accelerate.then(GridCache::default);
         let roots = roots
             .into_iter()
-            .map(|n| Self::build_node(n, None, &mut infos))
+            .map(|n| Self::build_node(n, None, &mut infos, cache.as_mut()))
             .collect();
         Self { roots, infos }
     }
 
-    fn build_node(n: Node, parent: Option<&Built>, infos: &mut Vec<StructureInfo>) -> Built {
+    fn build_node(
+        n: Node,
+        parent: Option<&Built>,
+        infos: &mut Vec<StructureInfo>,
+        mut cache: Option<&mut GridCache>,
+    ) -> Built {
         let id = StructureId::try_from(infos.len() + 1).expect("more than 65535 structures");
         infos.push(StructureInfo {
             id,
@@ -233,9 +264,18 @@ impl StructureTree {
             );
         }
         let parent_l = parent.map_or(1.0, |b| 1.0 / b.inv_lipschitz);
+        let mut shape = n.shape;
+        let mut grid = None;
+        if let (Shape::Own(sdf), Some(cache)) = (&mut shape, cache.as_deref_mut()) {
+            sdf.accelerate(BOUND_GRID_MM, cache);
+            if sdf.cost() >= ACCELERATE_COST {
+                grid = cache.get(sdf, bbox, BOUND_GRID_MM);
+            }
+        }
         let mut built = Built {
             id,
-            shape: n.shape,
+            shape,
+            grid,
             bbox,
             inv_lipschitz,
             parent_l,
@@ -246,7 +286,7 @@ impl StructureTree {
         built.children = n
             .children
             .into_iter()
-            .map(|c| Self::build_node(c, Some(&built), infos))
+            .map(|c| Self::build_node(c, Some(&built), infos, cache.as_deref_mut()))
             .collect();
         // An inset child needs this value its own depth deeper than what
         // its children need; a field says what it needs.
@@ -284,7 +324,7 @@ impl StructureTree {
         let mut parent = f32::INFINITY;
         'descend: loop {
             for n in nodes {
-                if !n.bbox.contains(p) {
+                if n.surely_outside(p) {
                     continue;
                 }
                 let v = n.value(p, parent);
@@ -329,6 +369,11 @@ impl StructureTree {
                 if !n.bbox.intersects(&region) {
                     continue; // no point of the ball is in this node
                 }
+                if let Some(g) = &n.grid
+                    && g.lower(c) * n.inv_lipschitz > r
+                {
+                    continue; // provably wholly outside, without evaluating
+                }
                 let (v, inv_l) = n.value_for_culling(c, parent);
                 let d = v * inv_l;
                 if d > r {
@@ -361,7 +406,7 @@ impl StructureTree {
         let mut parent: Option<f32> = None;
         'descend: loop {
             for n in nodes {
-                if !n.bbox.contains(p) {
+                if n.surely_outside(p) {
                     continue;
                 }
                 let v = match &n.shape {

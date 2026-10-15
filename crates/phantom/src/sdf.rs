@@ -14,7 +14,10 @@
 
 use glam::{Affine3A, Vec3};
 
+use std::sync::Arc;
+
 use crate::aabb::Aabb;
+use crate::bound_grid::{BoundGrid, GridCache};
 use crate::noise::NoiseSpec;
 
 #[derive(Clone, Debug)]
@@ -99,12 +102,26 @@ pub enum Sdf {
 pub struct Part {
     pub sdf: Sdf,
     pub bbox: Aabb,
+    /// Tight lower bounds inside the box, for an expensive part
+    /// ([`Sdf::accelerate`]).
+    pub grid: Option<Arc<BoundGrid>>,
 }
 
 impl Part {
     fn new(sdf: Sdf) -> Self {
         let bbox = sdf.bbox();
-        Self { sdf, bbox }
+        Self {
+            sdf,
+            bbox,
+            grid: None,
+        }
+    }
+
+    fn accelerate(&mut self, h: f32, cache: &mut GridCache) {
+        self.sdf.accelerate(h, cache);
+        if self.sdf.cost() >= ACCELERATE_COST {
+            self.grid = cache.get(&self.sdf, self.bbox, h);
+        }
     }
 
     fn boxed(sdf: Sdf) -> Box<Self> {
@@ -114,7 +131,68 @@ impl Part {
     /// A lower bound on the part's value at `p`.
     #[inline]
     fn floor(&self, p: Vec3) -> f32 {
-        self.bbox.outside_distance(p)
+        let outside = self.bbox.outside_distance(p);
+        match &self.grid {
+            Some(g) if outside == f32::NEG_INFINITY => g.lower(p),
+            _ => outside,
+        }
+    }
+}
+
+/// Parts at least this expensive ([`Sdf::cost`]) get a [`BoundGrid`].
+pub const ACCELERATE_COST: u32 = 8;
+
+impl Sdf {
+    /// A rough evaluation cost: ellipsoids (Newton) and noise count most.
+    pub fn cost(&self) -> u32 {
+        match self {
+            Sdf::Ellipsoid { .. } | Sdf::NoiseSheet { .. } => 5,
+            Sdf::Sphere { .. }
+            | Sdf::RoundedBox { .. }
+            | Sdf::Capsule { .. }
+            | Sdf::RoundCone { .. }
+            | Sdf::HalfSpace { .. } => 1,
+            Sdf::Union(v) => v.iter().map(|p| p.sdf.cost()).sum::<u32>() + 1,
+            Sdf::Intersection(v) => v.iter().map(Sdf::cost).sum::<u32>() + 1,
+            Sdf::Subtract(a, b) | Sdf::SmoothSubtract(a, b, _) => a.cost() + b.sdf.cost() + 1,
+            Sdf::SmoothUnion(a, b, _) => a.sdf.cost() + b.sdf.cost() + 1,
+            Sdf::SmoothIntersection(a, b, _) => a.cost() + b.cost() + 1,
+            Sdf::Offset(inner, _)
+            | Sdf::Shell(inner, _)
+            | Sdf::Transform { inner, .. }
+            | Sdf::MirrorX(inner) => inner.cost() + 1,
+            Sdf::Displace { inner, .. } | Sdf::WarpX { inner, .. } => inner.cost() + 5,
+        }
+    }
+
+    /// Give every expensive operand of a union or subtraction, at any
+    /// depth, a [`BoundGrid`] with spacing `h` mm. The function does not
+    /// change; operands that cannot matter at a point are skipped more
+    /// often.
+    pub fn accelerate(&mut self, h: f32, cache: &mut GridCache) {
+        match self {
+            Sdf::Union(v) => v.iter_mut().for_each(|p| p.accelerate(h, cache)),
+            Sdf::Intersection(v) => v.iter_mut().for_each(|s| s.accelerate(h, cache)),
+            Sdf::Subtract(a, b) | Sdf::SmoothSubtract(a, b, _) => {
+                a.accelerate(h, cache);
+                b.accelerate(h, cache);
+            }
+            Sdf::SmoothUnion(a, b, _) => {
+                a.accelerate(h, cache);
+                b.accelerate(h, cache);
+            }
+            Sdf::SmoothIntersection(a, b, _) => {
+                a.accelerate(h, cache);
+                b.accelerate(h, cache);
+            }
+            Sdf::Offset(inner, _)
+            | Sdf::Shell(inner, _)
+            | Sdf::Transform { inner, .. }
+            | Sdf::MirrorX(inner)
+            | Sdf::Displace { inner, .. }
+            | Sdf::WarpX { inner, .. } => inner.accelerate(h, cache),
+            _ => {}
+        }
     }
 }
 
@@ -295,7 +373,9 @@ impl Sdf {
                 }
             }
             Sdf::SmoothUnion(a, b, k) => {
-                let (near, far) = if a.floor(p) <= b.floor(p) {
+                // Order by the cheap box distance; the tight bound is only
+                // needed for the skip test below.
+                let (near, far) = if a.bbox.outside_distance(p) <= b.bbox.outside_distance(p) {
                     (a, b)
                 } else {
                     (b, a)
@@ -381,7 +461,9 @@ impl Sdf {
             }
             Sdf::SmoothUnion(a, b, k) => {
                 // smin(x, y) ≤ min(x, y): either part at or below −c settles it.
-                let (near, far) = if a.floor(p) <= b.floor(p) {
+                // Order by the cheap box distance; the tight bound is only
+                // needed for the skip test below.
+                let (near, far) = if a.bbox.outside_distance(p) <= b.bbox.outside_distance(p) {
                     (a, b)
                 } else {
                     (b, a)
@@ -411,6 +493,21 @@ impl Sdf {
                 let x = if x <= -(c + k / 4.0) { a.eval(p) } else { x };
                 let y = if y <= -(c + k / 4.0) { b.eval(p) } else { y };
                 (-smin(-x, -y, *k)).max(-c)
+            }
+            Sdf::SmoothSubtract(a, b, k) => {
+                // −smin(−x, y) ≤ max(x, −y) + k/4: both terms at or below
+                // −(c + k/4) settle it.
+                let cc = c + k / 4.0;
+                let x = a.eval_clamped(p, cc);
+                if x <= -cc && b.floor(p) >= cc {
+                    return -c;
+                }
+                let x = -if x <= -cc { a.eval(p) } else { x };
+                if b.floor(p) >= x + k {
+                    (-x).max(-c)
+                } else {
+                    (-smin(x, b.sdf.eval(p), *k)).max(-c)
+                }
             }
             Sdf::Offset(inner, d) => inner.eval_clamped(p, c - d) - d,
             Sdf::Displace {
@@ -786,6 +883,34 @@ mod tests {
                 p - Vec3::X * (amplitude * noise.sample(Vec3::new(0.0, p.y, p.z))),
             ),
             leaf => leaf.eval(p),
+        }
+    }
+
+    #[test]
+    fn accelerated_shapes_have_the_same_values() {
+        for s in shapes() {
+            let mut fast = s.clone();
+            fast.accelerate(2.0, &mut GridCache::default());
+            for p in points(20_000, 31, 50.0) {
+                assert_eq!(fast.eval(p), s.eval(p), "{s:?} at {p}");
+                assert_eq!(
+                    fast.eval_clamped(p, 3.0),
+                    s.eval_clamped(p, 3.0),
+                    "{s:?} at {p}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bound_grids_bound_from_below() {
+        for s in shapes() {
+            let Some(g) = BoundGrid::build(&s, s.bbox(), 3.0) else {
+                continue;
+            };
+            for p in points(20_000, 37, 50.0) {
+                assert!(g.lower(p) <= s.eval(p), "{s:?} at {p}");
+            }
         }
     }
 

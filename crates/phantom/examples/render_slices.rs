@@ -24,7 +24,9 @@ fn main() {
     let out = std::path::PathBuf::from(args.get(3).map(String::as_str).unwrap_or("."));
 
     let params = PhantomParams::from_seed(seed);
+    let t = Instant::now();
     let anatomy = Anatomy::build(&params);
+    println!("anatomy built in {:.2} s", t.elapsed().as_secs_f64());
     let grid = Grid::iso(&anatomy.bounds(), mm);
     println!(
         "seed {seed}: grid {:?} at {mm} mm = {:.1} M voxels",
