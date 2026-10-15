@@ -34,11 +34,13 @@ pub use metastases::{Lesion, Metastases, Metastasis, MetastasisMode, RandomMetas
 /// fossa (sella, chiasm, inner and middle ears, mastoid air cells,
 /// tentorium, brainstem, cerebellum with folia, cisterns). 5: P7 neck
 /// (cervical spine, canal and cord, airway, larynx, oesophagus, vessels,
-/// glands, muscles and fat planes; open foramen magnum).
+/// glands, muscles and fat planes; open foramen magnum). 6: slimmer neck
+/// (radius 48 mm by default, drawn 44–52 instead of 57 and 52–62), its soft
+/// tissue and viscera scaled with it.
 ///
 /// Brain metastases (plan 60) did not bump it: without lesions, nothing
 /// renders differently.
-pub const ANATOMY_VERSION: u32 = 5;
+pub const ANATOMY_VERSION: u32 = 6;
 
 /// Everything that varies between phantoms. Drawn from a seed, every field
 /// can be overridden, and the whole set round-trips through serde, so any
@@ -68,7 +70,8 @@ pub struct PhantomParams {
     pub globe_diameter_mm: f32,
     /// Distance between the globe centres, mm.
     pub interocular_mm: f32,
-    /// Neck radius (half its depth front to back), mm.
+    /// Neck radius (half its depth front to back) at the hyoid and below,
+    /// mm. The neck's soft tissue and viscera scale with it.
     pub neck_radius_mm: f32,
     /// Size of the thyroid gland.
     pub thyroid_scale: f32,
@@ -118,7 +121,7 @@ impl Default for PhantomParams {
             ventricle_scale: 1.0,
             globe_diameter_mm: 24.0,
             interocular_mm: 62.0,
-            neck_radius_mm: 57.0,
+            neck_radius_mm: 48.0,
             thyroid_scale: 1.0,
             parotid_scale: 1.0,
             jugular_ratio: 1.15,
@@ -155,7 +158,7 @@ impl PhantomParams {
             ventricle_scale: u(0.8, 1.4),
             globe_diameter_mm: u(23.0, 25.0),
             interocular_mm: u(58.0, 66.0),
-            neck_radius_mm: u(52.0, 62.0),
+            neck_radius_mm: u(44.0, 52.0),
             thyroid_scale: u(0.8, 1.3),
             parotid_scale: u(0.85, 1.15),
             // The right one is the larger in most people.
@@ -606,21 +609,24 @@ mod tests {
         assert_eq!(key(Vec3::new(0.0, 12.1, -150.3)), "discs");
         assert_eq!(key(Vec3::new(0.0, 18.5, -80.0)), "c2_core");
         assert!(key(Vec3::new(0.0, 9.0, -79.0)).starts_with("c1"));
-        assert_eq!(key(Vec3::new(0.0, -4.5, -100.0)), "pharynx");
-        assert_eq!(key(Vec3::new(0.0, -20.0, -132.0)), "larynx_air");
-        assert_eq!(key(Vec3::new(0.0, -16.0, -185.0)), "tracheal_air");
-        assert_eq!(key(Vec3::new(0.0, 0.3, -185.0)), "esophagus");
-        assert_eq!(key(Vec3::new(0.0, -33.0, -126.0)), "hyoid");
-        assert_eq!(key(Vec3::new(17.0, -16.0, -180.0)), "thyroid");
-        assert_eq!(key(Vec3::new(27.0, -8.0, -180.0)), "carotid_l");
-        assert_eq!(key(Vec3::new(-27.0, -8.0, -180.0)), "carotid_r");
-        assert_eq!(key(Vec3::new(37.0, 0.0, -150.0)), "jugular_l");
-        assert_eq!(key(Vec3::new(-37.0, 0.0, -150.0)), "jugular_r");
+        // Soft tissue and viscera scale with the neck's girth.
+        let soft =
+            |x: f32, y: f32, z: f32| key(neck::soft_tissue_point(a.params(), Vec3::new(x, y, z)));
+        assert_eq!(soft(0.0, -4.5, -100.0), "pharynx");
+        assert_eq!(soft(0.0, -20.0, -132.0), "larynx_air");
+        assert_eq!(soft(0.0, -16.0, -185.0), "tracheal_air");
+        assert_eq!(soft(0.0, 0.3, -185.0), "esophagus");
+        assert_eq!(soft(0.0, -33.0, -126.0), "hyoid");
+        assert_eq!(soft(17.0, -16.0, -180.0), "thyroid");
+        assert_eq!(soft(27.0, -8.0, -180.0), "carotid_l");
+        assert_eq!(soft(-27.0, -8.0, -180.0), "carotid_r");
+        assert_eq!(soft(37.0, 0.0, -150.0), "jugular_l");
+        assert_eq!(soft(-37.0, 0.0, -150.0), "jugular_r");
         assert_eq!(key(Vec3::new(25.0, 16.0, -160.0)), "vertebral_a_l");
         assert_eq!(key(Vec3::new(56.0, 14.0, -72.0)), "parotid_l");
         assert_eq!(key(Vec3::new(-56.0, 14.0, -72.0)), "parotid_r");
-        assert_eq!(key(Vec3::new(30.0, -26.0, -125.0)), "submandibular_l");
-        assert_eq!(key(Vec3::new(-30.0, -26.0, -125.0)), "submandibular_r");
+        assert_eq!(soft(30.0, -26.0, -125.0), "submandibular_l");
+        assert_eq!(soft(-30.0, -26.0, -125.0), "submandibular_r");
     }
 
     /// The medulla runs into the cord through an open foramen magnum, and
@@ -631,10 +637,11 @@ mod tests {
             let a = Anatomy::build(&PhantomParams::from_seed(seed));
             let t = a.tree();
             let s = Vec3::from(a.params().head_scale);
-            let key = |p: Vec3| {
-                t.info(t.label_at(p * s))
+            let at = |p: Vec3| {
+                t.info(t.label_at(p))
                     .map_or("outside".to_owned(), |i| i.key.clone())
             };
+            let key = |p: Vec3| at(p * s);
             let mut down = Vec::new();
             for z in (40..120).map(|z| -(z as f32) - 0.25) {
                 let k = key(Vec3::new(0.0, 35.0, z));
@@ -655,9 +662,58 @@ mod tests {
                 Vec3::new(0.0, -16.0, -185.0),
                 Vec3::new(0.0, -12.0, -240.0),
             ] {
-                let k = key(p);
+                let k = at(neck::soft_tissue_point(a.params(), p));
                 assert!(air.contains(&k.as_str()), "seed {seed}: {p} is {k}");
             }
+        }
+    }
+
+    /// Across the form's whole range of neck radii the neck keeps its
+    /// layout: the viscera and vessels where they belong, the airway open,
+    /// and the skin at the hyoid's level about the radius in front of and
+    /// behind the spine axis.
+    #[test]
+    fn the_neck_keeps_its_layout_at_every_girth() {
+        for r in [42.0, 48.0, 57.0, 66.0] {
+            let p = PhantomParams {
+                neck_radius_mm: r,
+                ..PhantomParams::default()
+            };
+            let a = Anatomy::build(&p);
+            let t = a.tree();
+            let key = |q: Vec3| {
+                t.info(t.label_at(q))
+                    .map_or("outside".to_owned(), |i| i.key.clone())
+            };
+            let soft =
+                |x: f32, y: f32, z: f32| key(neck::soft_tissue_point(&p, Vec3::new(x, y, z)));
+            for (q, want) in [
+                ((0.0, -33.0, -126.0), "hyoid"),
+                ((0.0, -20.0, -132.0), "larynx_air"),
+                ((0.0, -18.0, -160.0), "larynx_air"),
+                ((0.0, -16.0, -185.0), "tracheal_air"),
+                ((17.0, -16.0, -180.0), "thyroid"),
+                ((27.0, -8.0, -180.0), "carotid_l"),
+                ((37.0, 0.0, -150.0), "jugular_l"),
+                ((30.0, -26.0, -125.0), "submandibular_l"),
+            ] {
+                assert_eq!(soft(q.0, q.1, q.2), want, "r {r}: {q:?}");
+            }
+            // Depth of the neck below the larynx, front to back along the
+            // midline at C6: about twice the radius.
+            let z = -170.0;
+            let inside = |y: f32| key(Vec3::new(0.0, y, z)) != "outside";
+            let front = (-120..0).map(|y| y as f32).find(|y| inside(*y)).unwrap();
+            let back = (0..160)
+                .rev()
+                .map(|y| y as f32)
+                .find(|y| inside(*y))
+                .unwrap();
+            let depth = back - front;
+            assert!(
+                (depth - 2.0 * r).abs() < 0.12 * 2.0 * r,
+                "r {r}: depth {depth} ({front} … {back})"
+            );
         }
     }
 

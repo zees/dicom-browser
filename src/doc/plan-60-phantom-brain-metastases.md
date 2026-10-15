@@ -294,7 +294,8 @@ Brain metastases
    Their centres, read with the viewer's cursor, match the typed
    coordinates.
 7. Save the recipe, load it: the same lesions. Load a recipe from before
-   this plan: no lesions, no anatomy-version notice.
+   this plan: no lesions. (It does show the anatomy v5 → v6 notice, from
+   the slimmer neck that came after this plan, not from the lesions.)
 
 ---
 

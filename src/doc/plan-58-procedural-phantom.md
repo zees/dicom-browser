@@ -1179,7 +1179,14 @@ perf report --no-children --sort symbol --stdio -g none
 - **New parameters:** `thyroid_scale`, `parotid_scale`, `jugular_ratio`
   (right over left; the right vein is usually the larger), and
   `neck_radius_mm` now 52–62 mm (it no longer depends on the field of view:
-  the neck column runs to −340 mm whatever the cut).
+  the neck column runs to −340 mm whatever the cut). Since anatomy v6:
+  48 mm by default, drawn 44–52, form 42–66; the neck's soft tissue and
+  viscera scale with it (`Girth` in `neck.rs`: x/y about the spine axis by
+  `r / 57`, fully from the hyoid down, fading to none at −85 mm; bones,
+  canal and vertebral arteries keep their size). A submental web joins the
+  chin to the scaled neck front; the laryngeal air is part of the larynx
+  outline and the glottis overlaps the vestibule, so the airway stays one
+  passage at every girth (`the_neck_keeps_its_layout_at_every_girth`).
 - **Performance.** The neck has many boundaries inside the soft tissue,
   which exposed two leaks:
   - `label_in` and `Ball::value_at` evaluated nodes unclamped. In the neck

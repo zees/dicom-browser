@@ -728,7 +728,7 @@ fn anatomy_grid(ui: &mut egui::Ui, p: &mut PhantomParams) {
                 }
             });
             ui.end_row();
-            row(ui, "Neck radius", &mut p.neck_radius_mm, 48.0..=66.0, " mm");
+            row(ui, "Neck radius", &mut p.neck_radius_mm, 42.0..=66.0, " mm");
             row(ui, "Thyroid", &mut p.thyroid_scale, 0.6..=1.6, " ×");
             row(ui, "Parotids", &mut p.parotid_scale, 0.7..=1.3, " ×");
             row(

@@ -668,7 +668,6 @@ mod tests {
         // A recipe from before plan 60 has no lesions.
         let old: PhantomParams = serde_json::from_str(r#"{"seed": 7, "version": 5}"#).unwrap();
         assert_eq!(old.metastases.mode, MetastasisMode::None);
-        assert_eq!(old.version, super::super::ANATOMY_VERSION);
     }
 
     /// A defined lesion labels `gtv1` at its centre, has about a sphere's

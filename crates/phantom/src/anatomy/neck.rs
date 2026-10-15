@@ -140,19 +140,99 @@ fn mirrored(points: &[[f32; 4]]) -> Vec<[f32; 4]> {
     points.iter().map(|&[x, y, z, r]| [-x, y, z, r]).collect()
 }
 
+/// The neck radius the soft tissue and viscera are written for, mm.
+pub(super) const NOMINAL_RADIUS_MM: f32 = 57.0;
+/// Above this the neck meets the skull base and the jaw and is not scaled.
+const SCALE_FROM_Z: f32 = -85.0;
+/// From here down (the hyoid) the neck is scaled fully.
+const SCALE_FULL_Z: f32 = -125.0;
+
+/// The neck's girth. Its soft tissue and viscera are written for a neck of
+/// [`NOMINAL_RADIUS_MM`]; another [`PhantomParams::neck_radius_mm`] scales
+/// them in x and y about the spine axis (`x = 0`, `y = spine_y`), positions
+/// and cross-sections alike, fully from [`SCALE_FULL_Z`] down and fading to
+/// none at [`SCALE_FROM_Z`]. The spine, the canal and the vertebral arteries
+/// keep their size, and so does everything above the fade.
+#[derive(Clone, Copy)]
+struct Girth<'a> {
+    f: &'a Frame,
+    k: f32,
+}
+
+impl<'a> Girth<'a> {
+    fn new(f: &'a Frame, p: &PhantomParams) -> Self {
+        Self {
+            f,
+            k: p.neck_radius_mm / NOMINAL_RADIUS_MM,
+        }
+    }
+
+    /// The scale at height `z` (average head).
+    fn k(&self, z: f32) -> f32 {
+        let t = ((SCALE_FROM_Z - z) / (SCALE_FROM_Z - SCALE_FULL_Z)).clamp(0.0, 1.0);
+        1.0 + (self.k - 1.0) * t
+    }
+
+    /// A point of the nominal neck.
+    fn at(&self, x: f32, y: f32, z: f32) -> Vec3 {
+        let (k, c) = (self.k(z), spine_y(z));
+        self.f.at(x * k, c + (y - c) * k, z)
+    }
+
+    /// A radius across the neck at height `z`.
+    fn r(&self, r: f32, z: f32) -> f32 {
+        r * self.k(z)
+    }
+
+    /// Half sizes: x and y scaled, z kept.
+    fn size(&self, v: Vec3, z: f32) -> Vec3 {
+        let k = self.k(z);
+        Vec3::new(v.x * k, v.y * k, v.z)
+    }
+
+    /// `(x, y, z, radius)` stations as a tube.
+    fn tube(&self, points: &[[f32; 4]]) -> Sdf {
+        let pts: Vec<(Vec3, f32)> = points
+            .iter()
+            .map(|&[x, y, z, r]| (self.at(x, y, z), self.r(r, z)))
+            .collect();
+        Sdf::tube(&pts)
+    }
+
+    /// A [`flat_tube`] station: centre, half width, half depth.
+    fn station(&self, x: f32, y: f32, z: f32, hx: f32, hy: f32) -> (Vec3, f32, f32) {
+        (self.at(x, y, z), self.r(hx, z), self.r(hy, z))
+    }
+
+    fn ellipsoid(&self, x: f32, y: f32, z: f32, radii: Vec3) -> Sdf {
+        Sdf::ellipsoid(self.at(x, y, z), self.size(radii, z))
+    }
+}
+
+/// Where a point of the nominal neck's soft tissue lies in a phantom with
+/// these parameters (see [`Girth`]).
+#[cfg(test)]
+pub(super) fn soft_tissue_point(p: &PhantomParams, v: Vec3) -> Vec3 {
+    let f = Frame {
+        s: Vec3::from(p.head_scale),
+    };
+    Girth::new(&f, p).at(v.x, v.y, v.z)
+}
+
 pub(super) fn neck(f: &Frame, p: &PhantomParams) -> Neck {
-    let larynx = larynx(f);
+    let g = Girth::new(f, p);
+    let larynx = larynx(g);
     let mut rest = vec![
-        hyoid(f),
+        hyoid(g),
         larynx.node,
-        trachea(f),
-        constrictors(f),
-        esophagus(f),
-        thyroid(f, p),
+        trachea(g),
+        constrictors(g),
+        esophagus(g),
+        thyroid(g, p),
     ];
-    rest.extend(glands(f, p));
+    rest.extend(glands(f, g, p));
     rest.extend(spine(f, p.fov_inferior_mm));
-    rest.extend(muscles(f, p));
+    rest.extend(muscles(f, g, p));
     rest.push(Node::new(
         "neck_fat",
         "Neck fat",
@@ -160,31 +240,42 @@ pub(super) fn neck(f: &Frame, p: &PhantomParams) -> Neck {
         fat_region(f),
     ));
     Neck {
-        airway: airway(f, &larynx.epiglottis),
-        surface: surface(f, p),
+        airway: airway(g, &larynx.epiglottis),
+        surface: surface(g),
         canal: canal(f),
-        vessels: vessels(f, p),
+        vessels: vessels(f, g, p),
         rest,
     }
 }
 
 /// The skin: an oval column whose centre follows the spine, a little wider
-/// than deep, with the laryngeal prominence in front.
-fn surface(f: &Frame, p: &PhantomParams) -> Sdf {
-    let r = p.neck_radius_mm;
-    let column = tube(
-        f,
-        &[
+/// than deep, with the laryngeal prominence in front. At the hyoid and below
+/// its radius is [`PhantomParams::neck_radius_mm`] (see [`Girth`]).
+fn surface(g: Girth) -> Sdf {
+    let r = NOMINAL_RADIUS_MM;
+    let column = g
+        .tube(&[
             [10.0, 22.0, -60.0, r * 0.97],
             [10.0, 17.0, -130.0, r],
             [10.0, 19.5, -196.0, r * 1.04],
             [10.0, 28.0, -260.0, r * 1.1],
             [10.0, 36.0, BOTTOM, r * 1.14],
-        ],
+        ])
+        .mirror_x();
+    let prominence = g.ellipsoid(0.0, -44.0, -134.0, Vec3::new(12.0, 8.0, 14.0));
+    // The submental skin, from under the chin (on the jaw, not scaled) to
+    // the front of the neck above the larynx (scaled): a slimmer neck must
+    // not leave the chin hanging below a recess.
+    let submental = Sdf::round_cone(
+        g.f.at(10.0, -56.0, -119.0),
+        g.at(10.0, -30.0, -136.0),
+        8.0,
+        g.r(9.0, -136.0),
     )
     .mirror_x();
-    let prominence = Sdf::ellipsoid(f.at(0.0, -44.0, -134.0), Vec3::new(12.0, 8.0, 14.0));
-    column.smooth_union(prominence, 8.0)
+    column
+        .smooth_union(prominence, 8.0)
+        .smooth_union(submental, 8.0)
 }
 
 // ── Spine ───────────────────────────────────────────────────────────────────
@@ -503,18 +594,22 @@ fn spine(f: &Frame, fov_inferior_mm: f32) -> Vec<Node> {
 
 /// Oropharynx below the nasopharynx, the valleculae in front of the
 /// epiglottis, the piriform sinuses beside the larynx.
-fn airway(f: &Frame, epiglottis: &Sdf) -> Sdf {
+fn airway(g: Girth, epiglottis: &Sdf) -> Sdf {
     let oropharynx = flat_tube(
         &[
-            (f.at(0.0, -4.5, -80.0), 9.0, 6.0),
-            (f.at(0.0, -4.5, -95.0), 12.0, 6.0),
-            (f.at(0.0, -5.0, -108.0), 12.0, 5.5),
-            (f.at(0.0, -5.0, -118.0), 12.0, 4.0),
+            g.station(0.0, -4.5, -80.0, 9.0, 6.0),
+            g.station(0.0, -4.5, -95.0, 12.0, 6.0),
+            g.station(0.0, -5.0, -108.0, 12.0, 5.5),
+            g.station(0.0, -5.0, -118.0, 12.0, 4.0),
         ],
         4.0,
     );
-    let valleculae = Sdf::ellipsoid(f.at(6.0, -16.0, -117.0), Vec3::new(5.0, 3.0, 4.0)).mirror_x();
-    let piriform = Sdf::ellipsoid(f.at(12.0, -6.0, -136.0), Vec3::new(4.0, 4.0, 11.0)).mirror_x();
+    let valleculae = g
+        .ellipsoid(6.0, -16.0, -117.0, Vec3::new(5.0, 3.0, 4.0))
+        .mirror_x();
+    let piriform = g
+        .ellipsoid(12.0, -6.0, -136.0, Vec3::new(4.0, 4.0, 11.0))
+        .mirror_x();
     Sdf::union_all([oropharynx, valleculae, piriform]).subtract(epiglottis.clone())
 }
 
@@ -525,62 +620,78 @@ struct Larynx {
 
 /// Thyroid and cricoid cartilages, epiglottis and arytenoids round the
 /// laryngeal airway (vestibule, glottis, subglottis).
-fn larynx(f: &Frame) -> Larynx {
+fn larynx(g: Girth) -> Larynx {
+    let k = g.k(-139.5);
     // Thyroid cartilage: two laminae meeting in front at the prominence.
-    let front = f.at(0.0, -41.0, -139.5);
-    let back = f.at(19.0, -13.0, -139.5);
+    let front = g.at(0.0, -41.0, -139.5);
+    let back = g.at(19.0, -13.0, -139.5);
     let along = back - front;
-    let lamina = Sdf::rounded_box(Vec3::ZERO, Vec3::new(1.2, along.length() / 2.0, 12.5), 1.0)
-        .transformed(Affine3A::from_rotation_translation(
-            Quat::from_rotation_z(-along.x.atan2(along.y)),
-            (front + back) / 2.0,
-        ))
-        .union(Sdf::capsule(
-            f.at(19.0, -12.0, -150.0),
-            f.at(19.5, -9.0, -122.0),
-            2.0,
-        ))
-        .mirror_x();
+    let lamina = Sdf::rounded_box(
+        Vec3::ZERO,
+        Vec3::new(1.2 * k, along.length() / 2.0, 12.5),
+        1.0,
+    )
+    .transformed(Affine3A::from_rotation_translation(
+        Quat::from_rotation_z(-along.x.atan2(along.y)),
+        (front + back) / 2.0,
+    ))
+    .union(Sdf::capsule(
+        g.at(19.0, -12.0, -150.0),
+        g.at(19.5, -9.0, -122.0),
+        g.r(2.0, -139.5),
+    ))
+    .mirror_x();
     let thyroid = lamina.union(Sdf::capsule(
-        f.at(0.0, -41.0, -128.0),
-        f.at(0.0, -40.0, -151.0),
-        2.0,
+        g.at(0.0, -41.0, -128.0),
+        g.at(0.0, -40.0, -151.0),
+        g.r(2.0, -139.5),
     ));
     // Cricoid: a signet ring, low in front, a tall lamina behind.
-    let hole = elliptic_cylinder(f.at(0.0, -17.0, 0.0), 8.5, 8.5);
-    let cricoid = Sdf::ellipsoid(f.at(0.0, -17.0, -163.0), Vec3::new(11.5, 11.5, 5.0))
+    let ring = g.at(0.0, -17.0, -163.0);
+    let hole = elliptic_cylinder(
+        Vec3::new(ring.x, ring.y, 0.0),
+        g.r(8.5, -163.0),
+        g.r(8.5, -163.0),
+    );
+    let cricoid = g
+        .ellipsoid(0.0, -17.0, -163.0, Vec3::new(11.5, 11.5, 5.0))
         .union(Sdf::rounded_box(
-            f.at(0.0, -5.5, -158.0),
-            Vec3::new(9.0, 2.2, 9.5),
+            g.at(0.0, -5.5, -158.0),
+            g.size(Vec3::new(9.0, 2.2, 9.5), -158.0),
             1.5,
         ))
         .subtract(hole);
-    let arytenoids = Sdf::ellipsoid(f.at(5.0, -6.0, -146.0), Vec3::new(3.0, 3.5, 5.0)).mirror_x();
+    let arytenoids = g
+        .ellipsoid(5.0, -6.0, -146.0, Vec3::new(3.0, 3.5, 5.0))
+        .mirror_x();
     // Epiglottis: a leaf curving up behind the tongue base, concave
     // backwards.
-    let epiglottis = Sdf::ellipsoid(f.at(0.0, -10.0, -118.0), Vec3::new(11.0, 7.0, 15.0))
+    let epiglottis = g
+        .ellipsoid(0.0, -10.0, -118.0, Vec3::new(11.0, 7.0, 15.0))
         .shell(1.1)
-        .intersect(plane(f.at(0.0, -10.0, 0.0), Vec3::Y))
-        .intersect(plane(f.at(0.0, 0.0, -106.0), Vec3::Z));
+        .intersect(plane(g.at(0.0, -10.0, -118.0), Vec3::Y))
+        .intersect(plane(g.f.at(0.0, 0.0, -106.0), Vec3::Z));
     let air = Sdf::union_all([
-        Sdf::ellipsoid(f.at(0.0, -20.0, -132.0), Vec3::new(6.5, 10.0, 10.0)),
-        Sdf::ellipsoid(f.at(0.0, -21.0, -145.0), Vec3::new(4.0, 10.0, 3.0)),
-        tube(
-            f,
-            &[
-                [0.0, -20.0, -147.0, 6.0],
-                [0.0, -18.0, -160.0, 7.5],
-                [0.0, -17.0, -170.0, 8.0],
-            ],
-        ),
+        g.ellipsoid(0.0, -20.0, -132.0, Vec3::new(6.5, 10.0, 10.0)),
+        // The glottis, overlapping the vestibule above so the passage is
+        // open at any girth.
+        g.ellipsoid(0.0, -21.0, -145.0, Vec3::new(4.0, 10.0, 4.0)),
+        g.tube(&[
+            [0.0, -20.0, -147.0, 6.0],
+            [0.0, -18.0, -160.0, 7.5],
+            [0.0, -17.0, -170.0, 8.0],
+        ]),
     ]);
-    let inner = Sdf::ellipsoid(f.at(0.0, -20.0, -140.0), Vec3::new(15.0, 15.0, 17.0));
+    let inner = g.ellipsoid(0.0, -20.0, -140.0, Vec3::new(15.0, 15.0, 17.0));
+    // The air included: the subglottis reaches below the inner outline,
+    // down into the trachea.
     let outline = Sdf::union_all([
         inner,
         thyroid.clone(),
         cricoid.clone(),
         arytenoids.clone(),
         epiglottis.clone(),
+        air.clone(),
     ]);
     let node = Node::new("larynx", "Larynx", Tissue::Muscle, outline)
         .tg263(C_LARYNX)
@@ -596,23 +707,26 @@ fn larynx(f: &Frame) -> Larynx {
                 "paraglottic_fat",
                 "Paraglottic fat",
                 Tissue::Fat,
-                Sdf::ellipsoid(f.at(9.0, -22.0, -134.0), Vec3::new(4.0, 9.0, 8.0)).mirror_x(),
+                g.ellipsoid(9.0, -22.0, -134.0, Vec3::new(4.0, 9.0, 8.0))
+                    .mirror_x(),
             ),
         ]);
     Larynx { node, epiglottis }
 }
 
-fn hyoid(f: &Frame) -> Node {
-    let body = Sdf::rounded_box(f.at(0.0, -33.0, -126.0), Vec3::new(9.0, 3.0, 5.0), 2.0);
-    let horns = tube(
-        f,
-        &[
+fn hyoid(g: Girth) -> Node {
+    let body = Sdf::rounded_box(
+        g.at(0.0, -33.0, -126.0),
+        g.size(Vec3::new(9.0, 3.0, 5.0), -126.0),
+        2.0,
+    );
+    let horns = g
+        .tube(&[
             [8.0, -31.0, -125.0, 2.8],
             [18.0, -16.0, -121.0, 2.2],
             [21.0, -8.0, -119.0, 1.8],
-        ],
-    )
-    .mirror_x();
+        ])
+        .mirror_x();
     Node::new(
         "hyoid",
         "Bone_Hyoid",
@@ -622,16 +736,13 @@ fn hyoid(f: &Frame) -> Node {
     .tg263(C_HYOID)
 }
 
-fn trachea(f: &Frame) -> Node {
-    let wall = tube(
-        f,
-        &[
-            [0.0, -17.0, -166.0, 9.0],
-            [0.0, -16.0, -196.0, 9.0],
-            [0.0, -12.0, -240.0, 9.5],
-            [0.0, -6.0, BOTTOM, 9.5],
-        ],
-    );
+fn trachea(g: Girth) -> Node {
+    let wall = g.tube(&[
+        [0.0, -17.0, -166.0, 9.0],
+        [0.0, -16.0, -196.0, 9.0],
+        [0.0, -12.0, -240.0, 9.5],
+        [0.0, -6.0, BOTTOM, 9.5],
+    ]);
     Node::new("trachea", "Trachea", Tissue::Cartilage, wall)
         .tg263(C_TRACHEA)
         .child(Node::inset(
@@ -644,30 +755,31 @@ fn trachea(f: &Frame) -> Node {
 
 /// The muscular sleeve of the pharynx, open in front (to the mouth and
 /// the larynx), with the collapsed lumen inside it.
-fn constrictors(f: &Frame) -> Node {
+fn constrictors(g: Girth) -> Node {
     let sleeve = flat_tube(
         &[
-            (f.at(0.0, -4.0, -58.0), 14.0, 9.0),
-            (f.at(0.0, -3.0, -80.0), 15.0, 9.0),
-            (f.at(0.0, -3.0, -100.0), 16.0, 8.5),
-            (f.at(0.0, -4.0, -118.0), 17.0, 8.0),
-            (f.at(0.0, -5.0, -138.0), 19.0, 8.0),
-            (f.at(0.0, -3.0, -160.0), 13.0, 6.0),
+            g.station(0.0, -4.0, -58.0, 14.0, 9.0),
+            g.station(0.0, -3.0, -80.0, 15.0, 9.0),
+            g.station(0.0, -3.0, -100.0, 16.0, 8.5),
+            g.station(0.0, -4.0, -118.0, 17.0, 8.0),
+            g.station(0.0, -5.0, -138.0, 19.0, 8.0),
+            g.station(0.0, -3.0, -160.0, 13.0, 6.0),
         ],
         4.0,
     )
-    .intersect(plane(f.at(0.0, -10.0, 0.0), Vec3::NEG_Y));
+    // Open in front: at the larynx, where the scale is full.
+    .intersect(plane(g.at(0.0, -10.0, -138.0), Vec3::NEG_Y));
     Node::new("constrictors", "Musc_Constrict", Tissue::Muscle, sleeve).tg263(C_CONSTRICTOR)
 }
 
-fn esophagus(f: &Frame) -> Node {
+fn esophagus(g: Girth) -> Node {
     let shape = flat_tube(
         &[
-            (f.at(0.0, -1.0, -160.0), 7.0, 4.0),
-            (f.at(0.0, -1.0, -175.0), 8.0, 5.0),
-            (f.at(0.0, 2.0, -196.0), 9.0, 5.0),
-            (f.at(0.0, 7.0, -240.0), 9.0, 5.5),
-            (f.at(0.0, 14.0, BOTTOM), 9.0, 5.5),
+            g.station(0.0, -1.0, -160.0, 7.0, 4.0),
+            g.station(0.0, -1.0, -175.0, 8.0, 5.0),
+            g.station(0.0, 2.0, -196.0, 9.0, 5.0),
+            g.station(0.0, 7.0, -240.0, 9.0, 5.5),
+            g.station(0.0, 14.0, BOTTOM, 9.0, 5.5),
         ],
         4.0,
     );
@@ -676,16 +788,14 @@ fn esophagus(f: &Frame) -> Node {
 
 // ── Glands ──────────────────────────────────────────────────────────────────
 
-fn thyroid(f: &Frame, p: &PhantomParams) -> Node {
+fn thyroid(g: Girth, p: &PhantomParams) -> Node {
     let s = p.thyroid_scale;
-    let lobes = Sdf::ellipsoid(
-        f.at(10.0 + 7.0 * s, -16.0, -180.0),
-        Vec3::new(7.0, 9.5, 20.0) * s,
-    )
-    .mirror_x();
+    let lobes = g
+        .ellipsoid(10.0 + 7.0 * s, -16.0, -180.0, Vec3::new(7.0, 9.5, 20.0) * s)
+        .mirror_x();
     let isthmus = Sdf::rounded_box(
-        f.at(0.0, -28.0, -186.0),
-        Vec3::new(12.0, 3.0 * s, 6.0 * s),
+        g.at(0.0, -28.0, -186.0),
+        g.size(Vec3::new(12.0, 3.0 * s, 6.0 * s), -186.0),
         2.5,
     );
     Node::new(
@@ -699,7 +809,7 @@ fn thyroid(f: &Frame, p: &PhantomParams) -> Node {
 
 /// Parotid (behind the ramus, over the back of the masseter, a deep lobe
 /// towards the parapharyngeal space) and submandibular glands.
-fn glands(f: &Frame, p: &PhantomParams) -> Vec<Node> {
+fn glands(f: &Frame, g: Girth, p: &PhantomParams) -> Vec<Node> {
     let s = p.parotid_scale;
     let parotid = |m: f32| {
         Sdf::ellipsoid(f.at(52.0 * m, 6.0, -72.0), Vec3::new(8.0, 16.0, 25.0) * s).smooth_union(
@@ -707,8 +817,7 @@ fn glands(f: &Frame, p: &PhantomParams) -> Vec<Node> {
             5.0,
         )
     };
-    let submandibular =
-        |m: f32| Sdf::ellipsoid(f.at(30.0 * m, -26.0, -125.0), Vec3::new(9.0, 14.0, 9.0));
+    let submandibular = |m: f32| g.ellipsoid(30.0 * m, -26.0, -125.0, Vec3::new(9.0, 14.0, 9.0));
     vec![
         Node::new("parotid_l", "Parotid_L", Tissue::FattyGland, parotid(1.0)).tg263(C_PAROTID),
         Node::new("parotid_r", "Parotid_R", Tissue::FattyGland, parotid(-1.0)).tg263(C_PAROTID),
@@ -735,7 +844,7 @@ fn glands(f: &Frame, p: &PhantomParams) -> Vec<Node> {
 /// the parotid), internal jugular veins up to the jugular foramina,
 /// vertebral arteries through the transverse foramina and round the atlas
 /// into the foramen magnum.
-fn vessels(f: &Frame, p: &PhantomParams) -> Vec<Node> {
+fn vessels(f: &Frame, g: Girth, p: &PhantomParams) -> Vec<Node> {
     let carotid: [&[[f32; 4]]; 3] = [
         &[
             [27.0, -10.0, BOTTOM, 4.0],
@@ -788,9 +897,9 @@ fn vessels(f: &Frame, p: &PhantomParams) -> Vec<Node> {
     let carotid_side = |left: bool| {
         Sdf::union_all(carotid.map(|pts| {
             if left {
-                tube(f, pts)
+                g.tube(pts)
             } else {
-                tube(f, &mirrored(pts))
+                g.tube(&mirrored(pts))
             }
         }))
     };
@@ -815,12 +924,12 @@ fn vessels(f: &Frame, p: &PhantomParams) -> Vec<Node> {
             carotid_side(false),
         )
         .tg263(C_CAROTID),
-        Node::new("jugular_l", "V_Jugular_L", Tissue::Blood, tube(f, jugular)).roi(C_JUGULAR),
+        Node::new("jugular_l", "V_Jugular_L", Tissue::Blood, g.tube(jugular)).roi(C_JUGULAR),
         Node::new(
             "jugular_r",
             "V_Jugular_R",
             Tissue::Blood,
-            tube(f, &right_jugular),
+            g.tube(&right_jugular),
         )
         .roi(C_JUGULAR),
         Node::new(
@@ -886,14 +995,22 @@ impl Field for Layer {
 }
 
 /// A vertical round column through `(x, y)` (a cheap stand-in for an
-/// infinite cylinder: a long capsule).
-fn column(f: &Frame, x: f32, y: f32, r: f32) -> Sdf {
-    Sdf::capsule(f.at(x, y, 0.0), f.at(x, y, BOTTOM - 100.0), r)
+/// infinite cylinder: a long tube), following the neck's [`Girth`].
+fn column(g: Girth, x: f32, y: f32, r: f32) -> Sdf {
+    g.tube(&[
+        [x, y, 0.0, r],
+        [x, y, SCALE_FROM_Z, r],
+        [x, y, SCALE_FULL_Z, r],
+        [x, y, BOTTOM - 100.0, r],
+    ])
 }
 
-fn muscles(f: &Frame, p: &PhantomParams) -> Vec<Node> {
+fn muscles(f: &Frame, g: Girth, p: &PhantomParams) -> Vec<Node> {
     let w = p.mandible_width_mm;
-    let both = |pts: &[[f32; 4]]| tube(f, pts).mirror_x();
+    let both = |pts: &[[f32; 4]]| g.tube(pts).mirror_x();
+    // Planes and columns that run the neck's whole length are placed where
+    // the scale is full.
+    let full = SCALE_FULL_Z;
     let below_skull = plane(f.at(0.0, 0.0, -58.0), Vec3::Z);
     // Sternocleidomastoid: a flat band along the side of the neck, two
     // bundles side by side.
@@ -914,13 +1031,13 @@ fn muscles(f: &Frame, p: &PhantomParams) -> Vec<Node> {
     let trapezius = Layer::new(
         0.5,
         6.5,
-        plane(f.at(0.0, 40.0, 0.0), Vec3::NEG_Y).intersect(below_skull.clone()),
+        plane(g.at(0.0, 40.0, full), Vec3::NEG_Y).intersect(below_skull.clone()),
     );
-    let deep = column(f, 12.0, 46.0, 13.0).mirror_x();
+    let deep = column(g, 12.0, 46.0, 13.0).mirror_x();
     let superficial = Layer::new(
         7.5,
         f32::INFINITY,
-        column(f, 0.0, 72.0, 52.0)
+        column(g, 0.0, 72.0, 52.0)
             .intersect(below_skull.clone())
             .subtract(deep.clone().offset(1.5)),
     );
@@ -980,11 +1097,9 @@ fn muscles(f: &Frame, p: &PhantomParams) -> Vec<Node> {
     );
     // Floor of the mouth (mylohyoid, geniohyoid) and the tongue base above
     // the hyoid; the anterior bellies of the digastrics under them.
-    let floor = Sdf::ellipsoid(f.at(0.0, -40.0, -108.0), Vec3::new(24.0, 30.0, 11.0))
-        .union(Sdf::ellipsoid(
-            f.at(0.0, -22.0, -104.0),
-            Vec3::new(18.0, 14.0, 13.0),
-        ))
+    let floor = g
+        .ellipsoid(0.0, -40.0, -108.0, Vec3::new(24.0, 30.0, 11.0))
+        .union(g.ellipsoid(0.0, -22.0, -104.0, Vec3::new(18.0, 14.0, 13.0)))
         .union(both(&[
             [8.0, -66.0, -128.0, 4.5],
             [14.0, -38.0, -124.0, 4.5],
@@ -992,12 +1107,12 @@ fn muscles(f: &Frame, p: &PhantomParams) -> Vec<Node> {
     // Infrahyoid (strap) muscles in front of the larynx and the thyroid.
     let straps = flat_tube(
         &[
-            (f.at(9.0, -37.0, -124.0), 7.0, 3.0),
-            (f.at(12.0, -31.0, -145.0), 8.0, 3.0),
-            (f.at(12.0, -33.0, -165.0), 8.0, 3.0),
-            (f.at(13.0, -34.0, -190.0), 8.0, 3.0),
-            (f.at(14.0, -32.0, -240.0), 8.0, 3.5),
-            (f.at(14.0, -30.0, BOTTOM), 8.0, 3.5),
+            g.station(9.0, -37.0, -124.0, 7.0, 3.0),
+            g.station(12.0, -31.0, -145.0, 8.0, 3.0),
+            g.station(12.0, -33.0, -165.0, 8.0, 3.0),
+            g.station(13.0, -34.0, -190.0, 8.0, 3.0),
+            g.station(14.0, -32.0, -240.0, 8.0, 3.5),
+            g.station(14.0, -30.0, BOTTOM, 8.0, 3.5),
         ],
         3.0,
     )
