@@ -1,26 +1,30 @@
 //! The head model: parameters and the structure tree built from them.
 //!
-//! P0 builds a placeholder head (skin, fat, soft tissue, a two-table skull
-//! with diploë, CSF, brain with cortex and lateral ventricles, eyes with
-//! lenses, a neck). The real anatomy replaces it region by region (plan-58
-//! §10, P4–P7); each region adds its fields to [`PhantomParams`].
+//! The anatomy is built region by region (plan-58 §10, P4–P7); each region
+//! adds its fields to [`PhantomParams`]. Built so far: the head envelope
+//! (P4, [`head`]). The brain is still the P0 placeholder, the neck a plain
+//! column.
 //!
 //! Coordinates: patient LPS mm, `+x` = patient left, `+y` = posterior,
 //! `+z` = superior; origin at the AC–PC midpoint.
+
+mod head;
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::aabb::Aabb;
-use crate::noise::NoiseSpec;
 use crate::rng::SplitMix64;
-use crate::sdf::Sdf;
-use crate::tissue::Tissue;
-use crate::tree::{Node, StructureInfo, StructureTree};
+use crate::tree::{StructureInfo, StructureTree};
+
+pub use head::tooth_bit;
 
 /// Bumped whenever a change to the anatomy code changes the output for an
 /// existing seed, so a saved recipe can say which anatomy made it.
-pub const ANATOMY_VERSION: u32 = 1;
+///
+/// 1: P0 placeholder head. 2: P4 head envelope (skull base, face, teeth,
+/// sinuses, ears).
+pub const ANATOMY_VERSION: u32 = 2;
 
 /// Everything that varies between phantoms. Drawn from a seed, every field
 /// can be overridden, and the whole set round-trips through serde, so any
@@ -54,6 +58,24 @@ pub struct PhantomParams {
     pub neck_radius_mm: f32,
     /// Lowest patient z (mm) of the field of view: the neck is cut here.
     pub fov_inferior_mm: f32,
+    /// Soft tissue over the jaw (cheeks, masseter, chin), mm.
+    pub face_soft_tissue_mm: f32,
+    /// Nasion to nose tip, mm.
+    pub nose_length_mm: f32,
+    /// How far the nose tip stands in front of the nasion, mm.
+    pub nose_projection_mm: f32,
+    /// Size of the frontal sinus; below 0.05 it is absent (aplasia).
+    pub frontal_sinus_scale: f32,
+    /// Size of the maxillary sinuses.
+    pub maxillary_sinus_scale: f32,
+    /// Half the distance between the mandibular angles, mm.
+    pub mandible_width_mm: f32,
+    /// Auricle height, mm.
+    pub ear_length_mm: f32,
+    /// How far the back of the auricle stands off the head, degrees.
+    pub ear_protrusion_deg: f32,
+    /// Missing teeth, one bit each (see [`tooth_bit`]).
+    pub missing_teeth: u32,
 }
 
 impl Default for PhantomParams {
@@ -73,6 +95,15 @@ impl Default for PhantomParams {
             interocular_mm: 62.0,
             neck_radius_mm: 56.0,
             fov_inferior_mm: -190.0,
+            face_soft_tissue_mm: 10.0,
+            nose_length_mm: 50.0,
+            nose_projection_mm: 22.0,
+            frontal_sinus_scale: 1.0,
+            maxillary_sinus_scale: 1.0,
+            mandible_width_mm: 48.0,
+            ear_length_mm: 62.0,
+            ear_protrusion_deg: 22.0,
+            missing_teeth: 0,
         }
     }
 }
@@ -82,7 +113,7 @@ impl PhantomParams {
     pub fn from_seed(seed: u64) -> Self {
         let mut r = SplitMix64::new(seed);
         let mut u = |lo: f32, hi: f32| r.range_f32(lo, hi);
-        Self {
+        let mut p = Self {
             version: ANATOMY_VERSION,
             seed,
             head_scale: [u(0.93, 1.07), u(0.93, 1.07), u(0.95, 1.05)],
@@ -95,13 +126,43 @@ impl PhantomParams {
             globe_diameter_mm: u(23.0, 25.0),
             interocular_mm: u(58.0, 66.0),
             neck_radius_mm: u(50.0, 60.0),
+            face_soft_tissue_mm: u(8.0, 13.0),
+            nose_length_mm: u(44.0, 56.0),
+            nose_projection_mm: u(18.0, 26.0),
+            // About one adult in twenty has no frontal sinus.
+            frontal_sinus_scale: if u(0.0, 1.0) < 0.05 { 0.0 } else { u(0.6, 1.3) },
+            maxillary_sinus_scale: u(0.85, 1.15),
+            mandible_width_mm: u(44.0, 52.0),
+            ear_length_mm: u(55.0, 69.0),
+            ear_protrusion_deg: u(14.0, 32.0),
             ..Self::default()
-        }
+        };
+        p.missing_teeth = draw_missing_teeth(&mut r);
+        p
     }
 
-    fn texture_seed(&self, salt: u32) -> u32 {
+    pub(crate) fn texture_seed(&self, salt: u32) -> u32 {
         crate::rng::mix32(self.seed as u32 ^ (self.seed >> 32) as u32 ^ salt)
     }
+}
+
+/// Each tooth goes missing on its own: third molars often, the rest rarely.
+fn draw_missing_teeth(r: &mut SplitMix64) -> u32 {
+    let mut missing = 0;
+    for (upper, left) in [(true, false), (true, true), (false, true), (false, false)] {
+        for k in 0..8 {
+            let chance = match k {
+                7 => 0.35,
+                5 | 6 => 0.06,
+                3 | 4 => 0.04,
+                _ => 0.015,
+            };
+            if r.unit() < chance {
+                missing |= tooth_bit(upper, left, k);
+            }
+        }
+    }
+    missing
 }
 
 /// Step of the coarse sampling that finds the head's extent, mm.
@@ -118,7 +179,7 @@ impl Anatomy {
     /// Build the SDF tree and find its extent. Cheap: a coarse sampling, no
     /// rendering.
     pub fn build(params: &PhantomParams) -> Self {
-        let tree = StructureTree::build(vec![placeholder_head(params)]);
+        let tree = StructureTree::build(vec![head::head(params)]);
         let bounds = sampled_bounds(&tree, params.fov_inferior_mm);
         Self {
             params: params.clone(),
@@ -186,179 +247,6 @@ fn sampled_bounds(tree: &StructureTree, fov_inferior_mm: f32) -> Aabb {
     b
 }
 
-// ── Colours (sRGB) ──────────────────────────────────────────────────────────
-
-const C_EXTERNAL: [u8; 3] = [0, 200, 0];
-const C_BONE: [u8; 3] = [230, 220, 170];
-const C_BRAIN: [u8; 3] = [255, 160, 200];
-const C_VENTRICLES: [u8; 3] = [60, 140, 255];
-const C_EYE: [u8; 3] = [255, 128, 0];
-const C_LENS: [u8; 3] = [0, 220, 220];
-
-/// The P0 head: right shapes, wrong detail.
-fn placeholder_head(p: &PhantomParams) -> Node {
-    let s = Vec3::from(p.head_scale);
-    let sc = |x: f32, y: f32, z: f32| Vec3::new(x, y, z) * s;
-
-    // Inner surface of the skull: an egg with a flat skull base, raised
-    // in front where the orbits sit under the anterior cranial fossa.
-    let cavity = Sdf::ellipsoid(sc(0.0, 12.0, 18.0), sc(70.0, 86.0, 60.0))
-        .smooth_intersect(Sdf::half_space(Vec3::NEG_Z, 40.0 * s.z), 12.0)
-        .smooth_subtract(
-            Sdf::rounded_box(sc(0.0, -78.0, -48.0), sc(90.0, 40.0, 42.0), 4.0),
-            10.0,
-        );
-
-    let t = p.skull_thickness_mm;
-    let table = t * (1.0 - p.diploe_fraction) / 2.0;
-    // Solid: the intracranial node is an earlier sibling and claims the
-    // inside, so skull and cavity share one surface and leave no gap.
-    let skull = cavity.clone().offset(t);
-    let diploe = cavity
-        .clone()
-        .offset(t - table)
-        .subtract(cavity.clone().offset(table));
-
-    let intracranial = cavity.clone();
-    let brain = cavity
-        .clone()
-        .offset(-p.csf_gap_mm)
-        .displace(NoiseSpec::fbm(p.texture_seed(1), 0.03, 2), 1.0);
-    let white = brain.clone().offset(-p.cortex_thickness_mm);
-    let vs = p.ventricle_scale;
-    let ventricles = Sdf::ellipsoid(
-        sc(11.0, 0.0, 20.0),
-        Vec3::new(5.5 * vs, 24.0 * vs.sqrt(), 8.0 * vs),
-    )
-    .mirror_x();
-
-    // Body envelope: cranium, face and neck blended into one surface.
-    let cranium = cavity.offset(t + p.scalp_thickness_mm);
-    let face = Sdf::ellipsoid(sc(0.0, -34.0, -36.0), sc(60.0, 60.0, 62.0));
-    let neck = Sdf::capsule(
-        sc(0.0, 22.0, -55.0),
-        Vec3::new(0.0, 28.0 * s.y, p.fov_inferior_mm - 120.0),
-        p.neck_radius_mm,
-    );
-    let body = cranium.smooth_union(face, 20.0).smooth_union(neck, 25.0);
-
-    let skin = 1.8;
-    let fat = (p.scalp_thickness_mm - skin) * 0.55;
-
-    // Eyes, built on the left (+x) and mirrored.
-    let r = p.globe_diameter_mm / 2.0;
-    let eye_c = Vec3::new(p.interocular_mm / 2.0, -66.0 * s.y, -26.0 * s.z);
-    let eye = |side: &'static str| {
-        let x = if side == "L" { 1.0 } else { -1.0 };
-        let c = eye_c * Vec3::new(x, 1.0, 1.0);
-        let lens_c = c + Vec3::new(0.0, -(r - 3.6), 0.0);
-        let (orbit_key, eye_key, vitreous_key, lens_key, eye_name, lens_name) = if side == "L" {
-            (
-                "orbit_l",
-                "eye_l",
-                "vitreous_l",
-                "lens_l",
-                "Eye_L",
-                "Lens_L",
-            )
-        } else {
-            (
-                "orbit_r",
-                "eye_r",
-                "vitreous_r",
-                "lens_r",
-                "Eye_R",
-                "Lens_R",
-            )
-        };
-        Node::new(
-            orbit_key,
-            "Orbital fat",
-            Tissue::Fat,
-            Sdf::ellipsoid(c + Vec3::new(0.0, 8.0, 0.0), Vec3::new(17.0, 25.0, 14.0)),
-        )
-        .child(
-            Node::new(eye_key, eye_name, Tissue::Fibrous, Sdf::sphere(c, r))
-                .tg263(C_EYE)
-                .child(
-                    Node::new(
-                        vitreous_key,
-                        "Vitreous",
-                        Tissue::Vitreous,
-                        Sdf::sphere(c, r - 1.0),
-                    )
-                    .child(
-                        Node::new(
-                            lens_key,
-                            lens_name,
-                            Tissue::Lens,
-                            Sdf::ellipsoid(lens_c, Vec3::new(4.5, 2.0, 4.5)),
-                        )
-                        .tg263(C_LENS),
-                    ),
-                ),
-        )
-    };
-
-    Node::new("external", "External", Tissue::Skin, body.clone())
-        .tg263(C_EXTERNAL)
-        .child(
-            Node::new(
-                "subcutaneous",
-                "Subcutaneous fat",
-                Tissue::Fat,
-                body.clone().offset(-skin),
-            )
-            .child(
-                Node::new(
-                    "soft_tissue",
-                    "Soft tissue",
-                    Tissue::Muscle,
-                    body.offset(-skin - fat),
-                )
-                .children([
-                    eye("L"),
-                    eye("R"),
-                    Node::new(
-                        "intracranial",
-                        "Intracranial CSF",
-                        Tissue::Csf,
-                        intracranial,
-                    )
-                    .child(
-                        Node::new("brain", "Brain", Tissue::GrayMatter, brain)
-                            .tg263(C_BRAIN)
-                            .child(
-                                Node::new(
-                                    "white_matter",
-                                    "White matter",
-                                    Tissue::WhiteMatter,
-                                    white,
-                                )
-                                .child(
-                                    Node::new(
-                                        "ventricles_lat",
-                                        "Ventricles_Lat",
-                                        Tissue::Csf,
-                                        ventricles,
-                                    )
-                                    .roi(C_VENTRICLES),
-                                ),
-                            ),
-                    ),
-                    Node::new("skull", "Skull", Tissue::CorticalBone, skull)
-                        .roi(C_BONE)
-                        .child(Node::new(
-                            "diploe",
-                            "Diploë",
-                            Tissue::CancellousBone,
-                            diploe,
-                        )),
-                ]),
-            ),
-        )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,6 +263,85 @@ mod tests {
             partial.skull_thickness_mm,
             PhantomParams::default().skull_thickness_mm
         );
+    }
+
+    #[test]
+    fn missing_teeth_are_one_bit_each() {
+        let mut all = 0u32;
+        for upper in [true, false] {
+            for left in [true, false] {
+                for k in 0..8 {
+                    let bit = tooth_bit(upper, left, k);
+                    assert_eq!(bit.count_ones(), 1);
+                    assert_eq!(all & bit, 0);
+                    all |= bit;
+                }
+            }
+        }
+        assert_eq!(all, u32::MAX);
+        // Third molars go missing most often.
+        let wisdom: u32 = [(true, true), (true, false), (false, true), (false, false)]
+            .iter()
+            .map(|&(u, l)| tooth_bit(u, l, 7))
+            .sum();
+        let (mut third, mut others) = (0, 0);
+        for s in 0..400 {
+            let m = PhantomParams::from_seed(s).missing_teeth;
+            third += (m & wisdom).count_ones();
+            others += (m & !wisdom).count_ones();
+        }
+        assert!(third > others / 2, "{third} vs {others}");
+    }
+
+    /// Render at 2 mm and check that every structure is there and air,
+    /// bone and soft tissue have the intensities they should.
+    fn sanity_check(seed: u64) {
+        use crate::{CtParams, CtRenderer, Grid};
+        let a = Anatomy::build(&PhantomParams::from_seed(seed));
+        let grid = Grid::iso(&a.bounds(), 2.0);
+        let ct = CtRenderer::new(CtParams {
+            noise_sigma_hu: 0.0,
+            ..CtParams::default()
+        })
+        .render(&a, &grid, None)
+        .unwrap();
+        let mut sum = vec![(0.0f64, 0usize); a.structures().len() + 1];
+        for (h, l) in ct.hu.data.iter().zip(&ct.labels.data) {
+            sum[*l as usize].0 += *h as f64;
+            sum[*l as usize].1 += 1;
+        }
+        for info in a.structures() {
+            let (s, n) = sum[info.id as usize];
+            assert!(n > 0, "seed {seed}: {} is empty", info.key);
+            let mean = s / n as f64;
+            match info.tissue {
+                crate::Tissue::Air => assert!(mean < -300.0, "{}: {mean}", info.key),
+                crate::Tissue::CorticalBone | crate::Tissue::Enamel => {
+                    assert!(mean > 500.0, "{}: {mean}", info.key)
+                }
+                _ => {}
+            }
+        }
+        // The head ends within a plausible box (bounds include ~11 mm of
+        // air on each side).
+        let size = a.bounds().size();
+        assert!((160.0..215.0).contains(&size.x), "width {size}");
+        assert!((210.0..270.0).contains(&size.y), "depth {size}");
+    }
+
+    #[test]
+    fn seeds_render_sane_heads() {
+        for seed in [0, 1] {
+            sanity_check(seed);
+        }
+    }
+
+    #[test]
+    #[ignore = "slow: 20 seeds at 2 mm"]
+    fn many_seeds_render_sane_heads() {
+        for seed in 2..22 {
+            sanity_check(seed);
+        }
     }
 
     #[test]
@@ -403,9 +370,24 @@ mod tests {
         assert_eq!(key(Vec3::new(35.0, 10.0, 30.0)), "white_matter");
         assert_eq!(key(Vec3::new(11.0, 0.0, 20.0)), "ventricles_lat");
         assert_eq!(key(Vec3::new(-11.0, 0.0, 20.0)), "ventricles_lat");
-        assert_eq!(key(Vec3::new(31.0, -66.0, -26.0)), "vitreous_l");
-        assert_eq!(key(Vec3::new(-31.0, -66.0, -26.0)), "vitreous_r");
-        assert_eq!(key(Vec3::new(31.0, -75.4, -26.0)), "lens_l");
+        assert_eq!(key(Vec3::new(31.0, -60.0, -30.0)), "vitreous_l");
+        assert_eq!(key(Vec3::new(-31.0, -60.0, -30.0)), "vitreous_r");
+        assert_eq!(key(Vec3::new(31.0, -68.4, -30.0)), "lens_l");
+        assert_eq!(key(Vec3::new(27.0, -45.0, -24.0)), "orbit_l");
+        assert_eq!(key(Vec3::new(13.0, -27.0, -29.0)), "optic_nerve_l");
+        // Air: nasal cavity beside the septum, nasopharynx, sinuses, ear
+        // canal.
+        assert_eq!(key(Vec3::new(4.0, -50.0, -50.0)), "nasal_cavity");
+        assert_eq!(key(Vec3::new(0.0, -8.0, -70.0)), "nasal_cavity");
+        assert_eq!(key(Vec3::new(25.0, -52.0, -60.0)), "sinuses");
+        assert_eq!(key(Vec3::new(-25.0, -52.0, -60.0)), "sinuses");
+        assert_eq!(key(Vec3::new(0.0, -12.0, -36.0)), "sinuses");
+        assert_eq!(key(Vec3::new(0.0, -73.5, -2.0)), "sinuses");
+        assert_eq!(key(Vec3::new(60.0, 20.5, -46.5)), "ear_canals");
+        // Jaws, teeth, nose.
+        assert_eq!(key(Vec3::new(0.0, -69.0, -120.0)), "mandible_core");
+        assert_eq!(key(Vec3::new(4.2, -72.6, -86.0)), "enamel");
+        assert_eq!(key(Vec3::new(0.0, -100.0, -55.5)), "cartilage");
         // Straight up through the vertex: brain, CSF, skull, scalp, air.
         let mut seen = Vec::new();
         for z in (60..110).map(|z| z as f32 + 0.37) {

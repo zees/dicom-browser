@@ -6,8 +6,11 @@
 //! - [`Sdf::lipschitz`]: an upper bound `L` on `|∇f|`. `|f(p)| / L` is then a
 //!   safe distance: no surface lies closer to `p`. Exact SDFs have `L = 1`;
 //!   noise displacement raises it.
-//! - [`Sdf::bbox`]: a box that contains the whole inside. Points outside it
-//!   are treated as outside, so it must not be too small.
+//! - [`Sdf::bbox`]: a box that contains the whole inside, and more: outside
+//!   the box, `f(p)` is at least the distance from `p` to the box. Points
+//!   outside it are treated as outside, so it must not be too small. The
+//!   lower bound lets unions skip parts that cannot change their value
+//!   ([`Part`]): the function stays the same, it is just cheaper.
 
 use glam::{Affine3A, Vec3};
 
@@ -48,14 +51,14 @@ pub enum Sdf {
         normal: Vec3,
         offset: f32,
     },
-    Union(Vec<Sdf>),
+    Union(Vec<Part>),
     Intersection(Vec<Sdf>),
     /// `a` minus `b`.
-    Subtract(Box<Sdf>, Box<Sdf>),
-    SmoothUnion(Box<Sdf>, Box<Sdf>, f32),
+    Subtract(Box<Sdf>, Box<Part>),
+    SmoothUnion(Box<Part>, Box<Part>, f32),
     SmoothIntersection(Box<Sdf>, Box<Sdf>, f32),
     /// `a` minus `b` with a blend of width `k`.
-    SmoothSubtract(Box<Sdf>, Box<Sdf>, f32),
+    SmoothSubtract(Box<Sdf>, Box<Part>, f32),
     /// Grows the shape by `distance` mm (shrinks when negative).
     Offset(Box<Sdf>, f32),
     /// Moves the surface outward by `amplitude · noise(p)`.
@@ -73,6 +76,31 @@ pub enum Sdf {
     /// Mirror-symmetric about the `x = 0` (midsagittal) plane: `inner` is
     /// evaluated at `(|x|, y, z)`. Build the left (+x) half, get both.
     MirrorX(Box<Sdf>),
+}
+
+/// An operand of a union or a subtraction with its bounding box, so the
+/// operation can skip it where it cannot matter.
+#[derive(Clone, Debug)]
+pub struct Part {
+    pub sdf: Sdf,
+    pub bbox: Aabb,
+}
+
+impl Part {
+    fn new(sdf: Sdf) -> Self {
+        let bbox = sdf.bbox();
+        Self { sdf, bbox }
+    }
+
+    fn boxed(sdf: Sdf) -> Box<Self> {
+        Box::new(Self::new(sdf))
+    }
+
+    /// A lower bound on the part's value at `p`.
+    #[inline]
+    fn floor(&self, p: Vec3) -> f32 {
+        self.bbox.outside_distance(p)
+    }
 }
 
 impl Sdf {
@@ -106,15 +134,18 @@ impl Sdf {
     /// per segment. `points` holds `(position, radius)` pairs.
     pub fn tube(points: &[(Vec3, f32)]) -> Sdf {
         match points {
-            [] => Sdf::Union(Vec::new()),
             [(p, r)] => Sdf::sphere(*p, *r),
-            _ => Sdf::Union(
+            _ => Sdf::union_all(
                 points
                     .windows(2)
-                    .map(|w| Sdf::round_cone(w[0].0, w[1].0, w[0].1, w[1].1))
-                    .collect(),
+                    .map(|w| Sdf::round_cone(w[0].0, w[1].0, w[0].1, w[1].1)),
             ),
         }
+    }
+
+    /// The union of any number of shapes (empty: nothing).
+    pub fn union_all(parts: impl IntoIterator<Item = Sdf>) -> Sdf {
+        Sdf::Union(parts.into_iter().map(Part::new).collect())
     }
 
     pub fn half_space(normal: Vec3, offset: f32) -> Sdf {
@@ -127,7 +158,13 @@ impl Sdf {
     // ── Combinators ─────────────────────────────────────────────────────────
 
     pub fn union(self, other: Sdf) -> Sdf {
-        Sdf::Union(vec![self, other])
+        match self {
+            Sdf::Union(mut v) => {
+                v.push(Part::new(other));
+                Sdf::Union(v)
+            }
+            s => Sdf::union_all([s, other]),
+        }
     }
 
     pub fn intersect(self, other: Sdf) -> Sdf {
@@ -135,11 +172,11 @@ impl Sdf {
     }
 
     pub fn subtract(self, other: Sdf) -> Sdf {
-        Sdf::Subtract(Box::new(self), Box::new(other))
+        Sdf::Subtract(Box::new(self), Part::boxed(other))
     }
 
     pub fn smooth_union(self, other: Sdf, k: f32) -> Sdf {
-        Sdf::SmoothUnion(Box::new(self), Box::new(other), k)
+        Sdf::SmoothUnion(Part::boxed(self), Part::boxed(other), k)
     }
 
     pub fn smooth_intersect(self, other: Sdf, k: f32) -> Sdf {
@@ -147,7 +184,7 @@ impl Sdf {
     }
 
     pub fn smooth_subtract(self, other: Sdf, k: f32) -> Sdf {
-        Sdf::SmoothSubtract(Box::new(self), Box::new(other), k)
+        Sdf::SmoothSubtract(Box::new(self), Part::boxed(other), k)
     }
 
     /// Grow by `distance` mm (negative shrinks).
@@ -199,12 +236,52 @@ impl Sdf {
             }
             Sdf::RoundCone { a, b, ra, rb } => round_cone(p, *a, *b, *ra, *rb),
             Sdf::HalfSpace { normal, offset } => p.dot(*normal) - offset,
-            Sdf::Union(v) => v.iter().fold(f32::INFINITY, |d, s| d.min(s.eval(p))),
+            Sdf::Union(v) => {
+                // Parts around `p` first: they set a low bar for the rest.
+                let mut d = f32::INFINITY;
+                for part in v.iter().filter(|part| part.bbox.contains(p)) {
+                    d = d.min(part.sdf.eval(p));
+                }
+                for part in v.iter().filter(|part| !part.bbox.contains(p)) {
+                    if part.floor(p) < d {
+                        d = d.min(part.sdf.eval(p));
+                    }
+                }
+                d
+            }
             Sdf::Intersection(v) => v.iter().fold(f32::NEG_INFINITY, |d, s| d.max(s.eval(p))),
-            Sdf::Subtract(a, b) => a.eval(p).max(-b.eval(p)),
-            Sdf::SmoothUnion(a, b, k) => smin(a.eval(p), b.eval(p), *k),
+            Sdf::Subtract(a, b) => {
+                let x = a.eval(p);
+                // −b ≤ −floor(b) ≤ x: b cannot cut here.
+                if -b.floor(p) <= x {
+                    x
+                } else {
+                    x.max(-b.sdf.eval(p))
+                }
+            }
+            Sdf::SmoothUnion(a, b, k) => {
+                let (near, far) = if a.floor(p) <= b.floor(p) {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                let x = near.sdf.eval(p);
+                // smin(x, y, k) = x once y ≥ x + k.
+                if far.floor(p) >= x + k {
+                    x
+                } else {
+                    smin(x, far.sdf.eval(p), *k)
+                }
+            }
             Sdf::SmoothIntersection(a, b, k) => -smin(-a.eval(p), -b.eval(p), *k),
-            Sdf::SmoothSubtract(a, b, k) => -smin(-a.eval(p), b.eval(p), *k),
+            Sdf::SmoothSubtract(a, b, k) => {
+                let x = -a.eval(p);
+                if b.floor(p) >= x + k {
+                    -x
+                } else {
+                    -smin(x, b.sdf.eval(p), *k)
+                }
+            }
             Sdf::Offset(inner, d) => inner.eval(p) - d,
             Sdf::Displace {
                 inner,
@@ -227,15 +304,15 @@ impl Sdf {
             | Sdf::Capsule { .. }
             | Sdf::RoundCone { .. }
             | Sdf::HalfSpace { .. } => 1.0,
-            Sdf::Union(v) | Sdf::Intersection(v) => {
-                v.iter().map(Sdf::lipschitz).fold(1.0, f32::max)
-            }
+            Sdf::Union(v) => v.iter().map(|p| p.sdf.lipschitz()).fold(1.0, f32::max),
+            Sdf::Intersection(v) => v.iter().map(Sdf::lipschitz).fold(1.0, f32::max),
             // The polynomial smooth min is a convex combination of its
             // arguments' gradients, so it never exceeds the larger bound.
-            Sdf::Subtract(a, b)
-            | Sdf::SmoothUnion(a, b, _)
-            | Sdf::SmoothIntersection(a, b, _)
-            | Sdf::SmoothSubtract(a, b, _) => a.lipschitz().max(b.lipschitz()),
+            Sdf::Subtract(a, b) | Sdf::SmoothSubtract(a, b, _) => {
+                a.lipschitz().max(b.sdf.lipschitz())
+            }
+            Sdf::SmoothUnion(a, b, _) => a.sdf.lipschitz().max(b.sdf.lipschitz()),
+            Sdf::SmoothIntersection(a, b, _) => a.lipschitz().max(b.lipschitz()),
             Sdf::Offset(inner, _) | Sdf::Transform { inner, .. } | Sdf::MirrorX(inner) => {
                 inner.lipschitz()
             }
@@ -247,7 +324,8 @@ impl Sdf {
         }
     }
 
-    /// A box containing the inside (`f ≤ 0`).
+    /// A box containing the inside (`f ≤ 0`), outside which `f` is at least
+    /// the distance to the box.
     pub fn bbox(&self) -> Aabb {
         match self {
             Sdf::Sphere { center, radius } => Aabb::around(*center, Vec3::splat(*radius)),
@@ -258,15 +336,16 @@ impl Sdf {
                 Aabb::around(*a, Vec3::splat(*ra)).union(&Aabb::around(*b, Vec3::splat(*rb)))
             }
             Sdf::HalfSpace { .. } => Aabb::INFINITE,
-            Sdf::Union(v) => v.iter().fold(Aabb::EMPTY, |b, s| b.union(&s.bbox())),
-            Sdf::Intersection(v) => v
-                .iter()
-                .fold(Aabb::INFINITE, |b, s| b.intersection(&s.bbox())),
+            Sdf::Union(v) => v.iter().fold(Aabb::EMPTY, |b, s| b.union(&s.bbox)),
+            // Not the intersection of the boxes: outside it, the value is
+            // only bounded by each operand's own box. The smallest one is
+            // the tightest such bound.
+            Sdf::Intersection(v) => smallest(v.iter().map(Sdf::bbox)),
             Sdf::Subtract(a, _) | Sdf::SmoothSubtract(a, _, _) => a.bbox(),
             // smin ≥ min − k/4: the blend adds material within about k of
             // either part.
-            Sdf::SmoothUnion(a, b, k) => a.bbox().union(&b.bbox()).grow(k.max(0.0)),
-            Sdf::SmoothIntersection(a, b, _) => a.bbox().intersection(&b.bbox()),
+            Sdf::SmoothUnion(a, b, k) => a.bbox.union(&b.bbox).grow(k.max(0.0)),
+            Sdf::SmoothIntersection(a, b, _) => smallest([a.bbox(), b.bbox()]),
             Sdf::Offset(inner, d) => inner.bbox().grow(*d),
             Sdf::Displace {
                 inner, amplitude, ..
@@ -290,6 +369,13 @@ impl Sdf {
             }
         }
     }
+}
+
+fn smallest(boxes: impl IntoIterator<Item = Aabb>) -> Aabb {
+    boxes
+        .into_iter()
+        .reduce(|a, b| if b.volume() < a.volume() { b } else { a })
+        .unwrap_or(Aabb::INFINITE)
 }
 
 /// Polynomial smooth minimum with blend width `k` mm.
@@ -456,6 +542,21 @@ mod tests {
                 ),
             ),
             Sdf::sphere(Vec3::new(15.0, 0.0, 0.0), 8.0).mirror_x(),
+            // Crossing bars: the intersection of their boxes is far smaller
+            // than the region where the value is small.
+            Sdf::rounded_box(Vec3::ZERO, Vec3::new(40.0, 3.0, 3.0), 1.0)
+                .intersect(Sdf::rounded_box(Vec3::ZERO, Vec3::new(3.0, 40.0, 3.0), 1.0)),
+            Sdf::sphere(c, 15.0)
+                .smooth_intersect(Sdf::half_space(Vec3::new(0.3, 1.0, 0.0), 2.0), 4.0),
+            Sdf::union_all(
+                (0..6).map(|i| Sdf::sphere(Vec3::new(-30.0 + 12.0 * i as f32, 0.0, 0.0), 5.0)),
+            )
+            .smooth_union(
+                Sdf::capsule(Vec3::ZERO, Vec3::new(0.0, 30.0, 0.0), 4.0),
+                6.0,
+            )
+            .subtract(Sdf::sphere(Vec3::new(6.0, 0.0, 0.0), 6.0))
+            .smooth_subtract(Sdf::sphere(Vec3::new(-18.0, 0.0, 0.0), 4.0), 2.0),
         ]
     }
 
@@ -468,13 +569,55 @@ mod tests {
     }
 
     #[test]
-    fn bbox_contains_the_inside() {
+    fn bbox_contains_the_inside_and_bounds_the_value() {
         for s in shapes() {
             let b = s.bbox();
             for p in points(30_000, 5, 45.0) {
-                if s.eval(p) < 0.0 {
+                let v = s.eval(p);
+                if v < 0.0 {
                     assert!(b.contains(p), "{s:?}: inside point {p} outside {b:?}");
                 }
+                let floor = b.outside_distance(p);
+                assert!(
+                    v >= floor - 1e-3,
+                    "{s:?}: {v} below the box bound {floor} at {p}"
+                );
+            }
+        }
+    }
+
+    /// The plain definition of every operation, without skipping parts.
+    fn reference(s: &Sdf, p: Vec3) -> f32 {
+        match s {
+            Sdf::Union(v) => v
+                .iter()
+                .fold(f32::INFINITY, |d, part| d.min(reference(&part.sdf, p))),
+            Sdf::Intersection(v) => v
+                .iter()
+                .fold(f32::NEG_INFINITY, |d, s| d.max(reference(s, p))),
+            Sdf::Subtract(a, b) => reference(a, p).max(-reference(&b.sdf, p)),
+            Sdf::SmoothUnion(a, b, k) => smin(reference(&a.sdf, p), reference(&b.sdf, p), *k),
+            Sdf::SmoothIntersection(a, b, k) => -smin(-reference(a, p), -reference(b, p), *k),
+            Sdf::SmoothSubtract(a, b, k) => -smin(-reference(a, p), reference(&b.sdf, p), *k),
+            Sdf::Offset(inner, d) => reference(inner, p) - d,
+            Sdf::Displace {
+                inner,
+                noise,
+                amplitude,
+            } => reference(inner, p) - amplitude * noise.sample(p),
+            Sdf::Transform {
+                inner, to_local, ..
+            } => reference(inner, to_local.transform_point3(p)),
+            Sdf::MirrorX(inner) => reference(inner, Vec3::new(p.x.abs(), p.y, p.z)),
+            leaf => leaf.eval(p),
+        }
+    }
+
+    #[test]
+    fn skipping_parts_does_not_change_the_value() {
+        for s in shapes() {
+            for p in points(20_000, 17, 50.0) {
+                assert_eq!(s.eval(p), reference(&s, p), "{s:?} at {p}");
             }
         }
     }

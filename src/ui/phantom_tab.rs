@@ -293,13 +293,21 @@ impl PhantomTab {
             std::fs::read_to_string(&path)
                 .map_err(|e| format!("Reading {}: {e}", path.display()))
                 .and_then(|text| PhantomRecipe::from_json(&text))
-                .map(|recipe| {
+                .map(|mut recipe| {
                     if recipe.ct.noise_sigma_hu > 0.0 {
                         self.noise_sigma_when_on = recipe.ct.noise_sigma_hu;
                     }
+                    let upgraded = recipe.upgrade_anatomy();
                     self.set_seed(recipe.seed());
                     self.recipe = recipe;
-                    format!("Loaded {}", path.display())
+                    match upgraded {
+                        None => format!("Loaded {}", path.display()),
+                        Some(old) => format!(
+                            "Loaded {}. It was made with anatomy v{old}; this version \
+                             builds a different head from it.",
+                            path.display()
+                        ),
+                    }
                 }),
         );
     }
@@ -348,6 +356,30 @@ impl PhantomTab {
                          (folder, C-STORE or STOW-RS)",
                     );
                 });
+                ui.end_row();
+
+                ui.label("Also write");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.export.include_seg, "Segmentation (SEG)")
+                        .on_hover_text("One segment per ROI, in the CT's geometry");
+                    ui.checkbox(&mut self.export.include_rtstruct, "RT Structure Set")
+                        .on_hover_text("Contours per CT slice for every ROI");
+                });
+                ui.end_row();
+
+                ui.label("Holes");
+                ui.add_enabled(
+                    self.export.include_rtstruct,
+                    egui::Checkbox::new(
+                        &mut self.export.flag_xor_holes,
+                        "Type contours of ROIs with holes CLOSEDPLANAR_XOR",
+                    ),
+                )
+                .on_hover_text(
+                    "Off (recommended): holes are nested CLOSED_PLANAR contours, \
+                     which every consumer reads. CLOSEDPLANAR_XOR is a late addition \
+                     to the standard that most consumers do not support yet.",
+                );
                 ui.end_row();
 
                 ui.label("Pixel data");
@@ -470,9 +502,9 @@ impl PhantomTab {
                     location,
                 }) => {
                     self.export_state = ExportState::Done(if failed == 0 {
-                        format!("{written} images written to {location}")
+                        format!("{written} instances written to {location}")
                     } else {
-                        format!("{written} images written to {location}, {failed} failed")
+                        format!("{written} instances written to {location}, {failed} failed")
                     });
                     finished = true;
                 }
@@ -584,6 +616,58 @@ fn anatomy_grid(ui: &mut egui::Ui, p: &mut PhantomParams) {
                 50.0..=75.0,
                 " mm",
             );
+            row(
+                ui,
+                "Face soft tissue",
+                &mut p.face_soft_tissue_mm,
+                4.0..=20.0,
+                " mm",
+            );
+            row(ui, "Nose length", &mut p.nose_length_mm, 35.0..=65.0, " mm");
+            row(
+                ui,
+                "Nose projection",
+                &mut p.nose_projection_mm,
+                12.0..=32.0,
+                " mm",
+            );
+            row(
+                ui,
+                "Frontal sinus (0 = none)",
+                &mut p.frontal_sinus_scale,
+                0.0..=1.5,
+                " ×",
+            );
+            row(
+                ui,
+                "Maxillary sinuses",
+                &mut p.maxillary_sinus_scale,
+                0.7..=1.3,
+                " ×",
+            );
+            row(
+                ui,
+                "Jaw half-width",
+                &mut p.mandible_width_mm,
+                40.0..=56.0,
+                " mm",
+            );
+            row(ui, "Ear length", &mut p.ear_length_mm, 48.0..=75.0, " mm");
+            row(
+                ui,
+                "Ear protrusion",
+                &mut p.ear_protrusion_deg,
+                5.0..=45.0,
+                "°",
+            );
+            ui.label("Missing teeth");
+            ui.horizontal(|ui| {
+                ui.label(p.missing_teeth.count_ones().to_string());
+                if p.missing_teeth != 0 && ui.small_button("Restore all").clicked() {
+                    p.missing_teeth = 0;
+                }
+            });
+            ui.end_row();
             row(ui, "Neck radius", &mut p.neck_radius_mm, 40.0..=75.0, " mm");
             row(
                 ui,

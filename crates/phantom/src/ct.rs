@@ -348,10 +348,11 @@ impl<'a> Sampler<'a> {
     /// One voxel: its label (the structure at its centre) and its HU (the
     /// mean over samples spread across the voxel when a boundary is near).
     fn voxel(&self, c: Vec3, index: usize) -> (f32, StructureId) {
-        if let Some(l) = self.tree.uniform_label(c, self.voxel_radius) {
-            return (self.hu_at(l, c), l);
-        }
-        let label = self.tree.label_at(c);
+        let ball = match self.tree.classify(c, self.voxel_radius) {
+            Ok(l) => return (self.hu_at(l, c), l),
+            Err(ball) => ball,
+        };
+        let label = self.tree.label_in(&ball, c);
         let [sx, sy, sz] = self.sub;
         let mut sum = 0.0;
         let mut s = 0i32;
@@ -369,7 +370,7 @@ impl<'a> Sampler<'a> {
                         + self.axes[0] * (u * self.extent.x)
                         + self.axes[1] * (v * self.extent.y)
                         + self.axes[2] * (t * self.extent.z);
-                    sum += self.hu_at(self.tree.label_at(p), p);
+                    sum += self.hu_at(self.tree.label_in(&ball, p), p);
                 }
             }
         }
@@ -434,36 +435,78 @@ impl<'a> Sampler<'a> {
 
     /// One brick, in brick-local `i`-fastest order.
     fn fill_brick(&self, at: [usize; 3], n: [usize; 3]) -> (Vec<f32>, Vec<StructureId>) {
+        let len = n[0] * n[1] * n[2];
+        let mut hu = vec![0.0; len];
+        let mut labels = vec![0; len];
+        self.fill_region(at, [0; 3], n, n, &mut hu, &mut labels);
+        (hu, labels)
+    }
+
+    /// Fill the box of `size` voxels at brick offset `off` (the brick starts
+    /// at grid voxel `at` and has `dims`). A box one structure fills is
+    /// filled in one step; otherwise it is split in octants down to single
+    /// voxels, so a boundary through a brick costs per-voxel work only near
+    /// the boundary.
+    fn fill_region(
+        &self,
+        at: [usize; 3],
+        off: [usize; 3],
+        size: [usize; 3],
+        dims: [usize; 3],
+        hu: &mut [f32],
+        labels: &mut [StructureId],
+    ) {
         let g = self.grid;
-        let [i0, j0, k0] = at;
-        let [ni, nj, nk] = n;
+        let [i0, j0, k0] = [at[0] + off[0], at[1] + off[1], at[2] + off[2]];
+        let [ni, nj, nk] = size;
+        let local = |ii: usize, jj: usize, kk: usize| {
+            ((off[2] + kk) * dims[1] + off[1] + jj) * dims[0] + off[0] + ii
+        };
+        if ni * nj * nk == 1 {
+            let p = self.center(i0 as f32, j0 as f32, k0 as f32);
+            let (h, l) = self.voxel(p, g.index(i0, j0, k0));
+            hu[local(0, 0, 0)] = h;
+            labels[local(0, 0, 0)] = l;
+            return;
+        }
         let mid = |o: usize, n: usize| o as f32 + (n as f32 - 1.0) / 2.0;
         let c = self.center(mid(i0, ni), mid(j0, nj), mid(k0, nk));
         let [dx, dy, dz] = g.spacing.map(|s| s as f32);
-        let size = Vec3::new(
+        let extent = Vec3::new(
             ni as f32 * dx,
             nj as f32 * dy,
             (nk as f32 - 1.0) * dz + self.extent.z,
         );
-        let uniform = self.tree.uniform_label(c, 0.5 * size.length());
-        let len = ni * nj * nk;
-        let mut hu = Vec::with_capacity(len);
-        let mut labels = Vec::with_capacity(len);
-        for kk in 0..nk {
-            for jj in 0..nj {
-                for ii in 0..ni {
-                    let (i, j, k) = (i0 + ii, j0 + jj, k0 + kk);
-                    let p = self.center(i as f32, j as f32, k as f32);
-                    let (h, l) = match uniform {
-                        Some(l) => (self.hu_at(l, p), l),
-                        None => self.voxel(p, g.index(i, j, k)),
-                    };
-                    hu.push(h);
-                    labels.push(l);
+        if let Some(l) = self.tree.uniform_label(c, 0.5 * extent.length()) {
+            for kk in 0..nk {
+                for jj in 0..nj {
+                    for ii in 0..ni {
+                        let p = self.center((i0 + ii) as f32, (j0 + jj) as f32, (k0 + kk) as f32);
+                        hu[local(ii, jj, kk)] = self.hu_at(l, p);
+                        labels[local(ii, jj, kk)] = l;
+                    }
+                }
+            }
+            return;
+        }
+        let halves = |n: usize| [(0, n.div_ceil(2)), (n.div_ceil(2), n / 2)];
+        for (ko, kn) in halves(nk) {
+            for (jo, jn) in halves(nj) {
+                for (io, inn) in halves(ni) {
+                    if inn * jn * kn == 0 {
+                        continue;
+                    }
+                    self.fill_region(
+                        at,
+                        [off[0] + io, off[1] + jo, off[2] + ko],
+                        [inn, jn, kn],
+                        dims,
+                        hu,
+                        labels,
+                    );
                 }
             }
         }
-        (hu, labels)
     }
 }
 

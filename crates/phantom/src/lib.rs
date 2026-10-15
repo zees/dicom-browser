@@ -25,6 +25,7 @@
 
 pub mod aabb;
 pub mod anatomy;
+pub mod contour;
 pub mod ct;
 pub mod grid;
 pub mod noise;

@@ -114,6 +114,18 @@ impl PhantomRecipe {
     pub fn from_json(text: &str) -> Result<Self, String> {
         serde_json::from_str(text).map_err(|e| format!("not a phantom recipe: {e}"))
     }
+
+    /// Mark a recipe from an older anatomy as rendered by this build's. The
+    /// head it gives differs from the one it was saved with (fields added
+    /// since take their defaults), so the old version is returned for the
+    /// user to be told; `None` when it already matches.
+    pub fn upgrade_anatomy(&mut self) -> Option<u32> {
+        let old = self.anatomy.version;
+        (old != phantom::anatomy::ANATOMY_VERSION).then(|| {
+            self.anatomy.version = phantom::anatomy::ANATOMY_VERSION;
+            old
+        })
+    }
 }
 
 /// What a DICOM export writes besides the image itself (plan-58 §7).
@@ -129,6 +141,15 @@ pub struct PhantomExportSettings {
     /// exports the same UIDs (test fixtures). Otherwise each export gets fresh
     /// UIDs and two exports of one seed can share an archive.
     pub deterministic_uids: bool,
+    /// Also write the ROIs as a Segmentation (one segment per ROI).
+    pub include_seg: bool,
+    /// Also write the ROIs as an RT Structure Set (contours per slice).
+    pub include_rtstruct: bool,
+    /// Type the contours of an ROI with holes `CLOSEDPLANAR_XOR`. Off: every
+    /// contour is `CLOSED_PLANAR` and holes are plain nested polygons, which
+    /// consumers read as XOR anyway; the explicit type is a late addition to
+    /// the standard that most consumers do not support yet.
+    pub flag_xor_holes: bool,
 }
 
 impl Default for PhantomExportSettings {
@@ -145,6 +166,9 @@ impl PhantomExportSettings {
             patient_id: default_patient_id(seed),
             signed_pixels: false,
             deterministic_uids: false,
+            include_seg: true,
+            include_rtstruct: true,
+            flag_xor_holes: false,
         }
     }
 }
@@ -328,5 +352,15 @@ mod tests {
         assert_eq!(r.fingerprint(), r.clone().fingerprint());
         assert_ne!(r.fingerprint(), PhantomRecipe::from_seed(18).fingerprint());
         assert!(PhantomRecipe::from_json("{ nope").is_err());
+    }
+
+    #[test]
+    fn old_recipes_are_upgraded_and_reported() {
+        let mut r = PhantomRecipe::from_seed(3);
+        assert_eq!(r.upgrade_anatomy(), None);
+        r.anatomy.version = 1;
+        let mut loaded = PhantomRecipe::from_json(&r.to_json()).unwrap();
+        assert_eq!(loaded.upgrade_anatomy(), Some(1));
+        assert_eq!(loaded.anatomy.version, phantom::anatomy::ANATOMY_VERSION);
     }
 }

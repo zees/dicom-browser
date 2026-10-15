@@ -1,6 +1,6 @@
 # Plan 58 — Procedural head phantom (synthetic CT, later MR)
 
-Status: **P0, P1 and P2 implemented** (see §13 for where the code departs from the text). Replaces the stand-alone "image-data-generator" plan
+Status: **P0–P4 implemented** (see §13 for where the code departs from the text). Replaces the stand-alone "image-data-generator" plan
 (three `phantom-*` crates, NRRD output, 3D Slicer for inspection). The
 generator is built **inside this repository**. The MPR viewer, the structure
 display, the DICOM writer paths and the backends it needs already exist here.
@@ -145,7 +145,7 @@ head-and-neck OARs:
 |---|---|
 | Glands | parotid L/R, submandibular L/R, lacrimal L/R, pituitary, thyroid (upper pole only, if in FOV) |
 | Neural | optic chiasm, optic tracts (short), cochlea L/R (small ellipsoid in the petrous bone), hippocampus L/R |
-| Oral | oral cavity (as an RT ROI: union of tongue, floor of mouth, palate soft tissue), lips |
+| Oral | oral cavity (as an RT ROI: union of tongue, floor of mouth, palate soft tissue). No lips ROI (decided in P4) |
 | Neck | larynx (glottic/supraglottic as one ROI), constrictor muscles (one ROI), esophagus (upper part) |
 
 ### 4.4 Variation (`PhantomParams`)
@@ -342,6 +342,78 @@ The same choices as the anonymizer's `Destination` (minus
 
 ---
 
+### 7.4 RTSTRUCT per IHE-RO HDSS (later, P9)
+
+**Why.** The P3 export follows IHE-RO **BRTO**: every contour lies on a CT
+slice and references it. The contours can then be no finer than the export
+grid: a 3 mm CT gives 3 mm between contour planes, and a structure thinner
+than the slice spacing can vanish. **HDSS** decouples the structure set from
+the images. The contours lie on their own planes, described per ROI by a
+Source Pixel Planes Characteristics Sequence (3006,004A) instead of
+per-contour image references. A 3 mm CT can then carry contours at 1 mm.
+
+**Reference implementation.** `virtual-ct/src/ct_phantom/rtss_exporter.py`
+(`RtssHdExporter`, `RtssSdExporter`) writes both profiles. This plan follows
+it; deviations are called out.
+
+**Source planes (structure grid), per ROI.**
+
+- Taken on its own grid, independent of the CT grid. The labels come from the
+  SDF tree (§4.1), so they can be evaluated on any grid. A label-only pass
+  (no HU, PSF or noise) is added to the renderer:
+  `phantom::render_labels(&Anatomy, &Grid)`.
+- In-plane: 512 × 512 over the CT's field of view (as the reference).
+  Between planes: the internal spacing, default 1 mm.
+- Orientation, two modes (as the reference):
+  - *Preserve image orientation* (default): planes parallel to the CT
+    images, tilt included, but stacked along their normal. A sheared,
+    gantry-tilted CT stack still gets an orthogonal plane stack, because SPPC
+    carries one IPP and one spacing only.
+  - *Object orientation*: an ROI in its own local frame, centred on it (not
+    for External). Needs a per-structure local frame in `StructureInfo`,
+    which the anatomy does not have yet (§12, Q1).
+- **Aligned to the CT:** when the CT slice thickness is a whole multiple of
+  the plane spacing, the plane count/offset is chosen so that every CT slice
+  centre is also a contour plane (the reference's `aligned_slice_count`). A
+  viewer showing the CT then never falls halfway between two contour planes.
+
+**RTSTRUCT encoding (HDSS mode).**
+
+- Per ROI, in its ROI Contour item, one SPPC item: Pixel Spacing (row, col),
+  Spacing Between Slices, Image Orientation (Patient), Image Position
+  (Patient) of the first voxel of plane 0, Number of Frames (planes), Rows,
+  Columns.
+- Contours carry **no** Contour Image Sequence.
+- Referenced Frame of Reference Sequence unchanged from BRTO: frame of
+  reference → study → CT series → **every CT image** (Contour Image Sequence
+  at series level).
+- **Source Series Information Sequence (3006,004C)**: HDSS marks it `R+`
+  (shall be present). One item for the CT series with Modality, Series
+  Date, Series Time, Series Description, Series Number and Series Instance
+  UID, all Type 1 with values. Missing values fail the export instead of
+  writing a partial item. **Also added to the BRTO export** (the reference
+  writes it in both; P3 does not yet).
+- Contour type and hole flagging as in P3: `CLOSED_PLANAR` by default (as
+  the reference), `CLOSEDPLANAR_XOR` for ROIs with holes only when the
+  export setting asks for it.
+- An ROI with no contour keeps its Structure Set ROI and observation items
+  (the reference does this for BRTO, so ROI numbers match between the two
+  exports). Contour Sequence is Type 3 and is then omitted.
+
+**In the form.** *RT Structure Set:* BRTO, HDSS, or both (two series,
+paired test data, as the reference writes them: HDSS and BRTO side by
+side). With HDSS: plane spacing and orientation mode.
+
+**Fits the viewer already.** `rtstruct_worker` reads ROI-level SPPC
+(orientation, position, pixel spacing, spacing between slices) and accepts
+contours without image references when SPPC is present
+(`has_roi_level_source_pixel_planes`). The round-trip test goes through the
+same parser as P3: every structure-grid voxel in and around an ROI lies
+inside the contours of its plane exactly when it is in the ROI. Further
+tests: a 3 mm CT with 1 mm planes gives three times the contour planes of
+the BRTO export, every CT slice centre is a contour plane, and the Source
+Series Information item matches the CT.
+
 ## 8. Determinism
 
 - Same platform + toolchain + seed + params + grid ⇒ byte-identical
@@ -450,6 +522,17 @@ check by the user.
 | P6 Skull base + posterior fossa | refine fossae, petrous ridges, clivus, sella → mastoids, cochleae → pituitary, chiasm → tentorium → cerebellum (folia: plan 59 §3.7), brainstem → cisterns | Plausible midline sagittal |
 | P7 Neck | C1–C7 + discs → canal + cord → airway → muscles → vessels → glands, larynx, oesophagus | Complete FOV, full OAR list |
 
+### P9 (later): RTSTRUCT per IHE-RO HDSS 👁
+
+| Step | Content | Done when |
+|---|---|---|
+| 9.1 | Source Series Information Sequence (3006,004C) in the existing BRTO export | Test: item matches the CT series; missing values fail the export |
+| 9.2 | Label-only render pass; per-ROI source-plane grid (image orientation, 512² over the FOV, plane spacing aligned to the CT slice centres) | Labels on any grid without the HU cost; every CT slice centre is a plane |
+| 9.3 | HDSS RTSTRUCT encoding (§7.4); BRTO / HDSS / both in the form | Round trip through `rtstruct_worker` on the source planes; 3 mm CT + 1 mm contours |
+| 9.4 | (if wanted, §12) object orientation, sheared gantry-tilt grid | — |
+
+Independent of the anatomy phases: it can be done at any point after P3.
+
 ### P8: polish
 
 Variation presets, `#[ignore]` 100-seed suite, performance pass, recipe in
@@ -486,13 +569,33 @@ export.
 
 ## 12. Open points
 
-None at the moment. Decided: no RT Plan/Dose (§1.2); scanner-like CT headers
-with `SyntheticData = YES` and `Manufacturer = "IHERO"` (§7.2); noise on by
-default (§5.4).
+Decided: no RT Plan/Dose (§1.2); scanner-like CT headers with
+`SyntheticData = YES` and `Manufacturer = "IHERO"` (§7.2); noise on by
+default (§5.4); HDSS contour export as P9 (§7.4); `CLOSEDPLANAR_XOR` is
+opt-in, `CLOSED_PLANAR` with nested holes is the default (§13.5).
+
+Open for P9 (HDSS). Answered from the reference writer: SPPC content and
+level, no per-contour image references, CT images still listed, Source
+Series Information Sequence, per-ROI grids, both profiles side by side.
+Still open:
+
+1. **Object orientation.** Needed now, or later? It needs a local frame per
+   structure (centre + axes) in `StructureInfo`, which the anatomy builder
+   would have to supply for every ROI (an ellipsoid has one; a smooth union
+   of several shapes needs a chosen one).
+2. **Extra markers.** The reference also writes `QualityControlSubject = YES`
+   and `ContentQualification = RESEARCH`. Adopt them for all phantom
+   objects, for the RTSTRUCT only, or not at all (the CT should look
+   scanner-like, §7.2)?
+3. **SEG.** Should the Segmentation also get a "native resolution" option,
+   i.e. a SEG on the structure grid instead of the CT grid?
+4. **Gantry tilt.** The reference models it as a sheared CT grid. P2 left
+   that open (§13.3); P9 could add the shear to `Grid` at the same time,
+   since HDSS planes for a tilted CT are where it matters.
 
 ---
 
-## 13. Implementation notes (P0, P1)
+## 13. Implementation notes (P0–P4)
 
 Where the code departs from the text above:
 
@@ -604,3 +707,174 @@ Logs: `[PHANTOM]` lines in `<config_dir>/logs/`.
    collision. With it ticked, the second export overwrites the first.
 8. Close the phantom form during an export: the export stops (log line
    "export cancelled" or no further files).
+
+### 13.5 P3 (SEG and RTSTRUCT)
+
+- `phantom_export` is a directory module now. `Header` holds what every
+  instance of an export shares (patient, study, dates, equipment, UIDs,
+  `SyntheticData`); `CtSeries`, `seg::build` and `rtstruct::build` add their
+  IOD-specific parts. `ExportSet` = CT slices (built one at a time) + the
+  extra objects. Folder, zip and connection writers handle all of them;
+  the connection gets one shard per SOP class.
+- **SEG** (series 2, `SEG.dcm`): binary, one segment per ROI, frames only on
+  the slices an ROI occupies, full CT frame size, bits packed across frames.
+  Per-frame: derivation image (CT slice), plane position, segment number,
+  dimension index values (segment, slice). Shared: pixel measures,
+  orientation. Referenced Series Sequence → CT, so the SEG viewer finds its
+  background. Segment codes are SNOMED CT from a small table in `seg.rs`
+  (laterality as a type modifier); the colour is converted to DICOM CIELab.
+- **RTSTRUCT** (series 3, `RTSTRUCT.dcm`): contours per ROI and CT slice from
+  `phantom::contour::trace` (marching squares, 4-connected; vertices halfway
+  between pixel centres, straight runs dropped). Holes are nested loops
+  (wound the other way). **Contour type is configurable**
+  (`PhantomExportSettings::flag_xor_holes`, form: *Holes*): off (default),
+  every contour is `CLOSED_PLANAR` and consumers read the nesting as XOR,
+  as they always have; on, an ROI with any hole has all its contours typed
+  `CLOSEDPLANAR_XOR` (plan-48). The explicit type is a late addition to the
+  standard that most consumers do not support yet, hence off by default.
+  ROI Number = structure id.
+- Round trips go through the viewer's own parsers (`parse_seg_instance` +
+  `materialize_segments`, `structures_from_rtstruct_standalone`). SEG voxels
+  match the ROI masks exactly. Every voxel in and around an ROI lies inside
+  its contours (even-odd) exactly when it is in the ROI.
+- Cost at Head CT (512² × 461, debug build): masks 0.4 s, SEG 3.8 s / 32 MB,
+  RTSTRUCT 2.4 s / 15 MB (`#[ignore]` test `head_ct_structures_timing`).
+- Later: once the anatomy has ~100 structures, the SNOMED codes belong in
+  `StructureInfo` next to the TG-263 names, not in a table in the exporter.
+
+### 13.6 P3 manual check (pending)
+
+1. Export (any destination) with both *Also write* boxes ticked: the done
+   message counts CT slices + 2. The study holds three series: CT (1), SEG
+   (2), RTSTRUCT (3).
+2. Open the SEG from the tree: it opens over the phantom CT with one segment
+   per ROI (External, Skull, Brain, Ventricles_Lat, Eye_L/R, Lens_L/R), in
+   the right colours, lying on the anatomy.
+3. Open the RTSTRUCT: same ROIs as contours. The skull shows as a ring (its
+   inner surface is a hole, not filled). Brain contains the ventricles.
+   Attribute view: every Contour Geometric Type is `CLOSED_PLANAR`. Export
+   again with *Holes* ticked: the skull's contours are `CLOSEDPLANAR_XOR`,
+   all other ROIs' stay `CLOSED_PLANAR`, and the viewer shows the same ring.
+4. With the CT open, the RT bundle / patient overview links CT, SEG and
+   RTSTRUCT (same frame of reference and study).
+5. Untick both boxes: only the CT is written.
+
+### 13.7 P4 (head envelope)
+
+- **Layout.** `anatomy` is a directory module: `mod.rs` (parameters,
+  `Anatomy`, bounds) and `head.rs` (the tree). `ANATOMY_VERSION` is 2. A
+  recipe saved with an older version loads with a notice and is marked v2
+  (`PhantomRecipe::upgrade_anatomy`): the head it gives is not the one it
+  was saved with, and the export must not claim the old version.
+- **Tree.** `external` → [`nasal_cavity` (air: cavity with septum and
+  turbinates, nostrils, choanae, nasopharynx), `ear_canals`, `subcutaneous`
+  → [`cartilage` (nose, auricles), `optic_nerve_l/r`, `orbit_l/r` (fat →
+  eye, recti, lacrimal gland), `soft_tissue` → [`intracranial` → brain …,
+  `teeth` → `enamel`, `skull` → [`sinuses`, `diploe`, `face_bone_core`],
+  `mandible` → `mandible_core`, `oral_cavity` → `oral_air`]]].
+  - Air passages are first siblings, so they carve through everything after
+    them.
+  - The sinuses are children of the skull, cut so a 1.5 mm wall always
+    remains towards the brain, the orbits and the nasal cavity.
+  - The orbits hang under `subcutaneous`, not `soft_tissue`: lids have next
+    to no fat, and under the soft-tissue inset the cornea was clipped.
+- **Cranial base (coarse).** The cavity is the vault ellipsoid floored at the
+  orbital roofs, plus an olfactory groove, middle fossae, sella, posterior
+  fossa and a brainstem channel, minus the petrous ridges. The skull is that
+  cavity's offset plus sphenoid body, clivus, petrous ridges, mastoids and
+  bony ear canals. P6 refines it; the foramen magnum is still closed.
+- **Face.** The skin is the facial skeleton offset by 0.6 × the face soft
+  tissue, blended with the cranium, temples, cheeks, closed lids, the
+  mandible's offset, the mouth floor, nose, lips, ears and neck. Building it
+  from the bones keeps skin and skeleton consistent when parameters change.
+  The scalp is the whole cavity's offset, base included: the bone is clipped
+  to the skin, and when the scalp followed only the vault, the posterior
+  fossa's bone stuck out and left the skull open at the back. A test checks
+  the bony shell all round for several seeds.
+- **Average landmarks** (mm from AC, z): eye centres −30, nasion −18,
+  nose tip ≈ −55, palate −64 to −70, occlusal plane −90, gonion −104,
+  menton −138, ear canals −46. The first draft had the teeth 10 mm higher,
+  which left no room for the maxillary sinuses.
+- **Teeth.** 32 teeth on two elliptic arches. Each tooth is a rounded crown
+  (enamel) plus a tapering root, tilted labially at the front.
+  `missing_teeth` is a bitmask in FDI quadrant order (`tooth_bit`). The
+  draw: third molars 35 %, other molars 6 %, premolars 4 %, the rest 1.5 %.
+- **New ROIs.**
+  - TG-263: `OpticNrv_L/R`, `Glnd_Lacrimal_L/R`, `Bone_Mandible`,
+    `Cavity_Oral`. No `Lips` ROI: the lips are part of the face's shape
+    only.
+  - Not TG-263: `Teeth`.
+  - Sinuses, nasal cavity, cartilage, orbital fat, the recti and the marrow
+    are modelling layers, not ROIs. Their TG-263 names were not verified.
+- **New parameters:** `face_soft_tissue_mm`, `nose_length_mm`,
+  `nose_projection_mm`, `frontal_sinus_scale` (0 = aplasia, drawn for 5 %),
+  `maxillary_sinus_scale`, `mandible_width_mm`, `ear_length_mm`,
+  `ear_protrusion_deg`, `missing_teeth`. All of them are in the form; the
+  form shows missing teeth as a count with *Restore all*.
+- **Performance.** The first P4 head took 37 s at 1 mm and 80 s for Head CT.
+  Four changes, none of which alters a single voxel, bring it to **7 s at
+  1 mm** (13 M voxels) and **43 s for Head CT** (512² × 461) on 8 cores,
+  inside §5.2's targets:
+  - **Box lower bound.** `Sdf::bbox` now also promises
+    `f(p) ≥ dist(p, box)` outside the box. Unions and subtractions keep each
+    operand's box (`Part`) and skip operands that cannot change the value.
+    The function is unchanged; a test compares it with plain evaluation. To
+    keep the promise, an intersection's box is its smallest operand's box,
+    not the intersection of the boxes.
+  - **`Node::inset`.** A layer under its parent's surface (fat under the
+    skin, soft tissue under the fat, white matter, marrow) reuses the
+    parent's value instead of evaluating the envelope again.
+  - **Octant subdivision.** A brick that a boundary crosses is split
+    recursively. Its uniform octants are filled in one step, so per-voxel
+    work stays near the boundary.
+  - **Ball context.** Supersampling the boundary voxels was two thirds of
+    the time. `StructureTree::classify` returns what the voxel's uniformity
+    test learned: the nodes that contain the whole voxel and the siblings
+    that miss it. `label_in` labels the samples from there. A test checks
+    that it equals `label_at`.
+
+  P5's cortical folding will cost more; budget a performance pass there.
+- **Not in P4** (later phases):
+  - P6: foramen magnum, real petrous bones, mastoid air cells, middle and
+    inner ear.
+  - P7: spine; the airway below −93 mm; facial muscles and fat planes;
+    parotids.
+  - Teeth have one root each and no pulp.
+- **Tests.**
+  - Landmarks for every new structure.
+  - The skull shell is closed (seeds 0–3).
+  - Missing-teeth bits.
+  - A 2 mm render of seeds 0 and 1: every structure present, air below
+    −300 HU, bone above 500 HU, plausible head size.
+  - `#[ignore]`: the same check for 20 seeds (70 s in release).
+- **Tuning tool.** `render_slices` also writes an axial montage, four
+  planes, skin and bone surface renders (front, left, top) and 2× detail
+  slices (`PHANTOM_Z=-30,-60 …` picks the axial levels).
+
+### 13.8 P4 manual check (pending)
+
+1. *Tools → Generate Phantom*, seed 0, Preview. Scroll the axial MPR from the
+   vertex to the neck:
+   - Vault, then the skull base with the middle and posterior fossae
+     separated by the petrous ridges.
+   - Orbits with globe, lens, recti and optic nerve.
+   - Nasal cavity with septum and turbinates.
+   - Black frontal, sphenoid and maxillary sinuses.
+   - Bright teeth on both arches, the mandible and the auricles.
+2. Sagittal and coronal look like a head: forehead, nose, lips and chin in
+   profile; hard palate with a film of air under it; nasopharynx behind the
+   choanae.
+3. 3D view with External on: a recognisable face (nose, lids, lips, chin,
+   ears).
+4. ROI list: the new ROIs appear in their colours and lie on the anatomy
+   (OpticNrv, Glnd_Lacrimal, Bone_Mandible, Teeth, Cavity_Oral).
+   The optic nerves stop just short of the midline: chiasm, optic tracts
+   and pituitary come with the sellar region in P6.
+5. Roll the dice a few times: faces, jaws and ears vary; some seeds have no
+   frontal sinus, some miss teeth. *Restore all* fills the gaps.
+6. Load a recipe saved before this change: the status line says it was made
+   with anatomy v1, and the footer then reads v2.
+7. Bone window, 3D or sagittal: the skull is closed all round, the occiput
+   included.
+8. Export with SEG and RTSTRUCT: the new ROIs are in both and reopen on the
+   CT. The skull shows the sinuses as holes.

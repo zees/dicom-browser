@@ -42,6 +42,15 @@ pub struct StructureInfo {
     pub roi: bool,
 }
 
+/// A node's shape.
+enum Shape {
+    Own(Sdf),
+    /// The parent's shape shrunk by this many mm: a layer under its surface,
+    /// such as the fat under the skin. Costs nothing to evaluate: the
+    /// parent's value at the point is already known.
+    Inset(f32),
+}
+
 /// A node as the anatomy code builds it.
 pub struct Node {
     key: &'static str,
@@ -50,7 +59,7 @@ pub struct Node {
     tissue: Tissue,
     color: [u8; 3],
     roi: bool,
-    sdf: Sdf,
+    shape: Shape,
     children: Vec<Node>,
 }
 
@@ -64,8 +73,16 @@ impl Node {
             tissue,
             color: [160, 160, 160],
             roi: false,
-            sdf,
+            shape: Shape::Own(sdf),
             children: Vec::new(),
+        }
+    }
+
+    /// A modelling node that is its parent's shape shrunk by `by` mm.
+    pub fn inset(key: &'static str, name: &'static str, tissue: Tissue, by: f32) -> Self {
+        Self {
+            shape: Shape::Inset(by),
+            ..Self::new(key, name, tissue, Sdf::union_all([]))
         }
     }
 
@@ -95,10 +112,21 @@ impl Node {
 
 struct Built {
     id: StructureId,
-    sdf: Sdf,
+    shape: Shape,
     bbox: Aabb,
     inv_lipschitz: f32,
     children: Vec<Built>,
+}
+
+impl Built {
+    /// The node's value at `p`, given its parent's value there.
+    #[inline]
+    fn value(&self, p: Vec3, parent: f32) -> f32 {
+        match &self.shape {
+            Shape::Own(sdf) => sdf.eval(p),
+            Shape::Inset(by) => parent + by,
+        }
+    }
 }
 
 /// The evaluated tree.
@@ -118,7 +146,7 @@ impl StructureTree {
         Self { roots, infos }
     }
 
-    fn build_node(n: Node, parent: Option<StructureId>, infos: &mut Vec<StructureInfo>) -> Built {
+    fn build_node(n: Node, parent: Option<&Built>, infos: &mut Vec<StructureInfo>) -> Built {
         let id = StructureId::try_from(infos.len() + 1).expect("more than 65535 structures");
         infos.push(StructureInfo {
             id,
@@ -127,23 +155,30 @@ impl StructureTree {
             tg263: n.tg263,
             tissue: n.tissue,
             color: n.color,
-            parent,
+            parent: parent.map(|b| b.id),
             roi: n.roi,
         });
-        let bbox = n.sdf.bbox().grow(BBOX_MARGIN_MM);
-        let inv_lipschitz = 1.0 / n.sdf.lipschitz().max(1.0);
-        let children = n
-            .children
-            .into_iter()
-            .map(|c| Self::build_node(c, Some(id), infos))
-            .collect();
-        Built {
+        let (bbox, inv_lipschitz) = match (&n.shape, parent) {
+            (Shape::Own(sdf), _) => (
+                sdf.bbox().grow(BBOX_MARGIN_MM),
+                1.0 / sdf.lipschitz().max(1.0),
+            ),
+            (Shape::Inset(by), Some(parent)) => (parent.bbox.grow(-by), parent.inv_lipschitz),
+            (Shape::Inset(_), None) => panic!("{}: an inset node needs a parent", n.key),
+        };
+        let mut built = Built {
             id,
-            sdf: n.sdf,
+            shape: n.shape,
             bbox,
             inv_lipschitz,
-            children,
-        }
+            children: Vec::new(),
+        };
+        built.children = n
+            .children
+            .into_iter()
+            .map(|c| Self::build_node(c, Some(&built), infos))
+            .collect();
+        built
     }
 
     /// Every structure; `structures()[i].id == i + 1`.
@@ -164,10 +199,16 @@ impl StructureTree {
     pub fn label_at(&self, p: Vec3) -> StructureId {
         let mut nodes = &self.roots;
         let mut label = OUTSIDE;
+        let mut parent = f32::INFINITY;
         'descend: loop {
             for n in nodes {
-                if n.bbox.contains(p) && n.sdf.eval(p) < 0.0 {
+                if !n.bbox.contains(p) {
+                    continue;
+                }
+                let v = n.value(p, parent);
+                if v < 0.0 {
                     label = n.id;
+                    parent = v;
                     nodes = &n.children;
                     continue 'descend;
                 }
@@ -183,27 +224,118 @@ impl StructureTree {
     /// that happens to be uniform. Uses the safe distance `|f| / L` of each
     /// node that [`label_at`](Self::label_at) would visit.
     pub fn uniform_label(&self, c: Vec3, r: f32) -> Option<StructureId> {
+        self.classify(c, r).ok()
+    }
+
+    /// Like [`uniform_label`](Self::uniform_label), but when a boundary may
+    /// pass through the ball, returns what the test learned on the way: the
+    /// nodes that contain the whole ball and the siblings that miss it.
+    /// [`label_in`](Self::label_in) then labels points in the ball without
+    /// testing those again.
+    pub fn classify(&self, c: Vec3, r: f32) -> Result<StructureId, Ball<'_>> {
         let region = Aabb::around(c, Vec3::splat(r));
+        let mut ball = Ball {
+            path: [None; MAX_DEPTH],
+            len: 0,
+            start: 0,
+        };
         let mut nodes = &self.roots;
         let mut label = OUTSIDE;
+        let mut parent = f32::INFINITY;
         'descend: loop {
-            for n in nodes {
+            for (index, n) in nodes.iter().enumerate() {
                 if !n.bbox.intersects(&region) {
                     continue; // no point of the ball is in this node
                 }
-                let d = n.sdf.eval(c) * n.inv_lipschitz;
+                let v = n.value(c, parent);
+                let d = v * n.inv_lipschitz;
                 if d > r {
                     continue; // wholly outside
                 }
-                if d < -r && n.bbox.contains_box(&region) {
+                if d < -r && n.bbox.contains_box(&region) && ball.len < MAX_DEPTH {
                     label = n.id; // wholly inside: it wins over later siblings
+                    parent = v;
+                    nodes = &n.children;
+                    ball.path[ball.len] = Some(n);
+                    ball.len += 1;
+                    continue 'descend;
+                }
+                ball.start = index;
+                return Err(ball);
+            }
+            return Ok(label);
+        }
+    }
+
+    /// The structure at `p`, a point of the ball [`classify`](Self::classify)
+    /// returned: the same as [`label_at`](Self::label_at), for less work.
+    pub fn label_in(&self, ball: &Ball, p: Vec3) -> StructureId {
+        let (mut nodes, mut label) = match ball.innermost() {
+            Some(n) => (&n.children[ball.start..], n.id),
+            None => (&self.roots[ball.start..], OUTSIDE),
+        };
+        // The innermost container's value at `p`, needed only by an inset
+        // child.
+        let mut parent: Option<f32> = None;
+        'descend: loop {
+            for n in nodes {
+                if !n.bbox.contains(p) {
+                    continue;
+                }
+                let v = match &n.shape {
+                    Shape::Own(sdf) => sdf.eval(p),
+                    Shape::Inset(by) => parent.unwrap_or_else(|| ball.value_at(p)) + by,
+                };
+                if v < 0.0 {
+                    label = n.id;
+                    parent = Some(v);
                     nodes = &n.children;
                     continue 'descend;
                 }
-                return None;
             }
-            return Some(label);
+            return label;
         }
+    }
+}
+
+/// Deepest containment [`Ball`] records; deeper trees just get less help.
+const MAX_DEPTH: usize = 12;
+
+/// A ball that a boundary may cross, as [`StructureTree::classify`] left it.
+#[derive(Clone, Copy)]
+pub struct Ball<'a> {
+    /// The nodes that contain the whole ball, outermost first.
+    path: [Option<&'a Built>; MAX_DEPTH],
+    len: usize,
+    /// Children of the innermost one before this miss the ball.
+    start: usize,
+}
+
+impl Ball<'_> {
+    fn innermost(&self) -> Option<&Built> {
+        self.len.checked_sub(1).and_then(|i| self.path[i])
+    }
+
+    /// The innermost container's value at `p`, computed in the same order
+    /// as [`StructureTree::label_at`] does, so the results agree bit for bit.
+    fn value_at(&self, p: Vec3) -> f32 {
+        let path = &self.path[..self.len];
+        let Some(own) = path
+            .iter()
+            .rposition(|n| n.is_some_and(|n| matches!(n.shape, Shape::Own(_))))
+        else {
+            return f32::INFINITY;
+        };
+        let mut v = match path[own].map(|n| &n.shape) {
+            Some(Shape::Own(sdf)) => sdf.eval(p),
+            _ => unreachable!(),
+        };
+        for n in path[own + 1..].iter().flatten() {
+            if let Shape::Inset(by) = n.shape {
+                v += by;
+            }
+        }
+        v
     }
 }
 
@@ -268,6 +400,76 @@ mod tests {
         assert_eq!(t.label_at(Vec3::new(-45.0, 0.0, 0.0)), 5); // c inside outer
         assert_eq!(t.label_at(Vec3::new(-55.0, 0.0, 0.0)), OUTSIDE); // c clipped
         assert_eq!(t.label_at(Vec3::new(0.0, 40.0, 0.0)), 1);
+    }
+
+    #[test]
+    fn labels_in_a_ball_match_the_full_descent() {
+        let t = layered_tree();
+        let mut rng = SplitMix64::new(9);
+        let mut checked = 0;
+        for _ in 0..4000 {
+            let c = Vec3::new(
+                rng.range_f32(-60.0, 60.0),
+                rng.range_f32(-60.0, 60.0),
+                rng.range_f32(-60.0, 60.0),
+            );
+            let r = rng.range_f32(0.3, 6.0);
+            let Err(ball) = t.classify(c, r) else {
+                continue;
+            };
+            for _ in 0..10 {
+                let d = Vec3::new(
+                    rng.range_f32(-1.0, 1.0),
+                    rng.range_f32(-1.0, 1.0),
+                    rng.range_f32(-1.0, 1.0),
+                );
+                let p = c + d.normalize_or_zero() * r * rng.range_f32(0.0, 1.0);
+                assert_eq!(
+                    t.label_in(&ball, p),
+                    t.label_at(p),
+                    "ball at {c} r {r}, {p}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 5000, "too few boundary balls: {checked}");
+    }
+
+    /// The test tree inside two inset layers, to exercise both shapes.
+    fn layered_tree() -> StructureTree {
+        let skin = Node::new(
+            "skin",
+            "Skin",
+            Tissue::Skin,
+            Sdf::sphere(Vec3::ZERO, 58.0)
+                .smooth_union(Sdf::sphere(Vec3::new(0.0, 0.0, 40.0), 30.0), 8.0),
+        )
+        .child(
+            Node::inset("fat", "Fat", Tissue::Fat, 3.0).child(
+                Node::inset("muscle", "Muscle", Tissue::Muscle, 2.0)
+                    .child(Node::new(
+                        "ball",
+                        "Ball",
+                        Tissue::Csf,
+                        Sdf::sphere(Vec3::X * 20.0, 12.0),
+                    ))
+                    .child(
+                        Node::new(
+                            "bone",
+                            "Bone",
+                            Tissue::CorticalBone,
+                            Sdf::sphere(Vec3::ZERO, 35.0),
+                        )
+                        .child(Node::inset(
+                            "marrow",
+                            "Marrow",
+                            Tissue::CancellousBone,
+                            3.0,
+                        )),
+                    ),
+            ),
+        );
+        StructureTree::build(vec![skin])
     }
 
     #[test]

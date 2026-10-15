@@ -77,6 +77,20 @@ impl Aabb {
         self.min.cmple(o.max).all() && o.min.cmple(self.max).all()
     }
 
+    /// Distance from `p` to the box when `p` lies outside it, `-∞` inside:
+    /// a lower bound on an SDF whose [`bbox`](crate::sdf::Sdf::bbox) this is.
+    pub fn outside_distance(&self, p: Vec3) -> f32 {
+        if self.contains(p) {
+            return f32::NEG_INFINITY;
+        }
+        (self.min - p).max(p - self.max).max(Vec3::ZERO).length()
+    }
+
+    pub fn volume(&self) -> f32 {
+        let s = self.size();
+        s.x * s.y * s.z
+    }
+
     /// The eight corners, for transforming a box.
     pub fn corners(&self) -> [Vec3; 8] {
         let (a, b) = (self.min, self.max);
