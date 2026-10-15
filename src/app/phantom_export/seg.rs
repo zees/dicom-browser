@@ -7,8 +7,8 @@ use phantom::glam::DVec3;
 use phantom::{RoiMask, StructureInfo};
 
 use super::{
-    CT_IMAGE_STORAGE, CtSeries, Extra, Header, SEG_SERIES_NUMBER, SEGMENTATION_STORAGE, code, ds,
-    finish, put, put_seq, sop_ref, strs, text,
+    CT_IMAGE_STORAGE, CtSeries, Extra, Header, SEG_SERIES_NUMBER, SEGMENTATION_STORAGE, code,
+    codes, ds, finish, put, put_seq, sop_ref, strs, text,
 };
 
 const TAG_IMAGE_TYPE: Tag = Tag(0x0008, 0x0008);
@@ -57,7 +57,6 @@ const TAG_SEGMENT_IDENTIFICATION_SEQ: Tag = Tag(0x0062, 0x000A);
 const TAG_REFERENCED_SEGMENT_NUMBER: Tag = Tag(0x0062, 0x000B);
 const TAG_RECOMMENDED_DISPLAY_CIELAB: Tag = Tag(0x0062, 0x000D);
 const TAG_SEGMENTED_PROPERTY_TYPE_CODE_SEQ: Tag = Tag(0x0062, 0x000F);
-const TAG_SEGMENTED_PROPERTY_TYPE_MODIFIER_CODE_SEQ: Tag = Tag(0x0062, 0x0011);
 const TAG_CONTENT_LABEL: Tag = Tag(0x0070, 0x0080);
 const TAG_CONTENT_DESCRIPTION: Tag = Tag(0x0070, 0x0081);
 const TAG_CONTENT_CREATOR_NAME: Tag = Tag(0x0070, 0x0084);
@@ -348,26 +347,17 @@ fn segment_item(number: u16, info: &StructureInfo) -> InMemDicomObject {
         VR::LO,
         text("dicom-browser phantom"),
     );
+    let codes = codes::segment(info);
     put_seq(
         &mut item,
         TAG_SEGMENTED_PROPERTY_CATEGORY_CODE_SEQ,
-        vec![code("123037004", "SCT", "Anatomical Structure")],
+        vec![codes.category],
     );
-    let (base, side) = match info.key.rsplit_once('_') {
-        Some((base, "l")) => (base, Some(code("7771000", "SCT", "Left"))),
-        Some((base, "r")) => (base, Some(code("24028007", "SCT", "Right"))),
-        _ => (info.key.as_str(), None),
-    };
-    let (value, meaning) = property_type(base);
-    let mut kind = code(value, "SCT", meaning);
-    if let Some(side) = side {
-        put_seq(
-            &mut kind,
-            TAG_SEGMENTED_PROPERTY_TYPE_MODIFIER_CODE_SEQ,
-            vec![side],
-        );
-    }
-    put_seq(&mut item, TAG_SEGMENTED_PROPERTY_TYPE_CODE_SEQ, vec![kind]);
+    put_seq(
+        &mut item,
+        TAG_SEGMENTED_PROPERTY_TYPE_CODE_SEQ,
+        vec![codes.kind],
+    );
     put(
         &mut item,
         TAG_RECOMMENDED_DISPLAY_CIELAB,
@@ -375,49 +365,6 @@ fn segment_item(number: u16, info: &StructureInfo) -> InMemDicomObject {
         PrimitiveValue::U16(srgb_to_dicom_lab(info.color).into_iter().collect()),
     );
     item
-}
-
-/// SNOMED CT code of a structure, by its key without laterality.
-fn property_type(key: &str) -> (&'static str, &'static str) {
-    match key {
-        "external" => ("38266002", "Entire body"),
-        "brain" => ("12738006", "Brain"),
-        "eye" => ("81745001", "Eye"),
-        "lens" => ("78076003", "Lens of eye"),
-        "skull" => ("89546000", "Skull"),
-        "ventricles_lat" => ("66720007", "Lateral ventricle"),
-        "optic_nerve" => ("18234004", "Optic nerve"),
-        "lacrimal" => ("13561001", "Lacrimal gland"),
-        "mandible" => ("91609006", "Mandible"),
-        "teeth" => ("38199008", "Tooth"),
-        "oral_cavity" => ("74262004", "Oral cavity"),
-        "hippocampus" => ("5300000", "Hippocampus"),
-        "brainstem" => ("15926001", "Brainstem"),
-        "cerebellum" => ("113305005", "Cerebellum"),
-        "pituitary" => ("56329008", "Pituitary"),
-        "spinal_cord" => ("2748008", "Spinal cord"),
-        "esophagus" => ("32849002", "Esophagus"),
-        "larynx" => ("4596009", "Larynx"),
-        "trachea" => ("44567001", "Trachea"),
-        "thyroid" => ("69748006", "Thyroid"),
-        "parotid" => ("45289007", "Parotid gland"),
-        "submandibular" => ("54019009", "Submandibular gland"),
-        "hyoid" => ("21387005", "Hyoid bone"),
-        "carotid" => ("69105007", "Carotid Artery"),
-        "jugular" => ("12123001", "Internal jugular vein"),
-        "vertebral_a" => ("85234005", "Vertebral artery"),
-        "c1" => ("14806007", "C1 vertebra"),
-        "c2" => ("39976000", "C2 vertebra"),
-        "c3" => ("113205007", "C3 vertebra"),
-        "c4" => ("5329002", "C4 vertebra"),
-        "c5" => ("36978003", "C5 vertebra"),
-        "c6" => ("36054005", "C6 vertebra"),
-        "c7" => ("87391001", "C7 vertebra"),
-        "t1" => ("64864005", "T1 vertebra"),
-        "t2" => ("53733008", "T2 vertebra"),
-        "t3" => ("1626008", "T3 vertebra"),
-        _ => ("85756007", "Tissue"),
-    }
 }
 
 /// sRGB → DICOM-encoded CIELab (PS3.3 C.10.7.1.1: L* 0–100, a*/b* −128–127,

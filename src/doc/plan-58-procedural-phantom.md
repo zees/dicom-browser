@@ -542,7 +542,7 @@ documentation in `doc/`.
 Later, each its own plan: MR (`phantom::mr`, tissue → T1/T2/PD + signal
 equation from TR/TE/TI, bias field, so `model::mr_acquisition` can be tested on
 it, including **radial acquisitions** as fixtures for `detect_radial`),
-lesions through the `Feature` hook, contrast phases, multi-frame (Enhanced) CT
+lesions (brain metastases: plan 60), contrast phases, multi-frame (Enhanced) CT
 export.
 
 ---
@@ -1166,6 +1166,15 @@ perf report --no-children --sort symbol --stdio -g none
     the constrictors. The vertebra codes (C1 14806007 … T3 1626008) are
     from memory of DICOM CID 7151; check them against the standard before
     relying on them.
+  - RTSTRUCT export: every RT ROI Observation now carries the same codes
+    (PS3.3 C.8.8.8): Segmented Property Category (0062,0003) and RT ROI
+    Identification Code (3006,0086) with the laterality modifier
+    (0062,0011) inside it. CID 9580 names the groups: anatomy as in the SEG
+    (category "Anatomical Structure", CID 7150); the External as category
+    DCM 130405 "External Body Model" with DCM 130067 "Patient Anatomy
+    Model" (CID 9507). One table for both exporters
+    (`phantom_export/codes.rs`); a test checks the codes in the written
+    RTSTRUCT.
 - **New parameters:** `thyroid_scale`, `parotid_scale`, `jugular_ratio`
   (right over left; the right vein is usually the larger), and
   `neck_radius_mm` now 52–62 mm (it no longer depends on the field of view:
@@ -1220,6 +1229,9 @@ perf report --no-children --sort symbol --stdio -g none
 5. Form: *Thyroid*, *Parotids* and *Jugular veins, right / left* change
    their structures; *Neck radius* widens the neck.
 6. Export SEG and RTSTRUCT: the new ROIs are there and reopen on the CT;
-   SEG segments carry their SNOMED codes.
+   SEG segments carry their SNOMED codes. In the RTSTRUCT's attribute
+   view, each RT ROI Observations item has a Segmented Property Category
+   and an RT ROI Identification Code Sequence (Parotid_L: 45289007 with a
+   Left modifier; External: DCM 130067).
 7. Load a recipe saved before P7: notice about anatomy v4, then v5.
 8. Preview time at 1 mm and Head CT render time (see the status line).

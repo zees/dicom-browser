@@ -15,7 +15,7 @@ use rayon::prelude::*;
 
 use super::{
     CT_IMAGE_STORAGE, CtSeries, Extra, Header, RT_STRUCTURE_SET_STORAGE, RTSTRUCT_SERIES_NUMBER,
-    ds, finish, put, put_seq, sop_ref, strs, text,
+    codes, ds, finish, put, put_seq, sop_ref, strs, text,
 };
 
 const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
@@ -45,6 +45,8 @@ const TAG_OBSERVATION_NUMBER: Tag = Tag(0x3006, 0x0082);
 const TAG_REFERENCED_ROI_NUMBER: Tag = Tag(0x3006, 0x0084);
 const TAG_RT_ROI_INTERPRETED_TYPE: Tag = Tag(0x3006, 0x00A4);
 const TAG_ROI_INTERPRETER: Tag = Tag(0x3006, 0x00A6);
+const TAG_RT_ROI_IDENTIFICATION_CODE_SEQ: Tag = Tag(0x3006, 0x0086);
+const TAG_SEGMENTED_PROPERTY_CATEGORY_CODE_SEQ: Tag = Tag(0x0062, 0x0003);
 
 /// SOP class an RT Structure Set references its study by (Detached Study
 /// Management, retired but what RT systems expect).
@@ -262,6 +264,19 @@ pub(super) fn build(
                     text(interpreted),
                 );
                 put(&mut item, TAG_ROI_INTERPRETER, VR::PN, text(""));
+                // What the ROI is, coded as in the SEG; laterality as a
+                // modifier inside the identification code.
+                let codes = codes::roi(info);
+                put_seq(
+                    &mut item,
+                    TAG_SEGMENTED_PROPERTY_CATEGORY_CODE_SEQ,
+                    vec![codes.category],
+                );
+                put_seq(
+                    &mut item,
+                    TAG_RT_ROI_IDENTIFICATION_CODE_SEQ,
+                    vec![codes.kind],
+                );
                 item
             })
             .collect(),

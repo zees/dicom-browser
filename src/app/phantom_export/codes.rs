@@ -1,0 +1,97 @@
+//! What each ROI is, as codes: the same SNOMED CT anatomy in the SEG's
+//! segments and in the RT Structure Set's RT ROI Observations, which may
+//! carry the SEG's codes unchanged (PS3.3 C.8.8.8, notes 1 and 2).
+
+use dicom_core::Tag;
+use dicom_object::InMemDicomObject;
+use phantom::StructureInfo;
+
+use super::{code, put_seq};
+
+const TAG_SEGMENTED_PROPERTY_TYPE_MODIFIER_CODE_SEQ: Tag = Tag(0x0062, 0x0011);
+
+/// A category and a type, the type carrying its laterality as a modifier
+/// (CID 244).
+pub(super) struct Codes {
+    pub category: InMemDicomObject,
+    pub kind: InMemDicomObject,
+}
+
+/// For a SEG segment: every ROI is an anatomical structure (CID 7150).
+pub(super) fn segment(info: &StructureInfo) -> Codes {
+    let (base, side) = match info.key.rsplit_once('_') {
+        Some((base, "l")) => (base, Some(code("7771000", "SCT", "Left"))),
+        Some((base, "r")) => (base, Some(code("24028007", "SCT", "Right"))),
+        _ => (info.key.as_str(), None),
+    };
+    let (value, meaning) = property_type(base);
+    let mut kind = code(value, "SCT", meaning);
+    if let Some(side) = side {
+        put_seq(
+            &mut kind,
+            TAG_SEGMENTED_PROPERTY_TYPE_MODIFIER_CODE_SEQ,
+            vec![side],
+        );
+    }
+    Codes {
+        category: code("123037004", "SCT", "Anatomical Structure"),
+        kind,
+    }
+}
+
+/// For an RT ROI Observation. The category comes from CID 9580, the type
+/// from the group it names (C.8.8.8.3): the body outline is an External
+/// Body Model (CID 9507), every other ROI an anatomical structure as in
+/// the SEG.
+pub(super) fn roi(info: &StructureInfo) -> Codes {
+    if info.key == "external" {
+        return Codes {
+            category: code("130405", "DCM", "External Body Model"),
+            kind: code("130067", "DCM", "Patient Anatomy Model"),
+        };
+    }
+    segment(info)
+}
+
+/// SNOMED CT code of a structure, by its key without laterality.
+fn property_type(key: &str) -> (&'static str, &'static str) {
+    match key {
+        "external" => ("38266002", "Entire body"),
+        "brain" => ("12738006", "Brain"),
+        "eye" => ("81745001", "Eye"),
+        "lens" => ("78076003", "Lens of eye"),
+        "skull" => ("89546000", "Skull"),
+        "ventricles_lat" => ("66720007", "Lateral ventricle"),
+        "optic_nerve" => ("18234004", "Optic nerve"),
+        "lacrimal" => ("13561001", "Lacrimal gland"),
+        "mandible" => ("91609006", "Mandible"),
+        "teeth" => ("38199008", "Tooth"),
+        "oral_cavity" => ("74262004", "Oral cavity"),
+        "hippocampus" => ("5300000", "Hippocampus"),
+        "brainstem" => ("15926001", "Brainstem"),
+        "cerebellum" => ("113305005", "Cerebellum"),
+        "pituitary" => ("56329008", "Pituitary"),
+        "spinal_cord" => ("2748008", "Spinal cord"),
+        "esophagus" => ("32849002", "Esophagus"),
+        "larynx" => ("4596009", "Larynx"),
+        "trachea" => ("44567001", "Trachea"),
+        "thyroid" => ("69748006", "Thyroid"),
+        "parotid" => ("45289007", "Parotid gland"),
+        "submandibular" => ("54019009", "Submandibular gland"),
+        "hyoid" => ("21387005", "Hyoid bone"),
+        "carotid" => ("69105007", "Carotid Artery"),
+        "jugular" => ("12123001", "Internal jugular vein"),
+        "vertebral_a" => ("85234005", "Vertebral artery"),
+        "c1" => ("14806007", "C1 vertebra"),
+        "c2" => ("39976000", "C2 vertebra"),
+        "c3" => ("113205007", "C3 vertebra"),
+        "c4" => ("5329002", "C4 vertebra"),
+        "c5" => ("36978003", "C5 vertebra"),
+        "c6" => ("36054005", "C6 vertebra"),
+        "c7" => ("87391001", "C7 vertebra"),
+        "t1" => ("64864005", "T1 vertebra"),
+        "t2" => ("53733008", "T2 vertebra"),
+        "t3" => ("1626008", "T3 vertebra"),
+        _ => ("85756007", "Tissue"),
+    }
+}

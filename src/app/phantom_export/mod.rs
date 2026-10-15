@@ -7,6 +7,7 @@
 //! YES`, the `PHANTOM^…` patient name and the series descriptions; the
 //! manufacturer is `IHERO`, never a brand.
 
+mod codes;
 mod rtstruct;
 mod seg;
 
@@ -1252,6 +1253,67 @@ mod tests {
                 s.name
             );
         }
+    }
+
+    /// Every RT ROI Observation names its ROI in codes: a category, an
+    /// identification code, and a laterality modifier on paired structures.
+    #[test]
+    fn rtstruct_rois_carry_their_codes() {
+        let (recipe, out) = render(coarse);
+        let settings = settings();
+        let (header, masks) = derived(&out, &recipe, &settings);
+        let ct = CtSeries::new(&out.hu, &header, &recipe);
+        let rts = reread(&rtstruct::build(&header, &ct, &masks, &out.structures).object);
+
+        let one = |item: &InMemDicomObject, tag: Tag| {
+            let items = item.element(tag).unwrap().items().unwrap();
+            assert_eq!(items.len(), 1, "{tag}");
+            items[0].clone()
+        };
+        let value = |item: &InMemDicomObject, tag: Tag| {
+            item.element(tag)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        let mut seen = std::collections::HashMap::new();
+        let observations = rts.element(Tag(0x3006, 0x0080)).unwrap().items().unwrap();
+        assert_eq!(observations.len(), masks.len());
+        for o in observations {
+            let roi: u16 = value(o, Tag(0x3006, 0x0084)).parse().unwrap();
+            let key = out.structures[roi as usize - 1].key.clone();
+            let category = one(o, Tag(0x0062, 0x0003));
+            let id = one(o, Tag(0x3006, 0x0086));
+            let side = id
+                .element(Tag(0x0062, 0x0011))
+                .ok()
+                .map(|_| value(&one(&id, Tag(0x0062, 0x0011)), TAG_CODE_VALUE));
+            seen.insert(
+                key,
+                (
+                    value(&category, TAG_CODE_VALUE),
+                    value(&id, TAG_CODING_SCHEME_DESIGNATOR),
+                    value(&id, TAG_CODE_VALUE),
+                    side,
+                ),
+            );
+        }
+        let s = |v: &str| v.to_owned();
+        assert_eq!(seen["external"], (s("130405"), s("DCM"), s("130067"), None));
+        assert_eq!(
+            seen["brainstem"],
+            (s("123037004"), s("SCT"), s("15926001"), None)
+        );
+        assert_eq!(
+            seen["eye_l"],
+            (s("123037004"), s("SCT"), s("81745001"), Some(s("7771000")))
+        );
+        assert_eq!(
+            seen["eye_r"],
+            (s("123037004"), s("SCT"), s("81745001"), Some(s("24028007")))
+        );
     }
 
     /// How long deriving SEG and RTSTRUCT takes on a full-size head CT.
