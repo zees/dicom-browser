@@ -13,6 +13,12 @@ use super::types::SignedDistanceField;
 /// the occupied/empty voxel boundary. Uses an exact anisotropic Euclidean
 /// distance transform so coronal / sagittal reslices come out smooth rather
 /// than stair-stepped.
+///
+/// The grid is padded with one empty voxel on every side: a mask cropped to
+/// its occupied voxels (the phantom's ROIs, SEGs whose frames stop at the
+/// segment) touches its own edge, and without the border the field would
+/// never cross zero there, leaving the mesh open where the ROI touches the
+/// edge.
 pub(super) fn build_sdf_from_mask(mask: &SegMask) -> Option<SignedDistanceField> {
     let (nz, ny, nx) = mask.dims;
     let (dz, dy, dx) = mask.spacing;
@@ -33,10 +39,9 @@ pub(super) fn build_sdf_from_mask(mask: &SegMask) -> Option<SignedDistanceField>
     // A downsampled voxel is occupied when any source voxel in its block is
     // (slight dilation, but thin segments survive).
     let mut step = 1usize;
-    while nz
-        .div_ceil(step)
-        .saturating_mul(ny.div_ceil(step))
-        .saturating_mul(nx.div_ceil(step))
+    while (nz.div_ceil(step) + 2)
+        .saturating_mul(ny.div_ceil(step) + 2)
+        .saturating_mul(nx.div_ceil(step) + 2)
         > MAX_SDF_VOXELS
     {
         step += 1;
@@ -74,11 +79,22 @@ pub(super) fn build_sdf_from_mask(mask: &SegMask) -> Option<SignedDistanceField>
             mask.origin_mm[2] + half * dz,
         ];
     }
+    // One empty voxel round the grid, so the surface closes at its edge.
     let (nz, ny, nx) = dims;
-    let (dz, dy, dx) = spacing;
-    if nx < 2 || ny < 2 || nz < 2 {
-        return None;
+    let (pz, py, px) = (nz + 2, ny + 2, nx + 2);
+    let mut padded = vec![false; pz * py * px];
+    for z in 0..nz {
+        for y in 0..ny {
+            let src = z * ny * nx + y * nx;
+            let dst = (z + 1) * py * px + (y + 1) * px + 1;
+            padded[dst..dst + nx].copy_from_slice(&occupancy[src..src + nx]);
+        }
     }
+    let (dz, dy, dx) = spacing;
+    let occupancy = padded;
+    let dims = (pz, py, px);
+    let origin = [origin[0] - dx, origin[1] - dy, origin[2] - dz];
+    let (nz, ny, nx) = dims;
 
     // d_out: distance to the nearest occupied voxel (0 inside).
     // d_in:  distance to the nearest empty voxel (0 outside).

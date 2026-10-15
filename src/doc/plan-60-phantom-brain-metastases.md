@@ -363,3 +363,11 @@ Brain metastases
   (`show_value_tooltip`) maps through `voxel_to_patient` with the volume
   origin, which for a phantom is its grid origin in patient mm. So it
   shows the phantom frame, the numbers §3 asks for.
+- **Viewer mesh fix (found in M4):** lesion ROIs showed holes at opposite
+  poles in 3D and gaps in their MPR outlines. The phantom's ROI masks are
+  cropped to their occupied voxels, so a sphere touches its mask's edge at
+  six poles; `build_sdf_from_mask` treated nothing beyond the array as
+  empty, the field never crossed zero there, and marching tetrahedra left
+  those caps open. It now pads the grid with one empty voxel per side
+  (test `tightly_cropped_seg_mask_gives_a_closed_mesh`). This also closes
+  SEG segments from files whose frames stop at the segment.

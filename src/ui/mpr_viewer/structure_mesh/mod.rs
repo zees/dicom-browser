@@ -513,6 +513,81 @@ mod tests {
         }
     }
 
+    /// A mask cropped to its occupied voxels touches its own edge on every
+    /// side (the phantom's ROI masks are cropped like that). The mesh must
+    /// still close there: no holes at the six poles of a sphere.
+    #[test]
+    fn tightly_cropped_seg_mask_gives_a_closed_mesh() {
+        let radius = 8.0;
+        let full = synthetic_sphere_mask(radius, (1.0, 1.0, 1.0));
+        let (nz, ny, nx) = full.dims;
+        let at = |z: usize, y: usize, x: usize| full.occupancy[z * ny * nx + y * nx + x];
+        // Crop to the occupied bounding box.
+        let (mut lo, mut hi) = ([usize::MAX; 3], [0usize; 3]);
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    if at(z, y, x) {
+                        for (a, v) in [x, y, z].into_iter().enumerate() {
+                            lo[a] = lo[a].min(v);
+                            hi[a] = hi[a].max(v);
+                        }
+                    }
+                }
+            }
+        }
+        let [cx, cy, cz] = [0, 1, 2].map(|a| hi[a] - lo[a] + 1);
+        let mut occupancy = Vec::with_capacity(cx * cy * cz);
+        for z in lo[2]..=hi[2] {
+            for y in lo[1]..=hi[1] {
+                for x in lo[0]..=hi[0] {
+                    occupancy.push(at(z, y, x));
+                }
+            }
+        }
+        let mask = SegMask {
+            origin_mm: [lo[0] as f32, lo[1] as f32, lo[2] as f32],
+            spacing: (1.0, 1.0, 1.0),
+            dims: (cz, cy, cx),
+            occupancy,
+        };
+        let mesh = build_structure_mesh_from_mask(&mask).expect("cropped sphere mesh");
+
+        // The surface lies beyond the outermost voxel centres on every side.
+        let last = [cx, cy, cz].map(|n| n as f32 - 1.0);
+        for (a, last) in last.iter().enumerate() {
+            assert!(
+                mesh.aabb_min[a] < mask.origin_mm[a],
+                "axis {a}: open at the low pole"
+            );
+            assert!(
+                mesh.aabb_max[a] > mask.origin_mm[a] + last,
+                "axis {a}: open at the high pole"
+            );
+        }
+        // Closed: every edge is shared by exactly two triangles.
+        let q = |i: u32| mesh.vertices[i as usize].map(|v| (v * 1000.0).round() as i64);
+        let mut edges = std::collections::HashMap::<_, u32>::new();
+        for t in &mesh.triangles {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let (a, b) = (q(a), q(b));
+                if a == b {
+                    continue; // degenerate edge of a sliver triangle
+                }
+                *edges
+                    .entry(if a < b { (a, b) } else { (b, a) })
+                    .or_default() += 1;
+            }
+        }
+        let open = edges.values().filter(|n| **n != 2).count();
+        assert_eq!(
+            open,
+            0,
+            "{open} of {} edges not shared by two triangles",
+            edges.len()
+        );
+    }
+
     /// A SEG occupancy grid above the SDF budget must be downsampled into a
     /// usable mesh rather than silently rendering nothing.
     #[test]
