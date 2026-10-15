@@ -213,6 +213,10 @@ Anatomy + Grid ─► voxelize (bricks, rayon) ─► labels: Volume<u16>
   - *Custom*: matrix, FOV, thickness, increment, and gantry tilt / oblique
     IOP. Tilted and oblique stacks are a known source of geometry bugs, so the
     generator should be able to produce them.
+- **Superseded by P9 (§7.4):** the recipe's grid becomes the *internal*
+  grid (reference images and structures, axis-aligned). The scanner-like
+  presets, the tilt and the shear move to a separate *export* grid in the
+  export settings. *Custom* is dropped in favour of presets.
 
 ### 5.4 Tissue table, PSF, noise
 
@@ -329,6 +333,8 @@ The same choices as the anonymizer's `Destination` (minus
   The salt is random per export by default, so exporting the same seed twice
   does not collide in an archive. An option "deterministic UIDs" (salt = 0) is
   there for test fixtures. Same scheme as `deident/uids.rs`.
+  **Changed by P9 (§7.4):** study and frame of reference no longer take the
+  salt. They stay fixed per phantom, so several exports form one data set.
 
 ### 7.3 SEG and RTSTRUCT (P3)
 
@@ -343,77 +349,140 @@ The same choices as the anonymizer's `Destination` (minus
 
 ---
 
-### 7.4 RTSTRUCT per IHE-RO HDSS (later, P9)
+### 7.4 Export grid and HDSS (P9)
 
-**Why.** The P3 export follows IHE-RO **BRTO**: every contour lies on a CT
-slice and references it. The contours can then be no finer than the export
-grid: a 3 mm CT gives 3 mm between contour planes, and a structure thinner
-than the slice spacing can vanish. **HDSS** decouples the structure set from
-the images. The contours lie on their own planes, described per ROI by a
-Source Pixel Planes Characteristics Sequence (3006,004A) instead of
-per-contour image references. A 3 mm CT can then carry contours at 1 mm.
+**Use case.** Testing how treatment planning systems (TPS) import IHE-RO
+**HDSS** structure sets. The phantom is worked on at a fine resolution
+(images and structures, e.g. 1 mm). A TPS gets a coarse image set (e.g. 5 mm)
+with an HDSS structure set whose contours keep the fine resolution. The
+contours shown in the TPS are then compared against the fine reference: in
+this viewer on the internal CT, or later on a simulated MR (§10, after P8).
+Several exports of one phantom (different image grids, BRTO or HDSS) belong
+to **one data set**, so they can also be compared against each other.
 
-**Reference implementation.** `virtual-ct/src/ct_phantom/rtss_exporter.py`
-(`RtssHdExporter`, `RtssSdExporter`) writes both profiles. This plan follows
-it; deviations are called out.
+**Two grids.**
 
-**Source planes (structure grid), per ROI.**
+- **Internal grid** = the recipe's grid (*Preview* 1 mm, *Quick* 2 mm),
+  axis-aligned. The preview tab shows the CT and the structures on it (§6.2,
+  unchanged). It is the reference, and with HDSS it is also the contour
+  grid.
+- **Export grid** = a new export setting. The exported CT is **rendered again**
+  on it from the anatomy (not resampled from the internal volume), so the
+  slices get proper partial volume over their own slab thickness.
 
-- Taken on its own grid, independent of the CT grid. The labels come from the
-  SDF tree (§4.1), so they can be evaluated on any grid. A label-only pass
-  (no HU, PSF or noise) is added to the renderer:
-  `phantom::render_labels(&Anatomy, &Grid)`.
-- In-plane: 512 × 512 over the CT's field of view (as the reference).
-  Between planes: the internal spacing, default 1 mm.
-- Orientation, two modes (as the reference):
-  - *Preserve image orientation* (default): planes parallel to the CT
-    images, tilt included, but stacked along their normal. A sheared,
-    gantry-tilted CT stack still gets an orthogonal plane stack, because SPPC
-    carries one IPP and one spacing only.
-  - *Object orientation*: an ROI in its own local frame, centred on it (not
-    for External). Needs a per-structure local frame in `StructureInfo`,
-    which the anatomy does not have yet (§12, Q1).
-- **Aligned to the CT:** when the CT slice thickness is a whole multiple of
-  the plane spacing, the plane count/offset is chosen so that every CT slice
-  centre is also a contour plane (the reference's `aligned_slice_count`). A
-  viewer showing the CT then never falls halfway between two contour planes.
+**Export grid presets** (form: *Image grid*):
 
-**RTSTRUCT encoding (HDSS mode).**
+| Preset | Matrix / FOV | Slice spacing = thickness |
+|---|---|---|
+| *Internal grid* | as the internal grid | as the internal grid (no second render) |
+| 512² × 0.625 mm | 512², 250 mm | 0.625 mm |
+| 512² × 1 mm | 512², 250 mm | 1 mm |
+| 512² × 2 mm | 512², 250 mm | 2 mm |
+| 512² × 3 mm | 512², 250 mm | 3 mm |
+| 512² × 5 mm | 512², 250 mm | 5 mm |
 
-- Per ROI, in its ROI Contour item, one SPPC item: Pixel Spacing (row, col),
-  Spacing Between Slices, Image Orientation (Patient), Image Position
-  (Patient) of the first voxel of plane 0, Number of Frames (planes), Rows,
-  Columns.
+The 512² presets are centred in-plane on the head (as `ct_grid` now). Their
+first slice lies on the internal grid's first plane, so when the spacing is a
+whole multiple of the internal spacing, every CT slice centre is a plane of
+the internal grid (the reference's `aligned_slice_count`). The form warns
+when it is not (e.g. 3 mm slices on a 2 mm internal grid).
+
+**Export geometry** (form: *Geometry*), relative to the internal grid:
+
+- *Axial*: axis-aligned (default).
+- *Tilted*: an orthogonal stack in a rotated orientation. Rotation angles
+  about the patient L–R, A–P and S–I axes, in degrees. `Grid` already
+  expresses this (`direction`); IOP becomes oblique and the slices stack
+  along their normal.
+- *Sheared (gantry tilt)*: the image planes are tilted by an angle about the
+  L–R axis, but the slices advance along S–I (the table feed), so the stack
+  direction is not the plane normal. `GantryDetectorTilt` = the angle. Needs
+  a shear term in `Grid` (§13.3): the slice step becomes its own vector, the
+  slab stays along the plane normal. *Tilted* and *Sheared* exclude each
+  other.
+
+Frame of reference, patient position and anatomy stay the same. Only the
+image grid moves in patient space.
+
+**RT Structure Set profile** (form: *RT Structure Set*):
+
+- **BRTO** (as P3): contours on the export CT slices, traced from the labels
+  of the export render, each referencing its slice. For a tilted or sheared
+  export they lie in the oblique image planes.
+- **HDSS**: contours on the **internal grid's** planes, traced from the
+  internal labels. They are exactly the structures the preview shows. With
+  an axial export and an aligned spacing, each CT slice centre is a contour
+  plane; with a tilted or sheared export the contour planes stay axial and
+  cross the images. That is intended: it tests whether a TPS handles
+  contours that are not coplanar with the images.
+
+The orientation modes and the 512² plane matrix of the reference writer are
+dropped: the planes are always the internal grid, at its own in-plane
+spacing. *Object orientation* is not needed for this use case (§12).
+
+**Internal labels for HDSS.** A label-only pass, `phantom::render_labels(&Anatomy,
+&Grid)`, is added: a voxel's label is the structure at its centre (§5.2), so
+it skips the supersampling, PSF and noise of the HU path and gives the
+**same labels as the full render**. A test asserts that. The export runs it
+on the internal grid, so it needs no preview tab.
+
+**RTSTRUCT encoding (HDSS).**
+
+- Per ROI, in its ROI Contour item, one Source Pixel Planes Characteristics
+  Sequence (3006,004A) item, the same for every ROI: Pixel Spacing (row,
+  col), Spacing Between Slices, Image Orientation (Patient), Image Position
+  (Patient) of plane 0's first voxel, Number of Frames (planes), Rows,
+  Columns, all from the internal grid.
 - Contours carry **no** Contour Image Sequence.
-- Referenced Frame of Reference Sequence unchanged from BRTO: frame of
-  reference → study → CT series → **every CT image** (Contour Image Sequence
-  at series level).
-- **Source Series Information Sequence (3006,004C)**: HDSS marks it `R+`
-  (shall be present). One item for the CT series with Modality, Series
-  Date, Series Time, Series Description, Series Number and Series Instance
-  UID, all Type 1 with values. Missing values fail the export instead of
-  writing a partial item. **Also added to the BRTO export** (the reference
-  writes it in both; P3 does not yet).
-- Contour type and hole flagging as in P3: `CLOSED_PLANAR` by default (as
-  the reference), `CLOSEDPLANAR_XOR` for ROIs with holes only when the
-  export setting asks for it.
-- An ROI with no contour keeps its Structure Set ROI and observation items
-  (the reference does this for BRTO, so ROI numbers match between the two
-  exports). Contour Sequence is Type 3 and is then omitted.
+- Referenced Frame of Reference Sequence as in BRTO: frame of reference →
+  study → exported CT series → **every CT image**.
+- **Source Series Information Sequence (3006,004C)**, `R+` for HDSS: one item
+  for the exported CT series (Modality, Series Date, Series Time, Series
+  Description, Series Number, Series Instance UID, all Type 1 with values;
+  missing values fail the export). **Also added to BRTO** (the reference
+  writes it in both).
+- Contour type and holes as in P3 (`CLOSED_PLANAR`, optional
+  `CLOSEDPLANAR_XOR`).
+- An ROI with no contour keeps its Structure Set ROI and observation items,
+  so ROI numbers match across exports. Contour Sequence is then omitted.
 
-**In the form.** *RT Structure Set:* BRTO, HDSS, or both (two series,
-paired test data, as the reference writes them: HDSS and BRTO side by
-side). With HDSS: plane spacing and orientation mode.
+**SEG** stays on the export grid: its frames reference the CT images.
 
-**Fits the viewer already.** `rtstruct_worker` reads ROI-level SPPC
-(orientation, position, pixel spacing, spacing between slices) and accepts
-contours without image references when SPPC is present
-(`has_roi_level_source_pixel_planes`). The round-trip test goes through the
-same parser as P3: every structure-grid voxel in and around an ROI lies
-inside the contours of its plane exactly when it is in the ROI. Further
-tests: a 3 mm CT with 1 mm planes gives three times the contour planes of
-the BRTO export, every CT slice centre is a contour plane, and the Source
-Series Information item matches the CT.
+**UIDs.** Study, frame of reference and patient are **fixed per phantom**:
+derived from the anatomy (seed + `PhantomParams`) and the patient ID, without
+the export salt, the grid or the CT settings. Series and instance UIDs keep
+the salt (random by default, 0 with "same UIDs on every export") and also
+take the export grid, geometry and profile. Each export therefore adds new
+series to the same study and frame of reference. With "same UIDs" ticked,
+re-exporting identical settings overwrites, as now.
+
+**Series descriptions** name the grid and the profile, so the series can be
+told apart in a TPS, e.g. `Phantom seed 7 CT 5 mm tilt 15°` and
+`Phantom seed 7 RTSS HDSS 1 mm`.
+
+**Viewer side.** `rtstruct_worker` already reads ROI-level SPPC and accepts
+contours without image references (`has_roi_level_source_pixel_planes`).
+**Risk:** the series loader stacks slices along the plane normal; a sheared
+stack probably does not load correctly in MPR today. Check this before 9.5,
+and if so, the sheared round-trip test compares geometry per instance
+(IPP/IOP) instead of through `ImageVolume`, and the viewer fix gets its own
+plan.
+
+**Tests.**
+
+- `render_labels` equals the labels of the full render (several grids,
+  including oblique).
+- HDSS round trip through `rtstruct_worker`: every internal-grid voxel in and
+  around an ROI lies inside the contours of its plane exactly when it is in
+  the ROI. A 5 mm CT on a 1 mm internal grid gives five times the contour
+  planes of BRTO, and every CT slice centre is a contour plane.
+- Source Series Information matches the exported CT.
+- Two exports with different export grids share study and frame of
+  reference and have different series UIDs.
+- Tilted export: CT round trip as in P2 (IOP oblique, geometry within
+  rounding); BRTO contours lie in their image planes.
+- Sheared export: `Grid` index ↔ world with shear; IPP steps along S–I,
+  `GantryDetectorTilt` matches.
 
 ## 8. Determinism
 
@@ -523,16 +592,19 @@ check by the user.
 | P6 Skull base + posterior fossa | refine fossae, petrous ridges, clivus, sella → mastoids, cochleae → pituitary, chiasm → tentorium → cerebellum (folia: plan 59 §3.7), brainstem → cisterns | Plausible midline sagittal |
 | P7 Neck | C1–C7 + discs → canal + cord → airway → muscles → vessels → glands, larynx, oesophagus | Complete FOV, full OAR list |
 
-### P9 (later): RTSTRUCT per IHE-RO HDSS 👁
+### P9: export grid and HDSS 👁
 
 | Step | Content | Done when |
 |---|---|---|
-| 9.1 | Source Series Information Sequence (3006,004C) in the existing BRTO export | Test: item matches the CT series; missing values fail the export |
-| 9.2 | Label-only render pass; per-ROI source-plane grid (image orientation, 512² over the FOV, plane spacing aligned to the CT slice centres) | Labels on any grid without the HU cost; every CT slice centre is a plane |
-| 9.3 | HDSS RTSTRUCT encoding (§7.4); BRTO / HDSS / both in the form | Round trip through `rtstruct_worker` on the source planes; 3 mm CT + 1 mm contours |
-| 9.4 | (if wanted, §12) object orientation, sheared gantry-tilt grid | — |
+| 9.1 | UIDs: study, frame of reference and patient fixed per phantom; series/instances take salt + export settings (§7.4) | Test: two exports with different settings share study and frame of reference, differ in series |
+| 9.2 | Export grid presets (axial) in the export settings; the export renders on them; the recipe's grid becomes the internal grid (Preview/Quick); old recipes with *Head CT*/*Thick* load as internal *Preview* + that export preset | 5 mm export of a 1 mm phantom; slice centres on internal planes; warning for unaligned spacing |
+| 9.3 | Source Series Information Sequence (3006,004C) in the BRTO export; series descriptions with grid and profile | Test: item matches the CT series; missing values fail the export |
+| 9.4 | `render_labels`; HDSS RTSTRUCT encoding; *RT Structure Set: BRTO / HDSS* in the form | `render_labels` equals the full render; HDSS round trip on the internal planes; 5 mm CT + 1 mm contours |
+| 9.5 | *Tilted* export geometry (rotation angles) | CT and BRTO round trip with oblique IOP; HDSS planes stay axial |
+| 9.6 | Shear term in `Grid` (slice step vector, slab along the normal); *Sheared (gantry tilt)* export geometry. First check whether the series loader handles a sheared stack (§7.4, risk) | `Grid` tests with shear; IPP steps along S–I; `GantryDetectorTilt` set |
 
-Independent of the anatomy phases: it can be done at any point after P3.
+Independent of the anatomy phases. 9.1–9.4 give the HDSS use case on axial
+data; 9.5 and 9.6 add the geometry variants.
 
 ### P8: polish
 
@@ -572,27 +644,27 @@ export.
 
 Decided: no RT Plan/Dose (§1.2); scanner-like CT headers with
 `SyntheticData = YES` and `Manufacturer = "IHERO"` (§7.2); noise on by
-default (§5.4); HDSS contour export as P9 (§7.4); `CLOSEDPLANAR_XOR` is
+default (§5.4); export grid and HDSS contour export as P9 (§7.4); `CLOSEDPLANAR_XOR` is
 opt-in, `CLOSED_PLANAR` with nested holes is the default (§13.5).
 
-Open for P9 (HDSS). Answered from the reference writer: SPPC content and
-level, no per-contour image references, CT images still listed, Source
-Series Information Sequence, per-ROI grids, both profiles side by side.
+Decided for P9 (§7.4): internal grid (recipe) vs export grid (export
+settings, presets only); BRTO on the export grid or HDSS on the internal
+grid, one per export (several exports form one data set); study and frame
+of reference fixed per phantom; tilted and sheared export geometry; HDSS
+planes are always the internal grid, so the reference writer's orientation
+modes and *object orientation* are not needed; SEG stays on the export grid.
+
 Still open:
 
-1. **Object orientation.** Needed now, or later? It needs a local frame per
-   structure (centre + axes) in `StructureInfo`, which the anatomy builder
-   would have to supply for every ROI (an ellipsoid has one; a smooth union
-   of several shapes needs a chosen one).
-2. **Extra markers.** The reference also writes `QualityControlSubject = YES`
+1. **Extra markers.** The reference also writes `QualityControlSubject = YES`
    and `ContentQualification = RESEARCH`. Adopt them for all phantom
    objects, for the RTSTRUCT only, or not at all (the CT should look
    scanner-like, §7.2)?
-3. **SEG.** Should the Segmentation also get a "native resolution" option,
-   i.e. a SEG on the structure grid instead of the CT grid?
-4. **Gantry tilt.** The reference models it as a sheared CT grid. P2 left
-   that open (§13.3); P9 could add the shear to `Grid` at the same time,
-   since HDSS planes for a tilted CT are where it matters.
+2. **Sheared stacks in the viewer** (§7.4, risk): if the series loader does
+   not handle them, the fix is its own plan.
+3. **MR as the reference image** (its own plan, §10): it renders on the
+   internal grid, so HDSS contours compare against it the same way as
+   against the internal CT.
 
 ---
 
