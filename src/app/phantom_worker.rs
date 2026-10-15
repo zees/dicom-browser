@@ -60,9 +60,12 @@ impl DicomBrowserApp {
     /// recipe again focuses the tab it already has.
     pub(super) fn open_phantom_preview(&mut self, recipe: PhantomRecipe, ctx: &egui::Context) {
         let series_uid = format!("{PHANTOM_TAB_PREFIX}{}", recipe.fingerprint());
+        let label = tab_label(&recipe);
         if let Some(idx) = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == series_uid),
         ) {
+            // The same phantom, perhaps renamed since.
+            self.instance_tabs[idx].label = label;
             self.active_tab = idx;
             self.show_viewer = true;
             return;
@@ -77,7 +80,7 @@ impl DicomBrowserApp {
         };
         let viewer = MprViewer::new(patient_info_from_tag(&patient));
         let (idx, tab_id) = self.push_tab(ViewerTabInit {
-            label: format!("Phantom {seed}"),
+            label,
             detail: Some(format!(
                 "Synthetic phantom, recipe {}",
                 recipe.fingerprint()
@@ -102,9 +105,9 @@ impl DicomBrowserApp {
             .workers
             .insert(tab_id, CancelOnDrop(Arc::clone(&cancel)));
         let tx = self.task_tx.clone();
+        self.status = format!("Rendering {}…", recipe.title());
         let ctx = ctx.clone();
         std::thread::spawn(move || render_into_tab(recipe, tab_id, tx, ctx, cancel));
-        self.status = format!("Rendering phantom seed {seed}…");
     }
 }
 
@@ -125,6 +128,13 @@ impl DicomBrowserApp {
         std::thread::spawn(move || super::phantom_export::run_export(request, connection, ctx));
         self.status = "Exporting phantom…".to_owned();
     }
+}
+
+/// A phantom's viewer tab and ROI source: its name, or "Phantom N".
+fn tab_label(recipe: &PhantomRecipe) -> String {
+    recipe
+        .dicom_name()
+        .unwrap_or_else(|| format!("Phantom {}", recipe.seed()))
 }
 
 /// Render `recipe` and hand the result to tab `tab_id`. Stops early once
@@ -191,7 +201,7 @@ pub(super) fn render_into_tab(
     });
     ctx.request_repaint();
 
-    let label = format!("Phantom {}", recipe.seed());
+    let label = tab_label(&recipe);
     let source = StructureSource {
         modality: "PHANTOM".to_owned(),
         label: label.clone(),

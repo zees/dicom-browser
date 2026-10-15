@@ -277,6 +277,10 @@ pub(super) struct Header<'a> {
     settings: &'a PhantomExportSettings,
     pub uids: ExportUids,
     seed: u64,
+    /// The recipe's name, if it has one.
+    name: Option<String>,
+    /// The name, or "Phantom seed N".
+    title: String,
     fingerprint: String,
     anatomy_version: u32,
     date: String,
@@ -294,6 +298,8 @@ impl<'a> Header<'a> {
             settings,
             uids,
             seed: recipe.seed(),
+            name: recipe.dicom_name(),
+            title: recipe.title(),
             fingerprint: recipe.fingerprint(),
             anatomy_version: recipe.anatomy.version,
             date: now.format("%Y%m%d").to_string(),
@@ -301,8 +307,18 @@ impl<'a> Header<'a> {
         }
     }
 
-    pub fn study_description(&self) -> &'static str {
-        "Phantom head CT"
+    /// The phantom's name, or "Phantom head CT".
+    pub fn study_description(&self) -> &str {
+        self.name.as_deref().unwrap_or("Phantom head CT")
+    }
+
+    /// A series description: the phantom's title with `suffix`, cut to the
+    /// 64 characters of an LO value.
+    pub fn series_description(&self, suffix: &str) -> String {
+        format!("{}{suffix}", self.title)
+            .chars()
+            .take(crate::model::phantom::MAX_NAME_CHARS)
+            .collect()
     }
 
     /// Store-layout folder names for one series of this study.
@@ -390,10 +406,16 @@ impl<'a> Header<'a> {
             o,
             TAG_IMAGE_COMMENTS,
             VR::LT,
-            text(&format!(
-                "Synthetic phantom, seed {}, recipe {}",
-                self.seed, self.fingerprint
-            )),
+            text(&match &self.name {
+                Some(name) => format!(
+                    "Synthetic phantom \"{name}\", seed {}, recipe {}",
+                    self.seed, self.fingerprint
+                ),
+                None => format!(
+                    "Synthetic phantom, seed {}, recipe {}",
+                    self.seed, self.fingerprint
+                ),
+            }),
         );
         obj
     }
@@ -407,10 +429,6 @@ impl<'a> Header<'a> {
             text(&self.uids.frame_of_reference),
         );
         put(obj, TAG_POSITION_REFERENCE_INDICATOR, VR::LO, text(""));
-    }
-
-    pub fn seed(&self) -> u64 {
-        self.seed
     }
 
     /// Whether ROIs with holes get `CLOSEDPLANAR_XOR` contours.
@@ -451,7 +469,7 @@ impl<'a> CtSeries<'a> {
     }
 
     pub fn series_description(&self) -> String {
-        format!("Phantom seed {}", self.header.seed)
+        self.header.series_description("")
     }
 
     pub fn dirs(&self) -> Vec<String> {
@@ -1084,6 +1102,57 @@ mod tests {
         assert_eq!(text(TAG_STUDY_DATE), "20261015");
         assert!(text(TAG_SOP_INSTANCE_UID).starts_with("2.25."));
         assert!(text(TAG_SOP_INSTANCE_UID).len() <= 64);
+    }
+
+    /// A name goes into the study and series descriptions and the image
+    /// comments; it changes no UID. Without one the texts are the seed's.
+    #[test]
+    fn the_recipe_name_describes_the_export() {
+        let (recipe, out) = render(coarse);
+        let settings = settings();
+        let named = PhantomRecipe {
+            name: "Mets test".to_owned(),
+            ..recipe.clone()
+        };
+        let texts = |recipe: &PhantomRecipe| {
+            let (header, masks) = derived(&out, recipe, &settings);
+            let ct = CtSeries::new(&out.hu, &header, recipe);
+            let slice = ct.slice(0);
+            let seg = seg::build(&header, &ct, &masks, &out.structures).object;
+            let rts = rtstruct::build(&header, &ct, &masks, &out.structures).object;
+            let text = |obj: &DefaultDicomObject, tag: Tag| {
+                obj.element(tag)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim()
+                    .to_owned()
+            };
+            (
+                text(&slice, TAG_STUDY_DESCRIPTION),
+                text(&slice, TAG_SERIES_DESCRIPTION),
+                text(&seg, TAG_SERIES_DESCRIPTION),
+                text(&rts, TAG_SERIES_DESCRIPTION),
+                text(&slice, TAG_IMAGE_COMMENTS),
+                text(&slice, TAG_SOP_INSTANCE_UID),
+            )
+        };
+        let a = texts(&recipe);
+        assert_eq!(a.0, "Phantom head CT");
+        assert_eq!(a.1, "Phantom seed 3");
+        assert_eq!(a.2, "Phantom seed 3 segments");
+        assert_eq!(a.3, "Phantom seed 3 structures");
+        let b = texts(&named);
+        assert_eq!(b.0, "Mets test");
+        assert_eq!(b.1, "Mets test");
+        assert_eq!(b.2, "Mets test segments");
+        assert_eq!(b.3, "Mets test structures");
+        assert!(
+            b.4.starts_with("Synthetic phantom \"Mets test\", seed 3"),
+            "{}",
+            b.4
+        );
+        assert_eq!(a.5, b.5, "renaming keeps the deterministic UIDs");
     }
 
     /// Header, CT series and ROI masks of a 4 mm render.

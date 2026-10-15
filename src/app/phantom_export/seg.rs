@@ -75,7 +75,7 @@ pub(super) fn build(
     let uids = &header.uids;
     let (nx, ny) = (g.nx(), g.ny());
     let frame_len = nx * ny;
-    let description = format!("Phantom seed {} segments", header.seed());
+    let description = header.series_description(" segments");
 
     // Frames, segment by segment, slice by slice; bits packed across frame
     // boundaries, least significant bit first.

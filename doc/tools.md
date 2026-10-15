@@ -151,6 +151,8 @@ Not covered: burned-in text is never removed (only defacing changes pixel data),
 
 Opened from **Tools → Generate Phantom...**. Builds a synthetic head CT from a seed (clearly marked as synthetic, never patient data), previews it in an MPR tab and exports it as a DICOM CT series, optionally with a Segmentation and an RT Structure Set of its ROIs. *Save recipe…* / *Load recipe…* store everything that reproduces a phantom as JSON.
 
+**Name** (optional, up to 48 characters) labels the phantom: it becomes the viewer tab's title, the default file name for *Save recipe…* and zip exports, and the Study Description of an export, whose CT, SEG and RT Structure Set series are described as *name*, *name segments* and *name structures*. Without a name these read *Phantom seed N* (Study Description *Phantom head CT*). The name is saved with the recipe but does not change the phantom: renaming keeps the same image and, with *Same UIDs on every export*, the same UIDs. The patient name is set separately in *Export DICOM*.
+
 ### Brain metastases
 
 The collapsible **Brain metastases** section puts lesions into the brain, as test data for radiosurgery planning, multi-lesion DVHs and contour import/export.

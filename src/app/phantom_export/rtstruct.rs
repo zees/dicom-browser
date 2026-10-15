@@ -99,7 +99,7 @@ pub(super) fn build(
     structures: &[StructureInfo],
 ) -> Extra {
     let uids = &header.uids;
-    let description = format!("Phantom seed {} structures", header.seed());
+    let description = header.series_description(" structures");
     let rois: Vec<(&StructureInfo, RoiContours)> = masks
         .par_iter()
         .filter_map(|m| {

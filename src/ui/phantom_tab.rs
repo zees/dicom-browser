@@ -10,7 +10,8 @@ use egui::RichText;
 use phantom::{Kernel, PhantomParams};
 
 use crate::model::phantom::{
-    GridPreset, PhantomExportSettings, PhantomRecipe, default_patient_id, default_patient_name,
+    GridPreset, MAX_NAME_FORM_CHARS, PhantomExportSettings, PhantomRecipe, default_patient_id,
+    default_patient_name,
 };
 
 mod metastases;
@@ -138,7 +139,7 @@ impl PhantomTab {
     }
 
     pub fn context_label(&self) -> String {
-        format!("Phantom seed {}", self.recipe.seed())
+        self.recipe.title()
     }
 
     pub fn show_inline(&mut self, ui: &mut egui::Ui) -> Option<PhantomRequest> {
@@ -155,6 +156,7 @@ impl PhantomTab {
                 });
                 ui.add_space(4.0);
 
+                self.name_row(ui);
                 self.seed_row(ui);
                 ui.add_space(4.0);
                 egui::CollapsingHeader::new("Anatomy parameters")
@@ -211,6 +213,25 @@ impl PhantomTab {
                 ));
             });
         request
+    }
+
+    fn name_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            let hint = format!("Phantom seed {}", self.recipe.seed());
+            ui.add(
+                egui::TextEdit::singleline(&mut self.recipe.name)
+                    .id_salt("phantom_name")
+                    .hint_text(hint)
+                    .char_limit(MAX_NAME_FORM_CHARS)
+                    .desired_width(280.0),
+            )
+            .on_hover_text(
+                "Optional. Shown on the viewer tab, written as the study and series \
+                 descriptions of an export and saved with the recipe. It does not \
+                 change the phantom.",
+            );
+        });
     }
 
     fn seed_row(&mut self, ui: &mut egui::Ui) {
@@ -325,7 +346,7 @@ impl PhantomTab {
 
     fn save_recipe(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .set_file_name(format!("phantom_seed_{}.json", self.recipe.seed()))
+            .set_file_name(format!("{}.json", self.recipe.file_stem()))
             .add_filter("Phantom recipe", &["json"])
             .save_file()
         else {
@@ -463,14 +484,13 @@ impl PhantomTab {
     }
 
     fn pick_destination(&self) -> Option<ExportDestination> {
-        let seed = self.recipe.seed();
         match self.destination {
             DestinationKind::Folder => rfd::FileDialog::new()
                 .set_title("Export phantom into folder")
                 .pick_folder()
                 .map(ExportDestination::Folder),
             DestinationKind::Zip => rfd::FileDialog::new()
-                .set_file_name(format!("phantom_seed_{seed}.zip"))
+                .set_file_name(format!("{}.zip", self.recipe.file_stem()))
                 .add_filter("Zip archive", &["zip"])
                 .save_file()
                 .map(ExportDestination::Zip),

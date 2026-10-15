@@ -79,11 +79,22 @@ fn ct_grid(bounds: &Aabb, slice_mm: f64) -> Grid {
     )
 }
 
+/// Longest phantom name: a DICOM LO value. The exports append a suffix to
+/// it for the SEG and RTSTRUCT series, so the form keeps it shorter
+/// ([`MAX_NAME_FORM_CHARS`]).
+pub const MAX_NAME_CHARS: usize = 64;
+/// Longest name the form accepts: room for " segments" / " structures".
+pub const MAX_NAME_FORM_CHARS: usize = 48;
+
 /// Everything that reproduces a phantom exactly: anatomy, grid and CT
 /// settings. Saved and loaded as JSON.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PhantomRecipe {
+    /// What the user calls this phantom; empty: none. A label only: it is
+    /// not part of the [`fingerprint`](Self::fingerprint).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
     pub anatomy: PhantomParams,
     pub grid: GridPreset,
     pub ct: CtParams,
@@ -102,9 +113,56 @@ impl PhantomRecipe {
     }
 
     /// A short stable fingerprint: the same recipe gives the same phantom.
+    /// The name is left out, so renaming a phantom keeps its identity (its
+    /// preview tab, its deterministic UIDs).
     pub fn fingerprint(&self) -> String {
-        let json = serde_json::to_vec(self).unwrap_or_default();
+        let json = if self.name.is_empty() {
+            serde_json::to_vec(self)
+        } else {
+            serde_json::to_vec(&Self {
+                name: String::new(),
+                ..self.clone()
+            })
+        }
+        .unwrap_or_default();
         hex::encode(&Sha256::digest(&json)[..8])
+    }
+
+    /// The name as it may go into a DICOM LO value (64 characters, no
+    /// backslash or control characters), trimmed; `None` when there is none.
+    pub fn dicom_name(&self) -> Option<String> {
+        let clean: String = self
+            .name
+            .chars()
+            .filter(|c| *c != '\\' && !c.is_control())
+            .collect();
+        let clean = clean.trim();
+        (!clean.is_empty()).then(|| clean.chars().take(MAX_NAME_CHARS).collect())
+    }
+
+    /// What the phantom is called on screen and in exports: its name, or
+    /// "Phantom seed N".
+    pub fn title(&self) -> String {
+        self.dicom_name()
+            .unwrap_or_else(|| format!("Phantom seed {}", self.seed()))
+    }
+
+    /// A file name stem for the recipe: the name with anything a file system
+    /// might object to replaced, or `phantom_seed_N`.
+    pub fn file_stem(&self) -> String {
+        match self.dicom_name() {
+            Some(name) => name
+                .chars()
+                .map(|c| {
+                    if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect(),
+            None => format!("phantom_seed_{}", self.seed()),
+        }
     }
 
     pub fn to_json(&self) -> String {
@@ -364,6 +422,31 @@ mod tests {
         assert_eq!(r.fingerprint(), r.clone().fingerprint());
         assert_ne!(r.fingerprint(), PhantomRecipe::from_seed(18).fingerprint());
         assert!(PhantomRecipe::from_json("{ nope").is_err());
+    }
+
+    #[test]
+    fn the_name_labels_but_does_not_identify() {
+        let unnamed = PhantomRecipe::from_seed(17);
+        // An unnamed recipe writes no name: its JSON and fingerprint are
+        // what they were before names existed.
+        assert!(!unnamed.to_json().contains("\"name\""));
+        assert_eq!(unnamed.title(), "Phantom seed 17");
+        assert_eq!(unnamed.file_stem(), "phantom_seed_17");
+        assert_eq!(unnamed.dicom_name(), None);
+
+        let named = PhantomRecipe {
+            name: "  Brain mets \\ test/1 ".to_owned(),
+            ..unnamed.clone()
+        };
+        assert_eq!(named.fingerprint(), unnamed.fingerprint());
+        assert_eq!(PhantomRecipe::from_json(&named.to_json()).unwrap(), named);
+        assert_eq!(named.title(), "Brain mets  test/1");
+        assert_eq!(named.file_stem(), "Brain_mets__test_1");
+        let long = PhantomRecipe {
+            name: "x".repeat(100),
+            ..unnamed
+        };
+        assert_eq!(long.dicom_name().unwrap().len(), MAX_NAME_CHARS);
     }
 
     #[test]
