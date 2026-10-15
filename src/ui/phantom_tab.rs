@@ -1,10 +1,17 @@
 //! *Tools → Generate Phantom…* (plan-58 §6.1): the form that sets up a
-//! synthetic head phantom and opens it in an MPR tab.
+//! synthetic head phantom, opens it in an MPR tab and exports it as DICOM.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 
 use egui::RichText;
 use phantom::{Kernel, PhantomParams};
 
-use crate::model::phantom::{GridPreset, PhantomRecipe};
+use crate::model::phantom::{
+    GridPreset, PhantomExportSettings, PhantomRecipe, default_patient_id, default_patient_name,
+};
 
 /// Seeds the dice draws stay below this, so names like `PHANTOM^SEED_123456`
 /// stay short. Any `u64` can still be typed in.
@@ -17,6 +24,57 @@ const DEFAULT_NOISE_HU: f32 = 4.0;
 pub enum PhantomRequest {
     /// Render the recipe into a new MPR tab.
     Preview(PhantomRecipe),
+    /// Render the recipe and write it as a DICOM CT series.
+    Export(PhantomExportRequest),
+}
+
+/// Where an export goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportDestination {
+    Folder(PathBuf),
+    Zip(PathBuf),
+    /// The active browser tab's connection: a folder store, C-STORE or
+    /// STOW-RS, whatever it is.
+    ActiveConnection,
+}
+
+/// An export job, handed to the app (which owns the connections).
+pub struct PhantomExportRequest {
+    pub recipe: PhantomRecipe,
+    pub settings: PhantomExportSettings,
+    pub destination: ExportDestination,
+    /// Progress back to this tab.
+    pub reply: Sender<ExportEvent>,
+    /// Set when the tab closes or a new export replaces this one.
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// Progress of an export, sent by the worker.
+pub enum ExportEvent {
+    Progress {
+        label: String,
+        fraction: f32,
+    },
+    Done {
+        written: usize,
+        failed: usize,
+        location: String,
+    },
+    Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DestinationKind {
+    Folder,
+    Zip,
+    ActiveConnection,
+}
+
+enum ExportState {
+    Idle,
+    Running { label: String, fraction: f32 },
+    Done(String),
+    Failed(String),
 }
 
 pub struct PhantomTab {
@@ -25,6 +83,18 @@ pub struct PhantomTab {
     noise_sigma_when_on: f32,
     /// Outcome of the last recipe load or save.
     status: Option<Result<String, String>>,
+    export: PhantomExportSettings,
+    destination: DestinationKind,
+    export_state: ExportState,
+    export_rx: Option<Receiver<ExportEvent>>,
+    export_cancel: Arc<AtomicBool>,
+}
+
+impl Drop for PhantomTab {
+    fn drop(&mut self) {
+        // Closing the tab stops a running export.
+        self.export_cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Default for PhantomTab {
@@ -39,9 +109,27 @@ impl PhantomTab {
         let recipe = PhantomRecipe::from_seed(random_seed());
         Self {
             noise_sigma_when_on: recipe.ct.noise_sigma_hu.max(DEFAULT_NOISE_HU),
+            export: PhantomExportSettings::for_seed(recipe.seed()),
             recipe,
             status: None,
+            destination: DestinationKind::Folder,
+            export_state: ExportState::Idle,
+            export_rx: None,
+            export_cancel: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Switch to another seed's anatomy. A patient name or id still at the
+    /// old seed's default follows the seed; an edited one stays.
+    fn set_seed(&mut self, seed: u64) {
+        let old = self.recipe.seed();
+        if self.export.patient_name == default_patient_name(old) {
+            self.export.patient_name = default_patient_name(seed);
+        }
+        if self.export.patient_id == default_patient_id(old) {
+            self.export.patient_id = default_patient_id(seed);
+        }
+        self.recipe.anatomy = PhantomParams::from_seed(seed);
     }
 
     pub fn context_label(&self) -> String {
@@ -49,6 +137,7 @@ impl PhantomTab {
     }
 
     pub fn show_inline(&mut self, ui: &mut egui::Ui) -> Option<PhantomRequest> {
+        self.poll_export(ui.ctx());
         let mut request = None;
         egui::ScrollArea::vertical()
             .id_salt("phantom_tab")
@@ -95,6 +184,15 @@ impl PhantomTab {
                     }
                     None => {}
                 }
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new("Export DICOM")
+                    .id_salt("phantom_export")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        if let Some(r) = self.export_section(ui) {
+                            request = Some(r);
+                        }
+                    });
                 ui.add_space(4.0);
                 ui.weak(format!(
                     "Anatomy v{} · recipe {}",
@@ -118,7 +216,7 @@ impl PhantomTab {
                 seed = random_seed();
             }
             if changed || rolled {
-                self.recipe.anatomy = PhantomParams::from_seed(seed);
+                self.set_seed(seed);
                 self.status = None;
             }
             let pristine = self.recipe.anatomy == PhantomParams::from_seed(seed);
@@ -199,6 +297,7 @@ impl PhantomTab {
                     if recipe.ct.noise_sigma_hu > 0.0 {
                         self.noise_sigma_when_on = recipe.ct.noise_sigma_hu;
                     }
+                    self.set_seed(recipe.seed());
                     self.recipe = recipe;
                     format!("Loaded {}", path.display())
                 }),
@@ -218,6 +317,185 @@ impl PhantomTab {
                 .map(|_| format!("Saved {}", path.display()))
                 .map_err(|e| format!("Writing {}: {e}", path.display())),
         );
+    }
+}
+
+impl PhantomTab {
+    fn export_section(&mut self, ui: &mut egui::Ui) -> Option<PhantomRequest> {
+        let running = matches!(self.export_state, ExportState::Running { .. });
+        egui::Grid::new("phantom_export_grid")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Patient name");
+                ui.text_edit_singleline(&mut self.export.patient_name);
+                ui.end_row();
+                ui.label("Patient ID");
+                ui.text_edit_singleline(&mut self.export.patient_id);
+                ui.end_row();
+
+                ui.label("Destination");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut self.destination, DestinationKind::Folder, "Folder…");
+                    ui.radio_value(&mut self.destination, DestinationKind::Zip, "Zip file…");
+                    ui.radio_value(
+                        &mut self.destination,
+                        DestinationKind::ActiveConnection,
+                        "Active connection",
+                    )
+                    .on_hover_text(
+                        "Store into the connection of the active browser tab \
+                         (folder, C-STORE or STOW-RS)",
+                    );
+                });
+                ui.end_row();
+
+                ui.label("Pixel data");
+                ui.horizontal(|ui| {
+                    ui.radio_value(
+                        &mut self.export.signed_pixels,
+                        false,
+                        "Unsigned, intercept −1024",
+                    )
+                    .on_hover_text("The most common CT encoding");
+                    ui.radio_value(&mut self.export.signed_pixels, true, "Signed, intercept 0");
+                });
+                ui.end_row();
+
+                ui.label("UIDs");
+                ui.checkbox(
+                    &mut self.export.deterministic_uids,
+                    "Same UIDs on every export of this recipe",
+                )
+                .on_hover_text(
+                    "For test fixtures. Off: every export gets new UIDs, so two \
+                     exports of one seed can live in the same archive.",
+                );
+                ui.end_row();
+            });
+        ui.weak(format!(
+            "Grid: {} — marked SyntheticData = YES, manufacturer IHERO",
+            self.recipe.grid.label()
+        ));
+
+        let mut request = None;
+        ui.horizontal(|ui| {
+            let ready = !self.export.patient_name.trim().is_empty()
+                && !self.export.patient_id.trim().is_empty();
+            if ui
+                .add_enabled(!running && ready, egui::Button::new("💾 Export…"))
+                .on_disabled_hover_text(if running {
+                    "An export is running"
+                } else {
+                    "Patient name and ID are required"
+                })
+                .clicked()
+                && let Some(destination) = self.pick_destination()
+            {
+                request = Some(PhantomRequest::Export(self.start_export(destination)));
+            }
+            if running && ui.button("Cancel").clicked() {
+                self.export_cancel.store(true, Ordering::Relaxed);
+                self.export_rx = None;
+                self.export_state = ExportState::Failed("Export cancelled.".to_owned());
+            }
+        });
+        match &self.export_state {
+            ExportState::Idle => {}
+            ExportState::Running { label, fraction } => {
+                ui.add(
+                    egui::ProgressBar::new(*fraction)
+                        .text(format!("{label}… {:.0} %", fraction * 100.0))
+                        .animate(true),
+                );
+            }
+            ExportState::Done(msg) => {
+                ui.label(format!("✔ {msg}"));
+            }
+            ExportState::Failed(msg) => {
+                ui.colored_label(ui.visuals().error_fg_color, msg);
+            }
+        }
+        request
+    }
+
+    fn pick_destination(&self) -> Option<ExportDestination> {
+        let seed = self.recipe.seed();
+        match self.destination {
+            DestinationKind::Folder => rfd::FileDialog::new()
+                .set_title("Export phantom into folder")
+                .pick_folder()
+                .map(ExportDestination::Folder),
+            DestinationKind::Zip => rfd::FileDialog::new()
+                .set_file_name(format!("phantom_seed_{seed}.zip"))
+                .add_filter("Zip archive", &["zip"])
+                .save_file()
+                .map(ExportDestination::Zip),
+            DestinationKind::ActiveConnection => Some(ExportDestination::ActiveConnection),
+        }
+    }
+
+    fn start_export(&mut self, destination: ExportDestination) -> PhantomExportRequest {
+        // A fresh flag per export: cancelling one never reaches the next.
+        self.export_cancel.store(true, Ordering::Relaxed);
+        self.export_cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.export_rx = Some(rx);
+        self.export_state = ExportState::Running {
+            label: "Starting".to_owned(),
+            fraction: 0.0,
+        };
+        PhantomExportRequest {
+            recipe: self.recipe.clone(),
+            settings: self.export.clone(),
+            destination,
+            reply: tx,
+            cancel: Arc::clone(&self.export_cancel),
+        }
+    }
+
+    fn poll_export(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.export_rx else {
+            return;
+        };
+        let mut finished = false;
+        loop {
+            match rx.try_recv() {
+                Ok(ExportEvent::Progress { label, fraction }) => {
+                    self.export_state = ExportState::Running { label, fraction };
+                }
+                Ok(ExportEvent::Done {
+                    written,
+                    failed,
+                    location,
+                }) => {
+                    self.export_state = ExportState::Done(if failed == 0 {
+                        format!("{written} images written to {location}")
+                    } else {
+                        format!("{written} images written to {location}, {failed} failed")
+                    });
+                    finished = true;
+                }
+                Ok(ExportEvent::Failed(e)) => {
+                    self.export_state = ExportState::Failed(format!("Export failed: {e}"));
+                    finished = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if matches!(self.export_state, ExportState::Running { .. }) {
+                        self.export_state =
+                            ExportState::Failed("Export stopped unexpectedly.".to_owned());
+                    }
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if finished {
+            self.export_rx = None;
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
     }
 }
 

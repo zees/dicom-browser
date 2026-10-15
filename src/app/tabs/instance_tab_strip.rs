@@ -37,6 +37,8 @@ pub(in crate::app) enum TabAction {
     },
     /// Render a phantom into a new MPR tab (plan-58 §6.2).
     PhantomPreview(Box<crate::model::phantom::PhantomRecipe>),
+    /// Render a phantom and export it as DICOM (plan-58 §7).
+    PhantomExport(Box<crate::ui::phantom_tab::PhantomExportRequest>),
     StartDelete {
         tab_idx: usize,
         request: crate::ui::delete_tab::ConfirmedDelete,

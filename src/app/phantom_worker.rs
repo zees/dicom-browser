@@ -17,7 +17,9 @@ use super::DicomBrowserApp;
 use super::tab_ids::CancelOnDrop;
 use super::tree_actions::patient_info_from_tag;
 use super::types::{PatientTag, TabContent, TabGroup, TabId, TaskResult, ViewerTabInit};
-use crate::model::phantom::{PhantomRecipe, to_image_volume, to_structures};
+use crate::model::phantom::{
+    PhantomRecipe, default_patient_id, default_patient_name, to_image_volume, to_structures,
+};
 use crate::model::structures::StructureSource;
 use crate::ui::mpr_viewer::MprViewer;
 use crate::ui::phantom_tab::PhantomTab;
@@ -68,8 +70,8 @@ impl DicomBrowserApp {
 
         let seed = recipe.seed();
         let patient = PatientTag {
-            id: format!("PH-{seed}"),
-            name: format!("PHANTOM^SEED_{seed}"),
+            id: default_patient_id(seed),
+            name: default_patient_name(seed),
             birth_date: String::new(),
             sex: String::new(),
         };
@@ -103,6 +105,25 @@ impl DicomBrowserApp {
         let ctx = ctx.clone();
         std::thread::spawn(move || render_into_tab(recipe, tab_id, tx, ctx, cancel));
         self.status = format!("Rendering phantom seed {seed}…");
+    }
+}
+
+impl DicomBrowserApp {
+    /// Start a phantom export. The active connection is resolved now, so an
+    /// export keeps its target even if the user switches browser tabs.
+    pub(super) fn start_phantom_export(
+        &mut self,
+        request: crate::ui::phantom_tab::PhantomExportRequest,
+        ctx: &egui::Context,
+    ) {
+        let connection = self.browser_tabs.get(self.active_browser).and_then(|t| {
+            t.backend
+                .as_ref()
+                .map(|be| (Arc::clone(be), t.address.clone()))
+        });
+        let ctx = ctx.clone();
+        std::thread::spawn(move || super::phantom_export::run_export(request, connection, ctx));
+        self.status = "Exporting phantom…".to_owned();
     }
 }
 

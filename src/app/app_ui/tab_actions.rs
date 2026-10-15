@@ -538,6 +538,9 @@ impl DicomBrowserApp {
                 TabAction::PhantomPreview(recipe) => {
                     self.open_phantom_preview(*recipe, ui.ctx());
                 }
+                TabAction::PhantomExport(request) => {
+                    self.start_phantom_export(*request, ui.ctx());
+                }
                 TabAction::StartExtraction { tab_idx, request } => {
                     use crate::app::extract_data_worker::{
                         ScopeRequest, parse_tag_string, run_extraction,

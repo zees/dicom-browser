@@ -24,6 +24,7 @@ mod kos_worker;
 mod local_files;
 mod navigation;
 mod object_download;
+mod phantom_export;
 mod phantom_worker;
 mod recent_dialog;
 mod recent_items;

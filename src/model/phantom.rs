@@ -116,6 +116,47 @@ impl PhantomRecipe {
     }
 }
 
+/// What a DICOM export writes besides the image itself (plan-58 §7).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhantomExportSettings {
+    pub patient_name: String,
+    pub patient_id: String,
+    /// Signed pixels with intercept 0, instead of the more common unsigned
+    /// pixels with intercept −1024.
+    pub signed_pixels: bool,
+    /// Derive every UID from the recipe alone, so the same recipe always
+    /// exports the same UIDs (test fixtures). Otherwise each export gets fresh
+    /// UIDs and two exports of one seed can share an archive.
+    pub deterministic_uids: bool,
+}
+
+impl Default for PhantomExportSettings {
+    fn default() -> Self {
+        Self::for_seed(0)
+    }
+}
+
+impl PhantomExportSettings {
+    /// Clearly synthetic patient identity for a seed.
+    pub fn for_seed(seed: u64) -> Self {
+        Self {
+            patient_name: default_patient_name(seed),
+            patient_id: default_patient_id(seed),
+            signed_pixels: false,
+            deterministic_uids: false,
+        }
+    }
+}
+
+pub fn default_patient_name(seed: u64) -> String {
+    format!("PHANTOM^SEED_{seed}")
+}
+
+pub fn default_patient_id(seed: u64) -> String {
+    format!("PH-{seed}")
+}
+
 /// The rendered HU volume as the viewer's [`ImageVolume`]. The layouts match
 /// (`i` fastest = last index of `[nz, ny, nx]`), so this is one conversion
 /// pass to `f32`.

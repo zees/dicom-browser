@@ -1,6 +1,6 @@
 # Plan 58 — Procedural head phantom (synthetic CT, later MR)
 
-Status: **P0 and P1 implemented** (see §13 for where the code departs from the text). Replaces the stand-alone "image-data-generator" plan
+Status: **P0, P1 and P2 implemented** (see §13 for where the code departs from the text). Replaces the stand-alone "image-data-generator" plan
 (three `phantom-*` crates, NRRD output, 3D Slicer for inspection). The
 generator is built **inside this repository**. The MPR viewer, the structure
 display, the DICOM writer paths and the backends it needs already exist here.
@@ -562,3 +562,45 @@ grid 194 × 224 × 285, ~4 s; white matter 28 ± 4 HU, ventricles ~10 HU, brain
    left out.
 
 Logs: `[PHANTOM]` lines in `<config_dir>/logs/`.
+
+### 13.3 P2 (CT export)
+
+- `app/phantom_export.rs`: `CtSeries::slice(k)` builds one CT Image Storage
+  instance (explicit VR LE). `ExportUids` derives every UID as `2.25.` +
+  sha256(recipe fingerprint ‖ salt ‖ role ‖ index). The salt is random per
+  export, or 0 with "same UIDs on every export". Destinations: folder
+  (`write_atomic`, store layout `PatientStudySeries`, files `CT_0001.dcm`…),
+  zip (staged in temp, then `run_zip`), or the active connection
+  (`store_shard` in the backend's chunk size).
+- The export renders on the form's grid preset, so pick *Head CT* or *Thick*
+  for scanner-like data. Head CT holds ~1.5 GB at the peak (f32 HU + noise
+  field + labels); rendering in slabs is a P8 performance item.
+- `seg_worker::load_series_volume` was split out of `load_source_volume`, so
+  the round-trip tests load an exported series exactly the way a viewer does.
+- **Not done:** a *Custom* grid preset (matrix, FOV, thickness, increment,
+  oblique IOP) in the form. Oblique export is tested at the code level only.
+  True **gantry tilt** (a sheared stack: slices shifted along z while the
+  image plane is tilted) cannot be expressed by `Grid`, which allows only
+  rotations. It needs a shear term in `Grid` and is left open.
+
+### 13.4 P2 manual check (pending)
+
+1. Phantom form → **Export DICOM** section: patient name/ID default to
+   `PHANTOM^SEED_<n>` / `PH-<n>` and follow the seed (🎲) until edited.
+2. Grid *Thick — 512², 5 mm*, destination **Folder…**: progress
+   "Rendering… / Writing…", then "N images written to <folder>". The folder
+   holds `<patient>/<study>/<series>/CT_0001.dcm …`.
+3. Open that folder as a connection (or drop the files into an open one).
+   The series appears under `PHANTOM^SEED_<n>` and opens in MPR with the
+   same anatomy as the preview, window 40/80, HFS orientation labels.
+4. Attribute view of one instance: `SyntheticData = YES`,
+   `ImageType ORIGINAL\PRIMARY\AXIAL`, Manufacturer `IHERO`, kernel name,
+   rescale intercept −1024, window presets BRAIN/BONE.
+5. **Zip file…** gives an archive with the same tree inside.
+6. **Active connection** with a folder connection active: the series shows up
+   in the tree (after the change feed or a refresh). With a DIMSE/DICOMweb
+   connection: it is stored there, and failures are counted in the message.
+7. Export the same seed twice without "Same UIDs": two separate series, no
+   collision. With it ticked, the second export overwrites the first.
+8. Close the phantom form during an export: the export stops (log line
+   "export cancelled" or no further files).

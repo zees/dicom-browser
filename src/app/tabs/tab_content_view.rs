@@ -275,8 +275,14 @@ pub(super) fn show_active_tab_content(
             }
             TabContent::Phantom { viewer } => {
                 use crate::ui::phantom_tab::PhantomRequest;
-                if let Some(PhantomRequest::Preview(recipe)) = viewer.show_inline(ui) {
-                    actions.push(TabAction::PhantomPreview(Box::new(recipe)));
+                match viewer.show_inline(ui) {
+                    Some(PhantomRequest::Preview(recipe)) => {
+                        actions.push(TabAction::PhantomPreview(Box::new(recipe)));
+                    }
+                    Some(PhantomRequest::Export(request)) => {
+                        actions.push(TabAction::PhantomExport(Box::new(request)));
+                    }
+                    None => {}
                 }
             }
             TabContent::Anonymize { viewer, .. } => {
