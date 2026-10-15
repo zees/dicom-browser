@@ -59,7 +59,7 @@ pub(super) fn pituitary_fossa(f: &Frame) -> Sdf {
 }
 
 /// The brainstem: midbrain with the cerebral peduncles, pons, medulla.
-fn brainstem(f: &Frame) -> Sdf {
+pub(super) fn brainstem(f: &Frame) -> Sdf {
     Sdf::tube(&[
         (f.at(0.0, 22.0, -4.0), 9.0),
         (f.at(0.0, 24.0, -12.0), 10.5),
@@ -190,33 +190,63 @@ fn folia(f: &Frame, p: &PhantomParams, region: &Sdf) -> Folia {
 /// The cerebellar cortex is thin: about a millimetre.
 const CEREBELLAR_CORTEX_MM: f32 = 0.9;
 
+/// The cerebellum's outline, the tentorium and the cisterns: the tree's
+/// shapes, and what metastases keep to or clear of.
+pub(super) struct Fossa {
+    pub(super) cerebellum: Sdf,
+    pub(super) tentorium: Sdf,
+    pub(super) cisterns: Sdf,
+    pub(super) magna: Sdf,
+    pub(super) ventricle_4: Sdf,
+}
+
+impl Fossa {
+    pub(super) fn new(f: &Frame) -> Self {
+        let (pf, channel) = posterior_fossa_parts(f);
+        let stem = brainstem(f);
+        // Dura over the posterior fossa's roof, open round the brainstem
+        // (tentorial notch). 2.2 mm, so it survives a 2 mm grid.
+        let tentorium = pf
+            .clone()
+            .shell(1.1)
+            .intersect(Sdf::half_space(Vec3::NEG_Z, -f.at(0.0, 0.0, -22.0).z))
+            .subtract(channel.offset(3.0));
+        // CSF spaces: the suprasellar cistern above the sella; the cisterna
+        // magna behind the medulla, under the cerebellum.
+        let cisterns = Sdf::ellipsoid(f.at(0.0, -6.0, -16.0), f.at(14.0, 12.0, 6.0));
+        let magna = Sdf::ellipsoid(f.at(0.0, 56.0, -50.0), f.at(13.0, 12.0, 7.0));
+        // Behind the brainstem, attached to it (the fourth ventricle, carved
+        // first, lies between them); in front of the brainstem only CSF.
+        let cerebellum = pf
+            .offset(-1.8)
+            .subtract(stem.offset(0.8))
+            .subtract(Sdf::ellipsoid(
+                f.at(0.0, 10.0, -30.0),
+                f.at(22.0, 16.0, 40.0),
+            ))
+            .subtract(magna.clone());
+        Self {
+            cerebellum,
+            tentorium,
+            cisterns,
+            magna,
+            ventricle_4: Sdf::ellipsoid(f.at(0.0, 39.0, -38.0), f.at(7.0, 3.5, 7.0)),
+        }
+    }
+}
+
 /// Under the brain, ahead of the cerebral sulci and white matter, in this
-/// order.
-pub(super) fn infratentorial(f: &Frame, p: &PhantomParams) -> Vec<Node> {
-    let (pf, channel) = posterior_fossa_parts(f);
+/// order. `edema` is the metastases' oedema, if any (plan-60 §5.1).
+pub(super) fn infratentorial(f: &Frame, p: &PhantomParams, edema: Option<Sdf>) -> Vec<Node> {
+    let (pf, _) = posterior_fossa_parts(f);
     let stem = brainstem(f);
-    // Dura over the posterior fossa's roof, open round the brainstem
-    // (tentorial notch). 2.2 mm, so it survives a 2 mm grid.
-    let tentorium = pf
-        .clone()
-        .shell(1.1)
-        .intersect(Sdf::half_space(Vec3::NEG_Z, -f.at(0.0, 0.0, -22.0).z))
-        .subtract(channel.offset(3.0));
-    // CSF spaces: the suprasellar cistern above the sella; the cisterna
-    // magna behind the medulla, under the cerebellum.
-    let cisterns = Sdf::ellipsoid(f.at(0.0, -6.0, -16.0), f.at(14.0, 12.0, 6.0));
-    let magna = Sdf::ellipsoid(f.at(0.0, 56.0, -50.0), f.at(13.0, 12.0, 7.0));
-    // Behind the brainstem, attached to it (the fourth ventricle, carved
-    // first, lies between them); in front of the brainstem only CSF.
-    let cerebellum = pf
-        .clone()
-        .offset(-1.8)
-        .subtract(stem.clone().offset(0.8))
-        .subtract(Sdf::ellipsoid(
-            f.at(0.0, 10.0, -30.0),
-            f.at(22.0, 16.0, 40.0),
-        ))
-        .subtract(magna.clone());
+    let Fossa {
+        cerebellum,
+        tentorium,
+        cisterns,
+        magna,
+        ventricle_4,
+    } = Fossa::new(f);
     let folia: Arc<dyn Pattern> = Arc::new(folia(f, p, &pf));
     // The posterior fossa is one container, its own label the CSF round
     // brainstem and cerebellum: a point of the cerebrum pays for one test,
@@ -236,18 +266,8 @@ pub(super) fn infratentorial(f: &Frame, p: &PhantomParams) -> Vec<Node> {
             posterior_fossa(f),
         )
         .children([
-            Node::new(
-                "cisterna_magna",
-                "Cisterna magna",
-                Tissue::Csf,
-                magna.clone(),
-            ),
-            Node::new(
-                "ventricle_4",
-                "Fourth ventricle",
-                Tissue::Csf,
-                Sdf::ellipsoid(f.at(0.0, 39.0, -38.0), f.at(7.0, 3.5, 7.0)),
-            ),
+            Node::new("cisterna_magna", "Cisterna magna", Tissue::Csf, magna),
+            Node::new("ventricle_4", "Fourth ventricle", Tissue::Csf, ventricle_4),
             Node::new("brainstem", "Brainstem", Tissue::WhiteMatter, stem).tg263(C_BRAINSTEM),
             Node::new("cerebellum", "Cerebellum", Tissue::GrayMatter, cerebellum)
                 .tg263(C_CEREBELLUM)
@@ -266,7 +286,11 @@ pub(super) fn infratentorial(f: &Frame, p: &PhantomParams) -> Vec<Node> {
                             pattern: folia,
                             t: CEREBELLAR_CORTEX_MM,
                         }),
-                    ),
+                    )
+                    // Counted into the cerebral oedema's ROI: one `Edema`.
+                    .children(edema.map(|sdf| {
+                        Node::new("edema_cerebellum", "Edema", Tissue::Edema, sdf).part_of("edema")
+                    })),
                 ]),
         ]),
     ]

@@ -107,17 +107,24 @@ pub fn roi_masks(labels: &Volume<u16>, structures: &[StructureInfo]) -> Vec<RoiM
         .collect()
 }
 
-/// Whether `label` is `root` or lies below it.
-fn in_subtree(label: StructureId, root: StructureId, structures: &[StructureInfo]) -> bool {
+/// Whether `label` is `root` or lies below it, counting a structure that is
+/// [`part_of`](StructureInfo::part_of) another as lying in that one's
+/// subtree.
+pub fn in_subtree(label: StructureId, root: StructureId, structures: &[StructureInfo]) -> bool {
+    let info = |id: StructureId| (id as usize).checked_sub(1).and_then(|i| structures.get(i));
     let mut cur = Some(label);
     while let Some(id) = cur {
         if id == root {
             return true;
         }
-        cur = (id as usize)
-            .checked_sub(1)
-            .and_then(|i| structures.get(i))
-            .and_then(|s| s.parent);
+        let s = info(id);
+        if let Some(other) = s.and_then(|s| s.part_of)
+            && other != id
+            && in_subtree(other, root, structures)
+        {
+            return true;
+        }
+        cur = s.and_then(|s| s.parent);
     }
     false
 }

@@ -11,6 +11,8 @@ use dicom_object::InMemDicomObject;
 use phantom::contour::{signed_area, trace};
 use phantom::glam::DVec3;
 use phantom::{RoiMask, StructureInfo};
+
+use crate::model::phantom::interpreted_type;
 use rayon::prelude::*;
 
 use super::{
@@ -47,6 +49,8 @@ const TAG_RT_ROI_INTERPRETED_TYPE: Tag = Tag(0x3006, 0x00A4);
 const TAG_ROI_INTERPRETER: Tag = Tag(0x3006, 0x00A6);
 const TAG_RT_ROI_IDENTIFICATION_CODE_SEQ: Tag = Tag(0x3006, 0x0086);
 const TAG_SEGMENTED_PROPERTY_CATEGORY_CODE_SEQ: Tag = Tag(0x0062, 0x0003);
+const TAG_THERAPEUTIC_ROLE_CATEGORY_CODE_SEQ: Tag = Tag(0x3010, 0x0064);
+const TAG_THERAPEUTIC_ROLE_TYPE_CODE_SEQ: Tag = Tag(0x3010, 0x0065);
 
 /// SOP class an RT Structure Set references its study by (Detached Study
 /// Management, retired but what RT systems expect).
@@ -252,16 +256,11 @@ pub(super) fn build(
                     VR::IS,
                     text(&info.id.to_string()),
                 );
-                let interpreted = if info.key == "external" {
-                    "EXTERNAL"
-                } else {
-                    "ORGAN"
-                };
                 put(
                     &mut item,
                     TAG_RT_ROI_INTERPRETED_TYPE,
                     VR::CS,
-                    text(interpreted),
+                    text(interpreted_type(info)),
                 );
                 put(&mut item, TAG_ROI_INTERPRETER, VR::PN, text(""));
                 // What the ROI is, coded as in the SEG; laterality as a
@@ -277,6 +276,14 @@ pub(super) fn build(
                     TAG_RT_ROI_IDENTIFICATION_CODE_SEQ,
                     vec![codes.kind],
                 );
+                if let Some((category, kind)) = codes.role {
+                    put_seq(
+                        &mut item,
+                        TAG_THERAPEUTIC_ROLE_CATEGORY_CODE_SEQ,
+                        vec![category],
+                    );
+                    put_seq(&mut item, TAG_THERAPEUTIC_ROLE_TYPE_CODE_SEQ, vec![kind]);
+                }
                 item
             })
             .collect(),

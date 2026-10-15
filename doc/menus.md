@@ -57,6 +57,7 @@ Hiding a panel gives more horizontal space to the remaining ones. Hiding the Bro
 | Item | Action |
 |---|---|
 | **Lookup Attribute…** | Opens the [Attribute Lookup dialog](tools.md#attribute-lookup) to search the registered DICOM attribute dictionary by name or tag fragment. Works offline; no connection required. |
+| **Generate Phantom...** | Opens the [phantom form](tools.md#generate-phantom): a synthetic head CT, optionally with [brain metastases](tools.md#brain-metastases), previewed in an MPR tab and exported as DICOM. |
 
 ---
 

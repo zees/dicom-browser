@@ -12,6 +12,7 @@
 use glam::{Affine3A, Mat3, Quat, Vec3};
 
 use super::PhantomParams;
+use super::metastases::Lesion;
 use crate::noise::NoiseSpec;
 use crate::sdf::Sdf;
 use crate::tissue::Tissue;
@@ -61,7 +62,7 @@ fn elliptic_ring(c: Vec3, a: f32, b: f32, outer: f32, inner: f32) -> Sdf {
     elliptic_cylinder(c, a + outer, b + outer).subtract(elliptic_cylinder(c, a - inner, b - inner))
 }
 
-pub(super) fn head(p: &PhantomParams) -> Node {
+pub(super) fn head(p: &PhantomParams, lesions: &[Lesion]) -> Node {
     let f = Frame {
         s: Vec3::from(p.head_scale),
     };
@@ -94,7 +95,7 @@ pub(super) fn head(p: &PhantomParams) -> Node {
         .subtract(nasal.clone().offset(wall))
         .subtract(ear_canals(&f).offset(wall));
 
-    let brain = super::brain::brain(&f, p);
+    let brain = super::brain::brain(&f, p, lesions);
 
     let mandible = mandible(&f, p);
     let teeth = teeth(&f, p.missing_teeth);
@@ -334,7 +335,7 @@ pub(super) fn head(p: &PhantomParams) -> Node {
 
 /// The intracranial cavity: the cerebral vault with the three cranial fossae
 /// and a channel for the brainstem down to the foramen magnum.
-fn cavity(f: &Frame) -> Sdf {
+pub(super) fn cavity(f: &Frame) -> Sdf {
     // Cerebral vault, floored over the orbits (anterior cranial fossa).
     let cerebrum = Sdf::ellipsoid(f.at(0.0, 12.0, 18.0), f.at(70.0, 86.0, 60.0))
         .smooth_intersect(plane(f.at(0.0, 0.0, -11.0), Vec3::NEG_Z), 10.0);
@@ -892,7 +893,7 @@ mod tests {
     /// nerves, air passages): never to soft tissue or the air outside.
     fn skull_is_closed(seed: u64) {
         let p = PhantomParams::from_seed(seed);
-        let tree = StructureTree::build(vec![head(&p)]);
+        let tree = StructureTree::build(vec![head(&p, &[])]);
         let cavity = cavity(&Frame {
             s: Vec3::from(p.head_scale),
         });

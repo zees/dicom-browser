@@ -1,6 +1,7 @@
 # Plan 60 — Brain metastases in the procedural phantom
 
-Status: **planned**. Extends `plan-58-procedural-phantom.md`, which listed
+Status: **M1–M5 implemented**; the M4 manual check (§9) is pending. See
+§11 for where the code departs from the text. Extends `plan-58-procedural-phantom.md`, which listed
 lesions as a non-goal of v1 with "each its own plan" (§1.2, §10 "Later").
 
 See also: plan 58 §4.1 (SDF tree, Lipschitz bookkeeping), §4.2 (subtree
@@ -194,16 +195,18 @@ It is not moved.
 
 - **RTSTRUCT:** RT ROI Interpreted Type `GTV` for the lesions, `ORGAN` for
   the oedema. Codes per PS3.3 C.8.8.8.3:
-  - **Category:** DCM 130043 "RT Target" (CID 9580).
-  - **Identification code:** the GTV code from CID 9534.
+  - **Category:** (130041, DCM, "RT Target") (CID 9580).
+  - **Identification code:** (228791009, SCT, "GTV") from CID 9534.
   - **Therapeutic Role Category** (3010,0064) and **Therapeutic Role
-    Type** (3010,0065): from Table C.8.8.8.3.1-2.
+    Type** (3010,0065): the same pair, per Table C.8.8.8.3.1-2.
 
-  M3 looks up the exact values in the standard and records them in
-  `codes.rs`.
-- **SEG:** category "Morphologically Abnormal Structure" (SCT 49755003),
-  type "Neoplasm, metastatic" (SCT 14799000). Oedema: SCT 267038008
-  "Oedema". All three are checked against CID 7150/7151 in M3.
+  M3 looked these up in PS3.3/PS3.16 2026d; the draft's "130043" is
+  "RT Geometric Information". They are recorded in `codes.rs`.
+- **SEG:** category "Morphologically Abnormal Structure" (SCT 49755003,
+  CID 7150), type (14799000, SCT, "Neoplasm, Secondary") (CID 7159).
+  Oedema: (79654002, SCT, "Edema") (CID 7159); the draft's 267038008 is
+  not in the context group. The oedema's RTSTRUCT observation carries the
+  same codes.
 - The export dialog's ROI selection is unchanged: the lesions are ROIs
   like any other.
 
@@ -299,3 +302,64 @@ Brain metastases
 
 - **ROI naming:** TG-263 target naming, `GTV1` … `GTVn` (§5.2).
 - **No combined ROI** over all lesions.
+
+---
+
+## 11. Implementation notes
+
+- **Code:** `crates/phantom/src/anatomy/metastases.rs` (params, placement,
+  nodes); `brain.rs` (`Deep`, `hull`, `falx_shape`) and `fossa.rs`
+  (`Fossa`) expose the shapes the tree and the placement share;
+  `Anatomy::lesions`, `Anatomy::warnings` and `anatomy::place_lesions` (the
+  placement without building the tree, for the form). App:
+  `phantom_export/codes.rs`, `rtstruct.rs`, `model/phantom.rs`
+  (`interpreted_type`), `ui/phantom_tab/metastases.rs`.
+- **One `Edema` ROI under two parents.** The oedema is a node under
+  `white_matter` (`edema`, the ROI) and one under `cerebellar_wm`
+  (`edema_cerebellum`, not an ROI). `StructureInfo::part_of` links the
+  second to the first, and `roi::in_subtree` counts it into that ROI.
+  `Node::part_of` resolves the key once the whole tree is built.
+- **Targets** are marked by `StructureInfo::target` (`Node::target`), not
+  by their key; the exporter and the viewer type them `GTV` from it.
+- **Placement details** beyond §4:
+  - Region tests: the cerebrum keeps `r + 2` mm above the posterior fossa;
+    a cerebellar lesion's centre is outside the brainstem; the 0.8 rule is
+    applied to the region's own shape (cerebellum, brainstem) and to the
+    hull. The avoided shapes are the ventricles (incl. the fourth), deep
+    nuclei, hippocampi, the suprasellar cistern, the cisterna magna, the
+    falx and the tentorium — dura that would otherwise cut a lesion.
+  - The junction rule uses depth below the region's own surface; it does
+    not apply in the brainstem.
+  - A region cap below the minimum diameter is raised to the minimum, so
+    diameters always stay within min–max.
+  - Diameters, centres and oedema margins are rounded to 0.1 mm: `powf`
+    may differ in the last bit between platforms, a rounded value
+    practically never does.
+  - Once a lesion finds no room at the minimum diameter in a region, later
+    lesions as large are skipped there at once: 100 lesions of 40 mm are
+    placed (as many as fit) in well under 0.1 s.
+  - Lesion shape noise is seeded from the lesion's own numbers, so
+    "Convert to defined" reproduces each lesion exactly. Its amplitude is
+    0.1 r (Perlin values mostly stay within ±0.5, so the visible bumps are
+    about the planned 8 %).
+  - Defined lesions with `edema_mm: None` draw the margin from a hash of
+    the lesion and `RandomMetastases::seed`.
+- **HU** (`TissueTable` defaults): tumour 40 (texture 3), necrosis 15,
+  haemorrhage 65 (texture 4), oedema 18.
+- **Cost** (seed 0, 1 mm, `render_slices`, `perf stat -e instructions`):
+  250.96 G without lesions, 249.95 G with `PHANTOM_METS=20`. Lesions
+  replace sulcal evaluation where they sit, which outweighs the box tests;
+  the target of §5.1 is met without a container node. Placement of 20
+  lesions adds ~0.4 s to `Anatomy::build`.
+- **Form:** placement runs on a worker whenever the anatomy or the lesion
+  settings change, so "Placed n of m" and the warnings show before a
+  preview, not only after one. Changing the anatomy seed keeps the lesion
+  settings; *Reset parameters* does too. Recipes are clamped to the §3
+  limits on load.
+- **Also fixed in M3:** the External ROI's category was (130405, DCM,
+  "External Body Model"); 130405 is "Patient-Attached Dose Control
+  Object". It is now 130047 (Table C.8.8.8.3.1-1).
+- **Viewer coordinates:** the value readout at the cursor
+  (`show_value_tooltip`) maps through `voxel_to_patient` with the volume
+  origin, which for a phantom is its grid origin in patient mm. So it
+  shows the phantom frame, the numbers §3 asks for.

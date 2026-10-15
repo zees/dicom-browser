@@ -1,6 +1,6 @@
 # Tools
 
-This page covers the utility features for looking up DICOM definitions, subscribing to FHIR resources, extracting attribute values, packaging archives, and viewing embedded XML.
+This page covers the utility features for looking up DICOM definitions, subscribing to FHIR resources, extracting attribute values, packaging archives, generating synthetic phantoms, and viewing embedded XML.
 
 ---
 
@@ -144,6 +144,27 @@ Not covered by defacing: ears and other features, deformable registrations (such
 **Run report** — *Save run report…* after a run. In Modify mode it lists, per attribute, the action, how many instances it affected and up to five *before → after* values. In De-identify mode it records no values, only tags, actions and counts, plus the PS3.15 option codes the objects claim.
 
 Not covered: burned-in text is never removed (only defacing changes pixel data), and the de-identification is not certified — review the output before releasing it.
+
+---
+
+## Generate Phantom
+
+Opened from **Tools → Generate Phantom...**. Builds a synthetic head CT from a seed (clearly marked as synthetic, never patient data), previews it in an MPR tab and exports it as a DICOM CT series, optionally with a Segmentation and an RT Structure Set of its ROIs. *Save recipe…* / *Load recipe…* store everything that reproduces a phantom as JSON.
+
+### Brain metastases
+
+The collapsible **Brain metastases** section puts lesions into the brain, as test data for radiosurgery planning, multi-lesion DVHs and contour import/export.
+
+- **None** (default) — no lesions. Recipes saved before this feature load with no lesions.
+- **Random** — *Count* lesions (up to 100) with diameters between the two *Diameter* values (1–60 mm; default 3–40 mm). Small lesions are more frequent than large ones. About 80 % land in the cerebrum (mostly near the grey–white junction), 15 % in the cerebellum and 5 % in the brainstem, clear of the ventricles, deep grey nuclei and each other. **🎲 Reroll** draws new positions without changing the anatomy; raising the count keeps the lesions already placed. When not all fit, the section says how many were placed.
+- **Defined** — a table of lesions, each with a centre (x, y, z in mm), a diameter (1–80 mm), a *Haem.* (haemorrhagic) flag and an oedema margin (*auto* draws one). **Convert to defined** (in Random mode) copies the placed lesions into this table so they can be adjusted; **➕ Add lesion** adds a 10 mm lesion in the left frontal white matter. A lesion reaching outside the brain or overlapping another is kept but reported.
+- **Oedema** — scales every lesion's oedema margin; 0 switches oedema off.
+
+Coordinates are patient coordinates (LPS: +x patient left, +y posterior, +z superior; origin between the anterior and posterior commissures). They are written unchanged into the exported CT, so the value readout at the cursor in the viewer shows the same numbers that were typed in.
+
+On the image (non-contrast CT) a lesion is roughly as dense as grey matter, a haemorrhagic one denser; lesions from 20 mm have a darker necrotic core. The oedema is darker than white matter and follows it into the gyri, sparing the cortex.
+
+Each lesion is its own ROI, **GTV1**, **GTV2**, … (in Random mode GTV1 is the largest), plus one **Edema** ROI. The *Brain* ROI contains them. In the RT Structure Set the lesions have the RT ROI Interpreted Type *GTV* and are coded as RT targets (GTV); in the Segmentation they are coded as secondary neoplasms.
 
 ---
 

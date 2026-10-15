@@ -1206,12 +1206,10 @@ mod tests {
             assert_eq!(s.roi_number, Some(info.id as i32));
             let [r, gr, b] = info.color;
             assert_eq!(s.color, egui::Color32::from_rgb(r, gr, b));
-            let want_type = if info.key == "external" {
-                "EXTERNAL"
-            } else {
-                "ORGAN"
-            };
-            assert_eq!(s.interpreted_type, want_type);
+            assert_eq!(
+                s.interpreted_type,
+                crate::model::phantom::interpreted_type(info)
+            );
 
             // Back to pixel coordinates, per slice.
             let cg = s.contour_geometry().expect("contours");
@@ -1301,7 +1299,7 @@ mod tests {
             );
         }
         let s = |v: &str| v.to_owned();
-        assert_eq!(seen["external"], (s("130405"), s("DCM"), s("130067"), None));
+        assert_eq!(seen["external"], (s("130047"), s("DCM"), s("130067"), None));
         assert_eq!(
             seen["brainstem"],
             (s("123037004"), s("SCT"), s("15926001"), None)
@@ -1314,6 +1312,109 @@ mod tests {
             seen["eye_r"],
             (s("123037004"), s("SCT"), s("81745001"), Some(s("24028007")))
         );
+    }
+
+    /// Metastases export as targets (plan-60 §5.3): `GTVn` ROIs typed GTV,
+    /// coded as RT Target / GTV with that therapeutic role in the RT
+    /// Structure Set and as a secondary neoplasm in the SEG; the oedema is
+    /// an organ-typed ROI coded as oedema.
+    #[test]
+    fn lesions_export_as_targets() {
+        use phantom::anatomy::{Metastases, Metastasis, MetastasisMode};
+
+        let mut recipe = PhantomRecipe::from_seed(3);
+        recipe.anatomy.metastases = Metastases {
+            mode: MetastasisMode::Defined,
+            defined: vec![
+                Metastasis {
+                    center_mm: [30.0, -30.0, 30.0],
+                    diameter_mm: 22.0,
+                    hemorrhagic: false,
+                    edema_mm: Some(10.0),
+                },
+                Metastasis {
+                    center_mm: [-35.0, 20.0, 35.0],
+                    diameter_mm: 14.0,
+                    hemorrhagic: true,
+                    edema_mm: Some(8.0),
+                },
+            ],
+            ..Metastases::default()
+        };
+        let anatomy = Anatomy::build(&recipe.anatomy);
+        assert!(anatomy.warnings().is_empty(), "{:?}", anatomy.warnings());
+        let out = CtRenderer::new(CtParams::default())
+            .render(&anatomy, &Grid::iso(&anatomy.bounds(), 2.0), None)
+            .unwrap();
+        let settings = settings();
+        let (header, masks) = derived(&out, &recipe, &settings);
+        let ct = CtSeries::new(&out.hu, &header, &recipe);
+        let value = |item: &InMemDicomObject, tag: Tag| {
+            item.element(tag)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        let code_of = |item: &InMemDicomObject, tag: Tag| {
+            let items = item.element(tag).unwrap().items().unwrap();
+            assert_eq!(items.len(), 1, "{tag}");
+            (
+                value(&items[0], TAG_CODING_SCHEME_DESIGNATOR),
+                value(&items[0], TAG_CODE_VALUE),
+            )
+        };
+        let c = |scheme: &str, v: &str| (scheme.to_owned(), v.to_owned());
+
+        // RT Structure Set.
+        let rts = reread(&rtstruct::build(&header, &ct, &masks, &out.structures).object);
+        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        for name in ["GTV1", "GTV2"] {
+            let s = structures.iter().find(|s| s.name == name).expect(name);
+            assert_eq!(s.interpreted_type, "GTV", "{name}");
+        }
+        let edema = structures.iter().find(|s| s.name == "Edema").unwrap();
+        assert_eq!(edema.interpreted_type, "ORGAN");
+        let observations = rts.element(Tag(0x3006, 0x0080)).unwrap().items().unwrap();
+        let mut targets = 0;
+        for o in observations {
+            let roi: u16 = value(o, Tag(0x3006, 0x0084)).parse().unwrap();
+            let info = &out.structures[roi as usize - 1];
+            if info.target {
+                targets += 1;
+                assert_eq!(value(o, Tag(0x3006, 0x00A4)), "GTV");
+                assert_eq!(code_of(o, Tag(0x0062, 0x0003)), c("DCM", "130041"));
+                assert_eq!(code_of(o, Tag(0x3006, 0x0086)), c("SCT", "228791009"));
+                assert_eq!(code_of(o, Tag(0x3010, 0x0064)), c("DCM", "130041"));
+                assert_eq!(code_of(o, Tag(0x3010, 0x0065)), c("SCT", "228791009"));
+            } else {
+                assert!(o.element(Tag(0x3010, 0x0064)).is_err(), "{}", info.key);
+                if info.key == "edema" {
+                    assert_eq!(value(o, Tag(0x3006, 0x00A4)), "ORGAN");
+                    assert_eq!(code_of(o, Tag(0x0062, 0x0003)), c("SCT", "49755003"));
+                    assert_eq!(code_of(o, Tag(0x3006, 0x0086)), c("SCT", "79654002"));
+                }
+            }
+        }
+        assert_eq!(targets, 2);
+
+        // SEG.
+        let seg = reread(&seg::build(&header, &ct, &masks, &out.structures).object);
+        let segments = seg.element(Tag(0x0062, 0x0002)).unwrap().items().unwrap();
+        let by_label = |label: &str| {
+            segments
+                .iter()
+                .find(|s| value(s, Tag(0x0062, 0x0005)) == label)
+                .unwrap_or_else(|| panic!("no segment {label}"))
+        };
+        for label in ["GTV1", "GTV2"] {
+            let s = by_label(label);
+            assert_eq!(code_of(s, Tag(0x0062, 0x0003)), c("SCT", "49755003"));
+            assert_eq!(code_of(s, Tag(0x0062, 0x000F)), c("SCT", "14799000"));
+        }
+        let s = by_label("Edema");
+        assert_eq!(code_of(s, Tag(0x0062, 0x000F)), c("SCT", "79654002"));
     }
 
     /// How long deriving SEG and RTSTRUCT takes on a full-size head CT.

@@ -13,6 +13,8 @@ use crate::model::phantom::{
     GridPreset, PhantomExportSettings, PhantomRecipe, default_patient_id, default_patient_name,
 };
 
+mod metastases;
+
 /// Seeds the dice draws stay below this, so names like `PHANTOM^SEED_123456`
 /// stay short. Any `u64` can still be typed in.
 const DICE_SEEDS: u64 = 1_000_000;
@@ -88,6 +90,7 @@ pub struct PhantomTab {
     export_state: ExportState,
     export_rx: Option<Receiver<ExportEvent>>,
     export_cancel: Arc<AtomicBool>,
+    metastases: metastases::MetastasisForm,
 }
 
 impl Drop for PhantomTab {
@@ -116,11 +119,13 @@ impl PhantomTab {
             export_state: ExportState::Idle,
             export_rx: None,
             export_cancel: Arc::new(AtomicBool::new(false)),
+            metastases: Default::default(),
         }
     }
 
     /// Switch to another seed's anatomy. A patient name or id still at the
-    /// old seed's default follows the seed; an edited one stays.
+    /// old seed's default follows the seed; an edited one stays. The
+    /// metastases stay: they are not drawn from the seed.
     fn set_seed(&mut self, seed: u64) {
         let old = self.recipe.seed();
         if self.export.patient_name == default_patient_name(old) {
@@ -129,7 +134,7 @@ impl PhantomTab {
         if self.export.patient_id == default_patient_id(old) {
             self.export.patient_id = default_patient_id(seed);
         }
-        self.recipe.anatomy = PhantomParams::from_seed(seed);
+        self.recipe.anatomy = from_seed_keeping_metastases(seed, &self.recipe.anatomy);
     }
 
     pub fn context_label(&self) -> String {
@@ -138,6 +143,7 @@ impl PhantomTab {
 
     pub fn show_inline(&mut self, ui: &mut egui::Ui) -> Option<PhantomRequest> {
         self.poll_export(ui.ctx());
+        self.metastases.poll(&self.recipe.anatomy, ui.ctx());
         let mut request = None;
         egui::ScrollArea::vertical()
             .id_salt("phantom_tab")
@@ -155,6 +161,10 @@ impl PhantomTab {
                     .id_salt("phantom_anatomy")
                     .default_open(false)
                     .show(ui, |ui| anatomy_grid(ui, &mut self.recipe.anatomy));
+                egui::CollapsingHeader::new("Brain metastases")
+                    .id_salt("phantom_metastases")
+                    .default_open(false)
+                    .show(ui, |ui| self.metastases.show(ui, &mut self.recipe.anatomy));
                 ui.add_space(4.0);
                 self.acquisition_grid(ui);
 
@@ -219,13 +229,14 @@ impl PhantomTab {
                 self.set_seed(seed);
                 self.status = None;
             }
-            let pristine = self.recipe.anatomy == PhantomParams::from_seed(seed);
+            let pristine =
+                self.recipe.anatomy == from_seed_keeping_metastases(seed, &self.recipe.anatomy);
             if ui
                 .add_enabled(!pristine, egui::Button::new("Reset parameters"))
                 .on_hover_text("Discard edited parameters and use the seed's values")
                 .clicked()
             {
-                self.recipe.anatomy = PhantomParams::from_seed(seed);
+                self.recipe.anatomy = from_seed_keeping_metastases(seed, &self.recipe.anatomy);
             }
             if !pristine {
                 ui.weak("(parameters edited)");
@@ -536,6 +547,14 @@ fn kernel_label(k: Kernel) -> &'static str {
         Kernel::Soft => "Soft (σ 0.7 mm)",
         Kernel::Standard => "Standard (σ 0.5 mm)",
         Kernel::Bone => "Bone (σ 0.3 mm)",
+    }
+}
+
+/// The seed's anatomy with the metastases of `current`.
+fn from_seed_keeping_metastases(seed: u64, current: &PhantomParams) -> PhantomParams {
+    PhantomParams {
+        metastases: current.metastases.clone(),
+        ..PhantomParams::from_seed(seed)
     }
 }
 

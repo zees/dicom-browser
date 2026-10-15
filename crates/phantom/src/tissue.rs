@@ -32,10 +32,18 @@ pub enum Tissue {
     FattyGland,
     /// Thyroid: bright even without contrast, from its iodine.
     Thyroid,
+    /// Metastasis, non-contrast: about isodense with grey matter.
+    Tumor,
+    /// The necrotic core of a large metastasis.
+    Necrosis,
+    /// A haemorrhagic metastasis: fresh blood in the tumour.
+    Hemorrhage,
+    /// Vasogenic oedema: water in the white matter, below its density.
+    Edema,
 }
 
 impl Tissue {
-    pub const ALL: [Tissue; 20] = [
+    pub const ALL: [Tissue; 24] = [
         Tissue::Air,
         Tissue::Fat,
         Tissue::Csf,
@@ -56,6 +64,10 @@ impl Tissue {
         Tissue::SoftTissue,
         Tissue::FattyGland,
         Tissue::Thyroid,
+        Tissue::Tumor,
+        Tissue::Necrosis,
+        Tissue::Hemorrhage,
+        Tissue::Edema,
     ];
 
     pub const COUNT: usize = Self::ALL.len();

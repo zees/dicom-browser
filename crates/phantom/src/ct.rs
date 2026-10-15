@@ -150,6 +150,10 @@ impl Default for TissueTable {
             Tissue::SoftTissue => TissueHu::flat(45.0),
             Tissue::FattyGland => TissueHu::flat(15.0),
             Tissue::Thyroid => TissueHu::flat(100.0),
+            Tissue::Tumor => TissueHu::textured(40.0, 3.0, Fbm, 0.15),
+            Tissue::Necrosis => TissueHu::flat(15.0),
+            Tissue::Hemorrhage => TissueHu::textured(65.0, 4.0, Fbm, 0.15),
+            Tissue::Edema => TissueHu::flat(18.0),
         });
         Self { entries }
     }

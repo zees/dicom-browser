@@ -1,6 +1,13 @@
 //! What each ROI is, as codes: the same SNOMED CT anatomy in the SEG's
 //! segments and in the RT Structure Set's RT ROI Observations, which may
 //! carry the SEG's codes unchanged (PS3.3 C.8.8.8, notes 1 and 2).
+//!
+//! Metastases (plan 60) are "Neoplasm, Secondary" and their oedema "Edema"
+//! (both CID 7159, under "Morphologically Abnormal Structure" in CID 7150).
+//! In the RT Structure Set a metastasis is a target: category "RT Target"
+//! with the GTV code (CID 9580 → CID 9534), and the same pair as its
+//! therapeutic role (PS3.3 Table C.8.8.8.3.1-2). Checked against PS3.3 and
+//! PS3.16 2026d.
 
 use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
@@ -15,10 +22,42 @@ const TAG_SEGMENTED_PROPERTY_TYPE_MODIFIER_CODE_SEQ: Tag = Tag(0x0062, 0x0011);
 pub(super) struct Codes {
     pub category: InMemDicomObject,
     pub kind: InMemDicomObject,
+    /// Therapeutic Role Category and Type (3010,0064/0065), for a target.
+    pub role: Option<(InMemDicomObject, InMemDicomObject)>,
 }
 
-/// For a SEG segment: every ROI is an anatomical structure (CID 7150).
+/// SCT "Morphologically Abnormal Structure" (CID 7150).
+fn abnormal() -> InMemDicomObject {
+    code("49755003", "SCT", "Morphologically Abnormal Structure")
+}
+
+/// DCM "RT Target" (CID 9580, CID 9503).
+fn rt_target() -> InMemDicomObject {
+    code("130041", "DCM", "RT Target")
+}
+
+/// SCT "GTV" (CID 9534).
+fn gtv() -> InMemDicomObject {
+    code("228791009", "SCT", "GTV")
+}
+
+/// For a SEG segment: an anatomical structure (CID 7150), or a lesion and
+/// its oedema as morphologically abnormal structures.
 pub(super) fn segment(info: &StructureInfo) -> Codes {
+    if info.target {
+        return Codes {
+            category: abnormal(),
+            kind: code("14799000", "SCT", "Neoplasm, Secondary"),
+            role: None,
+        };
+    }
+    if info.key == "edema" {
+        return Codes {
+            category: abnormal(),
+            kind: code("79654002", "SCT", "Edema"),
+            role: None,
+        };
+    }
     let (base, side) = match info.key.rsplit_once('_') {
         Some((base, "l")) => (base, Some(code("7771000", "SCT", "Left"))),
         Some((base, "r")) => (base, Some(code("24028007", "SCT", "Right"))),
@@ -36,18 +75,27 @@ pub(super) fn segment(info: &StructureInfo) -> Codes {
     Codes {
         category: code("123037004", "SCT", "Anatomical Structure"),
         kind,
+        role: None,
     }
 }
 
 /// For an RT ROI Observation. The category comes from CID 9580, the type
 /// from the group it names (C.8.8.8.3): the body outline is an External
-/// Body Model (CID 9507), every other ROI an anatomical structure as in
-/// the SEG.
+/// Body Model (CID 9507), a metastasis an RT Target (CID 9534) with the
+/// matching therapeutic role, every other ROI coded as in the SEG.
 pub(super) fn roi(info: &StructureInfo) -> Codes {
     if info.key == "external" {
         return Codes {
-            category: code("130405", "DCM", "External Body Model"),
+            category: code("130047", "DCM", "External Body Model"),
             kind: code("130067", "DCM", "Patient Anatomy Model"),
+            role: None,
+        };
+    }
+    if info.target {
+        return Codes {
+            category: rt_target(),
+            kind: gtv(),
+            role: Some((rt_target(), gtv())),
         };
     }
     segment(info)

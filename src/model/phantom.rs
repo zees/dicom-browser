@@ -112,7 +112,10 @@ impl PhantomRecipe {
     }
 
     pub fn from_json(text: &str) -> Result<Self, String> {
-        serde_json::from_str(text).map_err(|e| format!("not a phantom recipe: {e}"))
+        let mut recipe: Self =
+            serde_json::from_str(text).map_err(|e| format!("not a phantom recipe: {e}"))?;
+        recipe.anatomy.metastases.clamp();
+        Ok(recipe)
     }
 
     /// Mark a recipe from an older anatomy as rendered by this build's. The
@@ -214,6 +217,18 @@ pub fn to_image_volume(hu: &Volume<i16>) -> ImageVolume {
     }
 }
 
+/// RT ROI Interpreted Type of a phantom ROI: the body outline, a metastasis
+/// (a target, plan 60) or an organ.
+pub fn interpreted_type(info: &StructureInfo) -> &'static str {
+    if info.key == "external" {
+        "EXTERNAL"
+    } else if info.target {
+        "GTV"
+    } else {
+        "ORGAN"
+    }
+}
+
 /// ROI masks as viewer structures, in MPR-local mm (patient mm minus the
 /// volume origin, which is the grid's voxel 0). This is the one place the
 /// phantom's structures change frame.
@@ -238,12 +253,7 @@ pub fn to_structures(
             let [r, g, b] = info.color;
             Some(Structure3D {
                 name: info.name.clone(),
-                interpreted_type: if info.key == "external" {
-                    "EXTERNAL"
-                } else {
-                    "ORGAN"
-                }
-                .to_owned(),
+                interpreted_type: interpreted_type(info).to_owned(),
                 roi_number: None,
                 color: Color32::from_rgb(r, g, b),
                 visible: INITIALLY_VISIBLE.contains(&info.key.as_str()),

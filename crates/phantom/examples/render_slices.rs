@@ -13,6 +13,9 @@
 //!   and from above, as shaded depth maps.
 //!
 //! cargo run --release -p phantom --example render_slices -- [seed] [mm] [out_dir]
+//!
+//! `PHANTOM_METS=<count>` adds that many random brain metastases (plan-60),
+//! with the default diameters and placement seed.
 
 use std::time::Instant;
 
@@ -25,10 +28,30 @@ fn main() {
     let mm: f64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1.0);
     let out = std::path::PathBuf::from(args.get(3).map(String::as_str).unwrap_or("."));
 
-    let params = PhantomParams::from_seed(seed);
+    let mut params = PhantomParams::from_seed(seed);
+    if let Some(count) = std::env::var("PHANTOM_METS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        params.metastases.mode = phantom::anatomy::MetastasisMode::Random;
+        params.metastases.random.count = count;
+    }
     let t = Instant::now();
     let anatomy = Anatomy::build(&params);
     println!("anatomy built in {:.2} s", t.elapsed().as_secs_f64());
+    for l in anatomy.lesions() {
+        println!(
+            "lesion at {:?}: {} mm, {:?}, oedema {} mm{}",
+            l.center_mm,
+            l.diameter_mm,
+            l.region,
+            l.edema_mm,
+            if l.hemorrhagic { ", haemorrhagic" } else { "" }
+        );
+    }
+    for w in anatomy.warnings() {
+        println!("warning: {w}");
+    }
     let grid = Grid::iso(&anatomy.bounds(), mm);
     println!(
         "seed {seed}: grid {:?} at {mm} mm = {:.1} M voxels",

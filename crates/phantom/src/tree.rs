@@ -6,6 +6,7 @@
 //! lies inside white matter, which lies inside the brain. Siblings are tested
 //! in the order they were added; the first one that contains the point wins.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use glam::Vec3;
@@ -43,6 +44,14 @@ pub struct StructureInfo {
     /// Whether this is an ROI (a meaningful structure in a structure set)
     /// rather than a modelling layer such as diploë or orbital fat.
     pub roi: bool,
+    /// Whether the ROI is a treatment target (a GTV) rather than anatomy.
+    #[serde(default)]
+    pub target: bool,
+    /// Another structure whose ROI this one belongs to as if it were in its
+    /// subtree: one ROI made of nodes under different parents (the oedema in
+    /// cerebral and in cerebellar white matter).
+    #[serde(default)]
+    pub part_of: Option<StructureId>,
 }
 
 /// A node's shape.
@@ -90,33 +99,48 @@ const BOUND_GRID_MM: f32 = 3.0;
 
 /// A node as the anatomy code builds it.
 pub struct Node {
-    key: &'static str,
-    name: &'static str,
+    key: Cow<'static, str>,
+    name: Cow<'static, str>,
     tg263: bool,
     tissue: Tissue,
     color: [u8; 3],
     roi: bool,
+    target: bool,
+    /// Key of the node whose ROI this one belongs to.
+    part_of: Option<Cow<'static, str>>,
     shape: Shape,
     children: Vec<Node>,
 }
 
 impl Node {
     /// A modelling node (not an ROI).
-    pub fn new(key: &'static str, name: &'static str, tissue: Tissue, sdf: Sdf) -> Self {
+    pub fn new(
+        key: impl Into<Cow<'static, str>>,
+        name: impl Into<Cow<'static, str>>,
+        tissue: Tissue,
+        sdf: Sdf,
+    ) -> Self {
         Self {
-            key,
-            name,
+            key: key.into(),
+            name: name.into(),
             tg263: false,
             tissue,
             color: [160, 160, 160],
             roi: false,
+            target: false,
+            part_of: None,
             shape: Shape::Own(sdf),
             children: Vec::new(),
         }
     }
 
     /// A modelling node that is its parent's shape shrunk by `by` mm.
-    pub fn inset(key: &'static str, name: &'static str, tissue: Tissue, by: f32) -> Self {
+    pub fn inset(
+        key: impl Into<Cow<'static, str>>,
+        name: impl Into<Cow<'static, str>>,
+        tissue: Tissue,
+        by: f32,
+    ) -> Self {
         Self {
             shape: Shape::Inset(by),
             ..Self::new(key, name, tissue, Sdf::union_all([]))
@@ -124,7 +148,12 @@ impl Node {
     }
 
     /// A node computed from its parent's value (see [`Field`]).
-    pub fn field(key: &'static str, name: &'static str, tissue: Tissue, f: Arc<dyn Field>) -> Self {
+    pub fn field(
+        key: impl Into<Cow<'static, str>>,
+        name: impl Into<Cow<'static, str>>,
+        tissue: Tissue,
+        f: Arc<dyn Field>,
+    ) -> Self {
         Self {
             shape: Shape::Field(f),
             ..Self::new(key, name, tissue, Sdf::union_all([]))
@@ -142,6 +171,20 @@ impl Node {
     pub fn tg263(mut self, color: [u8; 3]) -> Self {
         self.tg263 = true;
         self.roi(color)
+    }
+
+    /// Mark as a treatment target: an ROI whose `name` is a TG-263 target
+    /// name (`GTV1`).
+    pub fn target(mut self, color: [u8; 3]) -> Self {
+        self.target = true;
+        self.tg263(color)
+    }
+
+    /// Count this node's voxels into the ROI of the node keyed `key`
+    /// (built earlier), as if it lay in that node's subtree.
+    pub fn part_of(mut self, key: impl Into<Cow<'static, str>>) -> Self {
+        self.part_of = Some(key.into());
+        self
     }
 
     pub fn child(mut self, c: Node) -> Self {
@@ -228,11 +271,20 @@ impl StructureTree {
 
     fn build_with(roots: Vec<Node>, accelerate: bool) -> Self {
         let mut infos = Vec::new();
+        let mut part_of = Vec::new();
         let mut cache = accelerate.then(GridCache::default);
         let roots = roots
             .into_iter()
-            .map(|n| Self::build_node(n, None, &mut infos, cache.as_mut()))
+            .map(|n| Self::build_node(n, None, &mut infos, &mut part_of, cache.as_mut()))
             .collect();
+        for (id, key) in part_of {
+            let other = infos
+                .iter()
+                .find(|i| i.key == *key)
+                .unwrap_or_else(|| panic!("part of {key}, which is not in the tree"))
+                .id;
+            infos[id as usize - 1].part_of = Some(other);
+        }
         Self { roots, infos }
     }
 
@@ -240,18 +292,24 @@ impl StructureTree {
         n: Node,
         parent: Option<&Built>,
         infos: &mut Vec<StructureInfo>,
+        part_of: &mut Vec<(StructureId, Cow<'static, str>)>,
         mut cache: Option<&mut GridCache>,
     ) -> Built {
         let id = StructureId::try_from(infos.len() + 1).expect("more than 65535 structures");
+        if let Some(key) = &n.part_of {
+            part_of.push((id, key.clone()));
+        }
         infos.push(StructureInfo {
             id,
-            key: n.key.to_owned(),
-            name: n.name.to_owned(),
+            key: n.key.clone().into_owned(),
+            name: n.name.into_owned(),
             tg263: n.tg263,
             tissue: n.tissue,
             color: n.color,
             parent: parent.map(|b| b.id),
             roi: n.roi,
+            target: n.target,
+            part_of: None,
         });
         let (bbox, inv_lipschitz) = match (&n.shape, parent) {
             (Shape::Own(sdf), _) => (
@@ -294,7 +352,7 @@ impl StructureTree {
         built.children = n
             .children
             .into_iter()
-            .map(|c| Self::build_node(c, Some(&built), infos, cache.as_deref_mut()))
+            .map(|c| Self::build_node(c, Some(&built), infos, part_of, cache.as_deref_mut()))
             .collect();
         // An inset child needs this value its own depth deeper than what
         // its children need; a field says what it needs.

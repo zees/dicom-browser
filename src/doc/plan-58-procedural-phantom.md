@@ -37,7 +37,8 @@ This sets the effort ceiling for the cortex and the skull base (§11, R1).
 ### 1.2 Non-goals (v1)
 
 - No MR, no lesions/metastases, no contrast phase.
-  Extension points exist for each (§4.5, §5.4, §12).
+  Extension points exist for each (§4.5, §5.4, §12). Brain metastases have
+  since been added by `plan-60-phantom-brain-metastases.md`.
 - No body regions outside head and neck.
 - No RT Plan or RT Dose generation. The RT objects that are exported are SEG and
   RTSTRUCT (§7.3), and nothing more.
@@ -542,7 +543,7 @@ documentation in `doc/`.
 Later, each its own plan: MR (`phantom::mr`, tissue → T1/T2/PD + signal
 equation from TR/TE/TI, bias field, so `model::mr_acquisition` can be tested on
 it, including **radial acquisitions** as fixtures for `detect_radial`),
-lesions (brain metastases: plan 60), contrast phases, multi-frame (Enhanced) CT
+lesions (brain metastases: plan 60, implemented), contrast phases, multi-frame (Enhanced) CT
 export.
 
 ---

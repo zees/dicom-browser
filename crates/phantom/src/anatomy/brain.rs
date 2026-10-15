@@ -18,6 +18,7 @@ use glam::Vec3;
 
 use super::PhantomParams;
 use super::head::{Frame, posterior_fossa};
+use super::metastases::{self, Lesion};
 use crate::aabb::Aabb;
 use crate::noise::{NoiseSpec, PERLIN_GRADIENT_BOUND, perlin};
 use crate::sdf::Sdf;
@@ -550,69 +551,114 @@ fn midline(p: &PhantomParams) -> (NoiseSpec, f32) {
 /// the vault down to a free edge above the corpus callosum. 2.2 mm thick,
 /// as it shows on CT, so it survives a 2 mm grid.
 pub(super) fn falx(f: &Frame, p: &PhantomParams) -> Node {
+    Node::new("falx", "Falx cerebri", Tissue::Fibrous, falx_shape(f, p))
+}
+
+pub(super) fn falx_shape(f: &Frame, p: &PhantomParams) -> Sdf {
     let (noise, mm) = midline(p);
-    Node::new(
-        "falx",
-        "Falx cerebri",
-        Tissue::Fibrous,
-        Sdf::rounded_box(
-            f.at(0.0, 14.0, 20.0),
-            Vec3::new(1.1, 95.0 * f.s.y, 70.0 * f.s.z),
-            0.3,
-        )
-        .warp_x(noise, mm)
-        .subtract(deep_core(f).offset(3.0))
-        .subtract(posterior_fossa(f)),
+    Sdf::rounded_box(
+        f.at(0.0, 14.0, 20.0),
+        Vec3::new(1.1, 95.0 * f.s.y, 70.0 * f.s.z),
+        0.3,
     )
+    .warp_x(noise, mm)
+    .subtract(deep_core(f).offset(3.0))
+    .subtract(posterior_fossa(f))
+}
+
+/// The shapes inside the cerebral white matter and the hippocampi: the
+/// tree's nodes, and what metastases keep clear of.
+pub(super) struct Deep {
+    lateral: Sdf,
+    third: Sdf,
+    caudate: Sdf,
+    lentiform: Sdf,
+    thalamus: Sdf,
+    hippocampus: [Sdf; 2],
+}
+
+impl Deep {
+    pub(super) fn new(f: &Frame, p: &PhantomParams) -> Self {
+        let vs = p.ventricle_scale;
+        let at = |x: f32, y: f32, z: f32| f.at(x, y, z);
+        let lateral = Sdf::tube(&[
+            (at(9.0, -30.0, 14.0), 4.0 * vs),
+            (at(10.0, -16.0, 18.0), 6.0 * vs),
+            (at(11.0, 2.0, 21.0), 6.0 * vs),
+            (at(17.0, 18.0, 18.0), 6.5 * vs),
+            (at(24.0, 30.0, 12.0), 8.0 * vs),
+            (at(20.0, 48.0, 8.0), 3.0 * vs),
+        ])
+        .union(Sdf::tube(&[
+            (at(24.0, 30.0, 12.0), 6.0 * vs),
+            (at(33.0, 16.0, -4.0), 3.5 * vs),
+            (at(35.0, -6.0, -14.0), 2.5 * vs),
+        ]))
+        .mirror_x();
+        let third = Sdf::rounded_box(
+            at(0.0, 6.0, 4.0),
+            Vec3::new(2.2 * vs, 11.0 * f.s.y, 8.0 * f.s.z),
+            1.5,
+        );
+        let caudate = Sdf::ellipsoid(at(16.0, -16.0, 12.0), f.at(5.0, 9.0, 7.0))
+            .smooth_union(
+                Sdf::tube(&[(at(16.0, -8.0, 19.0), 3.5), (at(20.0, 12.0, 21.0), 2.0)]),
+                3.0,
+            )
+            .mirror_x();
+        let lentiform = Sdf::ellipsoid(at(27.0, -3.0, 1.0), f.at(6.0, 14.0, 9.0)).mirror_x();
+        let thalamus = Sdf::ellipsoid(at(11.0, 12.0, 7.0), f.at(8.0, 14.0, 9.0)).mirror_x();
+        let hippocampus = |m: f32| {
+            Sdf::tube(&[
+                (at(30.0 * m, -12.0, -21.0), 4.0),
+                (at(31.0 * m, 4.0, -15.0), 4.5),
+                (at(25.0 * m, 22.0, -3.0), 3.0),
+            ])
+        };
+        Self {
+            lateral,
+            third,
+            caudate,
+            lentiform,
+            thalamus,
+            hippocampus: [hippocampus(1.0), hippocampus(-1.0)],
+        }
+    }
+
+    /// Everything here as one shape.
+    pub(super) fn union(&self) -> Sdf {
+        Sdf::union_all([
+            self.lateral.clone(),
+            self.third.clone(),
+            self.caudate.clone(),
+            self.lentiform.clone(),
+            self.thalamus.clone(),
+            self.hippocampus[0].clone(),
+            self.hippocampus[1].clone(),
+        ])
+    }
+}
+
+/// The brain hull: the intracranial cavity shrunk by the CSF layer.
+pub(super) fn hull(f: &Frame, p: &PhantomParams) -> Sdf {
+    super::head::cavity(f).offset(-p.csf_gap_mm)
 }
 
 /// The brain: hull, sulci, white matter and what lies in it.
 /// It must be a child of the intracranial cavity: its hull is the cavity
 /// inset by the CSF layer.
-pub(super) fn brain(f: &Frame, p: &PhantomParams) -> Node {
+pub(super) fn brain(f: &Frame, p: &PhantomParams, lesions: &[Lesion]) -> Node {
     let folding: Arc<dyn Pattern> = Arc::new(folding(f, p));
-    let vs = p.ventricle_scale;
-    let at = |x: f32, y: f32, z: f32| f.at(x, y, z);
-    let lateral = Sdf::tube(&[
-        (at(9.0, -30.0, 14.0), 4.0 * vs),
-        (at(10.0, -16.0, 18.0), 6.0 * vs),
-        (at(11.0, 2.0, 21.0), 6.0 * vs),
-        (at(17.0, 18.0, 18.0), 6.5 * vs),
-        (at(24.0, 30.0, 12.0), 8.0 * vs),
-        (at(20.0, 48.0, 8.0), 3.0 * vs),
-    ])
-    .union(Sdf::tube(&[
-        (at(24.0, 30.0, 12.0), 6.0 * vs),
-        (at(33.0, 16.0, -4.0), 3.5 * vs),
-        (at(35.0, -6.0, -14.0), 2.5 * vs),
-    ]))
-    .mirror_x();
-    let third = Sdf::rounded_box(
-        at(0.0, 6.0, 4.0),
-        Vec3::new(2.2 * vs, 11.0 * f.s.y, 8.0 * f.s.z),
-        1.5,
-    );
-    let caudate = Sdf::ellipsoid(at(16.0, -16.0, 12.0), f.at(5.0, 9.0, 7.0))
-        .smooth_union(
-            Sdf::tube(&[(at(16.0, -8.0, 19.0), 3.5), (at(20.0, 12.0, 21.0), 2.0)]),
-            3.0,
-        )
-        .mirror_x();
-    let lentiform = Sdf::ellipsoid(at(27.0, -3.0, 1.0), f.at(6.0, 14.0, 9.0)).mirror_x();
-    let thalamus = Sdf::ellipsoid(at(11.0, 12.0, 7.0), f.at(8.0, 14.0, 9.0)).mirror_x();
-    let hippocampus = |left: bool| {
-        let m = if left { 1.0 } else { -1.0 };
-        Sdf::tube(&[
-            (at(30.0 * m, -12.0, -21.0), 4.0),
-            (at(31.0 * m, 4.0, -15.0), 4.5),
-            (at(25.0 * m, 22.0, -3.0), 3.0),
-        ])
-    };
+    let deep = Deep::new(f, p);
+    let [hippocampus_l, hippocampus_r] = deep.hippocampus;
+    let (gtvs, edema) = metastases::nodes(lesions, p.metastases.edema_scale);
 
     // The cavity shrunk by the CSF layer; the intracranial node above has
     // just evaluated the cavity, so this costs nothing.
     Node::inset("brain", "Brain", Tissue::GrayMatter, p.csf_gap_mm)
         .tg263(C_BRAIN)
+        // Metastases win over everything in the brain (plan-60 §5.1).
+        .children(gtvs)
         .children([
             // Grey matter at the medial temporal surface: ahead of the
             // sulci, which must not cut through it, and of the white matter,
@@ -621,20 +667,20 @@ pub(super) fn brain(f: &Frame, p: &PhantomParams) -> Node {
                 "hippocampus_l",
                 "Hippocampus_L",
                 Tissue::GrayMatter,
-                hippocampus(true),
+                hippocampus_l,
             )
             .tg263(C_HIPPOCAMPUS),
             Node::new(
                 "hippocampus_r",
                 "Hippocampus_R",
                 Tissue::GrayMatter,
-                hippocampus(false),
+                hippocampus_r,
             )
             .tg263(C_HIPPOCAMPUS),
         ])
         // Brainstem, cerebellum and the posterior fossa's CSF; the cerebral
         // sulci and white matter only get what they leave.
-        .children(super::fossa::infratentorial(f, p))
+        .children(super::fossa::infratentorial(f, p, edema.clone()))
         .children([
             Node::field(
                 "sulci",
@@ -652,18 +698,32 @@ pub(super) fn brain(f: &Frame, p: &PhantomParams) -> Node {
                 }),
             )
             .children([
-                Node::new("ventricles_lat", "Ventricles_Lat", Tissue::Csf, lateral)
-                    .roi(C_VENTRICLES),
-                Node::new("ventricle_3", "Third ventricle", Tissue::Csf, third),
-                Node::new("caudate", "Caudate nuclei", Tissue::DeepGrayMatter, caudate),
+                Node::new(
+                    "ventricles_lat",
+                    "Ventricles_Lat",
+                    Tissue::Csf,
+                    deep.lateral,
+                )
+                .roi(C_VENTRICLES),
+                Node::new("ventricle_3", "Third ventricle", Tissue::Csf, deep.third),
+                Node::new(
+                    "caudate",
+                    "Caudate nuclei",
+                    Tissue::DeepGrayMatter,
+                    deep.caudate,
+                ),
                 Node::new(
                     "lentiform",
                     "Lentiform nuclei",
                     Tissue::DeepGrayMatter,
-                    lentiform,
+                    deep.lentiform,
                 ),
-                Node::new("thalamus", "Thalami", Tissue::DeepGrayMatter, thalamus),
-            ]),
+                Node::new("thalamus", "Thalami", Tissue::DeepGrayMatter, deep.thalamus),
+            ])
+            // Last: the ventricles and deep nuclei win over it.
+            .children(edema.map(|sdf| {
+                Node::new("edema", "Edema", Tissue::Edema, sdf).roi(metastases::C_EDEMA)
+            })),
         ])
 }
 

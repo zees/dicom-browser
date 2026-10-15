@@ -11,6 +11,7 @@
 mod brain;
 mod fossa;
 mod head;
+pub mod metastases;
 mod neck;
 
 use glam::Vec3;
@@ -22,6 +23,7 @@ use crate::tree::{StructureInfo, StructureTree};
 
 pub use brain::CortexParams;
 pub use head::tooth_bit;
+pub use metastases::{Lesion, Metastases, Metastasis, MetastasisMode, RandomMetastases, Region};
 
 /// Bumped whenever a change to the anatomy code changes the output for an
 /// existing seed, so a saved recipe can say which anatomy made it.
@@ -33,6 +35,9 @@ pub use head::tooth_bit;
 /// tentorium, brainstem, cerebellum with folia, cisterns). 5: P7 neck
 /// (cervical spine, canal and cord, airway, larynx, oesophagus, vessels,
 /// glands, muscles and fat planes; open foramen magnum).
+///
+/// Brain metastases (plan 60) did not bump it: without lesions, nothing
+/// renders differently.
 pub const ANATOMY_VERSION: u32 = 5;
 
 /// Everything that varies between phantoms. Drawn from a seed, every field
@@ -93,6 +98,9 @@ pub struct PhantomParams {
     pub missing_teeth: u32,
     /// Sulci and gyri.
     pub cortex: CortexParams,
+    /// Brain metastases; none by default. Not drawn from the seed: they
+    /// have a seed of their own.
+    pub metastases: Metastases,
 }
 
 impl Default for PhantomParams {
@@ -125,6 +133,7 @@ impl Default for PhantomParams {
             ear_protrusion_deg: 22.0,
             missing_teeth: 0,
             cortex: CortexParams::default(),
+            metastases: Metastases::default(),
         }
     }
 }
@@ -191,6 +200,16 @@ fn draw_missing_teeth(r: &mut SplitMix64) -> u32 {
     missing
 }
 
+/// The metastases [`Anatomy::build`] puts in, and the warnings about them,
+/// without building the tree: for a form that shows them before a render.
+/// The brain's shapes are built only when there are any lesions.
+pub fn place_lesions(params: &PhantomParams) -> (Vec<Lesion>, Vec<String>) {
+    if params.metastases.mode == MetastasisMode::None {
+        return (Vec::new(), Vec::new());
+    }
+    metastases::place(&params.metastases, &metastases::Room::new(params))
+}
+
 /// Step of the coarse sampling that finds the head's extent, mm.
 const BOUNDS_STEP_MM: f32 = 3.0;
 
@@ -199,19 +218,35 @@ pub struct Anatomy {
     params: PhantomParams,
     tree: StructureTree,
     bounds: Aabb,
+    lesions: Vec<Lesion>,
+    warnings: Vec<String>,
 }
 
 impl Anatomy {
     /// Build the SDF tree and find its extent. Cheap: a coarse sampling, no
     /// rendering.
     pub fn build(params: &PhantomParams) -> Self {
-        let tree = StructureTree::build(vec![head::head(params)]);
+        let (lesions, warnings) = place_lesions(params);
+        let tree = StructureTree::build(vec![head::head(params, &lesions)]);
         let bounds = sampled_bounds(&tree, params.fov_inferior_mm);
         Self {
             params: params.clone(),
             tree,
             bounds,
+            lesions,
+            warnings,
         }
+    }
+
+    /// The metastases as placed, in ROI order (`GTV1` first).
+    pub fn lesions(&self) -> &[Lesion] {
+        &self.lesions
+    }
+
+    /// What the user should know about how the anatomy came out ("Placed 8
+    /// of 10 metastases").
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     pub fn params(&self) -> &PhantomParams {
@@ -292,13 +327,31 @@ mod tests {
     }
 
     /// The culling's certificates hold where they are hardest: in the folded
-    /// cortex, whose sulci use a measured Lipschitz bound, and in the
-    /// cerebellar folia. A ball declared uniform has that label everywhere
-    /// inside it.
+    /// cortex, whose sulci use a measured Lipschitz bound, in the cerebellar
+    /// folia, and round displaced metastases. A ball declared uniform has
+    /// that label everywhere inside it.
     #[test]
     fn uniform_balls_in_the_cortex_are_uniform() {
+        uniform_balls_are_uniform(PhantomParams::from_seed(5));
+        uniform_balls_are_uniform(with_lesions(PhantomParams::from_seed(5)));
+    }
+
+    /// 20 random metastases, 3–40 mm.
+    fn with_lesions(mut p: PhantomParams) -> PhantomParams {
+        p.metastases = Metastases {
+            mode: MetastasisMode::Random,
+            random: RandomMetastases {
+                count: 20,
+                ..RandomMetastases::default()
+            },
+            ..Metastases::default()
+        };
+        p
+    }
+
+    fn uniform_balls_are_uniform(p: PhantomParams) {
         use crate::rng::SplitMix64;
-        let a = Anatomy::build(&PhantomParams::from_seed(5));
+        let a = Anatomy::build(&p);
         let t = a.tree();
         let mut rng = SplitMix64::new(77);
         let (mut uniform, mut mixed) = (0, 0);
@@ -335,11 +388,17 @@ mod tests {
     /// same as without them, everywhere.
     #[test]
     fn acceleration_changes_nothing() {
+        acceleration_changes_nothing_for(PhantomParams::from_seed(3));
+        acceleration_changes_nothing_for(with_lesions(PhantomParams::from_seed(3)));
+    }
+
+    fn acceleration_changes_nothing_for(p: PhantomParams) {
         use crate::rng::SplitMix64;
-        let p = PhantomParams::from_seed(3);
-        let fast = StructureTree::build(vec![head::head(&p)]);
-        let plain = StructureTree::build_unaccelerated(vec![head::head(&p)]);
-        let b = Anatomy::build(&p).bounds();
+        let a = Anatomy::build(&p);
+        assert!(p.metastases.mode == MetastasisMode::None || a.lesions().len() == 20);
+        let fast = StructureTree::build(vec![head::head(&p, a.lesions())]);
+        let plain = StructureTree::build_unaccelerated(vec![head::head(&p, a.lesions())]);
+        let b = a.bounds();
         let mut rng = SplitMix64::new(11);
         for _ in 0..200_000 {
             let q = Vec3::new(
