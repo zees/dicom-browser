@@ -97,7 +97,23 @@ impl TissueHu {
 /// HU per tissue, indexed by [`Tissue::index`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TissueTable {
+    #[serde(deserialize_with = "entries_or_defaults")]
     pub entries: [TissueHu; Tissue::COUNT],
+}
+
+/// A table saved before a tissue was added is shorter: its entries keep
+/// their positions (new tissues go at the end) and the rest take their
+/// defaults.
+fn entries_or_defaults<'de, D>(d: D) -> Result<[TissueHu; Tissue::COUNT], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let saved = Vec::<TissueHu>::deserialize(d)?;
+    let mut entries = TissueTable::default().entries;
+    for (e, s) in entries.iter_mut().zip(saved) {
+        *e = s;
+    }
+    Ok(entries)
 }
 
 impl TissueTable {
@@ -132,6 +148,8 @@ impl Default for TissueTable {
             Tissue::CorticalBone => TissueHu::textured(1500.0, 150.0, Fbm, 0.05),
             Tissue::Enamel => TissueHu::flat(2500.0),
             Tissue::SoftTissue => TissueHu::flat(45.0),
+            Tissue::FattyGland => TissueHu::flat(15.0),
+            Tissue::Thyroid => TissueHu::flat(100.0),
         });
         Self { entries }
     }
@@ -665,6 +683,22 @@ mod tests {
         assert!((at(DVec3::new(11.0, 0.0, 20.0)) - 8).abs() <= 2); // ventricle
         let wm = at(DVec3::new(35.0, 10.0, 30.0));
         assert!((22..=34).contains(&wm), "white matter {wm}");
+    }
+
+    /// A table saved before tissues were added still loads; the new
+    /// tissues take their defaults.
+    #[test]
+    fn short_tissue_tables_load() {
+        let mut table = TissueTable::default();
+        table.set(Tissue::Fat, TissueHu::flat(-90.0));
+        let mut json: serde_json::Value = serde_json::to_value(&table).unwrap();
+        json["entries"].as_array_mut().unwrap().truncate(18);
+        let loaded: TissueTable = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.get(Tissue::Fat).mean, -90.0);
+        assert_eq!(
+            loaded.get(Tissue::Thyroid),
+            TissueTable::default().get(Tissue::Thyroid)
+        );
     }
 
     #[test]

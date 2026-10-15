@@ -1,7 +1,8 @@
 //! The head envelope (plan-58 P4): skin, fat and soft tissue over a skull
 //! with a coarse base, the face skeleton with its sinuses and airways,
-//! orbits and eyes, mandible and teeth, nose, mouth and ears. The brain is
-//! still the placeholder (P5 replaces it); the neck is a plain column (P7).
+//! orbits and eyes, mandible and teeth, nose, mouth and ears. The brain
+//! ([`super::brain`], [`super::fossa`]) and the neck ([`super::neck`]) hang
+//! into it.
 //!
 //! Every position is written for the average adult and scaled by
 //! [`PhantomParams::head_scale`]. Paired structures are built on the left
@@ -43,14 +44,14 @@ impl Frame {
 
 /// Inside where `(p − point) · normal < 0`: `normal` points out of the
 /// solid side.
-fn plane(point: Vec3, normal: Vec3) -> Sdf {
+pub(super) fn plane(point: Vec3, normal: Vec3) -> Sdf {
     let n = normal.normalize();
     Sdf::half_space(n, n.dot(point))
 }
 
 /// The inside of an elliptic cylinder along `z` (an ellipsoid far longer
 /// than anything it is cut to).
-fn elliptic_cylinder(center: Vec3, rx: f32, ry: f32) -> Sdf {
+pub(super) fn elliptic_cylinder(center: Vec3, rx: f32, ry: f32) -> Sdf {
     Sdf::ellipsoid(center, Vec3::new(rx, ry, 2000.0))
 }
 
@@ -99,6 +100,7 @@ pub(super) fn head(p: &PhantomParams) -> Node {
     let teeth = teeth(&f, p.missing_teeth);
     let ear = ear(&f, p);
     let nose = nose(&f, p);
+    let neck = super::neck::neck(&f, p);
     let body = envelope(
         &f,
         p,
@@ -107,6 +109,7 @@ pub(super) fn head(p: &PhantomParams) -> Node {
         &mandible,
         &nose,
         &ear,
+        &neck.surface,
         eye_c,
         r_eye,
     );
@@ -290,6 +293,7 @@ pub(super) fn head(p: &PhantomParams) -> Node {
         .tg263(C_EXTERNAL)
         .children([
             Node::new("nasal_cavity", "Nasal cavity", Tissue::Air, nasal),
+            Node::new("pharynx", "Pharynx", Tissue::Air, neck.airway),
             Node::new(
                 "ear_canals",
                 "External auditory canals",
@@ -309,17 +313,21 @@ pub(super) fn head(p: &PhantomParams) -> Node {
                 nerve_r,
                 orbit_l,
                 orbit_r,
-                Node::inset("soft_tissue", "Soft tissue", Tissue::Muscle, fat).children([
-                    Node::new("intracranial", "Intracranial CSF", Tissue::Csf, cavity).children(
-                        std::iter::once(super::brain::falx(&f, p))
-                            .chain(super::fossa::sellar(&f))
-                            .chain([brain]),
-                    ),
-                    teeth,
-                    skull,
-                    mandible,
-                    oral,
-                ]),
+                Node::inset("soft_tissue", "Soft tissue", Tissue::Muscle, fat).children(
+                    [
+                        neck.canal,
+                        Node::new("intracranial", "Intracranial CSF", Tissue::Csf, cavity)
+                            .children(
+                                std::iter::once(super::brain::falx(&f, p))
+                                    .chain(super::fossa::sellar(&f))
+                                    .chain([brain]),
+                            ),
+                    ]
+                    .into_iter()
+                    .chain(neck.vessels)
+                    .chain([teeth, skull, mandible, oral])
+                    .chain(neck.rest),
+                ),
             ]),
         ])
 }
@@ -381,7 +389,7 @@ fn petrous_ridges(f: &Frame) -> Sdf {
 
 /// The bone under and around the cranial base that the vault's offset does
 /// not give: sphenoid body, clivus, petrous ridges, mastoids, the bony ear
-/// canals. Coarse; P6 refines it.
+/// canals, the occipital condyles.
 fn skull_base(f: &Frame) -> Sdf {
     Sdf::union_all([
         Sdf::rounded_box(f.at(0.0, -12.0, -36.0), f.at(17.0, 16.0, 12.0), 4.0),
@@ -391,6 +399,8 @@ fn skull_base(f: &Frame) -> Sdf {
         Sdf::round_cone(f.at(16.0, 6.0, -32.0), f.at(48.0, 24.0, -42.0), 6.0, 13.0).mirror_x(),
         Sdf::ellipsoid(f.at(52.0, 32.0, -52.0), f.at(10.0, 13.0, 14.0)).mirror_x(),
         Sdf::capsule(f.at(57.0, 20.0, -47.0), f.at(46.0, 21.0, -47.0), 5.5).mirror_x(),
+        // Occipital condyles, on the atlas.
+        Sdf::ellipsoid(f.at(17.0, 22.0, -68.0), Vec3::new(6.5, 10.0, 3.5)).mirror_x(),
     ])
 }
 
@@ -834,6 +844,7 @@ fn envelope(
     mandible: &Sdf,
     nose: &Sdf,
     ear: &Sdf,
+    neck: &Sdf,
     eye_c: Vec3,
     r_eye: f32,
 ) -> Sdf {
@@ -856,11 +867,6 @@ fn envelope(
         3.0,
     );
     let mouth_line = Sdf::ellipsoid(f.at(0.0, -94.0, -92.0), Vec3::new(22.0, 9.0, 1.0) * f.s);
-    let neck = Sdf::capsule(
-        f.at(0.0, 20.0, -60.0),
-        Vec3::new(0.0, 26.0 * f.s.y, p.fov_inferior_mm - 120.0),
-        p.neck_radius_mm,
-    );
     cranium
         .smooth_union(temples, 12.0)
         .smooth_union(face, 10.0)
@@ -870,7 +876,7 @@ fn envelope(
         .smooth_union(mouth_floor, 10.0)
         .smooth_union(nose.clone(), 5.0)
         .smooth_union(lips, 6.0)
-        .smooth_union(neck, 14.0)
+        .smooth_union(neck.clone(), 14.0)
         .smooth_union(ear.clone(), 3.0)
         .smooth_subtract(mouth_line, 1.0)
 }

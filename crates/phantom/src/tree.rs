@@ -73,6 +73,12 @@ pub trait Field: Send + Sync {
     /// How far below the parent's surface the parent's value must be exact
     /// for this field (deeper, a clamped value will do).
     fn depth_needed(&self) -> f32;
+
+    /// Whether `p` is outside whatever the parent's value: then the
+    /// parent's value need not be computed.
+    fn outside(&self, _p: Vec3) -> bool {
+        false
+    }
 }
 
 /// How much deeper than its dependants need a node's value stays exact:
@@ -173,7 +179,9 @@ impl Built {
     /// own SDF's lower bound is positive there.
     #[inline]
     fn surely_outside(&self, p: Vec3) -> bool {
-        !self.bbox.contains(p) || self.grid.as_ref().is_some_and(|g| g.lower(p) > 0.0)
+        !self.bbox.contains(p)
+            || self.grid.as_ref().is_some_and(|g| g.lower(p) > 0.0)
+            || matches!(&self.shape, Shape::Field(f) if f.outside(p))
     }
 
     /// The node's value at `p`, given its parent's value there.
@@ -409,8 +417,10 @@ impl StructureTree {
                 if n.surely_outside(p) {
                     continue;
                 }
+                // Clamped like `label_at`: the sign and every value an inset
+                // or field below needs are the same.
                 let v = match &n.shape {
-                    Shape::Own(sdf) => sdf.eval(p),
+                    Shape::Own(_) => n.value(p, f32::NAN),
                     _ => n.value(p, parent.unwrap_or_else(|| ball.value_at(p))),
                 };
                 if v < 0.0 {
@@ -453,10 +463,7 @@ impl Ball<'_> {
         else {
             return f32::INFINITY;
         };
-        let mut v = match path[own].map(|n| &n.shape) {
-            Some(Shape::Own(sdf)) => sdf.eval(p),
-            _ => unreachable!(),
-        };
+        let mut v = path[own].map_or(f32::INFINITY, |n| n.value(p, f32::NAN));
         for n in path[own + 1..].iter().flatten() {
             v = n.value(p, v);
         }

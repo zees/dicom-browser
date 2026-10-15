@@ -1,9 +1,9 @@
 //! The head model: parameters and the structure tree built from them.
 //!
 //! The anatomy is built region by region (plan-58 §10, P4–P7); each region
-//! adds its fields to [`PhantomParams`]. Built so far: the head envelope
-//! (P4, [`head`]). The brain is still the P0 placeholder, the neck a plain
-//! column.
+//! adds its fields to [`PhantomParams`]: the head envelope (P4, [`head`]),
+//! the cerebrum (P5, [`brain`]), the skull base and posterior fossa (P6,
+//! [`fossa`]) and the neck (P7, [`neck`]).
 //!
 //! Coordinates: patient LPS mm, `+x` = patient left, `+y` = posterior,
 //! `+z` = superior; origin at the AC–PC midpoint.
@@ -11,6 +11,7 @@
 mod brain;
 mod fossa;
 mod head;
+mod neck;
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
@@ -29,8 +30,10 @@ pub use head::tooth_bit;
 /// sinuses, ears). 3: P5 cerebrum (sulci, grey/white matter, ventricles,
 /// deep grey matter, hippocampi, falx). 4: P6 skull base and posterior
 /// fossa (sella, chiasm, inner and middle ears, mastoid air cells,
-/// tentorium, brainstem, cerebellum with folia, cisterns).
-pub const ANATOMY_VERSION: u32 = 4;
+/// tentorium, brainstem, cerebellum with folia, cisterns). 5: P7 neck
+/// (cervical spine, canal and cord, airway, larynx, oesophagus, vessels,
+/// glands, muscles and fat planes; open foramen magnum).
+pub const ANATOMY_VERSION: u32 = 5;
 
 /// Everything that varies between phantoms. Drawn from a seed, every field
 /// can be overridden, and the whole set round-trips through serde, so any
@@ -60,8 +63,14 @@ pub struct PhantomParams {
     pub globe_diameter_mm: f32,
     /// Distance between the globe centres, mm.
     pub interocular_mm: f32,
-    /// Neck radius, mm.
+    /// Neck radius (half its depth front to back), mm.
     pub neck_radius_mm: f32,
+    /// Size of the thyroid gland.
+    pub thyroid_scale: f32,
+    /// Size of the parotid glands.
+    pub parotid_scale: f32,
+    /// Right internal jugular vein's radius over the left's.
+    pub jugular_ratio: f32,
     /// Lowest patient z (mm) of the field of view: the neck is cut here.
     pub fov_inferior_mm: f32,
     /// Soft tissue over the jaw (cheeks, masseter, chin), mm.
@@ -101,7 +110,10 @@ impl Default for PhantomParams {
             ventricle_scale: 1.0,
             globe_diameter_mm: 24.0,
             interocular_mm: 62.0,
-            neck_radius_mm: 56.0,
+            neck_radius_mm: 57.0,
+            thyroid_scale: 1.0,
+            parotid_scale: 1.0,
+            jugular_ratio: 1.15,
             fov_inferior_mm: -190.0,
             face_soft_tissue_mm: 10.0,
             nose_length_mm: 50.0,
@@ -134,7 +146,11 @@ impl PhantomParams {
             ventricle_scale: u(0.8, 1.4),
             globe_diameter_mm: u(23.0, 25.0),
             interocular_mm: u(58.0, 66.0),
-            neck_radius_mm: u(50.0, 60.0),
+            neck_radius_mm: u(52.0, 62.0),
+            thyroid_scale: u(0.8, 1.3),
+            parotid_scale: u(0.85, 1.15),
+            // The right one is the larger in most people.
+            jugular_ratio: u(0.85, 1.5),
             face_soft_tissue_mm: u(8.0, 13.0),
             nose_length_mm: u(44.0, 56.0),
             nose_projection_mm: u(18.0, 26.0),
@@ -524,5 +540,81 @@ mod tests {
         assert_eq!(key(Vec3::new(-27.0, -3.0, 1.0)), "lentiform");
         assert_eq!(key(Vec3::new(31.0, 4.0, -16.0)), "hippocampus_l");
         assert_eq!(key(Vec3::new(25.0, 0.0, 35.0)), "white_matter");
+        // Neck.
+        assert_eq!(key(Vec3::new(0.0, 29.2, -130.0)), "spinal_cord");
+        assert_eq!(key(Vec3::new(10.0, 29.7, -130.0)), "spinal_canal");
+        assert_eq!(key(Vec3::new(0.0, 12.5, -141.0)), "c4_core");
+        assert_eq!(key(Vec3::new(0.0, 12.1, -150.3)), "discs");
+        assert_eq!(key(Vec3::new(0.0, 18.5, -80.0)), "c2_core");
+        assert!(key(Vec3::new(0.0, 9.0, -79.0)).starts_with("c1"));
+        assert_eq!(key(Vec3::new(0.0, -4.5, -100.0)), "pharynx");
+        assert_eq!(key(Vec3::new(0.0, -20.0, -132.0)), "larynx_air");
+        assert_eq!(key(Vec3::new(0.0, -16.0, -185.0)), "tracheal_air");
+        assert_eq!(key(Vec3::new(0.0, 0.3, -185.0)), "esophagus");
+        assert_eq!(key(Vec3::new(0.0, -33.0, -126.0)), "hyoid");
+        assert_eq!(key(Vec3::new(17.0, -16.0, -180.0)), "thyroid");
+        assert_eq!(key(Vec3::new(27.0, -8.0, -180.0)), "carotid_l");
+        assert_eq!(key(Vec3::new(-27.0, -8.0, -180.0)), "carotid_r");
+        assert_eq!(key(Vec3::new(37.0, 0.0, -150.0)), "jugular_l");
+        assert_eq!(key(Vec3::new(-37.0, 0.0, -150.0)), "jugular_r");
+        assert_eq!(key(Vec3::new(25.0, 16.0, -160.0)), "vertebral_a_l");
+        assert_eq!(key(Vec3::new(56.0, 14.0, -72.0)), "parotid_l");
+        assert_eq!(key(Vec3::new(-56.0, 14.0, -72.0)), "parotid_r");
+        assert_eq!(key(Vec3::new(30.0, -26.0, -125.0)), "submandibular_l");
+        assert_eq!(key(Vec3::new(-30.0, -26.0, -125.0)), "submandibular_r");
+    }
+
+    /// The medulla runs into the cord through an open foramen magnum, and
+    /// the airway is one passage from the nasopharynx to the trachea.
+    #[test]
+    fn the_neck_is_connected() {
+        for seed in [0, 1] {
+            let a = Anatomy::build(&PhantomParams::from_seed(seed));
+            let t = a.tree();
+            let s = Vec3::from(a.params().head_scale);
+            let key = |p: Vec3| {
+                t.info(t.label_at(p * s))
+                    .map_or("outside".to_owned(), |i| i.key.clone())
+            };
+            let mut down = Vec::new();
+            for z in (40..120).map(|z| -(z as f32) - 0.25) {
+                let k = key(Vec3::new(0.0, 35.0, z));
+                if down.last() != Some(&k) {
+                    down.push(k);
+                }
+            }
+            assert_eq!(down, ["brainstem", "spinal_cord"], "seed {seed}");
+            let air = ["nasal_cavity", "pharynx", "larynx_air", "tracheal_air"];
+            for p in [
+                Vec3::new(0.0, -10.0, -55.0),
+                Vec3::new(0.0, -4.5, -90.0),
+                Vec3::new(0.0, -5.0, -110.0),
+                Vec3::new(0.0, -20.0, -125.0),
+                Vec3::new(0.0, -20.0, -132.0),
+                Vec3::new(0.0, -21.0, -145.0),
+                Vec3::new(0.0, -18.0, -160.0),
+                Vec3::new(0.0, -16.0, -185.0),
+                Vec3::new(0.0, -12.0, -240.0),
+            ] {
+                let k = key(p);
+                assert!(air.contains(&k.as_str()), "seed {seed}: {p} is {k}");
+            }
+        }
+    }
+
+    /// Vertebrae below the field of view are left out: their ROIs would be
+    /// empty.
+    #[test]
+    fn the_spine_follows_the_field_of_view() {
+        let has = |fov: f32, key: &str| {
+            let p = PhantomParams {
+                fov_inferior_mm: fov,
+                ..PhantomParams::default()
+            };
+            Anatomy::build(&p).structures().iter().any(|i| i.key == key)
+        };
+        assert!(has(-190.0, "c7") && !has(-190.0, "t1"));
+        assert!(has(-250.0, "t2") && !has(-250.0, "t3"));
+        assert!(has(-137.0, "c4") && !has(-137.0, "c5"));
     }
 }

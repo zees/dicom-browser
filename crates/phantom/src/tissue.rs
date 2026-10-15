@@ -27,10 +27,15 @@ pub enum Tissue {
     Enamel,
     /// Glands and other parenchyma without a more specific value.
     SoftTissue,
+    // New tissues go at the end: saved HU tables are indexed by position.
+    /// Salivary gland with fat in it (parotid): below muscle.
+    FattyGland,
+    /// Thyroid: bright even without contrast, from its iodine.
+    Thyroid,
 }
 
 impl Tissue {
-    pub const ALL: [Tissue; 18] = [
+    pub const ALL: [Tissue; 20] = [
         Tissue::Air,
         Tissue::Fat,
         Tissue::Csf,
@@ -49,6 +54,8 @@ impl Tissue {
         Tissue::CorticalBone,
         Tissue::Enamel,
         Tissue::SoftTissue,
+        Tissue::FattyGland,
+        Tissue::Thyroid,
     ];
 
     pub const COUNT: usize = Self::ALL.len();

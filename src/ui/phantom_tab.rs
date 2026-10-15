@@ -709,7 +709,16 @@ fn anatomy_grid(ui: &mut egui::Ui, p: &mut PhantomParams) {
                 }
             });
             ui.end_row();
-            row(ui, "Neck radius", &mut p.neck_radius_mm, 40.0..=75.0, " mm");
+            row(ui, "Neck radius", &mut p.neck_radius_mm, 48.0..=66.0, " mm");
+            row(ui, "Thyroid", &mut p.thyroid_scale, 0.6..=1.6, " ×");
+            row(ui, "Parotids", &mut p.parotid_scale, 0.7..=1.3, " ×");
+            row(
+                ui,
+                "Jugular veins, right / left",
+                &mut p.jugular_ratio,
+                0.6..=1.8,
+                " ×",
+            );
             row(
                 ui,
                 "Lowest slice (z)",

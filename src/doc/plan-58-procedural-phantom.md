@@ -1102,3 +1102,124 @@ perf report --no-children --sort symbol --stdio -g none
   time is reliable.
 - For attribution per structure, temporarily count `Built::value` calls per
   node id during a render.
+
+### 13.15 P7 (neck)
+
+`anatomy/neck.rs`; `ANATOMY_VERSION` is 5.
+
+- **Levels** (average head, mm from the AC–PC midpoint): foramen magnum
+  −64, atlas −79, axis body −103, then one level every 18.5 mm down to C7
+  at −196. T1–T3 follow, but only the levels the field of view reaches are
+  built, so no vertebra ROI is ever empty (seed default −190 mm: C1–C7). The
+  spine follows a lordotic curve (`spine_y`), the canal runs behind it
+  (`canal_y`). Hyoid at C3, thyroid cartilage C4–C5, cricoid C6, where the
+  oesophagus and the trachea begin.
+- **Tree.**
+  - `external` → [`nasal_cavity`, `pharynx` (oro- and laryngopharynx,
+    valleculae, piriform sinuses), …]: air carves like the nasal cavity.
+  - `soft_tissue` → [`spinal_canal` → `spinal_cord`, `intracranial`,
+    vessels, `teeth`, `skull`, `mandible`, `oral_cavity`, hyoid, larynx,
+    trachea, constrictors, oesophagus, thyroid, parotids, submandibular
+    glands, C1 … C7, `discs`, muscles, `neck_fat`].
+  - The canal comes before the intracranial cavity and is cut at −64 mm:
+    below that it wins, so the cord continues the medulla and the canal
+    cuts the foramen magnum through the occipital bone.
+  - The vessels come before the skull: the internal carotids cut the
+    carotid canals, the jugular veins the jugular foramina, the vertebral
+    arteries their transverse foramina (also cut into the bone).
+- **Fat by default.** Below −58 mm and behind the lips, whatever no
+  structure claims is fat (`neck_fat`, the last sibling). The fat planes
+  between muscles, the parapharyngeal and buccal fat and the posterior
+  triangle come from that, not from shapes of their own.
+- **Muscles.** Sternocleidomastoid (two bundles, a flat band), trapezius,
+  splenius/semispinalis capitis over semispinalis cervicis/multifidus with
+  a fat plane between them and the nuchal ligament in the midline, levator
+  scapulae, anterior and middle scalenes, longus colli/capitis, masseter,
+  pterygoids, soft palate, floor of the mouth with the digastrics, strap
+  muscles.
+  - The trapezius and the extensors are layers at a depth under the soft
+    tissue's surface (`Layer`, a `Field`): they reuse the value the tree
+    already has and do not evaluate the skin again.
+- **Spine.** C1: ring round dens and canal, lateral masses under the new
+  occipital condyles, transverse processes with foramina, posterior
+  tubercle. C2: body, dens, facets, bifid spinous process. C3–C7: body,
+  neural arch, articular pillars, transverse processes with foramina,
+  spinous processes growing to C7. Cortex 1.3 mm over marrow; the discs are
+  one node.
+- **Larynx.** Thyroid cartilage (two laminae with horns), cricoid (a signet
+  ring), arytenoids, epiglottis (a curved leaf; the pharynx air is cut
+  round it), laryngeal air (vestibule, glottis, subglottis), paraglottic
+  fat. The `Larynx` ROI includes its airway.
+- **New tissues.** `FattyGland` (parotid, 15 HU) and `Thyroid` (100 HU,
+  bright from its iodine). Tissues are only ever appended: a saved HU table
+  is a positional array, and a shorter one now loads with defaults for the
+  missing tissues (test).
+- **New ROIs.**
+  - TG-263: `SpinalCanal`, `SpinalCord`, `Larynx`, `Trachea`,
+    `Esophagus`, `Musc_Constrict`, `Glnd_Thyroid`, `Parotid_L/R`,
+    `Glnd_Submand_L/R`, `A_Carotid_L/R` (common, internal and external
+    carotid as one ROI per side), `Bone_Hyoid`.
+  - Not marked TG-263 (names not verified): `Vertebra_C1` … `Vertebra_C7`
+    (`_T1` … with a lower field of view), `V_Jugular_L/R`,
+    `A_Vertebral_L/R`.
+  - SEG export: SNOMED codes for all of them except the spinal canal and
+    the constrictors. The vertebra codes (C1 14806007 … T3 1626008) are
+    from memory of DICOM CID 7151; check them against the standard before
+    relying on them.
+- **New parameters:** `thyroid_scale`, `parotid_scale`, `jugular_ratio`
+  (right over left; the right vein is usually the larger), and
+  `neck_radius_mm` now 52–62 mm (it no longer depends on the field of view:
+  the neck column runs to −340 mm whatever the cut).
+- **Performance.** The neck has many boundaries inside the soft tissue,
+  which exposed two leaks:
+  - `label_in` and `Ball::value_at` evaluated nodes unclamped. In the neck
+    the innermost node with its own shape is the whole skin envelope, so
+    every supersample solved the head's envelope in full. They now use the
+    clamped value, as `label_at` always did (same value bit for bit where
+    it matters).
+  - A smooth union whose operands' boxes both contain the point evaluated
+    the first one first: in the envelope that is the whole head chain, for
+    a point deep in the neck column. It now takes the one with the lower
+    grid bound first (`Part::nearer`; `smin` is symmetric, so no value
+    changes).
+  - `Field::outside` lets a field rule a point out before its parent's
+    value is computed (the layers' regions).
+
+  Seed 0 at 1 mm: 236 G instructions before P7, 249 G with the neck
+  (+5 %). Head CT (512² × 461) renders in 50 s under load average 9–10,
+  as fast as before P7 on a quiet machine.
+- **Not in P7:** lymph nodes, platysma, the posterior digastric and the
+  styloid muscles, uncovertebral joints, ribs at T1–T3, clavicles and
+  shoulders.
+
+### 13.16 P7 manual check (pending)
+
+1. Preview seed 0. Midline sagittal, soft-tissue window (W 400, L 40):
+   - Clivus above the dens, the atlas's anterior arch in front of it, the
+     cord running from the medulla through the foramen magnum down the
+     canal, behind the vertebral bodies and discs.
+   - Airway from the nasopharynx past the soft palate and the epiglottis
+     into the larynx and the trachea; the oesophagus behind the trachea
+     from the cricoid down.
+   - Spinous processes growing to C7, the nuchal ligament behind them.
+2. Axial from the skull base down:
+   - C1 ring with the dens, the vertebral arteries in their transverse
+     foramina; parotids (darker than muscle) behind the rami; fat beside
+     the pharynx.
+   - Hyoid with its horns at C3; the V of the thyroid cartilage at C4–C5
+     with the laryngeal air, piriform sinuses beside it; the cricoid ring
+     at C6.
+   - Thyroid lobes (brighter than muscle) beside the trachea; carotids and
+     jugular veins in fat lateral to them; SCM, strap muscles, scalenes,
+     levator and the posterior muscles with fat planes between them.
+3. Bone window, coronal and 3D: a closed skull except the foramina, the
+   cervical spine under the condyles, transverse processes with foramina.
+4. ROI list: the new ROIs above in place; `Vertebra_C1` … `C7` only (no
+   T levels at the default field of view). Set *Lowest slice* to −250:
+   T1 and T2 appear.
+5. Form: *Thyroid*, *Parotids* and *Jugular veins, right / left* change
+   their structures; *Neck radius* widens the neck.
+6. Export SEG and RTSTRUCT: the new ROIs are there and reopen on the CT;
+   SEG segments carry their SNOMED codes.
+7. Load a recipe saved before P7: notice about anatomy v4, then v5.
+8. Preview time at 1 mm and Head CT render time (see the status line).

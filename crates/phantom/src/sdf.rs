@@ -128,6 +128,22 @@ impl Part {
         Box::new(Self::new(sdf))
     }
 
+    /// The operand of a smooth union to evaluate first (`smin` is
+    /// symmetric, so the order changes no value): the one with the nearer
+    /// box (cheap), and where `p` lies in both boxes, the one with the lower
+    /// grid bound. A point deep in a long chain's last operand then settles
+    /// there, without the rest of the chain.
+    #[inline]
+    fn nearer<'a>(a: &'a Part, b: &'a Part, p: Vec3) -> (&'a Part, &'a Part) {
+        let (da, db) = (a.bbox.outside_distance(p), b.bbox.outside_distance(p));
+        let a_first = if da == f32::NEG_INFINITY && db == f32::NEG_INFINITY {
+            a.floor(p) <= b.floor(p)
+        } else {
+            da <= db
+        };
+        if a_first { (a, b) } else { (b, a) }
+    }
+
     /// A lower bound on the part's value at `p`.
     #[inline]
     fn floor(&self, p: Vec3) -> f32 {
@@ -373,13 +389,7 @@ impl Sdf {
                 }
             }
             Sdf::SmoothUnion(a, b, k) => {
-                // Order by the cheap box distance; the tight bound is only
-                // needed for the skip test below.
-                let (near, far) = if a.bbox.outside_distance(p) <= b.bbox.outside_distance(p) {
-                    (a, b)
-                } else {
-                    (b, a)
-                };
+                let (near, far) = Part::nearer(a, b, p);
                 let x = near.sdf.eval(p);
                 // smin(x, y, k) = x once y ≥ x + k.
                 if far.floor(p) >= x + k {
@@ -461,13 +471,7 @@ impl Sdf {
             }
             Sdf::SmoothUnion(a, b, k) => {
                 // smin(x, y) ≤ min(x, y): either part at or below −c settles it.
-                // Order by the cheap box distance; the tight bound is only
-                // needed for the skip test below.
-                let (near, far) = if a.bbox.outside_distance(p) <= b.bbox.outside_distance(p) {
-                    (a, b)
-                } else {
-                    (b, a)
-                };
+                let (near, far) = Part::nearer(a, b, p);
                 let x = near.sdf.eval_clamped(p, c);
                 if x <= -c {
                     return -c;

@@ -2,9 +2,11 @@
 //!
 //! - `axial.png`, `coronal.png`, `sagittal.png`: the central slices, brain
 //!   window.
-//! - `axial_montage.png`: axial slices every 15 mm from +75 down to −135
+//! - `axial_montage.png`: axial slices every 15 mm from +75 down to −180
 //!   (left to right, top to bottom), in a compressed window that shows air,
 //!   fat, soft tissue and bone at once.
+//! - `neck_z*.png`, `neck_coronal_*.png`: the neck in a soft-tissue window
+//!   (W 400, L 40), twice the size.
 //! - `planes.png`: midsagittal, sagittal through the left eye, coronal through
 //!   the eyes and coronal through the ear canals, same window.
 //! - `surface.png`: skin (top row) and bone (bottom row), front, left side
@@ -79,10 +81,10 @@ fn main() {
     let s = sagittal(&ct.hu, nx as isize / 2);
     save(&out.join("sagittal.png"), ny, nz, &gray(&s));
 
-    let montage: Vec<(usize, usize, Image)> = (0..15)
+    let montage: Vec<(usize, usize, Image)> = (0..18)
         .map(|n| (nx, ny, axial(&ct.hu, kk(75.0 - 15.0 * n as f64))))
         .collect();
-    tile(&out.join("axial_montage.png"), &montage, 5);
+    tile(&out.join("axial_montage.png"), &montage, 6);
 
     let planes = vec![
         (ny, nz, sagittal(&ct.hu, ii(0.0))),
@@ -122,6 +124,33 @@ fn main() {
         nx,
         nz,
         &coronal(&ct.hu, jj(-60.0)),
+    );
+
+    let soft = |hu: i16| (((hu as f32 + 160.0) / 400.0).clamp(0.0, 1.0) * 255.0) as u8;
+    for z in [-80.0, -100.0, -122.0, -140.0, -160.0, -180.0] {
+        save_big_with(
+            &out.join(format!("neck_z{z}.png")),
+            nx,
+            ny,
+            &axial(&ct.hu, kk(z)),
+            soft,
+        );
+    }
+    for (name, y) in [("airway", -12.0), ("spine", 20.0)] {
+        save_big_with(
+            &out.join(format!("neck_coronal_{name}.png")),
+            nx,
+            nz,
+            &coronal(&ct.hu, jj(y)),
+            soft,
+        );
+    }
+    save_big_with(
+        &out.join("neck_sagittal.png"),
+        ny,
+        nz,
+        &sagittal(&ct.hu, ii(0.0)),
+        soft,
     );
 
     let skin = |l: u16, _: i16| l != 0;
