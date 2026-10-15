@@ -316,11 +316,13 @@ mod tests {
                     let l = out
                         .labels
                         .get(ijk.x as usize, ijk.y as usize, ijk.z as usize);
-                    let key = &out.structures[l as usize - 1].key;
-                    assert!(
-                        ["brain", "white_matter", "ventricles_lat"].contains(&key.as_str()),
-                        "{key}"
-                    );
+                    // Walk up to the root: the brain must be on the way.
+                    let mut s = Some(&out.structures[l as usize - 1]);
+                    let key = s.map(|s| s.key.clone()).unwrap_or_default();
+                    while let Some(info) = s.filter(|i| i.key != "brain") {
+                        s = info.parent.map(|p| &out.structures[p as usize - 1]);
+                    }
+                    assert!(s.is_some(), "{key} is not under the brain");
                 }
             }
         }

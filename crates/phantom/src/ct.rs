@@ -309,11 +309,12 @@ impl<'a> Sampler<'a> {
         let slab = grid.slab_thickness_mm as f32;
         let extent = Vec3::new(dx, dy, slab);
         // 2 × 2 in-plane, and through the slab as many as keep the samples
-        // about as dense as in-plane: 2 for an isotropic grid, more for thick
+        // about as dense as in-plane: 2 for an isotropic or nearly isotropic
+        // grid (Head CT: 0.49 mm pixels, 0.625 mm slices), more for thick
         // slices. Measured at 1 mm: 3.5 s with 2³, 18 s with 3³, and with the
         // jitter, blur and noise on top the coarser steps are not visible.
         let inplane = dx.min(dy);
-        let sz = ((2.0 * slab / inplane).ceil() as usize).clamp(2, 12);
+        let sz = ((2.0 * slab / inplane).floor() as usize).clamp(2, 12);
         Self {
             tree,
             grid,
@@ -354,6 +355,9 @@ impl<'a> Sampler<'a> {
         };
         let label = self.tree.label_in(&ball, c);
         let [sx, sy, sz] = self.sub;
+        // Textures vary over centimetres: one value per tissue at the voxel
+        // centre serves every sample.
+        let mut hu_of = [f32::NAN; Tissue::COUNT];
         let mut sum = 0.0;
         let mut s = 0i32;
         for a in 0..sx {
@@ -370,7 +374,12 @@ impl<'a> Sampler<'a> {
                         + self.axes[0] * (u * self.extent.x)
                         + self.axes[1] * (v * self.extent.y)
                         + self.axes[2] * (t * self.extent.z);
-                    sum += self.hu_at(self.tree.label_in(&ball, p), p);
+                    let l = self.tree.label_in(&ball, p);
+                    let t = self.tissue_of[l as usize].index();
+                    if hu_of[t].is_nan() {
+                        hu_of[t] = self.hu_at(l, c);
+                    }
+                    sum += hu_of[t];
                 }
             }
         }

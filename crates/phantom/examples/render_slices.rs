@@ -101,7 +101,14 @@ fn main() {
     for z in zs.split(',').filter_map(|z| z.trim().parse::<f64>().ok()) {
         let img = axial(&ct.hu, kk(z));
         save_big(&out.join(format!("detail_z{z}.png")), nx, ny, &img);
+        save_big_with(&out.join(format!("brain_z{z}.png")), nx, ny, &img, brain);
     }
+    let sag = sagittal(&ct.hu, ii(12.0));
+    save_big_with(&out.join("brain_sagittal.png"), ny, nz, &sag, brain);
+    let mid = sagittal(&ct.hu, ii(0.0));
+    save_big_with(&out.join("brain_midsagittal.png"), ny, nz, &mid, brain);
+    let cor = coronal(&ct.hu, jj(10.0));
+    save_big_with(&out.join("brain_coronal.png"), nx, nz, &cor, brain);
     save_big(
         &out.join("detail_sagittal.png"),
         ny,
@@ -301,9 +308,20 @@ fn save(path: &std::path::Path, w: usize, h: usize, px: &[u8]) {
 
 /// One HU image in the wide window, scaled up 2× (nearest neighbour).
 fn save_big(path: &std::path::Path, w: usize, h: usize, img: &[i16]) {
+    save_big_with(path, w, h, img, wide);
+}
+
+/// One HU image in `window`, scaled up 2× (nearest neighbour).
+fn save_big_with(
+    path: &std::path::Path,
+    w: usize,
+    h: usize,
+    img: &[i16],
+    window: impl Fn(i16) -> u8,
+) {
     let px: Vec<u8> = (0..2 * h)
         .flat_map(|y| (0..2 * w).map(move |x| (x / 2, y / 2)))
-        .map(|(x, y)| wide(img[y * w + x]))
+        .map(|(x, y)| window(img[y * w + x]))
         .collect();
     save(path, 2 * w, 2 * h, &px);
 }

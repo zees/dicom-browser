@@ -7,7 +7,7 @@
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
-use crate::rng::hash3;
+use crate::rng::mix32;
 
 /// An upper bound on `|∇ perlin|` in noise-lattice units. Measured maximum is
 /// about 2.1; the margin covers points the sampling test never hit.
@@ -109,24 +109,45 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + t * (b - a)
 }
 
-/// Dot product of the lattice gradient picked by `h` with `(x, y, z)`
-/// (the twelve cube-edge directions of improved Perlin noise).
+/// The twelve cube-edge directions of improved Perlin noise, padded to
+/// sixteen by repeating four of them.
+const GRADIENTS: [[f32; 3]; 16] = [
+    [1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [1.0, -1.0, 0.0],
+    [-1.0, -1.0, 0.0],
+    [1.0, 0.0, 1.0],
+    [-1.0, 0.0, 1.0],
+    [1.0, 0.0, -1.0],
+    [-1.0, 0.0, -1.0],
+    [0.0, 1.0, 1.0],
+    [0.0, -1.0, 1.0],
+    [0.0, 1.0, -1.0],
+    [0.0, -1.0, -1.0],
+    [1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [0.0, -1.0, 1.0],
+    [0.0, -1.0, -1.0],
+];
+
+/// Dot product of the lattice gradient picked by `h` with `(x, y, z)`.
+/// A table lookup: the hash bits are random, so a branch per corner would
+/// be mispredicted half the time.
 #[inline]
 fn grad(h: u32, x: f32, y: f32, z: f32) -> f32 {
-    match h & 15 {
-        0 | 12 => x + y,
-        1 | 13 => -x + y,
-        2 => x - y,
-        3 => -x - y,
-        4 => x + z,
-        5 => -x + z,
-        6 => x - z,
-        7 => -x - z,
-        8 => y + z,
-        9 | 14 => -y + z,
-        10 => y - z,
-        _ => -y - z,
-    }
+    let [gx, gy, gz] = GRADIENTS[(h & 15) as usize];
+    gx * x + gy * y + gz * z
+}
+
+/// Hash of a lattice corner: one mixing round over the combined
+/// coordinates (the three primes keep the axes apart).
+#[inline]
+fn corner_hash(seed: u32, x: i32, y: i32, z: i32) -> u32 {
+    mix32(
+        seed ^ (x as u32).wrapping_mul(0x8DA6_B343)
+            ^ (y as u32).wrapping_mul(0xD816_3841)
+            ^ (z as u32).wrapping_mul(0xCB1A_B31F),
+    )
 }
 
 /// Improved Perlin noise at `p` (lattice units), roughly in `[-1, 1]`.
@@ -135,8 +156,9 @@ pub fn perlin(p: Vec3, seed: u32) -> f32 {
     let (x0, y0, z0) = (f.x as i32, f.y as i32, f.z as i32);
     let (x, y, z) = (p.x - f.x, p.y - f.y, p.z - f.z);
     let (u, v, w) = (fade(x), fade(y), fade(z));
+    let seed = mix32(seed ^ 0x9E37_79B9);
     let g = |dx: i32, dy: i32, dz: i32| {
-        let h = hash3(seed, x0 + dx, y0 + dy, z0 + dz);
+        let h = corner_hash(seed, x0 + dx, y0 + dy, z0 + dz);
         grad(h, x - dx as f32, y - dy as f32, z - dz as f32)
     };
     let x00 = lerp(g(0, 0, 0), g(1, 0, 0), u);

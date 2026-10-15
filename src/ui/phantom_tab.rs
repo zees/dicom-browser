@@ -595,6 +595,47 @@ fn anatomy_grid(ui: &mut egui::Ui, p: &mut PhantomParams) {
                 1.5..=4.5,
                 " mm",
             );
+            let c = &mut p.cortex;
+            row(
+                ui,
+                "Gyral period",
+                &mut c.gyral_period_mm,
+                8.0..=30.0,
+                " mm",
+            );
+            row(
+                ui,
+                "Sulcal depth",
+                &mut c.sulcal_depth_mm,
+                5.0..=20.0,
+                " mm",
+            );
+            // The fundus keeps its share of the surface width.
+            let [surface, fundus] = &mut c.sulcal_halfwidth_mm;
+            let ratio = if *surface > 0.0 {
+                *fundus / *surface
+            } else {
+                0.4
+            };
+            let before = *surface;
+            row(ui, "Sulcal width (half)", surface, 0.3..=3.0, " mm");
+            if *surface != before {
+                *fundus = *surface * ratio;
+            }
+            row(
+                ui,
+                "Sylvian fissure depth",
+                &mut c.sylvian_depth_mm,
+                15.0..=35.0,
+                " mm",
+            );
+            row(
+                ui,
+                "Cerebellar folia period",
+                &mut c.folia_period_mm,
+                2.0..=6.0,
+                " mm",
+            );
             row(
                 ui,
                 "Ventricle size",

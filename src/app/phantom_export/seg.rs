@@ -386,6 +386,15 @@ fn property_type(key: &str) -> (&'static str, &'static str) {
         "lens" => ("78076003", "Lens of eye"),
         "skull" => ("89546000", "Skull"),
         "ventricles_lat" => ("66720007", "Lateral ventricle"),
+        "optic_nerve" => ("18234004", "Optic nerve"),
+        "lacrimal" => ("13561001", "Lacrimal gland"),
+        "mandible" => ("91609006", "Mandible"),
+        "teeth" => ("38199008", "Tooth"),
+        "oral_cavity" => ("74262004", "Oral cavity"),
+        "hippocampus" => ("5300000", "Hippocampus"),
+        "brainstem" => ("15926001", "Brainstem"),
+        "cerebellum" => ("113305005", "Cerebellum"),
+        "pituitary" => ("56329008", "Pituitary"),
         _ => ("85756007", "Tissue"),
     }
 }

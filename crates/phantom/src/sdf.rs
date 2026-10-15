@@ -61,8 +61,23 @@ pub enum Sdf {
     SmoothSubtract(Box<Sdf>, Box<Part>, f32),
     /// Grows the shape by `distance` mm (shrinks when negative).
     Offset(Box<Sdf>, f32),
+    /// A shell `2 · half` thick centred on the surface: `|f| − half`.
+    Shell(Box<Sdf>, f32),
     /// Moves the surface outward by `amplitude · noise(p)`.
     Displace {
+        inner: Box<Sdf>,
+        noise: NoiseSpec,
+        amplitude: f32,
+    },
+    /// A sheet `halfwidth` thick along the zero set of a noise field,
+    /// everywhere: `|n(p)| / L_n − halfwidth`. Cut it to a region.
+    NoiseSheet {
+        noise: NoiseSpec,
+        halfwidth: f32,
+    },
+    /// `inner` moved along `x` by `amplitude · noise(0, y, z)`: a
+    /// midline sheet that meanders.
+    WarpX {
         inner: Box<Sdf>,
         noise: NoiseSpec,
         amplitude: f32,
@@ -192,12 +207,32 @@ impl Sdf {
         Sdf::Offset(Box::new(self), distance)
     }
 
+    /// A shell `2 · half` mm thick around the surface (one evaluation,
+    /// where `offset(h).subtract(offset(−h))` takes two).
+    pub fn shell(self, half: f32) -> Sdf {
+        Sdf::Shell(Box::new(self), half)
+    }
+
     pub fn displace(self, noise: NoiseSpec, amplitude: f32) -> Sdf {
         Sdf::Displace {
             inner: Box::new(self),
             noise,
             amplitude,
         }
+    }
+
+    /// Shift along `x` by `amplitude · noise(0, y, z)`.
+    pub fn warp_x(self, noise: NoiseSpec, amplitude: f32) -> Sdf {
+        Sdf::WarpX {
+            inner: Box::new(self),
+            noise,
+            amplitude,
+        }
+    }
+
+    /// Sheets along the zero set of `noise` (cell walls, septa).
+    pub fn noise_sheet(noise: NoiseSpec, halfwidth: f32) -> Sdf {
+        Sdf::NoiseSheet { noise, halfwidth }
     }
 
     /// Place a shape built in a local frame: `to_world` maps local to patient
@@ -283,15 +318,118 @@ impl Sdf {
                 }
             }
             Sdf::Offset(inner, d) => inner.eval(p) - d,
+            Sdf::Shell(inner, half) => inner.eval(p).abs() - half,
             Sdf::Displace {
                 inner,
                 noise,
                 amplitude,
             } => inner.eval(p) - amplitude * noise.sample(p),
+            Sdf::NoiseSheet { noise, halfwidth } => {
+                noise.sample(p).abs() / noise.lipschitz() - halfwidth
+            }
+            Sdf::WarpX {
+                inner,
+                noise,
+                amplitude,
+            } => inner.eval(p - Vec3::X * (amplitude * noise.sample(Vec3::new(0.0, p.y, p.z)))),
             Sdf::Transform {
                 inner, to_local, ..
             } => inner.eval(to_local.transform_point3(p)),
             Sdf::MirrorX(inner) => inner.eval(Vec3::new(p.x.abs(), p.y, p.z)),
+        }
+    }
+
+    /// `max(f(p), −c)`, the same bit for bit, but cheaper: evaluation
+    /// stops as soon as `p` is proven more than `c` deep inside. A node
+    /// whose value only matters near its surface (for layers under it, for
+    /// culling) never needs more.
+    pub fn eval_clamped(&self, p: Vec3, c: f32) -> f32 {
+        match self {
+            Sdf::Ellipsoid { center, radii } => {
+                // (k − 1) · min r is 1-Lipschitz and zero on the surface, so
+                // its size never exceeds the distance: deep inside, no
+                // Newton. (Only inside: an offset may pass a negative c.)
+                let k = ((p - *center) / *radii).length();
+                if c > 0.0 && (1.0 - k) * radii.min_element() >= c {
+                    return -c;
+                }
+                ellipsoid_distance(p - *center, *radii).max(-c)
+            }
+            Sdf::Union(v) => {
+                let mut d = f32::INFINITY;
+                for part in v.iter().filter(|part| part.bbox.contains(p)) {
+                    d = d.min(part.sdf.eval_clamped(p, c));
+                    if d <= -c {
+                        return -c;
+                    }
+                }
+                for part in v.iter().filter(|part| !part.bbox.contains(p)) {
+                    if part.floor(p) < d {
+                        d = d.min(part.sdf.eval_clamped(p, c));
+                    }
+                }
+                d.max(-c)
+            }
+            Sdf::Intersection(v) => v.iter().fold(-c, |d, s| d.max(s.eval_clamped(p, c))),
+            Sdf::Subtract(a, b) => {
+                let x = a.eval_clamped(p, c);
+                if -b.floor(p) <= x {
+                    x
+                } else {
+                    x.max(-b.sdf.eval(p))
+                }
+            }
+            Sdf::SmoothUnion(a, b, k) => {
+                // smin(x, y) ≤ min(x, y): either part at or below −c settles it.
+                let (near, far) = if a.floor(p) <= b.floor(p) {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                let x = near.sdf.eval_clamped(p, c);
+                if x <= -c {
+                    return -c;
+                }
+                if far.floor(p) >= x + k {
+                    return x;
+                }
+                let y = far.sdf.eval_clamped(p, c);
+                if y <= -c {
+                    return -c;
+                }
+                smin(x, y, *k).max(-c)
+            }
+            Sdf::SmoothIntersection(a, b, k) => {
+                // −smin(−x, −y) ≤ max(x, y) + k/4.
+                let x = a.eval_clamped(p, c + k / 4.0);
+                let y = b.eval_clamped(p, c + k / 4.0);
+                if x <= -(c + k / 4.0) && y <= -(c + k / 4.0) {
+                    return -c;
+                }
+                // At least one is exact; recompute the other exactly if it
+                // was clamped (it then only matters through the blend).
+                let x = if x <= -(c + k / 4.0) { a.eval(p) } else { x };
+                let y = if y <= -(c + k / 4.0) { b.eval(p) } else { y };
+                (-smin(-x, -y, *k)).max(-c)
+            }
+            Sdf::Offset(inner, d) => inner.eval_clamped(p, c - d) - d,
+            Sdf::Displace {
+                inner,
+                noise,
+                amplitude,
+            } => {
+                let a = amplitude.abs();
+                let x = inner.eval_clamped(p, c + a);
+                if x <= -(c + a) {
+                    return -c;
+                }
+                (x - amplitude * noise.sample(p)).max(-c)
+            }
+            Sdf::Transform {
+                inner, to_local, ..
+            } => inner.eval_clamped(to_local.transform_point3(p), c),
+            Sdf::MirrorX(inner) => inner.eval_clamped(Vec3::new(p.x.abs(), p.y, p.z), c),
+            _ => self.eval(p).max(-c),
         }
     }
 
@@ -303,7 +441,8 @@ impl Sdf {
             | Sdf::RoundedBox { .. }
             | Sdf::Capsule { .. }
             | Sdf::RoundCone { .. }
-            | Sdf::HalfSpace { .. } => 1.0,
+            | Sdf::HalfSpace { .. }
+            | Sdf::NoiseSheet { .. } => 1.0,
             Sdf::Union(v) => v.iter().map(|p| p.sdf.lipschitz()).fold(1.0, f32::max),
             Sdf::Intersection(v) => v.iter().map(Sdf::lipschitz).fold(1.0, f32::max),
             // The polynomial smooth min is a convex combination of its
@@ -313,14 +452,21 @@ impl Sdf {
             }
             Sdf::SmoothUnion(a, b, _) => a.sdf.lipschitz().max(b.sdf.lipschitz()),
             Sdf::SmoothIntersection(a, b, _) => a.lipschitz().max(b.lipschitz()),
-            Sdf::Offset(inner, _) | Sdf::Transform { inner, .. } | Sdf::MirrorX(inner) => {
-                inner.lipschitz()
-            }
+            Sdf::Offset(inner, _)
+            | Sdf::Shell(inner, _)
+            | Sdf::Transform { inner, .. }
+            | Sdf::MirrorX(inner) => inner.lipschitz(),
             Sdf::Displace {
                 inner,
                 noise,
                 amplitude,
             } => inner.lipschitz() + amplitude.abs() * noise.lipschitz(),
+            // The shifted point's Jacobian is I − a·x̂ ⊗ ∇n: norm ≤ 1 + a·L_n.
+            Sdf::WarpX {
+                inner,
+                noise,
+                amplitude,
+            } => inner.lipschitz() * (1.0 + amplitude.abs() * noise.lipschitz()),
         }
     }
 
@@ -335,7 +481,7 @@ impl Sdf {
             Sdf::RoundCone { a, b, ra, rb } => {
                 Aabb::around(*a, Vec3::splat(*ra)).union(&Aabb::around(*b, Vec3::splat(*rb)))
             }
-            Sdf::HalfSpace { .. } => Aabb::INFINITE,
+            Sdf::HalfSpace { .. } | Sdf::NoiseSheet { .. } => Aabb::INFINITE,
             Sdf::Union(v) => v.iter().fold(Aabb::EMPTY, |b, s| b.union(&s.bbox)),
             // Not the intersection of the boxes: outside it, the value is
             // only bounded by each operand's own box. The smallest one is
@@ -347,9 +493,20 @@ impl Sdf {
             Sdf::SmoothUnion(a, b, k) => a.bbox.union(&b.bbox).grow(k.max(0.0)),
             Sdf::SmoothIntersection(a, b, _) => smallest([a.bbox(), b.bbox()]),
             Sdf::Offset(inner, d) => inner.bbox().grow(*d),
+            Sdf::Shell(inner, half) => inner.bbox().grow(half.abs()),
             Sdf::Displace {
                 inner, amplitude, ..
             } => inner.bbox().grow(amplitude.abs()),
+            Sdf::WarpX {
+                inner, amplitude, ..
+            } => {
+                let b = inner.bbox();
+                if b.is_empty() {
+                    return b;
+                }
+                let a = Vec3::X * amplitude.abs();
+                Aabb::new(b.min - a, b.max + a)
+            }
             Sdf::Transform {
                 inner, to_world, ..
             } => {
@@ -408,7 +565,6 @@ fn ellipsoid_distance(q: Vec3, radii: Vec3) -> f32 {
     let e2 = e.map(|v| v * v);
     let emin2 = e2.iter().copied().fold(f64::INFINITY, f64::min);
     let ey = [e[0] * y[0], e[1] * y[1], e[2] * y[2]];
-    let g = |t: f64| (0..3).map(|i| (ey[i] / (t + e2[i])).powi(2)).sum::<f64>() - 1.0;
 
     // Medial case: inside, on a plane through the shortest axis, closer to
     // that axis's end than to the rest of the surface. No root exists; the
@@ -442,14 +598,17 @@ fn ellipsoid_distance(q: Vec3, radii: Vec3) -> f32 {
         t = -emin2 * (1.0 - 1e-12);
     }
     for _ in 0..40 {
-        let gt = g(t);
+        // G and G' share the quotients a_i = e_i y_i / (t + e_i²).
+        let (mut gt, mut dg) = (-1.0, 0.0);
+        for i in 0..3 {
+            let inv = 1.0 / (t + e2[i]);
+            let a2 = (ey[i] * inv).powi(2);
+            gt += a2;
+            dg -= 2.0 * a2 * inv;
+        }
         if gt <= 0.0 {
             break;
         }
-        let dg: f64 = -2.0
-            * (0..3)
-                .map(|i| ey[i].powi(2) / (t + e2[i]).powi(3))
-                .sum::<f64>();
         let step = gt / dg;
         t -= step;
         if step.abs() <= 1e-10 * (1.0 + t.abs()) {
@@ -557,6 +716,14 @@ mod tests {
             )
             .subtract(Sdf::sphere(Vec3::new(6.0, 0.0, 0.0), 6.0))
             .smooth_subtract(Sdf::sphere(Vec3::new(-18.0, 0.0, 0.0), 4.0), 2.0),
+            Sdf::rounded_box(Vec3::ZERO, Vec3::new(1.5, 30.0, 30.0), 0.5)
+                .warp_x(NoiseSpec::fbm(5, 1.0 / 20.0, 2), 4.0),
+            Sdf::ellipsoid(c, Vec3::new(30.0, 20.0, 12.0)).shell(1.5),
+            Sdf::ellipsoid(c, Vec3::new(25.0, 15.0, 10.0)).offset(6.0),
+            Sdf::ellipsoid(c, Vec3::new(25.0, 15.0, 10.0))
+                .offset(-3.0)
+                .smooth_union(Sdf::ellipsoid(-c, Vec3::new(10.0, 20.0, 8.0)), 6.0)
+                .displace(NoiseSpec::fbm(2, 0.1, 2), 1.5),
         ]
     }
 
@@ -600,6 +767,7 @@ mod tests {
             Sdf::SmoothIntersection(a, b, k) => -smin(-reference(a, p), -reference(b, p), *k),
             Sdf::SmoothSubtract(a, b, k) => -smin(-reference(a, p), reference(&b.sdf, p), *k),
             Sdf::Offset(inner, d) => reference(inner, p) - d,
+            Sdf::Shell(inner, half) => reference(inner, p).abs() - half,
             Sdf::Displace {
                 inner,
                 noise,
@@ -609,7 +777,30 @@ mod tests {
                 inner, to_local, ..
             } => reference(inner, to_local.transform_point3(p)),
             Sdf::MirrorX(inner) => reference(inner, Vec3::new(p.x.abs(), p.y, p.z)),
+            Sdf::WarpX {
+                inner,
+                noise,
+                amplitude,
+            } => reference(
+                inner,
+                p - Vec3::X * (amplitude * noise.sample(Vec3::new(0.0, p.y, p.z))),
+            ),
             leaf => leaf.eval(p),
+        }
+    }
+
+    #[test]
+    fn clamped_evaluation_is_the_clamped_value() {
+        for s in shapes() {
+            for p in points(20_000, 23, 50.0) {
+                for c in [-4.0, -0.5, 0.5, 3.0, 10.0, 40.0] {
+                    assert_eq!(
+                        s.eval_clamped(p, c),
+                        s.eval(p).max(-c),
+                        "{s:?} at {p}, c {c}"
+                    );
+                }
+            }
         }
     }
 

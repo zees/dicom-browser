@@ -1,6 +1,6 @@
 # Plan 58 — Procedural head phantom (synthetic CT, later MR)
 
-Status: **P0–P4 implemented** (see §13 for where the code departs from the text). Replaces the stand-alone "image-data-generator" plan
+Status: **P0–P6 implemented** (see §13 for where the code departs from the text). Replaces the stand-alone "image-data-generator" plan
 (three `phantom-*` crates, NRRD output, 3D Slicer for inspection). The
 generator is built **inside this repository**. The MPR viewer, the structure
 display, the DICOM writer paths and the backends it needs already exist here.
@@ -595,7 +595,7 @@ Still open:
 
 ---
 
-## 13. Implementation notes (P0–P4)
+## 13. Implementation notes (P0–P6)
 
 Where the code departs from the text above:
 
@@ -878,3 +878,164 @@ Logs: `[PHANTOM]` lines in `<config_dir>/logs/`.
    included.
 8. Export with SEG and RTSTRUCT: the new ROIs are in both and reopen on the
    CT. The skull shows the sinuses as holes.
+
+### 13.9 P5 (cerebrum)
+
+Plan 59 steps 1–5, plus the rest of the P5 row. `anatomy/brain.rs`;
+`ANATOMY_VERSION` is 3. Where it departs from plan 59, see its §8.
+
+- **Tree.** `intracranial` → [`falx`, `brain`]. `brain` →
+  [`hippocampus_l/r`, `sulci`, `white_matter`] →
+  [`ventricles_lat`, `ventricle_3`, `caudate`, `lentiform`, `thalamus`].
+  - The brain is the cavity inset by the CSF layer: a smooth hull, so the
+    Brain ROI stays smooth.
+  - Everything in the hull that is neither sulcus nor white matter is grey
+    matter (the brain's own label).
+  - The hippocampi come first: the sulci must not cut them, and under the
+    white matter they sank into the grey ribbon.
+- **`Field` nodes** (`tree.rs`). A node's value can be computed from its
+  parent's value at the same point. That is how the sulci know their depth
+  below the brain surface at no extra cost.
+  - A field returns its own Lipschitz constant with every value, so a cheap
+    bound can stand in for the exact value: the sulci return "deeper than
+    every sulcus reaches" with the hull's constant, and deep white matter is
+    culled like before.
+  - The sulcal CSF and the white matter both need the sulcal value at the
+    same point. A per-thread cache of the last point serves both.
+- **Folding.**
+  - The filler is domain-warped Perlin noise evaluated at the point pushed
+    out to the surface along the ray from a fixed centre (plan 59 §3.1 uses
+    the hull gradient). The walls then run radially.
+  - Landmarks: interhemispheric fissure (stops at a corpus-callosum
+    ellipsoid), Sylvian fissure lateral of the insula, central sulcus,
+    parieto-occipital and calcarine sulci. Each is a wavy plane cut to a
+    region; the filler keeps 4 mm away from them.
+  - No folding in the posterior fossa (P6) or among the deep nuclei.
+- **Lipschitz.** The analytic bound is a product of worst cases and runs 3–4×
+  above any sampled gradient. The culling uses 0.45 of it
+  (`FILLER_TIGHTNESS`, measured like `PERLIN_GRADIENT_BOUND`). A test keeps
+  the sampled gradient under 0.8 of the bound used (seeds 0–7), and another
+  checks on the real cortex that every ball declared uniform is uniform.
+- **Performance.** The first P5 brain took 18 s at 1 mm and 103 s for Head
+  CT. Now: 11 s and 57 s, under load average 6–7 from other programs:
+  - **Perlin** hashes each lattice corner with one mixing round instead of
+    four and picks the gradient from a table instead of a 16-way branch:
+    324 → 72 ns. This changes every texture; the anatomy version bumps
+    anyway.
+  - The brain is an inset of the cavity instead of a second evaluation of
+    it.
+  - **Textures** are evaluated once per tissue at the voxel centre, not at
+    every supersample: they vary over centimetres.
+  - **Supersampling** through the slab is `floor(2 · slab / pixel)`, at
+    least 2. Head CT gets 2 instead of 3.
+  - The corpus-callosum ellipsoid is evaluated only near the midline.
+- **New ROIs:** `Hippocampus_L/R` (TG-263). SEG export got SNOMED codes for
+  them and for the P4 ROIs (optic nerve, lacrimal gland, mandible, tooth,
+  oral cavity).
+- **New parameters:** `cortex: CortexParams` (gyral period, warp,
+  anisotropy, sulcal depth, sulcal half-width at surface and fundus,
+  Sylvian depth, central-sulcus shift). The form edits period, depth, width
+  and Sylvian depth; cortex thickness and ventricle size were there already.
+- **Not in P5:** cerebellum, brainstem, tentorium (P6); the reaction–diffusion
+  pattern (plan 59 step 6, optional); presets (P8).
+
+### 13.10 P5 manual check (pending)
+
+1. Preview seed 0, brain window (40/80). Axial from the vertex down:
+   - Thin dark sulci at the convexity, a wavy central sulcus near the
+     vertex, the falx in the midline.
+   - The lateral ventricles' frontal horns and bodies (butterfly), then the
+     third ventricle between the thalami.
+   - Basal ganglia slightly brighter than the white matter.
+   - Sylvian fissures from the lateral surface to the insula; temporal
+     horns.
+2. Coronal and sagittal: sulci run in from the surface. The posterior fossa
+   is still smooth.
+3. ROI list: Brain is one smooth outline (no folds in its contour);
+   Hippocampus_L/R lie in the medial temporal lobes; Ventricles_Lat
+   follows the new shape.
+4. Form: change the gyral period, sulcal depth and width. Folds get denser
+   or sparser, deeper or shallower, wider or thinner. Ventricle size
+   still scales the ventricles.
+5. Export SEG: the hippocampi and the P4 ROIs carry their own SNOMED codes
+   (attribute view, Segmented Property Type), not "Tissue".
+6. Preview time at 1 mm: about 10–15 s.
+
+### 13.11 P6 (skull base and posterior fossa)
+
+`anatomy/fossa.rs`; `ANATOMY_VERSION` is 4.
+
+- **Tree.**
+  - `intracranial` → [`falx`, `optic_chiasm`, `optic_tracts`, `pituitary`,
+    `brain`].
+  - `brain` → [hippocampi, `cisterns` (suprasellar), `tentorium`,
+    `infratentorial_csf` → [`cisterna_magna`, `ventricle_4`, `brainstem`,
+    `cerebellum` → [`folia`, `cerebellar_wm`]], cerebral sulci, white
+    matter].
+  - The posterior fossa is one container whose own label is the CSF round
+    brainstem and cerebellum. A cerebral point pays for one test, not for
+    each structure in it.
+- **Skull base.**
+  - A pit in the cavity for the pituitary; the sphenoid sinus moved down
+    under it.
+  - A petrous pyramid (round cone) holding the cochleae (fluid) and the
+    middle ears (air).
+  - Mastoid air cells: a honeycomb of air between septa that follow the
+    zero set of a noise field (`Sdf::noise_sheet`).
+  - The air cells keep a bony wall towards the ear canals as well.
+  - The optic nerves now end at the chiasm; the optic tracts run round the
+    cerebral peduncles.
+- **Posterior fossa.**
+  - Tentorium: a 2.2 mm shell over the posterior fossa's roof
+    (`Sdf::shell`), open round the brainstem.
+  - Brainstem: midbrain with peduncles, pons, medulla.
+  - Cerebellum: behind the brainstem and attached to it, with the fourth
+    ventricle in between and the cisterna magna below.
+  - Folia (plan 59 §3.7): concentric lamellae round the fastigium, 3–4.2 mm
+    apart, warped, 9 mm deep ± 50 %, plus the horizontal and primary
+    fissures. Grey/white split as in the cerebrum (cortex 0.9 mm), which
+    gives the arbor vitae.
+  - `Pattern` makes the sulcal CSF and white-matter fields generic over
+    cerebral folding and folia.
+- **Midline.** The interhemispheric fissure and the falx meander up to 8 mm
+  (`Sdf::warp_x`). With a flat midline, an exact midsagittal slice lay
+  wholly in the falx and showed no brain.
+- **New ROIs (TG-263):** `OpticChiasm`, `Pituitary`, `Brainstem`,
+  `Cerebellum`, `Cochlea_L/R`. SEG export: SNOMED codes for brainstem,
+  cerebellum and pituitary.
+- **New parameter:** `cortex.folia_period_mm`, in the form.
+- **Performance.** Two more exact speedups:
+  - **Clamped evaluation.** `Sdf::eval_clamped(p, c)` returns
+    `max(f, −c)` bit for bit (tested), stopping as soon as a part proves
+    the point more than `c` deep. Ellipsoids skip Newton when
+    `(1 − k) · min r ≥ c`. Every tree node clamps at what its dependants
+    need (inset depths, `Field::depth_needed`) plus 24 mm for the
+    culling's largest balls.
+  - The posterior-fossa container.
+
+  Measured from a quiet machine: **11 s at 1 mm, 60.5 s for Head CT**.
+  Under load from other work it was 73–86 s. Head CT is now at its target;
+  the neck (P7) will need room, so the next phase should begin with a
+  performance look, and a profiler (`perf` is locked on this machine)
+  would help.
+- **Left for later:** venous sinuses, internal acoustic canals,
+  semicircular canals, clinoid processes; the foramen magnum is still
+  closed (P7 opens it with the spine).
+
+### 13.12 P6 manual check (pending)
+
+1. Preview seed 0. Midline sagittal, brain window:
+   - The midline mixes medial cortex and falx.
+   - Corpus callosum region, third ventricle, chiasm above the pituitary in
+     the sella, the sphenoid sinus below it.
+   - Brainstem (midbrain, pons bulge, medulla), the fourth ventricle behind
+     the pons, the cerebellum with its fissures, the cisterna magna below.
+2. Axial through the posterior fossa: pons ringed by its cistern, the
+   cerebellar hemispheres, the petrous ridges between middle and posterior
+   fossae. Bone window: middle ears, cochleae, mastoid honeycomb.
+3. Axial and coronal: the tentorium as a thin bright line between occipital
+   lobes and cerebellum; the falx meanders.
+4. ROI list: OpticChiasm, Pituitary, Brainstem, Cerebellum, Cochlea_L/R in
+   place; Brain still includes brainstem and cerebellum.
+5. Form: *Cerebellar folia period* changes the lamellae.
+6. Export SEG/RTSTRUCT with the new ROIs; reopen on the CT.

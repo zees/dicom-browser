@@ -1,6 +1,6 @@
 # Plan 59 — Cortical folding for the procedural phantom
 
-Status: **proposed**. Extends `plan-58-procedural-phantom.md` (P5 Cerebrum,
+Status: **steps 1–5 and 7 implemented** (plan 58 P5/P6; §8 lists the departures). Steps 6 and 8 open. Extends `plan-58-procedural-phantom.md` (P5 Cerebrum,
 P6 posterior fossa). It replaces the "cortex folding (last, timeboxed)" step of
 P5 and the ridged-noise approach that risk R1 describes. Plan 58's P5/P6 rows,
 R1 and "See also" refer here.
@@ -274,3 +274,40 @@ for the least effort, but costs a binary asset and a licence notice (MNI allows
 use with attribution), gives little topological variation between seeds, and
 breaks plan 58's "everything procedural" principle. **Not chosen.** Revisit only
 if the procedural route stalls in step 5.
+
+---
+
+## 8. Implementation notes (steps 1–5)
+
+Code: `crates/phantom/src/anatomy/brain.rs`, `tree.rs` (`Field`). Where it
+departs from the text above:
+
+- **Projection** along the ray from a fixed centre (`FOLD_CENTER`), not
+  along the hull gradient (§3.1). The hull's gradient would cost six more
+  evaluations of the cavity per point, and the radial direction is close to
+  the normal on the convexity. Walls slant where it is not (basal and
+  medial surfaces).
+- **Anisotropy** (step 5) is one global stretch along anterior–posterior,
+  not per-lobe direction fields (§3.3). It orients frontal and temporal
+  gyri; the central region's orientation comes from the central-sulcus
+  landmark.
+- **Width normalisation.** The sheet is `|P| · scale − halfwidth` with
+  `scale` from the *typical* gradient, so sulci have about the intended
+  width. The Lipschitz constant carries the ratio to the bound.
+- **Lipschitz** (§3.1, F2): the analytic bound is 3–4× too loose. The
+  culling uses 0.45 of it (`FILLER_TIGHTNESS`), backed by sampling tests.
+- **Tree** (§3.6): no separate `Cortex_GM` node. Grey matter is the brain's
+  own label (hull minus sulci minus white matter). White matter is a field:
+  `max(hull + t, t − sulci)`.
+- **Landmarks** (§3.4): the interhemispheric fissure is a slab outside a
+  corpus-callosum ellipsoid; the falx is a separate node under the
+  intracranial cavity. The insula is the grey matter at the Sylvian
+  fissure's floor, with no sulci of its own.
+- **Masks:** no folding in the posterior fossa (step 7 / P6) or among the
+  deep nuclei, which lie within sulcal depth of the base of the brain.
+- **Folia** (step 7, plan 58 P6): as §3.7, with a warp, a depth that varies
+  ±50 % (deeper folia make the arbor vitae's branches) and two landmark
+  fissures (horizontal, primary). The cerebellar cortex is 0.9 mm. The
+  Lipschitz bound is analytic (no measured tightness needed).
+- **Midline** (P6): the interhemispheric fissure and the falx meander up to
+  8 mm, so an exact midsagittal slice cuts medial cortex, not only falx.

@@ -22,22 +22,21 @@ const C_EXTERNAL: [u8; 3] = [0, 200, 0];
 const C_BONE: [u8; 3] = [230, 220, 170];
 const C_MANDIBLE: [u8; 3] = [200, 180, 120];
 const C_TEETH: [u8; 3] = [255, 255, 230];
-const C_BRAIN: [u8; 3] = [255, 160, 200];
-const C_VENTRICLES: [u8; 3] = [60, 140, 255];
 const C_EYE: [u8; 3] = [255, 128, 0];
 const C_LENS: [u8; 3] = [0, 220, 220];
 const C_OPTIC_NERVE: [u8; 3] = [255, 230, 0];
 const C_LACRIMAL: [u8; 3] = [170, 110, 255];
 const C_ORAL_CAVITY: [u8; 3] = [255, 90, 60];
+const C_COCHLEA: [u8; 3] = [0, 255, 160];
 
 /// Positions and sizes of the average head, scaled per axis.
-struct Frame {
-    s: Vec3,
+pub(super) struct Frame {
+    pub(super) s: Vec3,
 }
 
 impl Frame {
     /// A point of the average head.
-    fn at(&self, x: f32, y: f32, z: f32) -> Vec3 {
+    pub(super) fn at(&self, x: f32, y: f32, z: f32) -> Vec3 {
         Vec3::new(x, y, z) * self.s
     }
 }
@@ -91,18 +90,10 @@ pub(super) fn head(p: &PhantomParams) -> Node {
         .intersect(skull.clone().offset(-wall))
         .subtract(cavity.clone().offset(wall))
         .subtract(orbit.clone().mirror_x().offset(wall))
-        .subtract(nasal.clone().offset(wall));
+        .subtract(nasal.clone().offset(wall))
+        .subtract(ear_canals(&f).offset(wall));
 
-    let brain = cavity
-        .clone()
-        .offset(-p.csf_gap_mm)
-        .displace(NoiseSpec::fbm(p.texture_seed(1), 0.03, 2), 1.0);
-    let vs = p.ventricle_scale;
-    let ventricles = Sdf::ellipsoid(
-        f.at(11.0, 0.0, 20.0),
-        Vec3::new(5.5 * vs, 24.0 * vs.sqrt(), 8.0 * vs),
-    )
-    .mirror_x();
+    let brain = super::brain::brain(&f, p);
 
     let mandible = mandible(&f, p);
     let teeth = teeth(&f, p.missing_teeth);
@@ -147,7 +138,7 @@ pub(super) fn head(p: &PhantomParams) -> Node {
             (c + Vec3::new(3.0 * nasal_side, r_eye - 1.0, 0.0), 2.4),
             ((c + apex) / 2.0 + Vec3::new(0.0, 0.0, -1.5), 2.3),
             (apex + Vec3::new(0.0, 1.0, 1.0), 2.1),
-            (m(f.at(7.0, -14.0, -22.0)), 2.0),
+            (m(f.at(6.0, -12.0, -20.0)), 2.0),
         ])
         .subtract(globe.clone());
         let nerve = Node::new(
@@ -233,7 +224,27 @@ pub(super) fn head(p: &PhantomParams) -> Node {
     let skull = Node::new("skull", "Skull", Tissue::CorticalBone, skull)
         .roi(C_BONE)
         .children([
-            Node::new("sinuses", "Paranasal sinuses", Tissue::Air, sinuses),
+            Node::new(
+                "sinuses",
+                "Sinuses, mastoid air cells, middle ears",
+                Tissue::Air,
+                sinuses,
+            ),
+            // The cochleae, fluid in the dense otic capsule.
+            Node::new(
+                "cochlea_l",
+                "Cochlea_L",
+                Tissue::Csf,
+                Sdf::ellipsoid(f.at(33.0, 15.0, -40.0), Vec3::new(4.5, 4.0, 3.0)),
+            )
+            .tg263(C_COCHLEA),
+            Node::new(
+                "cochlea_r",
+                "Cochlea_R",
+                Tissue::Csf,
+                Sdf::ellipsoid(f.at(-33.0, 15.0, -40.0), Vec3::new(4.5, 4.0, 3.0)),
+            )
+            .tg263(C_COCHLEA),
             Node::new("diploe", "Diploë", Tissue::CancellousBone, diploe),
             Node::new(
                 "face_bone_core",
@@ -283,7 +294,7 @@ pub(super) fn head(p: &PhantomParams) -> Node {
                 "ear_canals",
                 "External auditory canals",
                 Tissue::Air,
-                Sdf::capsule(f.at(80.0, 20.0, -46.0), f.at(47.0, 21.0, -47.0), 3.4).mirror_x(),
+                ear_canals(&f),
             ),
             Node::inset("subcutaneous", "Subcutaneous fat", Tissue::Fat, skin).children([
                 Node::new(
@@ -299,26 +310,10 @@ pub(super) fn head(p: &PhantomParams) -> Node {
                 orbit_l,
                 orbit_r,
                 Node::inset("soft_tissue", "Soft tissue", Tissue::Muscle, fat).children([
-                    Node::new("intracranial", "Intracranial CSF", Tissue::Csf, cavity).child(
-                        Node::new("brain", "Brain", Tissue::GrayMatter, brain)
-                            .tg263(C_BRAIN)
-                            .child(
-                                Node::inset(
-                                    "white_matter",
-                                    "White matter",
-                                    Tissue::WhiteMatter,
-                                    p.cortex_thickness_mm,
-                                )
-                                .child(
-                                    Node::new(
-                                        "ventricles_lat",
-                                        "Ventricles_Lat",
-                                        Tissue::Csf,
-                                        ventricles,
-                                    )
-                                    .roi(C_VENTRICLES),
-                                ),
-                            ),
+                    Node::new("intracranial", "Intracranial CSF", Tissue::Csf, cavity).children(
+                        std::iter::once(super::brain::falx(&f, p))
+                            .chain(super::fossa::sellar(&f))
+                            .chain([brain]),
                     ),
                     teeth,
                     skull,
@@ -341,17 +336,41 @@ fn cavity(f: &Frame) -> Sdf {
     let temporal = Sdf::ellipsoid(f.at(40.0, -4.0, -22.0), f.at(22.0, 26.0, 18.0)).mirror_x();
     // Sella turcica and the suprasellar cistern.
     let sella = Sdf::ellipsoid(f.at(0.0, -4.0, -16.0), f.at(16.0, 18.0, 10.0));
-    // Posterior fossa (cerebellum) and the brainstem channel.
-    let posterior = Sdf::ellipsoid(f.at(0.0, 48.0, -26.0), f.at(54.0, 40.0, 29.0));
-    let brainstem = Sdf::capsule(f.at(0.0, 22.0, -10.0), f.at(0.0, 34.0, -56.0), 14.0);
+    let (posterior, brainstem) = posterior_fossa_parts(f);
     let k = 8.0;
     cerebrum
         .smooth_union(olfactory, k)
         .smooth_union(temporal, k)
         .smooth_union(sella, k)
+        .smooth_union(super::fossa::pituitary_fossa(f), 2.0)
         .smooth_union(posterior, 2.0 * k)
         .smooth_union(brainstem, k)
         .smooth_subtract(petrous_ridges(f), 3.0)
+}
+
+#[cfg(test)]
+pub(super) fn cavity_for_tests(f: &Frame) -> Sdf {
+    cavity(f)
+}
+
+/// The external auditory canals.
+fn ear_canals(f: &Frame) -> Sdf {
+    Sdf::capsule(f.at(80.0, 20.0, -46.0), f.at(47.0, 21.0, -47.0), 3.4).mirror_x()
+}
+
+/// Posterior fossa (cerebellum) and the brainstem channel.
+pub(super) fn posterior_fossa_parts(f: &Frame) -> (Sdf, Sdf) {
+    (
+        Sdf::ellipsoid(f.at(0.0, 48.0, -26.0), f.at(54.0, 40.0, 29.0)),
+        Sdf::capsule(f.at(0.0, 22.0, -10.0), f.at(0.0, 34.0, -56.0), 14.0),
+    )
+}
+
+/// The infratentorial space: everything below the tentorium (P6 models
+/// its contents).
+pub(super) fn posterior_fossa(f: &Frame) -> Sdf {
+    let (posterior, brainstem) = posterior_fossa_parts(f);
+    posterior.union(brainstem)
 }
 
 /// The petrous parts of the temporal bones: the ridges between the middle
@@ -368,6 +387,8 @@ fn skull_base(f: &Frame) -> Sdf {
         Sdf::rounded_box(f.at(0.0, -12.0, -36.0), f.at(17.0, 16.0, 12.0), 4.0),
         Sdf::round_cone(f.at(0.0, 2.0, -30.0), f.at(0.0, 13.0, -62.0), 8.0, 7.0),
         petrous_ridges(f).offset(2.0),
+        // The petrous pyramid holding the middle and inner ear.
+        Sdf::round_cone(f.at(16.0, 6.0, -32.0), f.at(48.0, 24.0, -42.0), 6.0, 13.0).mirror_x(),
         Sdf::ellipsoid(f.at(52.0, 32.0, -52.0), f.at(10.0, 13.0, 14.0)).mirror_x(),
         Sdf::capsule(f.at(57.0, 20.0, -47.0), f.at(46.0, 21.0, -47.0), 5.5).mirror_x(),
     ])
@@ -451,14 +472,26 @@ fn face_skeleton(
 /// Frontal, ethmoid, maxillary and sphenoid sinuses, before they are cut
 /// to the bone around them.
 fn sinus_shapes(f: &Frame, p: &PhantomParams) -> Sdf {
+    // Mastoid air cells: a honeycomb, air between thin bony septa along the
+    // zero set of a noise field.
+    let mastoid = Sdf::ellipsoid(f.at(52.0, 32.0, -52.0), f.at(8.0, 11.0, 12.0))
+        .subtract(Sdf::noise_sheet(
+            NoiseSpec::fbm(p.texture_seed(0xA57), 1.0 / 7.0, 1),
+            0.2,
+        ))
+        .mirror_x();
+    // Middle ears, just medial of the ear canals' ends.
+    let middle_ear = Sdf::ellipsoid(f.at(40.0, 20.0, -46.0), Vec3::new(3.0, 6.0, 7.0)).mirror_x();
     let mut parts = vec![
+        mastoid,
+        middle_ear,
         Sdf::ellipsoid(f.at(10.0, -50.0, -32.0), f.at(4.5, 17.0, 8.0)).mirror_x(),
         Sdf::ellipsoid(
             f.at(25.0, -52.0, -60.0),
             f.at(14.0, 19.0, 15.0) * p.maxillary_sinus_scale,
         )
         .mirror_x(),
-        Sdf::ellipsoid(f.at(0.0, -12.0, -36.0), f.at(13.0, 12.0, 10.0)),
+        Sdf::ellipsoid(f.at(0.0, -12.0, -38.0), f.at(13.0, 12.0, 10.0)),
     ];
     if p.frontal_sinus_scale > 0.05 {
         let s = p.frontal_sinus_scale;

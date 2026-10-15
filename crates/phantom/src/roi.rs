@@ -146,11 +146,17 @@ mod tests {
             out.labels.data.iter().filter(|l| **l == id).count()
         };
         let brain = by_key("brain");
-        // Brain = gray + white matter + ventricles.
-        assert_eq!(
-            brain.voxel_count(),
-            count("brain") + count("white_matter") + count("ventricles_lat")
-        );
+        // Brain = itself and everything under it (sulci, white matter,
+        // ventricles, deep grey matter …).
+        let brain_id = out.structures.iter().find(|s| s.key == "brain").unwrap().id;
+        let under_brain: usize = out
+            .structures
+            .iter()
+            .filter(|s| in_subtree(s.id, brain_id, &out.structures))
+            .map(|s| count(&s.key))
+            .sum();
+        assert!(under_brain > count("brain") + count("white_matter"));
+        assert_eq!(brain.voxel_count(), under_brain);
         // External = every voxel that is not air.
         let external = by_key("external");
         let body = out.labels.data.iter().filter(|l| **l != 0).count();

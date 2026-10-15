@@ -6,6 +6,8 @@
 //! lies inside white matter, which lies inside the brain. Siblings are tested
 //! in the order they were added; the first one that contains the point wins.
 
+use std::sync::Arc;
+
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
@@ -49,7 +51,32 @@ enum Shape {
     /// such as the fat under the skin. Costs nothing to evaluate: the
     /// parent's value at the point is already known.
     Inset(f32),
+    /// Computed from the parent's value at the same point (sulci from the
+    /// depth below the brain surface).
+    Field(Arc<dyn Field>),
 }
+
+/// A shape that is a function of the point and its parent's value there.
+pub trait Field: Send + Sync {
+    /// The value at `p` given the parent's value `parent` (whose Lipschitz
+    /// constant is `parent_l`), together with the Lipschitz constant the
+    /// culling may use at this point.
+    ///
+    /// The returned value may be a cheaper bound instead of the exact value,
+    /// as long as it has the exact value's sign and is a Lipschitz function
+    /// with the returned constant that lies below the exact value where it
+    /// is positive and above it where it is negative. Then `|v| / L` is
+    /// still a safe distance to the surface.
+    fn value(&self, p: Vec3, parent: f32, parent_l: f32) -> (f32, f32);
+
+    /// How far below the parent's surface the parent's value must be exact
+    /// for this field (deeper, a clamped value will do).
+    fn depth_needed(&self) -> f32;
+}
+
+/// How much deeper than its dependants need a node's value stays exact:
+/// room for the culling's largest balls (a brick of 8 slices of 5 mm).
+const CULLING_DEPTH_MM: f32 = 24.0;
 
 /// A node as the anatomy code builds it.
 pub struct Node {
@@ -86,6 +113,14 @@ impl Node {
         }
     }
 
+    /// A node computed from its parent's value (see [`Field`]).
+    pub fn field(key: &'static str, name: &'static str, tissue: Tissue, f: Arc<dyn Field>) -> Self {
+        Self {
+            shape: Shape::Field(f),
+            ..Self::new(key, name, tissue, Sdf::union_all([]))
+        }
+    }
+
     /// Mark as an ROI shown under `name`.
     pub fn roi(mut self, color: [u8; 3]) -> Self {
         self.roi = true;
@@ -115,6 +150,14 @@ struct Built {
     shape: Shape,
     bbox: Aabb,
     inv_lipschitz: f32,
+    /// The parent's Lipschitz constant, for a [`Field`].
+    parent_l: f32,
+    /// How deep below this node's surface its value must be exact for the
+    /// nodes under it.
+    needed: f32,
+    /// Its own SDF is evaluated as `max(f, −clamp)`
+    /// ([`Sdf::eval_clamped`]): exact where anything depends on it.
+    clamp: f32,
     children: Vec<Built>,
 }
 
@@ -123,8 +166,21 @@ impl Built {
     #[inline]
     fn value(&self, p: Vec3, parent: f32) -> f32 {
         match &self.shape {
-            Shape::Own(sdf) => sdf.eval(p),
+            Shape::Own(sdf) => sdf.eval_clamped(p, self.clamp),
             Shape::Inset(by) => parent + by,
+            Shape::Field(f) => f.value(p, parent, self.parent_l).0,
+        }
+    }
+
+    /// The value and `1 / L` for a safe distance.
+    #[inline]
+    fn value_for_culling(&self, p: Vec3, parent: f32) -> (f32, f32) {
+        match &self.shape {
+            Shape::Field(f) => {
+                let (v, l) = f.value(p, parent, self.parent_l);
+                (v, 1.0 / l.max(1.0))
+            }
+            _ => (self.value(p, parent), self.inv_lipschitz),
         }
     }
 }
@@ -164,13 +220,27 @@ impl StructureTree {
                 1.0 / sdf.lipschitz().max(1.0),
             ),
             (Shape::Inset(by), Some(parent)) => (parent.bbox.grow(-by), parent.inv_lipschitz),
-            (Shape::Inset(_), None) => panic!("{}: an inset node needs a parent", n.key),
+            // Only evaluated inside the parent; the culling takes its
+            // Lipschitz constant from the field itself.
+            (Shape::Field(_), Some(parent)) => (parent.bbox, 1.0),
+            (_, None) => panic!("{}: a node shaped by its parent needs a parent", n.key),
         };
+        if let (Some(parent), Shape::Inset(_) | Shape::Field(_)) = (parent, &n.shape) {
+            assert!(
+                !matches!(parent.shape, Shape::Field(_)),
+                "{}: a field's Lipschitz constant varies; nothing may be shaped from it",
+                n.key
+            );
+        }
+        let parent_l = parent.map_or(1.0, |b| 1.0 / b.inv_lipschitz);
         let mut built = Built {
             id,
             shape: n.shape,
             bbox,
             inv_lipschitz,
+            parent_l,
+            needed: 0.0,
+            clamp: f32::INFINITY,
             children: Vec::new(),
         };
         built.children = n
@@ -178,6 +248,18 @@ impl StructureTree {
             .into_iter()
             .map(|c| Self::build_node(c, Some(&built), infos))
             .collect();
+        // An inset child needs this value its own depth deeper than what
+        // its children need; a field says what it needs.
+        built.needed = built
+            .children
+            .iter()
+            .map(|c| match &c.shape {
+                Shape::Own(_) => 0.0,
+                Shape::Inset(by) => by + c.needed,
+                Shape::Field(f) => f.depth_needed(),
+            })
+            .fold(0.0, f32::max);
+        built.clamp = built.needed + CULLING_DEPTH_MM;
         built
     }
 
@@ -247,8 +329,8 @@ impl StructureTree {
                 if !n.bbox.intersects(&region) {
                     continue; // no point of the ball is in this node
                 }
-                let v = n.value(c, parent);
-                let d = v * n.inv_lipschitz;
+                let (v, inv_l) = n.value_for_culling(c, parent);
+                let d = v * inv_l;
                 if d > r {
                     continue; // wholly outside
                 }
@@ -284,7 +366,7 @@ impl StructureTree {
                 }
                 let v = match &n.shape {
                     Shape::Own(sdf) => sdf.eval(p),
-                    Shape::Inset(by) => parent.unwrap_or_else(|| ball.value_at(p)) + by,
+                    _ => n.value(p, parent.unwrap_or_else(|| ball.value_at(p))),
                 };
                 if v < 0.0 {
                     label = n.id;
@@ -331,9 +413,7 @@ impl Ball<'_> {
             _ => unreachable!(),
         };
         for n in path[own + 1..].iter().flatten() {
-            if let Shape::Inset(by) = n.shape {
-                v += by;
-            }
+            v = n.value(p, v);
         }
         v
     }

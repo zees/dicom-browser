@@ -8,6 +8,8 @@
 //! Coordinates: patient LPS mm, `+x` = patient left, `+y` = posterior,
 //! `+z` = superior; origin at the AC–PC midpoint.
 
+mod brain;
+mod fossa;
 mod head;
 
 use glam::Vec3;
@@ -17,14 +19,18 @@ use crate::aabb::Aabb;
 use crate::rng::SplitMix64;
 use crate::tree::{StructureInfo, StructureTree};
 
+pub use brain::CortexParams;
 pub use head::tooth_bit;
 
 /// Bumped whenever a change to the anatomy code changes the output for an
 /// existing seed, so a saved recipe can say which anatomy made it.
 ///
 /// 1: P0 placeholder head. 2: P4 head envelope (skull base, face, teeth,
-/// sinuses, ears).
-pub const ANATOMY_VERSION: u32 = 2;
+/// sinuses, ears). 3: P5 cerebrum (sulci, grey/white matter, ventricles,
+/// deep grey matter, hippocampi, falx). 4: P6 skull base and posterior
+/// fossa (sella, chiasm, inner and middle ears, mastoid air cells,
+/// tentorium, brainstem, cerebellum with folia, cisterns).
+pub const ANATOMY_VERSION: u32 = 4;
 
 /// Everything that varies between phantoms. Drawn from a seed, every field
 /// can be overridden, and the whole set round-trips through serde, so any
@@ -76,6 +82,8 @@ pub struct PhantomParams {
     pub ear_protrusion_deg: f32,
     /// Missing teeth, one bit each (see [`tooth_bit`]).
     pub missing_teeth: u32,
+    /// Sulci and gyri.
+    pub cortex: CortexParams,
 }
 
 impl Default for PhantomParams {
@@ -104,6 +112,7 @@ impl Default for PhantomParams {
             ear_length_mm: 62.0,
             ear_protrusion_deg: 22.0,
             missing_teeth: 0,
+            cortex: CortexParams::default(),
         }
     }
 }
@@ -138,6 +147,7 @@ impl PhantomParams {
             ..Self::default()
         };
         p.missing_teeth = draw_missing_teeth(&mut r);
+        p.cortex = CortexParams::draw(&mut |lo, hi| r.range_f32(lo, hi));
         p
     }
 
@@ -265,6 +275,46 @@ mod tests {
         );
     }
 
+    /// The culling's certificates hold where they are hardest: in the folded
+    /// cortex, whose sulci use a measured Lipschitz bound, and in the
+    /// cerebellar folia. A ball declared uniform has that label everywhere
+    /// inside it.
+    #[test]
+    fn uniform_balls_in_the_cortex_are_uniform() {
+        use crate::rng::SplitMix64;
+        let a = Anatomy::build(&PhantomParams::from_seed(5));
+        let t = a.tree();
+        let mut rng = SplitMix64::new(77);
+        let (mut uniform, mut mixed) = (0, 0);
+        for _ in 0..20_000 {
+            let c = Vec3::new(
+                rng.range_f32(-65.0, 65.0),
+                rng.range_f32(-60.0, 90.0),
+                rng.range_f32(-60.0, 75.0),
+            );
+            let r = rng.range_f32(0.3, 3.0);
+            match t.classify(c, r) {
+                Ok(l) => {
+                    uniform += 1;
+                    for _ in 0..12 {
+                        let d = Vec3::new(
+                            rng.range_f32(-1.0, 1.0),
+                            rng.range_f32(-1.0, 1.0),
+                            rng.range_f32(-1.0, 1.0),
+                        );
+                        let p = c + d.normalize_or_zero() * r * rng.range_f32(0.0, 1.0);
+                        assert_eq!(t.label_at(p), l, "ball at {c} r {r}: {p}");
+                    }
+                }
+                Err(_) => mixed += 1,
+            }
+        }
+        assert!(
+            uniform > 2000 && mixed > 2000,
+            "{uniform} uniform, {mixed} mixed"
+        );
+    }
+
     #[test]
     fn missing_teeth_are_one_bit_each() {
         let mut all = 0u32;
@@ -293,8 +343,8 @@ mod tests {
         assert!(third > others / 2, "{third} vs {others}");
     }
 
-    /// Render at 2 mm and check that every structure is there and air,
-    /// bone and soft tissue have the intensities they should.
+    /// Render at 2 mm and check that every structure is there and air and
+    /// bone have the intensities they should.
     fn sanity_check(seed: u64) {
         use crate::{CtParams, CtRenderer, Grid};
         let a = Anatomy::build(&PhantomParams::from_seed(seed));
@@ -315,9 +365,13 @@ mod tests {
             assert!(n > 0, "seed {seed}: {} is empty", info.key);
             let mean = s / n as f64;
             match info.tissue {
-                crate::Tissue::Air => assert!(mean < -300.0, "{}: {mean}", info.key),
+                // Thin air (the oral air film is 3 mm) loses some to partial
+                // volume at 2 mm; anything below −200 is still air.
+                crate::Tissue::Air => {
+                    assert!(mean < -200.0, "seed {seed}: {}: {mean}", info.key)
+                }
                 crate::Tissue::CorticalBone | crate::Tissue::Enamel => {
-                    assert!(mean > 500.0, "{}: {mean}", info.key)
+                    assert!(mean > 500.0, "seed {seed}: {}: {mean}", info.key)
                 }
                 _ => {}
             }
@@ -388,7 +442,8 @@ mod tests {
         assert_eq!(key(Vec3::new(0.0, -69.0, -120.0)), "mandible_core");
         assert_eq!(key(Vec3::new(4.2, -72.6, -86.0)), "enamel");
         assert_eq!(key(Vec3::new(0.0, -100.0, -55.5)), "cartilage");
-        // Straight up through the vertex: brain, CSF, skull, scalp, air.
+        // Straight up through the vertex: brain or falx, then skull, scalp,
+        // air.
         let mut seen = Vec::new();
         for z in (60..110).map(|z| z as f32 + 0.37) {
             let k = key(Vec3::new(0.0, 12.0, z));
@@ -396,20 +451,49 @@ mod tests {
                 seen.push(k);
             }
         }
-        assert_eq!(
-            seen,
-            [
-                "white_matter",
-                "brain",
-                "intracranial",
-                "skull",
-                "diploe",
-                "skull",
-                "soft_tissue",
-                "subcutaneous",
-                "external",
-                "outside"
-            ]
+        assert!(
+            seen.ends_with(&[
+                "skull".to_owned(),
+                "diploe".to_owned(),
+                "skull".to_owned(),
+                "soft_tissue".to_owned(),
+                "subcutaneous".to_owned(),
+                "external".to_owned(),
+                "outside".to_owned(),
+            ]),
+            "{seen:?}"
         );
+        // Across the meandering midline above the corpus callosum: sulcal
+        // CSF, the falx, sulcal CSF.
+        let mut across = Vec::new();
+        for x in (-120..120).map(|x| x as f32 * 0.1 + 0.03) {
+            let k = key(Vec3::new(x, 30.0, 50.0));
+            if across.last() != Some(&k) {
+                across.push(k);
+            }
+        }
+        let falx = across.iter().position(|k| k == "falx").expect("no falx");
+        assert_eq!(across[falx - 1], "sulci", "{across:?}");
+        assert_eq!(across[falx + 1], "sulci", "{across:?}");
+        // Skull base and posterior fossa.
+        assert_eq!(key(Vec3::new(0.0, -9.0, -19.0)), "optic_chiasm");
+        assert_eq!(key(Vec3::new(0.0, -6.0, -25.0)), "pituitary");
+        assert_eq!(key(Vec3::new(33.0, 15.0, -40.0)), "cochlea_l");
+        assert_eq!(key(Vec3::new(-33.0, 15.0, -40.0)), "cochlea_r");
+        assert_eq!(key(Vec3::new(40.0, 20.0, -46.0)), "sinuses");
+        assert_eq!(key(Vec3::new(0.0, 24.0, -28.0)), "brainstem");
+        assert_eq!(key(Vec3::new(0.0, 39.0, -38.0)), "ventricle_4");
+        assert_eq!(key(Vec3::new(20.0, 48.0, 0.94)), "tentorium");
+        assert!(
+            ["cerebellum", "folia", "cerebellar_wm"]
+                .contains(&key(Vec3::new(30.0, 60.0, -30.0)).as_str())
+        );
+        assert_eq!(key(Vec3::new(10.0, -16.0, 18.0)), "ventricles_lat");
+        assert_eq!(key(Vec3::new(-10.0, -16.0, 18.0)), "ventricles_lat");
+        assert_eq!(key(Vec3::new(0.0, 6.0, 4.0)), "ventricle_3");
+        assert_eq!(key(Vec3::new(11.0, 14.0, 4.0)), "thalamus");
+        assert_eq!(key(Vec3::new(-27.0, -3.0, 1.0)), "lentiform");
+        assert_eq!(key(Vec3::new(31.0, 4.0, -16.0)), "hippocampus_l");
+        assert_eq!(key(Vec3::new(25.0, 0.0, 35.0)), "white_matter");
     }
 }
