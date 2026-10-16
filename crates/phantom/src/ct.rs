@@ -224,7 +224,7 @@ impl CtRenderer {
             cancelled: AtomicBool::new(false),
         };
 
-        let sampler = Sampler::new(anatomy, grid, &self.params.tissues);
+        let sampler = Sampler::new(anatomy, grid, &self.params.tissues, true);
         let (mut hu, labels) = sampler.voxelize(&reporter, 0.0..0.85)?;
 
         let sigma = self.params.kernel.sigma_mm();
@@ -261,6 +261,29 @@ impl CtRenderer {
             structures: anatomy.structures().to_vec(),
         })
     }
+}
+
+/// The labels of `anatomy` on `grid` without the CT: a voxel's label is the
+/// structure at its centre, so this skips the supersampling, PSF and noise
+/// of [`CtRenderer::render`] and gives the same labels as it (plan-58 §7.4:
+/// the internal labels HDSS contours are traced from).
+pub fn render_labels(
+    anatomy: &Anatomy,
+    grid: &Grid,
+    progress: Option<Progress>,
+) -> Result<Volume<u16>, RenderError> {
+    grid.validate().map_err(RenderError::InvalidGrid)?;
+    let reporter = Reporter {
+        callback: progress,
+        cancelled: AtomicBool::new(false),
+    };
+    let sampler = Sampler::new(anatomy, grid, &TissueTable::default(), false);
+    let (_, labels) = sampler.voxelize(&reporter, 0.0..1.0)?;
+    reporter.report(1.0);
+    Ok(Volume {
+        grid: grid.clone(),
+        data: labels,
+    })
 }
 
 struct Reporter<'a> {
@@ -307,10 +330,12 @@ struct Sampler<'a> {
     hu: [TissueHu; Tissue::COUNT],
     texture: [Option<NoiseSpec>; Tissue::COUNT],
     jitter_seed: u32,
+    /// Compute HU; off for a label-only pass, which leaves HU at 0.
+    with_hu: bool,
 }
 
 impl<'a> Sampler<'a> {
-    fn new(anatomy: &'a Anatomy, grid: &'a Grid, table: &TissueTable) -> Self {
+    fn new(anatomy: &'a Anatomy, grid: &'a Grid, table: &TissueTable, with_hu: bool) -> Self {
         let tree = anatomy.tree();
         let seed = anatomy.params().seed;
         let seed32 = mix32(seed as u32 ^ (seed >> 32) as u32);
@@ -349,13 +374,18 @@ impl<'a> Sampler<'a> {
             hu: table.entries,
             texture,
             jitter_seed: mix32(seed32 ^ 0x5EED),
+            with_hu,
         }
     }
 
     #[inline]
     fn center(&self, i: f32, j: f32, k: f32) -> Vec3 {
         let [dx, dy, dz] = self.grid.spacing.map(|s| s as f32);
-        self.origin + self.axes[0] * (i * dx) + self.axes[1] * (j * dy) + self.axes[2] * (k * dz)
+        let [sx, sy] = self.grid.shear.map(|s| s as f32);
+        self.origin
+            + self.axes[0] * (i * dx + k * sx)
+            + self.axes[1] * (j * dy + k * sy)
+            + self.axes[2] * (k * dz)
     }
 
     #[inline]
@@ -372,10 +402,14 @@ impl<'a> Sampler<'a> {
     /// mean over samples spread across the voxel when a boundary is near).
     fn voxel(&self, c: Vec3, index: usize) -> (f32, StructureId) {
         let ball = match self.tree.classify(c, self.voxel_radius) {
+            Ok(l) if !self.with_hu => return (0.0, l),
             Ok(l) => return (self.hu_at(l, c), l),
             Err(ball) => ball,
         };
         let label = self.tree.label_in(&ball, c);
+        if !self.with_hu {
+            return (0.0, label);
+        }
         let [sx, sy, sz] = self.sub;
         // Textures vary over centimetres: one value per tissue at the voxel
         // centre serves every sample.
@@ -503,12 +537,24 @@ impl<'a> Sampler<'a> {
         let mid = |o: usize, n: usize| o as f32 + (n as f32 - 1.0) / 2.0;
         let c = self.center(mid(i0, ni), mid(j0, nj), mid(k0, nk));
         let [dx, dy, dz] = g.spacing.map(|s| s as f32);
+        // A sheared box is a parallelepiped: its slices drift in-plane by
+        // the shear, which widens the box that holds it.
+        let [sx, sy] = g.shear.map(|s| s.abs() as f32);
         let extent = Vec3::new(
-            ni as f32 * dx,
-            nj as f32 * dy,
+            ni as f32 * dx + (nk as f32 - 1.0) * sx,
+            nj as f32 * dy + (nk as f32 - 1.0) * sy,
             (nk as f32 - 1.0) * dz + self.extent.z,
         );
         if let Some(l) = self.tree.uniform_label(c, 0.5 * extent.length()) {
+            if !self.with_hu {
+                for kk in 0..nk {
+                    for jj in 0..nj {
+                        let row = local(0, jj, kk);
+                        labels[row..row + ni].fill(l);
+                    }
+                }
+                return;
+            }
             for kk in 0..nk {
                 for jj in 0..nj {
                     for ii in 0..ni {
@@ -653,7 +699,7 @@ mod tests {
             .render(&a, &g, None)
             .unwrap();
         let tree = a.tree();
-        let s = Sampler::new(&a, &g, &TissueTable::default());
+        let s = Sampler::new(&a, &g, &TissueTable::default(), true);
         for k in 0..g.nz() {
             for j in 0..g.ny() {
                 for i in 0..g.nx() {
@@ -735,6 +781,33 @@ mod tests {
         assert!(matches!(r, Err(RenderError::Cancelled)));
     }
 
+    /// Plan-58 §7.4: the label-only pass gives the labels of the full
+    /// render, on isotropic, thick-slab and oblique grids.
+    #[test]
+    fn render_labels_equals_the_full_render() {
+        let a = Anatomy::build(&PhantomParams::from_seed(11));
+        let mut thick = coarse(&a, 3.0);
+        thick.spacing[2] = 5.0;
+        thick.dims[2] = thick.dims[2] * 3 / 5 + 1;
+        thick.slab_thickness_mm = 5.0;
+        let mut oblique = Grid::axis_aligned(
+            [48, 48, 12],
+            [3.0, 3.0, 4.0],
+            DVec3::new(-70.0, -70.0, -20.0),
+        );
+        oblique.direction = glam::DMat3::from_rotation_x(0.3) * glam::DMat3::from_rotation_z(0.2);
+        oblique.slab_thickness_mm = 6.0;
+        for g in [coarse(&a, 4.0), thick, oblique] {
+            let full = CtRenderer::new(CtParams::default())
+                .render(&a, &g, None)
+                .unwrap();
+            let labels = render_labels(&a, &g, None).unwrap();
+            assert_eq!(labels.grid, g);
+            assert!(labels.data.iter().any(|l| *l != 0));
+            assert!(labels.data == full.labels.data, "labels differ on {g:?}");
+        }
+    }
+
     #[test]
     fn oblique_grids_render() {
         let a = Anatomy::build(&PhantomParams::default());
@@ -746,5 +819,44 @@ mod tests {
             .render(&a, &g, None)
             .unwrap();
         assert!(out.labels.data.iter().any(|l| *l != 0));
+    }
+
+    /// A sheared (gantry-tilted) grid: brick culling still equals the label
+    /// at every voxel centre, and `render_labels` the full render.
+    #[test]
+    fn sheared_grids_render_and_cull_correctly() {
+        let a = Anatomy::build(&PhantomParams::from_seed(9));
+        let b = a.bounds();
+        let tilt = 25f64.to_radians();
+        let feed = 6.0;
+        let g = Grid {
+            dims: [56, 64, 44],
+            spacing: [4.0, 4.0, feed * tilt.cos()],
+            origin: b.min.as_dvec3() - DVec3::new(10.0, 40.0, 10.0),
+            direction: glam::DMat3::from_rotation_x(tilt),
+            slab_thickness_mm: feed,
+            shear: [0.0, feed * tilt.sin()],
+        };
+        let out = CtRenderer::new(CtParams::default())
+            .render(&a, &g, None)
+            .unwrap();
+        assert!(out.labels.data.iter().any(|l| *l != 0));
+        let tree = a.tree();
+        let s = Sampler::new(&a, &g, &TissueTable::default(), true);
+        for k in 0..g.nz() {
+            for j in 0..g.ny() {
+                for i in 0..g.nx() {
+                    let p = s.center(i as f32, j as f32, k as f32);
+                    let want = g.voxel_to_world(DVec3::new(i as f64, j as f64, k as f64));
+                    assert!((p.as_dvec3() - want).length() < 1e-3);
+                    assert_eq!(
+                        out.labels.get(i, j, k),
+                        tree.label_at(p),
+                        "voxel {i},{j},{k}"
+                    );
+                }
+            }
+        }
+        assert!(render_labels(&a, &g, None).unwrap().data == out.labels.data);
     }
 }

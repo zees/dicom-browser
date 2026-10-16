@@ -12,6 +12,11 @@ use crate::aabb::Aabb;
 /// `direction.y_axis` and `k` along `direction.z_axis`. For an axial image
 /// stack these are the DICOM row cosines, the column cosines and the slice
 /// normal.
+///
+/// A **sheared** stack (a gantry-tilted CT, plan-58 §7.4) also moves each
+/// slice in-plane by `shear` per slice: the slice step is then
+/// [`slice_step`](Self::slice_step), not along the normal, while `dz` stays
+/// the distance between the planes and the slab stays along the normal.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Grid {
     /// `(nx, ny, nz)`: columns, rows, slices.
@@ -25,6 +30,11 @@ pub struct Grid {
     /// Nominal slice thickness in mm: the slab a slice integrates over.
     /// Usually equal to `dz`; larger for overlapping thick slices.
     pub slab_thickness_mm: f64,
+    /// In-plane offset of each slice from the one below, in mm along
+    /// `direction.x_axis` and `direction.y_axis`. Zero for an orthogonal
+    /// stack.
+    #[serde(default)]
+    pub shear: [f64; 2],
 }
 
 impl Grid {
@@ -36,6 +46,7 @@ impl Grid {
             origin,
             direction: DMat3::IDENTITY,
             slab_thickness_mm: spacing[2],
+            shear: [0.0; 2],
         }
     }
 
@@ -76,14 +87,31 @@ impl Grid {
 
     /// Patient position of a (possibly fractional) voxel index.
     pub fn voxel_to_world(&self, ijk: DVec3) -> DVec3 {
-        let s = DVec3::from(self.spacing);
-        self.origin + self.direction * (ijk * s)
+        let [dx, dy, dz] = self.spacing;
+        let [sx, sy] = self.shear;
+        let local = DVec3::new(ijk.x * dx + ijk.z * sx, ijk.y * dy + ijk.z * sy, ijk.z * dz);
+        self.origin + self.direction * local
     }
 
     /// Fractional voxel index of a patient position.
     pub fn world_to_voxel(&self, p: DVec3) -> DVec3 {
-        let s = DVec3::from(self.spacing);
-        (self.direction.inverse() * (p - self.origin)) / s
+        let [dx, dy, dz] = self.spacing;
+        let [sx, sy] = self.shear;
+        let local = self.direction.transpose() * (p - self.origin);
+        let k = local.z / dz;
+        DVec3::new((local.x - k * sx) / dx, (local.y - k * sy) / dy, k)
+    }
+
+    /// Patient-space step from one slice to the next: `dz` along the normal
+    /// plus the shear in-plane.
+    pub fn slice_step(&self) -> DVec3 {
+        let [sx, sy] = self.shear;
+        self.direction * DVec3::new(sx, sy, self.spacing[2])
+    }
+
+    /// Whether slices step in-plane as well as along the normal.
+    pub fn is_sheared(&self) -> bool {
+        self.shear != [0.0; 2]
     }
 
     /// Axis directions as `f32` vectors, for the sampling hot loop.
@@ -95,9 +123,10 @@ impl Grid {
         ]
     }
 
-    /// Whether the axes are the patient axes (within rounding).
+    /// Whether the axes are the patient axes (within rounding) and the stack
+    /// is not sheared.
     pub fn is_axis_aligned(&self) -> bool {
-        self.direction.abs_diff_eq(DMat3::IDENTITY, 1e-9)
+        self.direction.abs_diff_eq(DMat3::IDENTITY, 1e-9) && !self.is_sheared()
     }
 
     /// Patient-space box that encloses every voxel centre.
@@ -126,6 +155,9 @@ impl Grid {
         if !self.slab_thickness_mm.is_finite() || self.slab_thickness_mm <= 0.0 {
             return Err(format!("bad slab thickness {}", self.slab_thickness_mm));
         }
+        if self.shear.iter().any(|s| !s.is_finite()) {
+            return Err(format!("bad shear {:?}", self.shear));
+        }
         let d = self.direction;
         let ortho = (d.transpose() * d).abs_diff_eq(DMat3::IDENTITY, 1e-6);
         if !ortho || d.determinant() < 0.0 {
@@ -147,6 +179,10 @@ impl Grid {
             .iter()
             .for_each(|c| eat(c.to_bits()));
         eat(self.slab_thickness_mm.to_bits());
+        // Only when present, so an orthogonal grid hashes as it always did.
+        if self.is_sheared() {
+            self.shear.iter().for_each(|s| eat(s.to_bits()));
+        }
         h
     }
 }
@@ -163,6 +199,22 @@ mod tests {
             origin: DVec3::new(-30.0, 12.0, 4.0),
             direction: rot,
             slab_thickness_mm: 3.0,
+            shear: [0.0; 2],
+        }
+    }
+
+    /// A gantry-tilted stack: planes tilted 20° about L–R, slices 2.5 mm
+    /// apart along S–I.
+    fn sheared() -> Grid {
+        let tilt = 20f64.to_radians();
+        let feed = 2.5;
+        Grid {
+            dims: [10, 12, 14],
+            spacing: [0.5, 0.75, feed * tilt.cos()],
+            origin: DVec3::new(-30.0, 12.0, 4.0),
+            direction: DMat3::from_rotation_x(tilt),
+            slab_thickness_mm: feed,
+            shear: [0.0, feed * tilt.sin()],
         }
     }
 
@@ -171,6 +223,7 @@ mod tests {
         for g in [
             Grid::axis_aligned([4, 5, 6], [1.0, 2.0, 3.0], DVec3::new(1.0, 2.0, 3.0)),
             oblique(),
+            sheared(),
         ] {
             g.validate().unwrap();
             for ijk in [
@@ -193,6 +246,35 @@ mod tests {
         );
         assert!(g.is_axis_aligned());
         assert!(!oblique().is_axis_aligned());
+    }
+
+    /// Plan-58 §7.4: a sheared stack steps along S–I (the table feed) while
+    /// its planes stay tilted; `dz` is the distance between the planes.
+    #[test]
+    fn sheared_slices_step_along_the_table() {
+        let g = sheared();
+        assert!(g.is_sheared() && !g.is_axis_aligned());
+        let step = g.slice_step();
+        assert!(step.abs_diff_eq(DVec3::new(0.0, 0.0, 2.5), 1e-12), "{step}");
+        let a = g.voxel_to_world(DVec3::new(3.0, 4.0, 5.0));
+        let b = g.voxel_to_world(DVec3::new(3.0, 4.0, 6.0));
+        assert!((b - a).abs_diff_eq(step, 1e-12));
+        // The planes are dz apart along their normal.
+        let n = g.direction.z_axis;
+        assert!(((b - a).dot(n) - g.spacing[2]).abs() < 1e-12);
+        // In-plane moves stay in the plane.
+        let c = g.voxel_to_world(DVec3::new(4.0, 5.0, 5.0));
+        assert!((c - a).dot(n).abs() < 1e-12);
+        // An orthogonal grid hashes as before the shear existed; a sheared
+        // one differs.
+        let mut flat = g.clone();
+        flat.shear = [0.0; 2];
+        assert_ne!(flat.content_hash(), g.content_hash());
+        let json = serde_json::to_string(&flat)
+            .unwrap()
+            .replace(",\"shear\":[0.0,0.0]", "");
+        assert!(!json.contains("shear"));
+        assert_eq!(serde_json::from_str::<Grid>(&json).unwrap(), flat);
     }
 
     #[test]

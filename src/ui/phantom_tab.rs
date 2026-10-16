@@ -10,8 +10,8 @@ use egui::RichText;
 use phantom::{Kernel, PhantomParams};
 
 use crate::model::phantom::{
-    GridPreset, MAX_NAME_FORM_CHARS, PhantomExportSettings, PhantomRecipe, default_patient_id,
-    default_patient_name,
+    ExportGeometry, ExportGrid, GridPreset, MAX_NAME_FORM_CHARS, PhantomExportSettings,
+    PhantomRecipe, StructureSetProfile, default_patient_id, default_patient_name,
 };
 
 mod metastases;
@@ -270,14 +270,20 @@ impl PhantomTab {
             .num_columns(2)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Grid");
+                ui.label("Internal grid");
                 egui::ComboBox::from_id_salt("phantom_grid")
                     .selected_text(self.recipe.grid.label())
                     .show_ui(ui, |ui| {
                         for p in GridPreset::ALL {
                             ui.selectable_value(&mut self.recipe.grid, p, p.label());
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_text(
+                        "Where the preview renders: the reference that exports \
+                         are compared against. The exported CT has its own image \
+                         grid (Export DICOM).",
+                    );
                 ui.end_row();
 
                 ui.label("Kernel");
@@ -325,21 +331,29 @@ impl PhantomTab {
             std::fs::read_to_string(&path)
                 .map_err(|e| format!("Reading {}: {e}", path.display()))
                 .and_then(|text| PhantomRecipe::from_json(&text))
-                .map(|mut recipe| {
+                .map(|(mut recipe, legacy_grid)| {
                     if recipe.ct.noise_sigma_hu > 0.0 {
                         self.noise_sigma_when_on = recipe.ct.noise_sigma_hu;
                     }
                     let upgraded = recipe.upgrade_anatomy();
                     self.set_seed(recipe.seed());
                     self.recipe = recipe;
-                    match upgraded {
-                        None => format!("Loaded {}", path.display()),
-                        Some(old) => format!(
-                            "Loaded {}. It was made with anatomy v{old}; this version \
-                             builds a different head from it.",
-                            path.display()
-                        ),
+                    let mut msg = format!("Loaded {}.", path.display());
+                    if let Some(grid) = legacy_grid {
+                        self.export.export_grid = grid;
+                        msg += &format!(
+                            " Its grid is now the export image grid ({}); the \
+                             internal grid is Preview.",
+                            grid.label()
+                        );
                     }
+                    if let Some(old) = upgraded {
+                        msg += &format!(
+                            " It was made with anatomy v{old}; this version builds \
+                             a different head from it."
+                        );
+                    }
+                    msg
                 }),
         );
     }
@@ -374,6 +388,90 @@ impl PhantomTab {
                 ui.text_edit_singleline(&mut self.export.patient_id);
                 ui.end_row();
 
+                ui.label("Image grid");
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("phantom_export_grid")
+                        .selected_text(self.export_grid_label(self.export.export_grid))
+                        .show_ui(ui, |ui| {
+                            for g in ExportGrid::ALL {
+                                let label = self.export_grid_label(g);
+                                ui.selectable_value(&mut self.export.export_grid, g, label);
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "The grid the exported CT is rendered on. The 512² \
+                             presets cover a 250 mm field of view; their first \
+                             slice lies on the internal grid's first plane.",
+                        );
+                    let internal_mm = self.recipe.grid.spacing_mm();
+                    // A tilted stack crosses the internal planes on purpose.
+                    if self.export.turn().is_none()
+                        && !self
+                            .export
+                            .export_grid
+                            .slices_on_internal_planes(internal_mm)
+                    {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            format!(
+                                "⚠ slice spacing is not a multiple of the internal \
+                                 {internal_mm} mm: slice centres miss the internal planes"
+                            ),
+                        );
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Geometry");
+                ui.horizontal(|ui| {
+                    let geometry = &mut self.export.geometry;
+                    ui.radio_value(geometry, ExportGeometry::Axial, "Axial")
+                        .on_hover_text("Axis-aligned slices");
+                    ui.radio_value(geometry, ExportGeometry::Tilted, "Tilted")
+                        .on_hover_text(
+                            "An orthogonal stack in a rotated orientation (oblique \
+                             IOP), turned about the head's centre. Rotation about the \
+                             patient L–R, A–P and S–I axes, applied in that order. A \
+                             512² preset keeps its 250 mm field of view, so a large \
+                             angle can cut off part of the head.",
+                        );
+                    ui.radio_value(geometry, ExportGeometry::Sheared, "Sheared (gantry tilt)")
+                        .on_hover_text(
+                            "A gantry-tilted CT: the image planes tilt about L–R, but \
+                             the slices advance along S–I (the table feed), so the stack \
+                             is sheared and not along the plane normal. \
+                             GantryDetectorTilt is written. The viewer stacks slices \
+                             along the normal and does not show such a stack correctly \
+                             yet.",
+                        );
+                    if self.export.geometry == ExportGeometry::Sheared {
+                        ui.add(
+                            egui::DragValue::new(&mut self.export.gantry_tilt_deg)
+                                .range(-30.0..=30.0)
+                                .speed(0.5)
+                                .max_decimals(2)
+                                .suffix("°"),
+                        );
+                    }
+                    if self.export.geometry == ExportGeometry::Tilted {
+                        for (axis, deg) in ["L–R", "A–P", "S–I"]
+                            .into_iter()
+                            .zip(self.export.tilt_deg.iter_mut())
+                        {
+                            ui.label(axis);
+                            ui.add(
+                                egui::DragValue::new(deg)
+                                    .range(-90.0..=90.0)
+                                    .speed(0.5)
+                                    .max_decimals(2)
+                                    .suffix("°"),
+                            );
+                        }
+                    }
+                });
+                ui.end_row();
+
                 ui.label("Destination");
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut self.destination, DestinationKind::Folder, "Folder…");
@@ -395,7 +493,30 @@ impl PhantomTab {
                     ui.checkbox(&mut self.export.include_seg, "Segmentation (SEG)")
                         .on_hover_text("One segment per ROI, in the CT's geometry");
                     ui.checkbox(&mut self.export.include_rtstruct, "RT Structure Set")
-                        .on_hover_text("Contours per CT slice for every ROI");
+                        .on_hover_text("Contours for every ROI (profile below)");
+                });
+                ui.end_row();
+
+                ui.label("RT Structure Set");
+                ui.add_enabled_ui(self.export.include_rtstruct, |ui| {
+                    ui.horizontal(|ui| {
+                        let profile = &mut self.export.rtstruct_profile;
+                        ui.radio_value(profile, StructureSetProfile::Brto, "BRTO")
+                            .on_hover_text("Contours on the CT slices, each referencing its image");
+                        ui.radio_value(profile, StructureSetProfile::Hdss, "HDSS")
+                            .on_hover_text(
+                                "High-definition: contours on the internal grid's planes \
+                                 (the structures the preview shows), described by Source \
+                                 Pixel Planes, without image references. A coarse CT then \
+                                 carries fine contours.",
+                            );
+                        if *profile == StructureSetProfile::Hdss {
+                            ui.weak(format!(
+                                "contours every {} mm",
+                                self.recipe.grid.spacing_mm()
+                            ));
+                        }
+                    });
                 });
                 ui.end_row();
 
@@ -432,14 +553,16 @@ impl PhantomTab {
                     "Same UIDs on every export of this recipe",
                 )
                 .on_hover_text(
-                    "For test fixtures. Off: every export gets new UIDs, so two \
-                     exports of one seed can live in the same archive.",
+                    "For test fixtures: the same settings always write the same \
+                     series and instance UIDs. Off: every export adds new series. \
+                     Study and frame of reference are the same for every export \
+                     of this phantom either way.",
                 );
                 ui.end_row();
             });
         ui.weak(format!(
-            "Grid: {} — marked SyntheticData = YES, manufacturer IHERO",
-            self.recipe.grid.label()
+            "Image grid: {} — marked SyntheticData = YES, manufacturer IHERO",
+            self.export_grid_label(self.export.export_grid)
         ));
 
         let mut request = None;
@@ -481,6 +604,18 @@ impl PhantomTab {
             }
         }
         request
+    }
+
+    /// An export grid's label; the internal one names its spacing.
+    fn export_grid_label(&self, grid: ExportGrid) -> String {
+        match grid {
+            ExportGrid::Internal => format!(
+                "{} ({} mm isotropic)",
+                grid.label(),
+                self.recipe.grid.spacing_mm()
+            ),
+            _ => grid.label().to_owned(),
+        }
     }
 
     fn pick_destination(&self) -> Option<ExportDestination> {

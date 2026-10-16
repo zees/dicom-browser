@@ -20,7 +20,7 @@ use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_object::{DefaultDicomObject, FileMetaTableBuilder, InMemDicomObject};
 use log::{info, warn};
 use phantom::glam::DVec3;
-use phantom::{Anatomy, CtRenderer, Grid, RenderError, Volume, roi_masks};
+use phantom::{Anatomy, CtRenderer, Grid, RenderError, Volume, render_labels, roi_masks};
 use sha2::{Digest, Sha256};
 
 use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
@@ -29,7 +29,7 @@ use crate::backend::{StoreItem, StoreOutcome, StoreShardError};
 use crate::config::StoreLayout;
 use crate::dicomhelper::store_layout::{PathParts, relative_dirs};
 use crate::dicomhelper::write::write_atomic;
-use crate::model::phantom::{PhantomExportSettings, PhantomRecipe};
+use crate::model::phantom::{PhantomExportSettings, PhantomRecipe, StructureSetProfile};
 use crate::ui::phantom_tab::{ExportDestination, ExportEvent, PhantomExportRequest};
 
 pub(super) const CT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
@@ -131,11 +131,19 @@ const TAG_CODE_VALUE: Tag = Tag(0x0008, 0x0100);
 const TAG_CODING_SCHEME_DESIGNATOR: Tag = Tag(0x0008, 0x0102);
 const TAG_CODE_MEANING: Tag = Tag(0x0008, 0x0104);
 
-/// The UIDs of one export, derived from the recipe and a salt:
-/// `2.25.` + the first 128 bits of `sha256(recipe ‖ salt ‖ role ‖ index)`,
-/// the scheme `dicomhelper::deident::uids` uses. A salt of 0 makes them a
-/// function of the recipe alone.
+/// The UIDs of one export: `2.25.` + the first 128 bits of
+/// `sha256(key ‖ role ‖ index)`, the scheme `dicomhelper::deident::uids`
+/// uses (plan-58 §7.4).
+///
+/// Two keys. Study and frame of reference take the *phantom* key (anatomy +
+/// patient ID), so every export of one phantom lands in the same study and
+/// frame of reference. Series and instances take the *series* key (phantom
+/// key + recipe + export grid + geometry + profile + the other export settings
+/// that change the output + salt), so
+/// each export adds new series. A salt of 0 makes them a function of the
+/// recipe and settings alone.
 pub(super) struct ExportUids {
+    /// The series key.
     key: [u8; 32],
     pub study: String,
     pub series: String,
@@ -147,16 +155,30 @@ pub(super) struct ExportUids {
 }
 
 impl ExportUids {
-    pub fn new(recipe: &PhantomRecipe, salt: u128) -> Self {
+    pub fn new(recipe: &PhantomRecipe, settings: &PhantomExportSettings, salt: u128) -> Self {
+        let phantom: [u8; 32] = Sha256::new()
+            .chain_update("phantom")
+            .chain_update(recipe.anatomy_fingerprint())
+            .chain_update(settings.patient_id.as_bytes())
+            .finalize()
+            .into();
         let key: [u8; 32] = Sha256::new()
+            .chain_update(phantom)
             .chain_update(recipe.fingerprint())
+            .chain_update(serde_json::to_vec(&settings.export_grid).unwrap_or_default())
+            .chain_update(serde_json::to_vec(&settings.rtstruct_profile).unwrap_or_default())
+            .chain_update(settings.geometry_key())
+            .chain_update([
+                u8::from(settings.signed_pixels),
+                u8::from(settings.flag_xor_holes),
+            ])
             .chain_update(salt.to_be_bytes())
             .finalize()
             .into();
         Self {
-            study: derive_uid(&key, "study", 0),
+            study: derive_uid(&phantom, "study", 0),
+            frame_of_reference: derive_uid(&phantom, "for", 0),
             series: derive_uid(&key, "series", 0),
-            frame_of_reference: derive_uid(&key, "for", 0),
             seg_series: derive_uid(&key, "seg-series", 0),
             seg_sop: derive_uid(&key, "seg", 0),
             rtstruct_series: derive_uid(&key, "rtstruct-series", 0),
@@ -165,15 +187,15 @@ impl ExportUids {
         }
     }
 
-    /// Fresh UIDs for each export, unless the settings ask for deterministic
-    /// ones.
+    /// Fresh series and instance UIDs for each export, unless the settings
+    /// ask for deterministic ones.
     pub fn for_export(recipe: &PhantomRecipe, settings: &PhantomExportSettings) -> Self {
         let salt = if settings.deterministic_uids {
             0
         } else {
             u128::from_be_bytes(*uuid::Uuid::new_v4().as_bytes())
         };
-        Self::new(recipe, salt)
+        Self::new(recipe, settings, salt)
     }
 
     /// SOP Instance UID of CT slice `slice`.
@@ -211,6 +233,11 @@ fn ds(v: f64) -> String {
         .map(|d| format!("{v:.d$}"))
         .find(|s| s.len() <= 16)
         .unwrap_or_else(|| format!("{v:.0}"))
+}
+
+/// A grid's slice thickness, e.g. "5 mm", for series descriptions.
+fn grid_label(g: &Grid) -> String {
+    format!("{} mm", ds(g.slab_thickness_mm))
 }
 
 fn text(v: &str) -> PrimitiveValue {
@@ -312,13 +339,14 @@ impl<'a> Header<'a> {
         self.name.as_deref().unwrap_or("Phantom head CT")
     }
 
-    /// A series description: the phantom's title with `suffix`, cut to the
-    /// 64 characters of an LO value.
+    /// A series description: the phantom's title with `suffix` (modality,
+    /// profile, grid; plan-58 §7.4), in the 64 characters of an LO value.
+    /// A long title is cut, not the suffix: the suffix tells the series of
+    /// one study apart.
     pub fn series_description(&self, suffix: &str) -> String {
-        format!("{}{suffix}", self.title)
-            .chars()
-            .take(crate::model::phantom::MAX_NAME_CHARS)
-            .collect()
+        let room = crate::model::phantom::MAX_NAME_CHARS.saturating_sub(suffix.chars().count());
+        let title: String = self.title.chars().take(room).collect();
+        format!("{}{suffix}", title.trim_end())
     }
 
     /// Store-layout folder names for one series of this study.
@@ -468,8 +496,19 @@ impl<'a> CtSeries<'a> {
         &self.hu.grid
     }
 
+    /// The slice thickness and geometry, e.g. "5 mm tilt 15°": names the
+    /// export grid in the series descriptions of this export.
+    pub fn grid_label(&self) -> String {
+        format!(
+            "{}{}",
+            grid_label(&self.hu.grid),
+            self.header.settings.geometry_label()
+        )
+    }
+
     pub fn series_description(&self) -> String {
-        self.header.series_description("")
+        self.header
+            .series_description(&format!(" CT {}", self.grid_label()))
     }
 
     pub fn dirs(&self) -> Vec<String> {
@@ -484,7 +523,6 @@ impl<'a> CtSeries<'a> {
         let sop_uid = uids.sop(k);
         let ipp = g.voxel_to_world(DVec3::new(0.0, 0.0, k as f64));
         let (row, col, normal) = (g.direction.x_axis, g.direction.y_axis, g.direction.z_axis);
-        let tilt = normal.y.atan2(normal.z).to_degrees();
         let signed = self.signed;
         let pixels: Vec<u16> = self
             .hu
@@ -539,7 +577,15 @@ impl<'a> CtSeries<'a> {
             VR::DS,
             text(&ds(g.nx() as f64 * g.spacing[0])),
         );
-        put(o, TAG_GANTRY_DETECTOR_TILT, VR::DS, text(&ds(tilt)));
+        // Only a sheared stack had its gantry tilted. An orthogonal one
+        // (axial or tilted) writes 0: a tilt there would make readers that
+        // correct for it shear a stack that is not sheared (§7.4).
+        put(
+            o,
+            TAG_GANTRY_DETECTOR_TILT,
+            VR::DS,
+            text(&ds(self.header.settings.gantry_tilt())),
+        );
         put(o, TAG_TABLE_HEIGHT, VR::DS, text("150"));
         put(o, TAG_ROTATION_DIRECTION, VR::CS, text("CW"));
         put(o, TAG_EXPOSURE_TIME, VR::IS, text("1000"));
@@ -699,7 +745,7 @@ pub(super) fn run_export(
 
     progress("Rendering", 0.0);
     let anatomy = Anatomy::build(&recipe.anatomy);
-    let grid = recipe.grid.grid(&anatomy.bounds());
+    let (internal, grid) = grids_of(&recipe, &settings, &anatomy);
     let on_render = |f: f32| {
         if cancel.load(Ordering::Relaxed) {
             return std::ops::ControlFlow::Break(());
@@ -724,14 +770,55 @@ pub(super) fn run_export(
     );
     let ct = CtSeries::new(&out.hu, &header, &recipe);
     let mut extras = Vec::new();
+    let hdss = settings.include_rtstruct && settings.rtstruct_profile == StructureSetProfile::Hdss;
     if settings.include_seg || settings.include_rtstruct {
         progress("Deriving structures", RENDER_SHARE);
-        let masks = roi_masks(&out.labels, &out.structures);
-        if settings.include_seg {
-            extras.push(seg::build(&header, &ct, &masks, &out.structures));
+        // The SEG and BRTO contours follow the CT; HDSS contours the
+        // internal labels, rendered here without HU.
+        let export_masks =
+            (settings.include_seg || !hdss).then(|| roi_masks(&out.labels, &out.structures));
+        if settings.include_seg
+            && let Some(masks) = &export_masks
+        {
+            extras.push(seg::build(&header, &ct, masks, &out.structures));
         }
         if settings.include_rtstruct {
-            extras.push(rtstruct::build(&header, &ct, &masks, &out.structures));
+            let built = if hdss {
+                let on_labels = |f: f32| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    progress("Internal labels", RENDER_SHARE + f * DERIVE_SHARE);
+                    std::ops::ControlFlow::Continue(())
+                };
+                let labels = match render_labels(&anatomy, &internal, Some(&on_labels)) {
+                    Ok(labels) => labels,
+                    Err(RenderError::Cancelled) => return,
+                    Err(e) => {
+                        report(ExportEvent::Failed(format!("Internal labels failed: {e}")));
+                        return;
+                    }
+                };
+                progress("Deriving structures", RENDER_SHARE + DERIVE_SHARE);
+                let masks = roi_masks(&labels, &out.structures);
+                rtstruct::build(
+                    &header,
+                    &ct,
+                    &rtstruct::Planes::Internal(&internal),
+                    &masks,
+                    &out.structures,
+                )
+            } else {
+                let masks = export_masks.as_deref().unwrap_or_default();
+                rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, masks, &out.structures)
+            };
+            match built {
+                Ok(extra) => extras.push(extra),
+                Err(e) => {
+                    report(ExportEvent::Failed(format!("RT Structure Set: {e}")));
+                    return;
+                }
+            }
         }
     }
     let set = ExportSet { ct, extras };
@@ -771,6 +858,22 @@ pub(super) fn run_export(
             report(ExportEvent::Failed(e));
         }
     }
+}
+
+/// The recipe's internal grid and the grid the export's CT is rendered on:
+/// the export grid of the settings, placed relative to the internal one
+/// (plan-58 §7.4).
+fn grids_of(
+    recipe: &PhantomRecipe,
+    settings: &PhantomExportSettings,
+    anatomy: &Anatomy,
+) -> (Grid, Grid) {
+    let bounds = anatomy.bounds();
+    let internal = recipe.grid.grid(&bounds);
+    let export = settings
+        .export_grid
+        .grid(&internal, &bounds, settings.turn().as_ref());
+    (internal, export)
 }
 
 /// Write every object under `root` in the store layout. Returns the files
@@ -1065,6 +1168,7 @@ mod tests {
                 origin: c - rot * half,
                 direction: rot,
                 slab_thickness_mm: 5.0,
+                shear: [0.0; 2],
             }
         });
         let v = round_trip(&out, &recipe, &settings(), None);
@@ -1119,7 +1223,9 @@ mod tests {
             let ct = CtSeries::new(&out.hu, &header, recipe);
             let slice = ct.slice(0);
             let seg = seg::build(&header, &ct, &masks, &out.structures).object;
-            let rts = rtstruct::build(&header, &ct, &masks, &out.structures).object;
+            let rts = rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+                .unwrap()
+                .object;
             let text = |obj: &DefaultDicomObject, tag: Tag| {
                 obj.element(tag)
                     .unwrap()
@@ -1139,14 +1245,22 @@ mod tests {
         };
         let a = texts(&recipe);
         assert_eq!(a.0, "Phantom head CT");
-        assert_eq!(a.1, "Phantom seed 3");
-        assert_eq!(a.2, "Phantom seed 3 segments");
-        assert_eq!(a.3, "Phantom seed 3 structures");
+        assert_eq!(a.1, "Phantom seed 3 CT 4 mm");
+        assert_eq!(a.2, "Phantom seed 3 SEG 4 mm");
+        assert_eq!(a.3, "Phantom seed 3 RTSS BRTO 4 mm");
         let b = texts(&named);
         assert_eq!(b.0, "Mets test");
-        assert_eq!(b.1, "Mets test");
-        assert_eq!(b.2, "Mets test segments");
-        assert_eq!(b.3, "Mets test structures");
+        assert_eq!(b.1, "Mets test CT 4 mm");
+        assert_eq!(b.2, "Mets test SEG 4 mm");
+        assert_eq!(b.3, "Mets test RTSS BRTO 4 mm");
+        // A long name gives way to the suffix.
+        let long = PhantomRecipe {
+            name: "x".repeat(70),
+            ..recipe.clone()
+        };
+        let c = texts(&long);
+        assert_eq!(c.3.chars().count(), crate::model::phantom::MAX_NAME_CHARS);
+        assert!(c.3.ends_with("x RTSS BRTO 4 mm"), "{}", c.3);
         assert!(
             b.4.starts_with("Synthetic phantom \"Mets test\", seed 3"),
             "{}",
@@ -1190,6 +1304,45 @@ mod tests {
             && (0..h).contains(&j)
             && (0..d).contains(&k)
             && m.occupancy[((k * h + j) * w + i) as usize]
+    }
+
+    /// Back to pixel coordinates of `g`, per plane: every voxel in and around
+    /// the mask lies inside the structure's contours on its plane (even-odd)
+    /// exactly when it is in the ROI.
+    fn assert_contours_match(
+        s: &crate::model::structures::Structure3D,
+        m: &phantom::RoiMask,
+        g: &Grid,
+    ) {
+        use phantom::contour::{Loop, inside};
+
+        let cg = s.contour_geometry().expect("contours");
+        let mut per_slice: std::collections::BTreeMap<i64, Vec<Loop>> = Default::default();
+        for c in &cg.contours {
+            let pts: Vec<DVec3> = c
+                .iter()
+                .map(|p| g.world_to_voxel(DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64)))
+                .collect();
+            let k = pts[0].z.round() as i64;
+            assert!(pts.iter().all(|p| (p.z - k as f64).abs() < 1e-3), "planar");
+            per_slice
+                .entry(k)
+                .or_default()
+                .push(pts.iter().map(|p| [p.x, p.y]).collect());
+        }
+        for k in m.min[2] as i64..(m.min[2] + m.dims[2]) as i64 {
+            let loops = per_slice.get(&k).map(Vec::as_slice).unwrap_or(&[]);
+            for j in m.min[1] as i64 - 1..=(m.min[1] + m.dims[1]) as i64 {
+                for i in m.min[0] as i64 - 1..=(m.min[0] + m.dims[0]) as i64 {
+                    assert_eq!(
+                        inside(loops, i as f64, j as f64),
+                        mask_at(m, i, j, k),
+                        "{} voxel {i},{j},{k}",
+                        s.name
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1258,13 +1411,16 @@ mod tests {
     #[test]
     fn rtstruct_round_trips_through_the_viewer_parser() {
         use crate::model::structures::ContourGeometricType;
-        use phantom::contour::{Loop, inside};
 
         let (recipe, out) = render(coarse);
         let settings = settings();
         let (header, masks) = derived(&out, &recipe, &settings);
         let ct = CtSeries::new(&out.hu, &header, &recipe);
-        let rts = reread(&rtstruct::build(&header, &ct, &masks, &out.structures).object);
+        let rts = reread(
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+                .unwrap()
+                .object,
+        );
 
         let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
         assert_eq!(structures.len(), masks.len());
@@ -1280,36 +1436,8 @@ mod tests {
                 crate::model::phantom::interpreted_type(info)
             );
 
-            // Back to pixel coordinates, per slice.
             let cg = s.contour_geometry().expect("contours");
-            let mut per_slice: std::collections::BTreeMap<i64, Vec<Loop>> = Default::default();
-            for c in &cg.contours {
-                let pts: Vec<DVec3> = c
-                    .iter()
-                    .map(|p| g.world_to_voxel(DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64)))
-                    .collect();
-                let k = pts[0].z.round() as i64;
-                assert!(pts.iter().all(|p| (p.z - k as f64).abs() < 1e-3), "planar");
-                per_slice
-                    .entry(k)
-                    .or_default()
-                    .push(pts.iter().map(|p| [p.x, p.y]).collect());
-            }
-            // Every voxel in and around the mask: inside a contour exactly
-            // when it is in the ROI.
-            for k in m.min[2] as i64..(m.min[2] + m.dims[2]) as i64 {
-                let loops = per_slice.get(&k).map(Vec::as_slice).unwrap_or(&[]);
-                for j in m.min[1] as i64 - 1..=(m.min[1] + m.dims[1]) as i64 {
-                    for i in m.min[0] as i64 - 1..=(m.min[0] + m.dims[0]) as i64 {
-                        assert_eq!(
-                            inside(loops, i as f64, j as f64),
-                            mask_at(m, i, j, k),
-                            "{} voxel {i},{j},{k}",
-                            s.name
-                        );
-                    }
-                }
-            }
+            assert_contours_match(s, m, g);
 
             // Default: plain CLOSED_PLANAR everywhere, holes included.
             assert!(
@@ -1330,7 +1458,11 @@ mod tests {
         let settings = settings();
         let (header, masks) = derived(&out, &recipe, &settings);
         let ct = CtSeries::new(&out.hu, &header, &recipe);
-        let rts = reread(&rtstruct::build(&header, &ct, &masks, &out.structures).object);
+        let rts = reread(
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+                .unwrap()
+                .object,
+        );
 
         let one = |item: &InMemDicomObject, tag: Tag| {
             let items = item.element(tag).unwrap().items().unwrap();
@@ -1437,7 +1569,11 @@ mod tests {
         let c = |scheme: &str, v: &str| (scheme.to_owned(), v.to_owned());
 
         // RT Structure Set.
-        let rts = reread(&rtstruct::build(&header, &ct, &masks, &out.structures).object);
+        let rts = reread(
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+                .unwrap()
+                .object,
+        );
         let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
         for name in ["GTV1", "GTV2"] {
             let s = structures.iter().find(|s| s.name == name).expect(name);
@@ -1492,7 +1628,11 @@ mod tests {
     #[ignore]
     fn head_ct_structures_timing() {
         let t = std::time::Instant::now();
-        let (recipe, out) = render(|a| crate::model::phantom::GridPreset::HeadCt.grid(&a.bounds()));
+        use crate::model::phantom::{ExportGrid, GridPreset};
+        let (recipe, out) = render(|a| {
+            let b = a.bounds();
+            ExportGrid::Ct0625.grid(&GridPreset::Preview.grid(&b), &b, None)
+        });
         println!("render {:.2} s", t.elapsed().as_secs_f64());
         let settings = settings();
         let t = std::time::Instant::now();
@@ -1501,7 +1641,8 @@ mod tests {
         let t_masks = t.elapsed();
         let seg = seg::build(&header, &ct, &masks, &out.structures);
         let t_seg = t.elapsed();
-        let rts = rtstruct::build(&header, &ct, &masks, &out.structures);
+        let rts =
+            rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures).unwrap();
         let t_rts = t.elapsed();
         let size = |o: &DefaultDicomObject| {
             let mut v = Vec::new();
@@ -1519,6 +1660,374 @@ mod tests {
         );
     }
 
+    /// Plan-58 §7.4: the RT Structure Set names the CT series it was
+    /// contoured on in its Source Series Information Sequence.
+    #[test]
+    fn rtstruct_source_series_matches_the_ct() {
+        let (recipe, out) = render(coarse);
+        let settings = settings();
+        let (header, masks) = derived(&out, &recipe, &settings);
+        let ct = CtSeries::new(&out.hu, &header, &recipe);
+        let slice = ct.slice(0);
+        let rts = reread(
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+                .unwrap()
+                .object,
+        );
+        let items = rts.element(Tag(0x3006, 0x004C)).unwrap().items().unwrap();
+        assert_eq!(items.len(), 1);
+        for tag in [
+            TAG_MODALITY,
+            TAG_SERIES_DATE,
+            TAG_SERIES_TIME,
+            TAG_SERIES_DESCRIPTION,
+            TAG_SERIES_NUMBER,
+            TAG_SERIES_INSTANCE_UID,
+        ] {
+            let of = |obj: &InMemDicomObject| {
+                obj.element(tag)
+                    .unwrap_or_else(|_| panic!("{tag} missing"))
+                    .to_str()
+                    .unwrap()
+                    .trim()
+                    .to_owned()
+            };
+            let v = of(&items[0]);
+            assert!(!v.is_empty(), "{tag}");
+            assert_eq!(v, of(&slice), "{tag}");
+        }
+    }
+
+    /// Plan-58 §7.4 (HDSS): a coarse CT (10 mm slices) carries contours on
+    /// the 2 mm internal planes, five per CT slice. They are traced from
+    /// `render_labels`, described by ROI-level Source Pixel Planes, and carry
+    /// no image references; every CT slice centre is a contour plane.
+    #[test]
+    fn hdss_contours_lie_on_the_internal_planes() {
+        let recipe = PhantomRecipe::from_seed(3);
+        let anatomy = Anatomy::build(&recipe.anatomy);
+        let bounds = anatomy.bounds();
+        let internal = Grid::iso(&bounds, 2.0);
+        let mut ct_grid = Grid::iso(&bounds, 4.0);
+        ct_grid.origin.z = internal.origin.z;
+        ct_grid.spacing[2] = 10.0;
+        ct_grid.slab_thickness_mm = 10.0;
+        let height = (internal.nz() - 1) as f64 * internal.spacing[2];
+        ct_grid.dims[2] = (height / 10.0).ceil() as u32 + 1;
+        let out = CtRenderer::new(CtParams::default())
+            .render(&anatomy, &ct_grid, None)
+            .unwrap();
+        let settings = settings();
+        let (header, _) = derived(&out, &recipe, &settings);
+        let ct = CtSeries::new(&out.hu, &header, &recipe);
+        let labels = phantom::render_labels(&anatomy, &internal, None).unwrap();
+        let masks = roi_masks(&labels, &out.structures);
+        let rts = reread(
+            &rtstruct::build(
+                &header,
+                &ct,
+                &rtstruct::Planes::Internal(&internal),
+                &masks,
+                &out.structures,
+            )
+            .unwrap()
+            .object,
+        );
+
+        // Encoding: SPPC per ROI, no image reference on any contour, every
+        // CT image still referenced at the top, Source Series Information.
+        let sppc_tag = Tag(0x3006, 0x004A);
+        let roi_contours = rts.element(Tag(0x3006, 0x0039)).unwrap().items().unwrap();
+        let num = |item: &InMemDicomObject, tag: Tag| -> Vec<f64> {
+            let v = item.element(tag).unwrap().to_str().unwrap();
+            v.split('\\').map(|s| s.trim().parse().unwrap()).collect()
+        };
+        for item in roi_contours {
+            let sppc = item.element(sppc_tag).unwrap().items().unwrap();
+            assert_eq!(sppc.len(), 1);
+            let p = &sppc[0];
+            assert_eq!(num(p, TAG_PIXEL_SPACING), [2.0, 2.0]);
+            assert_eq!(num(p, TAG_SPACING_BETWEEN_SLICES), [2.0]);
+            assert_eq!(
+                num(p, TAG_IMAGE_ORIENTATION_PATIENT),
+                [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+            );
+            let ipp = num(p, TAG_IMAGE_POSITION_PATIENT);
+            assert!((DVec3::from_slice(&ipp) - internal.origin).length() < 1e-6);
+            assert_eq!(num(p, Tag(0x0028, 0x0008)), [internal.nz() as f64]);
+            assert_eq!(num(p, TAG_ROWS), [internal.ny() as f64]);
+            assert_eq!(num(p, TAG_COLUMNS), [internal.nx() as f64]);
+            if let Ok(contours) = item.element(Tag(0x3006, 0x0040)) {
+                for c in contours.items().unwrap() {
+                    assert!(c.element(Tag(0x3006, 0x0016)).is_err(), "image reference");
+                }
+            }
+        }
+        let parsed = super::super::rtstruct_worker::parse_rtstruct(&rts);
+        assert_eq!(parsed.referenced_images.len(), ct.len());
+        assert!(rts.element(Tag(0x3006, 0x004C)).is_ok());
+        assert!(
+            rts.element(TAG_SERIES_DESCRIPTION)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .ends_with("RTSS HDSS 2 mm")
+        );
+
+        // Geometry: through the viewer's parser, on the internal grid.
+        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        assert_eq!(structures.len(), masks.len());
+        for (s, m) in structures.iter().zip(&masks) {
+            assert_eq!(s.name, out.structures[m.id as usize - 1].name);
+            assert_contours_match(s, m, &internal);
+        }
+
+        // Five contour planes per CT slice, and each CT slice centre is one.
+        let external = structures.iter().find(|s| s.name == "External").unwrap();
+        let planes: std::collections::BTreeSet<i64> = external
+            .contour_geometry()
+            .unwrap()
+            .contours
+            .iter()
+            .map(|c| {
+                internal
+                    .world_to_voxel(DVec3::new(0.0, 0.0, c[0][2] as f64))
+                    .z
+                    .round() as i64
+            })
+            .collect();
+        let ct_body_slices: Vec<usize> = (0..ct.len())
+            .filter(|k| out.labels.slice_z(*k).iter().any(|l| *l != 0))
+            .collect();
+        assert!(
+            planes.len() >= 5 * (ct_body_slices.len() - 1),
+            "{} planes",
+            planes.len()
+        );
+        for k in ct_body_slices {
+            let z = ct_grid.voxel_to_world(DVec3::new(0.0, 0.0, k as f64)).z;
+            let plane = internal.world_to_voxel(DVec3::new(0.0, 0.0, z)).z;
+            assert!((plane - plane.round()).abs() < 1e-6);
+            assert!(planes.contains(&(plane.round() as i64)), "CT slice {k}");
+        }
+    }
+
+    /// An ROI with no voxel on the contour grid keeps its Structure Set ROI
+    /// and observation items (ROI numbers match across exports), and its ROI
+    /// Contour item has no Contour Sequence.
+    #[test]
+    fn an_empty_roi_keeps_its_items() {
+        let (recipe, out) = render(coarse);
+        let settings = settings();
+        let (header, mut masks) = derived(&out, &recipe, &settings);
+        let brain = out.structures.iter().find(|s| s.key == "brain").unwrap();
+        masks.retain(|m| m.id != brain.id);
+        let ct = CtSeries::new(&out.hu, &header, &recipe);
+        let rts = reread(
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+                .unwrap()
+                .object,
+        );
+        let rois = out.structures.iter().filter(|s| s.roi).count();
+        let number = |item: &InMemDicomObject, tag: Tag| -> u16 {
+            item.element(tag)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let ss_rois = rts.element(Tag(0x3006, 0x0020)).unwrap().items().unwrap();
+        assert_eq!(ss_rois.len(), rois);
+        assert!(
+            ss_rois
+                .iter()
+                .any(|i| number(i, Tag(0x3006, 0x0022)) == brain.id)
+        );
+        let observations = rts.element(Tag(0x3006, 0x0080)).unwrap().items().unwrap();
+        assert_eq!(observations.len(), rois);
+        let roi_contours = rts.element(Tag(0x3006, 0x0039)).unwrap().items().unwrap();
+        assert_eq!(roi_contours.len(), rois);
+        for item in roi_contours {
+            let has_contours = item.element(Tag(0x3006, 0x0040)).is_ok();
+            assert_eq!(has_contours, number(item, Tag(0x3006, 0x0084)) != brain.id);
+        }
+    }
+
+    /// Plan-58 P9 step 9.5: a tilted export. The CT round-trips with its
+    /// oblique IOP, the BRTO contours lie in the oblique image planes, and
+    /// the HDSS contour planes stay axial (the internal grid's).
+    #[test]
+    fn a_tilted_export_round_trips() {
+        use crate::model::phantom::{ExportGeometry, ExportGrid};
+
+        let recipe = PhantomRecipe::from_seed(3);
+        let anatomy = Anatomy::build(&recipe.anatomy);
+        let bounds = anatomy.bounds();
+        let internal = Grid::iso(&bounds, 4.0);
+        let settings = PhantomExportSettings {
+            geometry: ExportGeometry::Tilted,
+            tilt_deg: [15.0, -5.0, 10.0],
+            ..settings()
+        };
+        let grid = ExportGrid::Internal.grid(&internal, &bounds, settings.turn().as_ref());
+        assert!(!grid.is_axis_aligned());
+        let out = CtRenderer::new(CtParams::default())
+            .render(&anatomy, &grid, None)
+            .unwrap();
+
+        // CT: oblique geometry within rounding, no gantry tilt claimed.
+        let v = round_trip(&out, &recipe, &settings, None);
+        assert_same_geometry(&v, &grid);
+        assert_eq!(v.data[[12, 30, 24]], out.hu.get(24, 30, 12) as f32);
+        let (header, masks) = derived(&out, &recipe, &settings);
+        let ct = CtSeries::new(&out.hu, &header, &recipe);
+        let slice = ct.slice(0);
+        let text = |obj: &InMemDicomObject, tag: Tag| {
+            obj.element(tag)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        assert_eq!(text(&slice, TAG_GANTRY_DETECTOR_TILT), "0");
+        assert!(
+            text(&slice, TAG_SERIES_DESCRIPTION).ends_with("CT 4 mm tilt 15°/-5°/10°"),
+            "{}",
+            text(&slice, TAG_SERIES_DESCRIPTION)
+        );
+
+        // BRTO: contours in the oblique image planes, per voxel.
+        let rts = reread(
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+                .unwrap()
+                .object,
+        );
+        assert!(text(&rts, TAG_SERIES_DESCRIPTION).ends_with("RTSS BRTO 4 mm tilt 15°/-5°/10°"));
+        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        assert_eq!(structures.len(), masks.len());
+        for (s, m) in structures.iter().zip(&masks) {
+            assert_contours_match(s, m, &grid);
+        }
+
+        // HDSS: axial planes of the internal grid, crossing the images.
+        let labels = phantom::render_labels(&anatomy, &internal, None).unwrap();
+        let internal_masks = roi_masks(&labels, &out.structures);
+        let rts = reread(
+            &rtstruct::build(
+                &header,
+                &ct,
+                &rtstruct::Planes::Internal(&internal),
+                &internal_masks,
+                &out.structures,
+            )
+            .unwrap()
+            .object,
+        );
+        assert!(text(&rts, TAG_SERIES_DESCRIPTION).ends_with("RTSS HDSS 4 mm"));
+        let roi_contours = rts.element(Tag(0x3006, 0x0039)).unwrap().items().unwrap();
+        let sppc = roi_contours[0]
+            .element(Tag(0x3006, 0x004A))
+            .unwrap()
+            .items()
+            .unwrap();
+        assert_eq!(
+            text(&sppc[0], TAG_IMAGE_ORIENTATION_PATIENT),
+            "1\\0\\0\\0\\1\\0"
+        );
+        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        for (s, m) in structures.iter().zip(&internal_masks) {
+            assert_contours_match(s, m, &internal);
+        }
+    }
+
+    /// Plan-58 P9 step 9.6: a sheared (gantry-tilted) export, checked per
+    /// instance, not through `ImageVolume`: the viewer stacks slices along
+    /// the plane normal and cannot hold a sheared stack yet (§7.4). IPPs
+    /// step along S–I, IOP is tilted, `GantryDetectorTilt` is the tilt, and
+    /// the BRTO contours lie in the tilted image planes.
+    #[test]
+    fn a_sheared_export_keeps_its_geometry_per_instance() {
+        use crate::model::phantom::{ExportGeometry, ExportGrid};
+
+        let recipe = PhantomRecipe::from_seed(3);
+        let anatomy = Anatomy::build(&recipe.anatomy);
+        let bounds = anatomy.bounds();
+        let internal = Grid::iso(&bounds, 4.0);
+        let settings = PhantomExportSettings {
+            geometry: ExportGeometry::Sheared,
+            gantry_tilt_deg: 20.0,
+            ..settings()
+        };
+        let grid = ExportGrid::Internal.grid(&internal, &bounds, settings.turn().as_ref());
+        assert!(grid.is_sheared());
+        let out = CtRenderer::new(CtParams::default())
+            .render(&anatomy, &grid, None)
+            .unwrap();
+        let (header, masks) = derived(&out, &recipe, &settings);
+        let ct = CtSeries::new(&out.hu, &header, &recipe);
+
+        let tilt = 20f64.to_radians();
+        let num = |obj: &InMemDicomObject, tag: Tag| -> Vec<f64> {
+            let v = obj.element(tag).unwrap().to_str().unwrap();
+            v.split('\\').map(|s| s.trim().parse().unwrap()).collect()
+        };
+        let mut previous: Option<DVec3> = None;
+        for k in 0..ct.len() {
+            let slice = reread(&ct.slice(k));
+            let ipp = DVec3::from_slice(&num(&slice, TAG_IMAGE_POSITION_PATIENT));
+            let want = grid.voxel_to_world(DVec3::new(0.0, 0.0, k as f64));
+            assert!((ipp - want).length() < 1e-3, "slice {k}: {ipp} vs {want}");
+            if let Some(p) = previous {
+                // The table feed: along S–I only.
+                assert!(
+                    (ipp - p).abs_diff_eq(DVec3::new(0.0, 0.0, 4.0), 1e-3),
+                    "{}",
+                    ipp - p
+                );
+            }
+            previous = Some(ipp);
+            let iop = num(&slice, TAG_IMAGE_ORIENTATION_PATIENT);
+            let want = [1.0, 0.0, 0.0, 0.0, tilt.cos(), tilt.sin()];
+            assert!(
+                iop.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6),
+                "{iop:?}"
+            );
+            assert_eq!(num(&slice, TAG_GANTRY_DETECTOR_TILT), [20.0]);
+            assert_eq!(num(&slice, TAG_SLICE_THICKNESS), [4.0]);
+            let between = num(&slice, TAG_SPACING_BETWEEN_SLICES)[0];
+            assert!((between - 4.0 * tilt.cos()).abs() < 1e-6);
+            let location = num(&slice, TAG_SLICE_LOCATION)[0];
+            assert!((location - ipp.dot(grid.direction.z_axis)).abs() < 1e-3);
+            if k == 7 {
+                let v = slice.element(TAG_PIXEL_DATA).unwrap().to_bytes().unwrap();
+                let (i, j) = (30usize, 24usize);
+                let at = 2 * (j * grid.nx() + i);
+                let raw = u16::from_le_bytes([v[at], v[at + 1]]) as i32 - 1024;
+                assert_eq!(raw, out.hu.get(i, j, k) as i32);
+            }
+        }
+        let description = ct.series_description();
+        assert!(
+            description.ends_with("CT 4 mm gantry tilt 20°"),
+            "{description}"
+        );
+
+        // BRTO: contours per voxel in the tilted, sheared image planes.
+        let rts = reread(
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+                .unwrap()
+                .object,
+        );
+        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        assert_eq!(structures.len(), masks.len());
+        for (s, m) in structures.iter().zip(&masks) {
+            assert_contours_match(s, m, &grid);
+        }
+    }
+
     #[test]
     fn xor_flag_is_opt_in_and_only_for_rois_with_holes() {
         use crate::model::structures::ContourGeometricType;
@@ -1530,7 +2039,11 @@ mod tests {
         };
         let (header, masks) = derived(&out, &recipe, &settings);
         let ct = CtSeries::new(&out.hu, &header, &recipe);
-        let rts = reread(&rtstruct::build(&header, &ct, &masks, &out.structures).object);
+        let rts = reread(
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+                .unwrap()
+                .object,
+        );
         let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
         let all_of = |name: &str, kind: ContourGeometricType| {
             let s = structures.iter().find(|s| s.name == name).unwrap();
@@ -1568,6 +2081,199 @@ mod tests {
             ..recipe
         };
         assert_ne!(ExportUids::for_export(&other, &det).series, a.series);
+    }
+
+    /// Plan-58 §7.4: every export of one phantom joins one study and frame of
+    /// reference; each adds its own series.
+    #[test]
+    fn exports_of_one_phantom_share_study_and_frame_of_reference() {
+        use crate::model::phantom::{ExportGrid, GridPreset};
+
+        let recipe = PhantomRecipe::from_seed(3);
+        let det = settings();
+        let a = ExportUids::for_export(&recipe, &det);
+        let same_phantom = |b: &ExportUids| {
+            assert_eq!(b.study, a.study);
+            assert_eq!(b.frame_of_reference, a.frame_of_reference);
+            for (x, y) in [
+                (&b.series, &a.series),
+                (&b.seg_series, &a.seg_series),
+                (&b.seg_sop, &a.seg_sop),
+                (&b.rtstruct_series, &a.rtstruct_series),
+                (&b.rtstruct_sop, &a.rtstruct_sop),
+            ] {
+                assert_ne!(x, y);
+            }
+            assert_ne!(b.sop(0), a.sop(0));
+            assert_ne!(b.other("seg-dimensions"), a.other("seg-dimensions"));
+        };
+
+        // Another grid, other CT settings, other export settings, a fresh salt.
+        let quick = PhantomRecipe {
+            grid: GridPreset::Quick,
+            ..recipe.clone()
+        };
+        same_phantom(&ExportUids::for_export(&quick, &det));
+        let mut noisy = recipe.clone();
+        noisy.ct.noise_sigma_hu += 1.0;
+        same_phantom(&ExportUids::for_export(&noisy, &det));
+        for changed in [
+            PhantomExportSettings {
+                export_grid: ExportGrid::Ct5,
+                ..det.clone()
+            },
+            PhantomExportSettings {
+                rtstruct_profile: crate::model::phantom::StructureSetProfile::Hdss,
+                ..det.clone()
+            },
+            PhantomExportSettings {
+                geometry: crate::model::phantom::ExportGeometry::Tilted,
+                ..det.clone()
+            },
+            PhantomExportSettings {
+                geometry: crate::model::phantom::ExportGeometry::Sheared,
+                ..det.clone()
+            },
+            PhantomExportSettings {
+                signed_pixels: !det.signed_pixels,
+                ..det.clone()
+            },
+            PhantomExportSettings {
+                flag_xor_holes: !det.flag_xor_holes,
+                ..det.clone()
+            },
+            PhantomExportSettings {
+                deterministic_uids: false,
+                ..det.clone()
+            },
+        ] {
+            same_phantom(&ExportUids::for_export(&recipe, &changed));
+        }
+        // Angles that are not used (axial) change nothing.
+        let unused_tilt = PhantomExportSettings {
+            tilt_deg: [30.0, 0.0, 0.0],
+            ..det.clone()
+        };
+        assert_eq!(
+            ExportUids::for_export(&recipe, &unused_tilt).series,
+            a.series
+        );
+        // A name is a label: the same UIDs throughout.
+        let named = PhantomRecipe {
+            name: "Fixture".into(),
+            ..recipe.clone()
+        };
+        assert_eq!(ExportUids::for_export(&named, &det).series, a.series);
+
+        // Another head or another patient is another study.
+        let other_head = PhantomRecipe::from_seed(4);
+        let b = ExportUids::for_export(&other_head, &det);
+        assert_ne!(b.study, a.study);
+        assert_ne!(b.frame_of_reference, a.frame_of_reference);
+        let other_patient = PhantomExportSettings {
+            patient_id: "PH-other".into(),
+            ..det.clone()
+        };
+        let b = ExportUids::for_export(&recipe, &other_patient);
+        assert_ne!(b.study, a.study);
+        assert_ne!(b.frame_of_reference, a.frame_of_reference);
+    }
+
+    /// Plan-58 P9 step 9.2: the export renders on the export grid, not the
+    /// recipe's (internal) one.
+    #[test]
+    fn export_uses_the_export_grid() {
+        use crate::model::phantom::{ExportGrid, GridPreset};
+
+        let recipe = PhantomRecipe::from_seed(3);
+        let anatomy = Anatomy::build(&recipe.anatomy);
+        let internal = GridPreset::Preview.grid(&anatomy.bounds());
+        let g = |export_grid| {
+            let s = PhantomExportSettings {
+                export_grid,
+                ..settings()
+            };
+            grids_of(&recipe, &s, &anatomy).1
+        };
+        assert_eq!(g(ExportGrid::Internal), internal);
+        let thick = g(ExportGrid::Ct5);
+        assert_eq!(thick.dims[..2], [512, 512]);
+        assert_eq!(thick.spacing[2], 5.0);
+        assert_eq!(thick.origin.z, internal.origin.z);
+    }
+
+    /// The same end to end: a 5 mm export of a 1 mm phantom written to a
+    /// folder has 512² slices 5 mm thick, each centred on a plane of the
+    /// internal grid. Slow in a debug build (~75 s):
+    /// `cargo test -- --ignored export_renders_on_the_export_grid`
+    #[test]
+    #[ignore]
+    fn export_renders_on_the_export_grid() {
+        use crate::model::phantom::{ExportGrid, GridPreset};
+
+        let recipe = PhantomRecipe::from_seed(3);
+        assert_eq!(recipe.grid, GridPreset::Preview);
+        let settings = PhantomExportSettings {
+            export_grid: ExportGrid::Ct5,
+            include_seg: false,
+            include_rtstruct: false,
+            ..settings()
+        };
+        let dir = std::env::temp_dir().join(format!("dcmb-phantom-{}", uuid::Uuid::new_v4()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_export(
+            PhantomExportRequest {
+                recipe: recipe.clone(),
+                settings,
+                destination: ExportDestination::Folder(dir.clone()),
+                reply: tx,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+            None,
+            egui::Context::default(),
+        );
+        let written = rx.try_iter().find_map(|e| match e {
+            ExportEvent::Done { written, .. } => Some(written),
+            ExportEvent::Failed(e) => panic!("{e}"),
+            ExportEvent::Progress { .. } => None,
+        });
+
+        let bounds = Anatomy::build(&recipe.anatomy).bounds();
+        let internal = recipe.grid.grid(&bounds);
+        let files: Vec<PathBuf> = walk(&dir);
+        assert_eq!(Some(files.len()), written);
+        let mut zs = Vec::new();
+        for f in &files {
+            let obj = dicom_object::open_file(f).unwrap();
+            let num = |tag: Tag| -> Vec<f64> {
+                let v = obj.element(tag).unwrap().to_str().unwrap();
+                v.split('\\').map(|s| s.trim().parse().unwrap()).collect()
+            };
+            assert_eq!(num(TAG_ROWS), [512.0]);
+            assert_eq!(num(TAG_SLICE_THICKNESS), [5.0]);
+            assert_eq!(num(TAG_SPACING_BETWEEN_SLICES), [5.0]);
+            let z = num(TAG_IMAGE_POSITION_PATIENT)[2];
+            let plane = (z - internal.origin.z) / internal.spacing[2];
+            assert!((plane - plane.round()).abs() < 1e-3, "z {z} off the planes");
+            zs.push(z);
+        }
+        zs.sort_by(f64::total_cmp);
+        assert!((zs[0] - internal.origin.z).abs() < 1e-3);
+        assert!(zs.windows(2).all(|w| (w[1] - w[0] - 5.0).abs() < 1e-3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else {
+                out.push(p);
+            }
+        }
+        out
     }
 
     #[test]

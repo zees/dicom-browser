@@ -43,7 +43,7 @@ pub use glam;
 
 pub use aabb::Aabb;
 pub use anatomy::{Anatomy, PhantomParams};
-pub use ct::{CtOutput, CtParams, CtRenderer, Kernel, Progress, RenderError};
+pub use ct::{CtOutput, CtParams, CtRenderer, Kernel, Progress, RenderError, render_labels};
 pub use grid::Grid;
 pub use roi::{RoiMask, roi_masks};
 pub use tissue::Tissue;

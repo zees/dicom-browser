@@ -75,7 +75,7 @@ pub(super) fn build(
     let uids = &header.uids;
     let (nx, ny) = (g.nx(), g.ny());
     let frame_len = nx * ny;
-    let description = header.series_description(" segments");
+    let description = header.series_description(&format!(" SEG {}", ct.grid_label()));
 
     // Frames, segment by segment, slice by slice; bits packed across frame
     // boundaries, least significant bit first.

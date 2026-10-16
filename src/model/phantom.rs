@@ -4,7 +4,7 @@
 //! The renderer itself lives in the `phantom` crate; nothing here samples
 //! anatomy.
 
-use ::phantom::glam::DVec3;
+use ::phantom::glam::{DMat3, DVec3};
 use ::phantom::{Aabb, CtParams, Grid, PhantomParams, RoiMask, StructureInfo, Volume};
 use egui::Color32;
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,9 @@ use super::structures::{SegMask, Structure3D, StructureGeometry, StructureSource
 /// not build every mesh at once (plan-58 §6.2).
 const INITIALLY_VISIBLE: &[&str] = &["external", "brain", "eye_l", "eye_r", "spinal_cord"];
 
-/// Where a phantom is sampled (plan-58 §5.3).
+/// The *internal* grid of a phantom (plan-58 §7.4): where the preview
+/// renders, and the reference that exports are compared against.
+/// Axis-aligned and isotropic, starting at the head's lowest point.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GridPreset {
     /// 1 mm isotropic: the reference preview.
@@ -25,10 +27,6 @@ pub enum GridPreset {
     Preview,
     /// 2 mm isotropic: a quick look while trying parameters.
     Quick,
-    /// 512 × 512 over 250 mm, 0.625 mm slices: a thin-slice head CT.
-    HeadCt,
-    /// 512 × 512 over 250 mm, 5 mm slices.
-    Thick,
 }
 
 /// Field of view of the scanner-like presets, mm.
@@ -36,55 +34,254 @@ const CT_FOV_MM: f64 = 250.0;
 const CT_MATRIX: u32 = 512;
 
 impl GridPreset {
-    pub const ALL: [GridPreset; 4] = [
-        GridPreset::Preview,
-        GridPreset::Quick,
-        GridPreset::HeadCt,
-        GridPreset::Thick,
-    ];
+    pub const ALL: [GridPreset; 2] = [GridPreset::Preview, GridPreset::Quick];
 
     pub fn label(self) -> &'static str {
         match self {
             GridPreset::Preview => "Preview — 1 mm isotropic",
             GridPreset::Quick => "Quick — 2 mm isotropic",
-            GridPreset::HeadCt => "Head CT — 512², 0.625 mm slices",
-            GridPreset::Thick => "Thick — 512², 5 mm slices",
+        }
+    }
+
+    /// The voxel size, mm.
+    pub fn spacing_mm(self) -> f64 {
+        match self {
+            GridPreset::Preview => 1.0,
+            GridPreset::Quick => 2.0,
         }
     }
 
     /// The grid for a head whose extent is `bounds`.
     pub fn grid(self, bounds: &Aabb) -> Grid {
+        Grid::iso(bounds, self.spacing_mm())
+    }
+}
+
+/// The grid an export's CT is rendered on (plan-58 §7.4): the internal
+/// grid, or a scanner-like axial 512² stack. The export renders the anatomy
+/// again on it, so its slices get partial volume over their own thickness.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExportGrid {
+    /// The internal grid itself.
+    #[default]
+    Internal,
+    Ct0625,
+    Ct1,
+    Ct2,
+    Ct3,
+    Ct5,
+}
+
+impl ExportGrid {
+    pub const ALL: [ExportGrid; 6] = [
+        ExportGrid::Internal,
+        ExportGrid::Ct0625,
+        ExportGrid::Ct1,
+        ExportGrid::Ct2,
+        ExportGrid::Ct3,
+        ExportGrid::Ct5,
+    ];
+
+    pub fn label(self) -> &'static str {
         match self {
-            GridPreset::Preview => Grid::iso(bounds, 1.0),
-            GridPreset::Quick => Grid::iso(bounds, 2.0),
-            GridPreset::HeadCt => ct_grid(bounds, 0.625),
-            GridPreset::Thick => ct_grid(bounds, 5.0),
+            ExportGrid::Internal => "Internal grid",
+            ExportGrid::Ct0625 => "512² × 0.625 mm",
+            ExportGrid::Ct1 => "512² × 1 mm",
+            ExportGrid::Ct2 => "512² × 2 mm",
+            ExportGrid::Ct3 => "512² × 3 mm",
+            ExportGrid::Ct5 => "512² × 5 mm",
+        }
+    }
+
+    /// Slice spacing (= thickness) of a 512² preset, mm; `None` for the
+    /// internal grid.
+    pub fn slice_mm(self) -> Option<f64> {
+        match self {
+            ExportGrid::Internal => None,
+            ExportGrid::Ct0625 => Some(0.625),
+            ExportGrid::Ct1 => Some(1.0),
+            ExportGrid::Ct2 => Some(2.0),
+            ExportGrid::Ct3 => Some(3.0),
+            ExportGrid::Ct5 => Some(5.0),
+        }
+    }
+
+    /// The export grid for a head whose extent is `bounds`, rendered
+    /// internally on `internal`. With a `turn` (*Tilted*, *Sheared*), the
+    /// stack is turned about the head's centre and resized to cover the head
+    /// along its own axes; a 512² preset keeps its matrix and field of view.
+    pub fn grid(self, internal: &Grid, bounds: &Aabb, turn: Option<&Turn>) -> Grid {
+        let axial = match self.slice_mm() {
+            None => internal.clone(),
+            Some(mm) => ct_grid(internal, bounds, mm),
+        };
+        match turn {
+            None => axial,
+            Some(turn) => turned(&axial, bounds, turn, self != ExportGrid::Internal),
+        }
+    }
+
+    /// Whether every slice centre is a plane of an internal grid with
+    /// spacing `internal_mm`: the slice spacing is a whole multiple of it
+    /// (the first slices coincide by construction). With HDSS each CT slice
+    /// then has its own contour plane.
+    pub fn slices_on_internal_planes(self, internal_mm: f64) -> bool {
+        self.slice_mm().is_none_or(|mm| {
+            let ratio = mm / internal_mm;
+            ratio > 0.5 && (ratio - ratio.round()).abs() < 1e-6
+        })
+    }
+
+    /// The export preset an old recipe's grid became when the scanner-like
+    /// grids moved out of the recipe (plan-58 P9 step 9.2).
+    fn from_legacy_grid(name: &str) -> Option<Self> {
+        match name {
+            "HeadCt" => Some(ExportGrid::Ct0625),
+            "Thick" => Some(ExportGrid::Ct5),
+            _ => None,
+        }
+    }
+}
+
+/// How the export grid lies in patient space, relative to the internal grid
+/// (plan-58 §7.4). Frame of reference and anatomy stay; only the images
+/// move.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExportGeometry {
+    /// Axis-aligned.
+    #[default]
+    Axial,
+    /// An orthogonal stack in a rotated orientation: oblique IOP, slices
+    /// along their normal.
+    Tilted,
+    /// A gantry-tilted CT: the image planes tilted about L–R, the slices
+    /// advancing along S–I (the table feed), so the stack is sheared.
+    Sheared,
+}
+
+/// How an export grid is turned away from axial.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Turn {
+    /// Image axes: row, column, plane normal.
+    pub rotation: DMat3,
+    /// Unit direction the slices advance along, at the axial grid's slice
+    /// spacing; `None`: along the plane normal (an orthogonal stack).
+    pub feed: Option<DVec3>,
+}
+
+/// A rotation by `deg` about the patient L–R, A–P and S–I axes, applied in
+/// that order. `None` when every angle is (nearly) zero.
+pub fn tilt_rotation(deg: [f64; 3]) -> Option<DMat3> {
+    if deg.iter().all(|d| d.abs() < 1e-6) {
+        return None;
+    }
+    let [lr, ap, si] = deg.map(f64::to_radians);
+    Some(DMat3::from_rotation_z(si) * DMat3::from_rotation_y(ap) * DMat3::from_rotation_x(lr))
+}
+
+/// `axial` turned about the centre `c` of `bounds`: image axes from the
+/// turn, slices `axial.spacing[2]` apart along the feed direction. Each
+/// point is placed by `(u, v, t)`: it lies `t` along the feed from `c` in
+/// some slice's plane, `(u, v)` from that slice's centre. The grid covers
+/// the corners of `bounds` in those coordinates (an affine map, so it then
+/// covers the whole box); with `fixed_matrix` the in-plane matrix stays as
+/// it is, centred on the feed line through `c`. A feed off the normal
+/// shears the stack.
+fn turned(axial: &Grid, bounds: &Aabb, turn: &Turn, fixed_matrix: bool) -> Grid {
+    let c = (bounds.min.as_dvec3() + bounds.max.as_dvec3()) / 2.0;
+    let rot = turn.rotation;
+    let (x, y, n) = (rot.x_axis, rot.y_axis, rot.z_axis);
+    let feed = turn.feed.unwrap_or(n);
+    // Plane distance per unit of feed (the gantry tilt's cosine).
+    let along = feed.dot(n);
+    let step = axial.spacing[2];
+    let coords: Vec<[f64; 3]> = bounds
+        .corners()
+        .iter()
+        .map(|p| {
+            let d = p.as_dvec3() - c;
+            let t = d.dot(n) / along;
+            let q = d - feed * t;
+            [q.dot(x), q.dot(y), t]
+        })
+        .collect();
+    let mut dims = axial.dims;
+    let mut start = [0.0; 3];
+    for a in 0..3 {
+        let s = if a < 2 { axial.spacing[a] } else { step };
+        let (lo, hi) = coords
+            .iter()
+            .map(|p| p[a])
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), d| {
+                (lo.min(d), hi.max(d))
+            });
+        let fixed = fixed_matrix && a < 2;
+        if !fixed {
+            dims[a] = ((hi - lo) / s - 1e-9).ceil().max(0.0) as u32 + 1;
+        }
+        let centre = if fixed { 0.0 } else { (lo + hi) / 2.0 };
+        start[a] = centre - s * (dims[a] - 1) as f64 / 2.0;
+    }
+    // Exactly zero for an orthogonal stack, not rounding noise.
+    let shear = match turn.feed {
+        None => [0.0; 2],
+        Some(f) => [step * f.dot(x), step * f.dot(y)],
+    };
+    Grid {
+        dims,
+        spacing: [axial.spacing[0], axial.spacing[1], step * along],
+        origin: c + x * start[0] + y * start[1] + feed * start[2],
+        direction: rot,
+        slab_thickness_mm: axial.slab_thickness_mm,
+        shear,
+    }
+}
+
+/// Where an export's RT Structure Set puts its contours (plan-58 §7.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StructureSetProfile {
+    /// IHE-RO BRTO: contours on the CT slices, each referencing its image.
+    #[default]
+    Brto,
+    /// IHE-RO HDSS: contours on the internal grid's planes, traced from the
+    /// internal labels, with ROI-level Source Pixel Planes and no image
+    /// references. A coarse CT then carries fine contours.
+    Hdss,
+}
+
+impl StructureSetProfile {
+    pub fn name(self) -> &'static str {
+        match self {
+            StructureSetProfile::Brto => "BRTO",
+            StructureSetProfile::Hdss => "HDSS",
         }
     }
 }
 
 /// An axial 512² stack over a 250 mm field of view, centred on the head
-/// in-plane and covering it from the bottom of the field of view upwards.
-fn ct_grid(bounds: &Aabb, slice_mm: f64) -> Grid {
+/// in-plane. Its first slice lies on the internal grid's first plane, and
+/// it covers the internal grid's slices upwards from there.
+fn ct_grid(internal: &Grid, bounds: &Aabb, slice_mm: f64) -> Grid {
     let pixel = CT_FOV_MM / CT_MATRIX as f64;
-    let min = bounds.min.as_dvec3();
-    let max = bounds.max.as_dvec3();
-    let centre = (min + max) / 2.0;
+    let centre = (bounds.min.as_dvec3() + bounds.max.as_dvec3()) / 2.0;
     let half = pixel * (CT_MATRIX as f64 - 1.0) / 2.0;
-    let slices = (((max.z - min.z) / slice_mm).ceil() as u32).max(1) + 1;
+    let z0 = internal.origin.z;
+    let height = internal.nz().saturating_sub(1) as f64 * internal.spacing[2];
+    let slices = ((height / slice_mm - 1e-9).ceil().max(0.0) as u32) + 1;
     Grid::axis_aligned(
         [CT_MATRIX, CT_MATRIX, slices],
         [pixel, pixel, slice_mm],
-        DVec3::new(centre.x - half, centre.y - half, min.z),
+        DVec3::new(centre.x - half, centre.y - half, z0),
     )
 }
 
 /// Longest phantom name: a DICOM LO value. The exports append a suffix to
-/// it for the SEG and RTSTRUCT series, so the form keeps it shorter
-/// ([`MAX_NAME_FORM_CHARS`]).
+/// it for each series (modality, profile, grid), so the form keeps it
+/// shorter ([`MAX_NAME_FORM_CHARS`]).
 pub const MAX_NAME_CHARS: usize = 64;
-/// Longest name the form accepts: room for " segments" / " structures".
-pub const MAX_NAME_FORM_CHARS: usize = 48;
+/// Longest name the form accepts: room for a suffix like
+/// " RTSS BRTO 0.625 mm". A longer suffix cuts the name, never itself.
+pub const MAX_NAME_FORM_CHARS: usize = 40;
 
 /// Everything that reproduces a phantom exactly: anatomy, grid and CT
 /// settings. Saved and loaded as JSON.
@@ -125,6 +322,15 @@ impl PhantomRecipe {
             })
         }
         .unwrap_or_default();
+        hex::encode(&Sha256::digest(&json)[..8])
+    }
+
+    /// A fingerprint of the anatomy alone (seed + `PhantomParams`): the same
+    /// head, whatever grid and CT settings it is rendered with. It keys the
+    /// UIDs that stay fixed per phantom (study, frame of reference;
+    /// plan-58 §7.4).
+    pub fn anatomy_fingerprint(&self) -> String {
+        let json = serde_json::to_vec(&self.anatomy).unwrap_or_default();
         hex::encode(&Sha256::digest(&json)[..8])
     }
 
@@ -169,11 +375,23 @@ impl PhantomRecipe {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
 
-    pub fn from_json(text: &str) -> Result<Self, String> {
-        let mut recipe: Self =
-            serde_json::from_str(text).map_err(|e| format!("not a phantom recipe: {e}"))?;
+    /// Parse a saved recipe. A recipe saved before the export grid existed
+    /// may name a scanner-like grid (`HeadCt`, `Thick`); it loads with the
+    /// *Preview* internal grid, and that grid comes back as the export preset
+    /// to use.
+    pub fn from_json(text: &str) -> Result<(Self, Option<ExportGrid>), String> {
+        let bad = |e: serde_json::Error| format!("not a phantom recipe: {e}");
+        let mut value: serde_json::Value = serde_json::from_str(text).map_err(bad)?;
+        let legacy = value
+            .get("grid")
+            .and_then(|g| g.as_str())
+            .and_then(ExportGrid::from_legacy_grid);
+        if legacy.is_some() {
+            value["grid"] = serde_json::to_value(GridPreset::Preview).map_err(bad)?;
+        }
+        let mut recipe: Self = serde_json::from_value(value).map_err(bad)?;
         recipe.anatomy.metastases.clamp();
-        Ok(recipe)
+        Ok((recipe, legacy))
     }
 
     /// Mark a recipe from an older anatomy as rendered by this build's. The
@@ -198,14 +416,29 @@ pub struct PhantomExportSettings {
     /// Signed pixels with intercept 0, instead of the more common unsigned
     /// pixels with intercept −1024.
     pub signed_pixels: bool,
-    /// Derive every UID from the recipe alone, so the same recipe always
-    /// exports the same UIDs (test fixtures). Otherwise each export gets fresh
-    /// UIDs and two exports of one seed can share an archive.
+    /// The grid the CT is rendered on.
+    pub export_grid: ExportGrid,
+    /// How the export grid lies relative to the internal grid.
+    pub geometry: ExportGeometry,
+    /// *Tilted*: rotation about the patient L–R, A–P and S–I axes, degrees.
+    /// Kept while another geometry is selected, so switching back restores
+    /// it.
+    pub tilt_deg: [f64; 3],
+    /// *Sheared*: the gantry tilt, degrees about L–R. Kept like `tilt_deg`.
+    pub gantry_tilt_deg: f64,
+    /// Derive the series and instance UIDs from the recipe and these
+    /// settings alone, so the same export always writes the same UIDs (test
+    /// fixtures). Otherwise each export gets fresh ones. Study and frame of
+    /// reference are fixed per phantom either way, so several exports of one
+    /// phantom form one data set (plan-58 §7.4).
     pub deterministic_uids: bool,
-    /// Also write the ROIs as a Segmentation (one segment per ROI).
+    /// Also write the ROIs as a Segmentation (one segment per ROI). Off by
+    /// default: tick it in the form when a SEG is wanted.
     pub include_seg: bool,
     /// Also write the ROIs as an RT Structure Set (contours per slice).
     pub include_rtstruct: bool,
+    /// Where the RT Structure Set's contours lie.
+    pub rtstruct_profile: StructureSetProfile,
     /// Type the contours of an ROI with holes `CLOSEDPLANAR_XOR`. Off: every
     /// contour is `CLOSED_PLANAR` and holes are plain nested polygons, which
     /// consumers read as XOR anyway; the explicit type is a late addition to
@@ -220,15 +453,74 @@ impl Default for PhantomExportSettings {
 }
 
 impl PhantomExportSettings {
+    /// How the export grid is turned; `None` when it is axial (including a
+    /// tilt of zero degrees).
+    pub fn turn(&self) -> Option<Turn> {
+        match self.geometry {
+            ExportGeometry::Axial => None,
+            ExportGeometry::Tilted => tilt_rotation(self.tilt_deg).map(|rotation| Turn {
+                rotation,
+                feed: None,
+            }),
+            ExportGeometry::Sheared => {
+                tilt_rotation([self.gantry_tilt_deg, 0.0, 0.0]).map(|rotation| Turn {
+                    rotation,
+                    feed: Some(DVec3::Z),
+                })
+            }
+        }
+    }
+
+    /// `GantryDetectorTilt` of the export: the gantry tilt of a sheared
+    /// stack, 0 for an orthogonal one (axial or tilted).
+    pub fn gantry_tilt(&self) -> f64 {
+        match (self.geometry, self.turn()) {
+            (ExportGeometry::Sheared, Some(_)) => self.gantry_tilt_deg,
+            _ => 0.0,
+        }
+    }
+
+    /// The geometry as it names a series, e.g. " tilt 15°",
+    /// " tilt 15°/5°/0°" (L–R/A–P/S–I) or " gantry tilt 15°"; empty when
+    /// axial.
+    pub fn geometry_label(&self) -> String {
+        if self.turn().is_none() {
+            return String::new();
+        }
+        let deg = |d: f64| format!("{}", (d * 100.0).round() / 100.0);
+        match (self.geometry, self.tilt_deg) {
+            (ExportGeometry::Sheared, _) => format!(" gantry tilt {}°", deg(self.gantry_tilt_deg)),
+            (_, [lr, ap, si]) if ap.abs() < 1e-6 && si.abs() < 1e-6 => {
+                format!(" tilt {}°", deg(lr))
+            }
+            (_, [lr, ap, si]) => format!(" tilt {}°/{}°/{}°", deg(lr), deg(ap), deg(si)),
+        }
+    }
+
+    /// What of the geometry changes the output, for the series UID key:
+    /// nothing when axial, the angles in use otherwise.
+    pub fn geometry_key(&self) -> String {
+        match (self.geometry, self.turn()) {
+            (_, None) => String::new(),
+            (ExportGeometry::Sheared, Some(_)) => format!("sheared:{}", self.gantry_tilt_deg),
+            (_, Some(_)) => format!("tilted:{:?}", self.tilt_deg),
+        }
+    }
+
     /// Clearly synthetic patient identity for a seed.
     pub fn for_seed(seed: u64) -> Self {
         Self {
             patient_name: default_patient_name(seed),
             patient_id: default_patient_id(seed),
             signed_pixels: false,
+            export_grid: ExportGrid::Internal,
+            geometry: ExportGeometry::Axial,
+            tilt_deg: [15.0, 0.0, 0.0],
+            gantry_tilt_deg: 15.0,
             deterministic_uids: false,
-            include_seg: true,
+            include_seg: false,
             include_rtstruct: true,
+            rtstruct_profile: StructureSetProfile::Brto,
             flag_xor_holes: false,
         }
     }
@@ -400,25 +692,203 @@ mod tests {
     }
 
     #[test]
-    fn ct_presets_cover_the_head() {
+    fn grid_presets_cover_the_head() {
         let a = Anatomy::build(&PhantomParams::default());
         let b = a.bounds();
-        for preset in GridPreset::ALL {
-            let g = preset.grid(&b);
+        let covers = |g: &Grid, what: String| {
             let gb = g.bounds();
-            assert!(gb.min.x <= b.min.x && gb.max.x >= b.max.x, "{preset:?}");
-            assert!(gb.min.y <= b.min.y && gb.max.y >= b.max.y, "{preset:?}");
-            assert!(
-                gb.min.z <= b.min.z + 1e-3 && gb.max.z >= b.max.z,
-                "{preset:?}"
-            );
+            assert!(gb.min.x <= b.min.x && gb.max.x >= b.max.x, "{what}");
+            assert!(gb.min.y <= b.min.y && gb.max.y >= b.max.y, "{what}");
+            assert!(gb.min.z <= b.min.z + 1e-3 && gb.max.z >= b.max.z, "{what}");
+        };
+        for internal in GridPreset::ALL {
+            let ig = internal.grid(&b);
+            covers(&ig, format!("{internal:?}"));
+            for export in ExportGrid::ALL {
+                covers(
+                    &export.grid(&ig, &b, None),
+                    format!("{internal:?} {export:?}"),
+                );
+            }
         }
+    }
+
+    /// Plan-58 P9 step 9.2: a 5 mm export of a 1 mm phantom has its slice
+    /// centres on internal planes; 3 mm on a 2 mm grid does not.
+    #[test]
+    fn export_slices_lie_on_internal_planes_when_aligned() {
+        let b = Anatomy::build(&PhantomParams::default()).bounds();
+        let on_planes = |internal: GridPreset, export: ExportGrid| {
+            let ig = internal.grid(&b);
+            let eg = export.grid(&ig, &b, None);
+            (0..eg.nz()).all(|k| {
+                let z = eg.voxel_to_world(DVec3::new(0.0, 0.0, k as f64)).z;
+                let plane = ig.world_to_voxel(DVec3::new(ig.origin.x, ig.origin.y, z)).z;
+                (plane - plane.round()).abs() < 1e-6
+            })
+        };
+        let preview = GridPreset::Preview;
+        let g = ExportGrid::Ct5.grid(&preview.grid(&b), &b, None);
+        assert_eq!((g.nx(), g.ny()), (512, 512));
+        assert_eq!(g.spacing[2], 5.0);
+        assert_eq!(g.slab_thickness_mm, 5.0);
+        for internal in GridPreset::ALL {
+            for export in ExportGrid::ALL {
+                let aligned = export.slices_on_internal_planes(internal.spacing_mm());
+                assert_eq!(
+                    on_planes(internal, export),
+                    aligned,
+                    "{internal:?} {export:?}"
+                );
+            }
+        }
+        assert!(ExportGrid::Ct5.slices_on_internal_planes(1.0));
+        assert!(ExportGrid::Internal.slices_on_internal_planes(2.0));
+        assert!(!ExportGrid::Ct3.slices_on_internal_planes(2.0));
+        assert!(!ExportGrid::Ct0625.slices_on_internal_planes(1.0));
+        assert!(!ExportGrid::Ct1.slices_on_internal_planes(2.0));
+    }
+
+    /// Plan-58 P9 step 9.5: a tilted export grid is the rotation, turned
+    /// about the head, and still covers it; a 512² preset keeps its matrix.
+    #[test]
+    fn tilted_grids_turn_and_cover_the_head() {
+        let b = Anatomy::build(&PhantomParams::default()).bounds();
+        let internal = Grid::iso(&b, 4.0);
+        assert_eq!(tilt_rotation([0.0; 3]), None);
+        for deg in [[15.0, 0.0, 0.0], [10.0, -20.0, 30.0]] {
+            let rot = tilt_rotation(deg).unwrap();
+            let turn = Turn {
+                rotation: rot,
+                feed: None,
+            };
+            let g = ExportGrid::Internal.grid(&internal, &b, Some(&turn));
+            assert!(!g.is_sheared());
+            assert_eq!(g.direction, rot);
+            assert_eq!(g.spacing, internal.spacing);
+            assert!(!g.is_axis_aligned());
+            for corner in b.corners() {
+                let v = g.world_to_voxel(corner.as_dvec3());
+                for (a, n) in [v.x, v.y, v.z].into_iter().zip(g.dims) {
+                    assert!(
+                        a > -1e-6 && a < (n - 1) as f64 + 1e-6,
+                        "{deg:?}: corner at {v}"
+                    );
+                }
+            }
+            let ct = ExportGrid::Ct5.grid(&GridPreset::Preview.grid(&b), &b, Some(&turn));
+            assert_eq!((ct.nx(), ct.ny(), ct.spacing[2]), (512, 512, 5.0));
+            assert_eq!(ct.slab_thickness_mm, 5.0);
+            // In-plane centred on the head, slices covering it along the normal.
+            let centre = (b.min.as_dvec3() + b.max.as_dvec3()) / 2.0;
+            let c = ct.world_to_voxel(centre);
+            assert!(
+                (c.x - 255.5).abs() < 1e-6 && (c.y - 255.5).abs() < 1e-6,
+                "{c}"
+            );
+            for corner in b.corners() {
+                let k = ct.world_to_voxel(corner.as_dvec3()).z;
+                assert!(k > -1e-6 && k < (ct.nz() - 1) as f64 + 1e-6);
+            }
+        }
+    }
+
+    /// Plan-58 P9 step 9.6: a sheared export grid tilts its planes about
+    /// L–R and steps along S–I by the preset's spacing (the table feed);
+    /// the planes are `feed · cos(tilt)` apart and the head stays covered.
+    #[test]
+    fn sheared_grids_step_along_the_table() {
+        let b = Anatomy::build(&PhantomParams::default()).bounds();
+        let settings = PhantomExportSettings {
+            geometry: ExportGeometry::Sheared,
+            gantry_tilt_deg: 20.0,
+            ..PhantomExportSettings::default()
+        };
+        let turn = settings.turn().unwrap();
+        let tilt = 20f64.to_radians();
+        let internal = Grid::iso(&b, 4.0);
+        for (export, feed) in [(ExportGrid::Internal, 4.0), (ExportGrid::Ct5, 5.0)] {
+            let base = if export == ExportGrid::Internal {
+                internal.clone()
+            } else {
+                GridPreset::Preview.grid(&b)
+            };
+            let g = export.grid(&base, &b, Some(&turn));
+            g.validate().unwrap();
+            assert!(g.is_sheared(), "{export:?}");
+            assert!(g.direction.abs_diff_eq(DMat3::from_rotation_x(tilt), 1e-12));
+            assert!(g.slice_step().abs_diff_eq(DVec3::new(0.0, 0.0, feed), 1e-9));
+            assert!((g.spacing[2] - feed * tilt.cos()).abs() < 1e-9);
+            assert_eq!(g.slab_thickness_mm, feed);
+            // The internal preset covers the head on every axis; a 512²
+            // preset keeps its field of view and only covers it in slices.
+            let axes: &[usize] = if export == ExportGrid::Internal {
+                &[0, 1, 2]
+            } else {
+                &[2]
+            };
+            for corner in b.corners() {
+                let v = g.world_to_voxel(corner.as_dvec3());
+                for &a in axes {
+                    let (x, d) = ([v.x, v.y, v.z][a], g.dims[a]);
+                    assert!(x > -1e-6 && x < (d - 1) as f64 + 1e-6, "{export:?}: {v}");
+                }
+            }
+        }
+        assert_eq!(settings.gantry_tilt(), 20.0);
+        assert_eq!(settings.geometry_label(), " gantry tilt 20°");
+        let tilted = PhantomExportSettings {
+            geometry: ExportGeometry::Tilted,
+            ..settings.clone()
+        };
+        assert_eq!(tilted.gantry_tilt(), 0.0);
+        assert_ne!(tilted.geometry_key(), settings.geometry_key());
+        let flat = PhantomExportSettings {
+            gantry_tilt_deg: 0.0,
+            ..settings
+        };
+        assert_eq!(flat.turn(), None);
+        assert_eq!(flat.gantry_tilt(), 0.0);
+        assert_eq!(flat.geometry_label(), "");
+    }
+
+    #[test]
+    fn the_geometry_names_the_series() {
+        let mut s = PhantomExportSettings::default();
+        assert_eq!(s.geometry_label(), "");
+        s.geometry = ExportGeometry::Tilted;
+        assert_eq!(s.geometry_label(), " tilt 15°");
+        s.tilt_deg = [10.0, -5.5, 0.0];
+        assert_eq!(s.geometry_label(), " tilt 10°/-5.5°/0°");
+        s.tilt_deg = [0.0; 3];
+        assert_eq!(s.turn(), None);
+        assert_eq!(s.geometry_label(), "");
+    }
+
+    #[test]
+    fn old_scanner_grids_load_as_preview_plus_export_preset() {
+        let r = PhantomRecipe::from_seed(5);
+        for (old, export) in [("HeadCt", ExportGrid::Ct0625), ("Thick", ExportGrid::Ct5)] {
+            let json = r.to_json().replace("\"Preview\"", &format!("\"{old}\""));
+            assert!(json.contains(old));
+            let (loaded, legacy) = PhantomRecipe::from_json(&json).unwrap();
+            assert_eq!(loaded, r);
+            assert_eq!(legacy, Some(export));
+        }
+        let quick = PhantomRecipe {
+            grid: GridPreset::Quick,
+            ..r
+        };
+        assert_eq!(
+            PhantomRecipe::from_json(&quick.to_json()).unwrap(),
+            (quick, None)
+        );
     }
 
     #[test]
     fn recipe_round_trips_and_fingerprints() {
         let r = PhantomRecipe::from_seed(17);
-        assert_eq!(PhantomRecipe::from_json(&r.to_json()).unwrap(), r);
+        assert_eq!(PhantomRecipe::from_json(&r.to_json()).unwrap().0, r);
         assert_eq!(r.fingerprint(), r.clone().fingerprint());
         assert_ne!(r.fingerprint(), PhantomRecipe::from_seed(18).fingerprint());
         assert!(PhantomRecipe::from_json("{ nope").is_err());
@@ -439,7 +909,7 @@ mod tests {
             ..unnamed.clone()
         };
         assert_eq!(named.fingerprint(), unnamed.fingerprint());
-        assert_eq!(PhantomRecipe::from_json(&named.to_json()).unwrap(), named);
+        assert_eq!(PhantomRecipe::from_json(&named.to_json()).unwrap().0, named);
         assert_eq!(named.title(), "Brain mets  test/1");
         assert_eq!(named.file_stem(), "Brain_mets__test_1");
         let long = PhantomRecipe {
@@ -454,7 +924,7 @@ mod tests {
         let mut r = PhantomRecipe::from_seed(3);
         assert_eq!(r.upgrade_anatomy(), None);
         r.anatomy.version = 1;
-        let mut loaded = PhantomRecipe::from_json(&r.to_json()).unwrap();
+        let mut loaded = PhantomRecipe::from_json(&r.to_json()).unwrap().0;
         assert_eq!(loaded.upgrade_anatomy(), Some(1));
         assert_eq!(loaded.anatomy.version, phantom::anatomy::ANATOMY_VERSION);
     }

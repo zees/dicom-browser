@@ -596,12 +596,12 @@ check by the user.
 
 | Step | Content | Done when |
 |---|---|---|
-| 9.1 | UIDs: study, frame of reference and patient fixed per phantom; series/instances take salt + export settings (§7.4) | Test: two exports with different settings share study and frame of reference, differ in series |
-| 9.2 | Export grid presets (axial) in the export settings; the export renders on them; the recipe's grid becomes the internal grid (Preview/Quick); old recipes with *Head CT*/*Thick* load as internal *Preview* + that export preset | 5 mm export of a 1 mm phantom; slice centres on internal planes; warning for unaligned spacing |
-| 9.3 | Source Series Information Sequence (3006,004C) in the BRTO export; series descriptions with grid and profile | Test: item matches the CT series; missing values fail the export |
-| 9.4 | `render_labels`; HDSS RTSTRUCT encoding; *RT Structure Set: BRTO / HDSS* in the form | `render_labels` equals the full render; HDSS round trip on the internal planes; 5 mm CT + 1 mm contours |
-| 9.5 | *Tilted* export geometry (rotation angles) | CT and BRTO round trip with oblique IOP; HDSS planes stay axial |
-| 9.6 | Shear term in `Grid` (slice step vector, slab along the normal); *Sheared (gantry tilt)* export geometry. First check whether the series loader handles a sheared stack (§7.4, risk) | `Grid` tests with shear; IPP steps along S–I; `GantryDetectorTilt` set |
+| 9.1 ✅ | UIDs: study, frame of reference and patient fixed per phantom; series/instances take salt + export settings (§7.4) | Test: two exports with different settings share study and frame of reference, differ in series |
+| 9.2 ✅ | Export grid presets (axial) in the export settings; the export renders on them; the recipe's grid becomes the internal grid (Preview/Quick); old recipes with *Head CT*/*Thick* load as internal *Preview* + that export preset | 5 mm export of a 1 mm phantom; slice centres on internal planes; warning for unaligned spacing |
+| 9.3 ✅ | Source Series Information Sequence (3006,004C) in the BRTO export; series descriptions with grid and profile | Test: item matches the CT series; missing values fail the export |
+| 9.4 ✅ | `render_labels`; HDSS RTSTRUCT encoding; *RT Structure Set: BRTO / HDSS* in the form | `render_labels` equals the full render; HDSS round trip on the internal planes; 5 mm CT + 1 mm contours |
+| 9.5 ✅ | *Tilted* export geometry (rotation angles) | CT and BRTO round trip with oblique IOP; HDSS planes stay axial |
+| 9.6 ✅ | Shear term in `Grid` (slice step vector, slab along the normal); *Sheared (gantry tilt)* export geometry. First check whether the series loader handles a sheared stack (§7.4, risk) | `Grid` tests with shear; IPP steps along S–I; `GantryDetectorTilt` set |
 
 Independent of the anatomy phases. 9.1–9.4 give the HDSS use case on axial
 data; 9.5 and 9.6 add the geometry variants.
@@ -660,8 +660,9 @@ Still open:
    and `ContentQualification = RESEARCH`. Adopt them for all phantom
    objects, for the RTSTRUCT only, or not at all (the CT should look
    scanner-like, §7.2)?
-2. **Sheared stacks in the viewer** (§7.4, risk): if the series loader does
-   not handle them, the fix is its own plan.
+2. **Sheared stacks in the viewer** (§7.4, risk): confirmed in 9.6 that the
+   series loader does not handle them. The fix is
+   `plan-62-sheared-stacks.md` (proposal).
 3. **MR as the reference image** (its own plan, §10): it renders on the
    internal grid, so HDSS contours compare against it the same way as
    against the internal CT.
@@ -1315,3 +1316,266 @@ perf report --no-children --sort symbol --stdio -g none
    Left modifier; External: DCM 130067).
 7. Load a recipe saved before P7: notice about anatomy v4, then v5.
 8. Preview time at 1 mm and Head CT render time (see the status line).
+
+### 13.17 P9 step 9.1 (UIDs per phantom)
+
+- `ExportUids::new` derives from two keys. The *phantom* key is
+  `sha256("phantom" ‖ anatomy fingerprint ‖ patient ID)`, where
+  `PhantomRecipe::anatomy_fingerprint` hashes `PhantomParams` only (seed,
+  anatomy version, metastases, …). Study and frame of reference come from it.
+  The *series* key is `sha256(phantom key ‖ recipe fingerprint ‖
+  signed_pixels ‖ flag_xor_holes ‖ salt)`. Every series, SOP instance and
+  auxiliary UID (`other(role)`, e.g. the SEG dimension UID) comes from it.
+- "Patient fixed per phantom" needs no UID: patient name and ID are export
+  settings that default to `PHANTOM^SEED_<n>` / `PH-<n>`. The patient ID is
+  part of the phantom key, so a different patient never shares a study.
+- The recipe name still stays out of every key, so renaming changes no UID.
+- Until 9.2 the recipe grid and CT settings stand in for the export grid.
+  They are in the recipe fingerprint, so they already change the series. 9.2
+  adds the export grid preset to the series key, and 9.4/9.5 add the profile
+  and geometry.
+- An anatomy upgrade (§4.4 `version`) changes the anatomy fingerprint, which
+  gives a new study. That is intended, because it is a different head.
+- Test: `exports_of_one_phantom_share_study_and_frame_of_reference`.
+
+### 13.18 P9 step 9.2 (export grid, axial)
+
+- The recipe's `GridPreset` is now the internal grid only: *Preview* (1 mm)
+  and *Quick* (2 mm). The *Head CT*/*Thick* presets from §13 have moved to
+  `ExportGrid` in `PhantomExportSettings`: *Internal grid* (the default,
+  which is what an export did before) and 512² × 0.625/1/2/3/5 mm.
+- `ExportGrid::grid(internal, bounds)` centres the field of view on the
+  head in-plane, as `ct_grid` did. It starts at the internal grid's first
+  plane and covers the internal grid's z range. The two internal presets
+  share that first plane (`Grid::iso` starts at the bounds' minimum).
+- `slices_on_internal_planes(internal_mm)` holds when the slice spacing is a
+  whole multiple of the internal spacing. The form warns next to *Image
+  grid* when it does not. That includes 0.625 mm on 1 mm and 1 mm on 2 mm,
+  not only 3 mm on 2 mm.
+- **Old recipes.** `PhantomRecipe::from_json` returns
+  `(recipe, Option<ExportGrid>)`. A saved `"grid": "HeadCt"` / `"Thick"` is
+  rewritten to `Preview` before parsing and comes back as `Ct0625` / `Ct5`.
+  The form then sets it as the export grid and says so in the load status.
+- The export grid is part of the series UID key (§13.17).
+- The series descriptions do not name the grid yet. That is step 9.3.
+- Tests: `export_slices_lie_on_internal_planes_when_aligned` and
+  `grid_presets_cover_the_head` (model),
+  `old_scanner_grids_load_as_preview_plus_export_preset`,
+  `export_uses_the_export_grid`. `export_renders_on_the_export_grid` is the
+  end-to-end version: 5 mm export of a 1 mm phantom to a folder, reading
+  back the IPPs. It is `#[ignore]` because it takes ~75 s in a debug build.
+
+### 13.19 P9 9.1–9.2 manual check (pending)
+
+`cargo run`, no dataset needed:
+
+1. *Tools → Generate Phantom…*. *Internal grid* offers only Preview and
+   Quick. *Export DICOM* has an *Image grid* combo whose default is
+   "Internal grid (1 mm isotropic)".
+2. Pick *512² × 3 mm* with internal Preview: a ⚠ warning appears. Switch the
+   internal grid to Quick: the warning stays. Pick *512² × 2 mm*: it goes
+   away. Pick *512² × 5 mm* with Preview: no warning.
+3. Export *512² × 5 mm* to the folder connection. In the tree, the CT has
+   512 × 512 slices, SliceThickness 5. It opens in MPR, and the SEG and
+   RTSTRUCT overlay it.
+4. Export again with *Internal grid*. The tree shows **one** study with two
+   CT series (plus their SEG/RTSTRUCT series).
+5. Load a recipe saved with *Head CT* or *Thick*. The status says its grid
+   became the export image grid, the internal grid shows Preview, and
+   *Image grid* shows 0.625 mm or 5 mm.
+
+### 13.20 P9 step 9.3 (Source Series Information, descriptions)
+
+- **Series descriptions** are `<title> <suffix>`. The suffix names the
+  modality, the profile and the grid's slice thickness:
+  `Phantom seed 7 CT 5 mm`, `… SEG 5 mm`, `… RTSS BRTO 5 mm`. The
+  thickness comes from the rendered grid (`CtSeries::grid_label`), so it
+  cannot disagree with `SliceThickness`. `Header::series_description` cuts a
+  long title, never the suffix. The form's name limit is now 40 characters
+  (was 48), so typical suffixes fit with the name intact. The RTSTRUCT's
+  Structure Set Name is the same text. Tilt and HDSS join the suffix in
+  9.4–9.6.
+- **Source Series Information Sequence (3006,004C)** in the BRTO export: one
+  item for the CT series (Modality, Series Date, Series Time, Series
+  Description, Series Number, Series Instance UID), taken from the same
+  values the CT slices carry. `rtstruct::build` now returns `Result`. An
+  empty value fails it (`source_series_item`), and `run_export` reports
+  that as a failed export.
+- Tests: `rtstruct_source_series_matches_the_ct`,
+  `rtstruct::tests::source_series_needs_every_value`, and the new texts in
+  `the_recipe_name_describes_the_export`, including a 70-character name.
+
+Manual check (adds to §13.19):
+
+6. Export with the RT Structure Set to the folder connection. The tree
+   shows `… CT 5 mm`, `… SEG 5 mm` and `… RTSS BRTO 5 mm` (or `1 mm` on the
+   internal grid). The RTSTRUCT's attributes have a Source Series
+   Information Sequence whose Series Instance UID and description match
+   the CT's.
+7. The name field accepts at most 40 characters.
+
+### 13.21 P9 step 9.4 (render_labels, HDSS)
+
+- **`phantom::render_labels(&Anatomy, &Grid, progress)`** runs the CT
+  voxeliser with a `with_hu: false` flag. Labels come from the same
+  `classify` / `label_in` / `uniform_label` calls, so they are the full
+  render's by construction. Only the supersampling, textures, PSF and noise
+  are skipped. Test: `render_labels_equals_the_full_render` (4 mm iso, a
+  thick-slab grid, an oblique grid).
+- **Setting.** `PhantomExportSettings::rtstruct_profile`
+  (`StructureSetProfile::Brto` default / `Hdss`). The form has a *RT
+  Structure Set: BRTO / HDSS* row with "contours every N mm". The profile
+  is part of the series UID key.
+- **Export.** HDSS renders the internal labels after the CT render
+  (progress "Internal labels") and traces the contours from them on the
+  internal grid's planes. SEG and BRTO keep using the export render's
+  labels. Export masks are not computed when only an HDSS RTSTRUCT needs
+  structures.
+- **Encoding** (`rtstruct::Planes::{Ct, Internal(&Grid)}`):
+  - every ROI Contour item gets the same SPPC item: Pixel Spacing,
+    Spacing Between Slices, IOP, IPP of voxel 0, Number of Frames, Rows,
+    Columns;
+  - contours have no Contour Image Sequence;
+  - the Referenced Frame of Reference Sequence still lists every CT image;
+  - Source Series Information as in 9.3;
+  - the description is `… RTSS HDSS 1 mm`, from the internal slice
+    thickness.
+- **Every ROI, both profiles.** The ROI list now comes from the structures
+  with `roi: true`, not from the masks. An ROI with no voxel on the contour
+  grid keeps its Structure Set ROI, ROI Contour and observation items,
+  without a Contour Sequence. The viewer skips such an ROI with a `warn!`.
+- Tests: `hdss_contours_lie_on_the_internal_planes` uses a 4 mm × 10 mm
+  CT on a 2 mm internal grid, so the ratio of 5 stays cheap (~4 s). It
+  checks the SPPC values, that no image references are written, that every
+  CT image is still referenced, the per-voxel round trip on the internal
+  grid, five planes per CT slice and every CT slice centre being a plane.
+  Also `an_empty_roi_keeps_its_items`, and the HDSS variant in the UID
+  test. The per-voxel check of the BRTO round trip moved into
+  `assert_contours_match`, which both tests use.
+
+Manual check (adds to §13.19):
+
+8. With *RT Structure Set: HDSS*, internal Preview and *512² × 5 mm*,
+   export to the folder connection. The tree shows `… CT 5 mm`,
+   `… SEG 5 mm` and `… RTSS HDSS 1 mm`. Open the CT and load the HDSS
+   RTSTRUCT. Its contours appear between the CT slices too: scroll the
+   sagittal view, which should show 1 mm steps, not 5 mm. They match the
+   preview tab's structures.
+9. Load the BRTO RTSTRUCT of a 5 mm export on the same CT. Its contours
+   step in 5 mm in the sagittal view.
+10. Status line: the export reports "Internal labels" briefly, and the
+    whole export takes about as long as a BRTO export.
+
+### 13.22 P9 step 9.5 (tilted export)
+
+- **Settings.** `PhantomExportSettings::geometry` (`ExportGeometry::Axial`
+  default / `Tilted`) and `tilt_deg: [L–R, A–P, S–I]` (default
+  `[15, 0, 0]`, kept while *Axial* is selected). `tilt_rotation` builds
+  `Rz(S–I) · Ry(A–P) · Rx(L–R)` once per export (§8: no per-sample
+  trigonometry). All-zero angles count as axial. The form has a *Geometry:
+  Axial / Tilted* row with the three angles (±90°).
+- **Grid.** `ExportGrid::grid(internal, bounds, rotation)` turns the axial
+  export grid about the head's centre. Along each axis of the turned stack
+  it covers the head's bounding-box corners at the axial grid's spacing. A
+  512² preset keeps its matrix and 250 mm field of view, centred, so a
+  large angle can cut off part of the head, as on a scanner; the form's
+  tooltip says so. The internal-grid preset grows to cover the head.
+- **Headers.** IOP is oblique and the slices stack along their normal, as
+  `CtSeries` already did for any `Grid::direction`. **`GantryDetectorTilt`
+  is now always 0.** It used to be derived from the plane normal, which
+  claims a gantry tilt for an orthogonal rotated stack, and readers that
+  correct for the tag would shear it. 9.6 sets it for sheared stacks only.
+- **Descriptions.** `CtSeries::grid_label` appends the geometry: `CT 5 mm
+  tilt 15°`, or `tilt 10°/-5°/0°` when more than L–R is set. CT, SEG and
+  BRTO carry it. HDSS keeps `RTSS HDSS 1 mm`: its planes are the internal
+  grid's and stay axial.
+- **No alignment warning when tilted.** A tilted stack crosses the internal
+  planes on purpose.
+- **UIDs.** The angles join the series key only when the geometry is
+  tilted, so edited but unused angles change nothing.
+- Tests: `tilted_grids_turn_and_cover_the_head`,
+  `the_geometry_names_the_series` (model) and `a_tilted_export_round_trips`.
+  The round trip runs a 4 mm grid tilted 15°/−5°/10° through the folder
+  backend and series loader, checks the geometry and a voxel, checks
+  `GantryDetectorTilt` 0, checks the BRTO contours per voxel in the oblique
+  planes, and checks the HDSS planes stay axial and match the internal
+  labels per voxel. Also the tilted and unused-angles variants in the UID
+  test.
+
+Manual check (adds to §13.19):
+
+11. *Geometry: Tilted*, L–R 15°, *512² × 2 mm*, BRTO and SEG, to the
+    folder connection. The series are `… CT 2 mm tilt 15°`, `… SEG 2 mm
+    tilt 15°` and `… RTSS BRTO 2 mm tilt 15°`. The CT opens in MPR with
+    oblique orientation labels, the head looks undistorted in all three
+    planes, and SEG and RTSTRUCT overlay it.
+12. The same with HDSS: `… RTSS HDSS 1 mm`. Its contours lie axially and
+    match the head on the tilted CT.
+13. Try 10°/−20°/30°. The orientation labels follow, and nothing is
+    sheared.
+
+**SEG off by default** (after 9.5). `PhantomExportSettings::include_seg`
+now defaults to `false`. The RT Structure Set stays on by default. The
+manual checks above that expect a `… SEG …` series need *Also write:
+Segmentation (SEG)* ticked first.
+
+### 13.23 P9 step 9.6 (shear, sheared export)
+
+- **Risk check first.** The series loader does **not** handle a sheared
+  stack. `ImageVolume` has only origin, spacing and IOP. The MPR build sorts
+  by IPP·normal and places slice `k` at `k · SpacingBetweenSlices` along the
+  normal, which drops each slice's in-plane offset. A sheared export
+  therefore shows sheared anatomy in sagittal and coronal views, and
+  structures drift off it with height. As §7.4 planned, the round-trip test
+  checks geometry per instance, and the viewer fix is
+  `plan-62-sheared-stacks.md` (proposal: de-shear at load).
+- **`Grid::shear: [f64; 2]`.** The in-plane offset per slice in mm, along
+  the row and column axes; `#[serde(default)]`. `voxel_to_world` /
+  `world_to_voxel` apply it. `slice_step()` gives the patient-space step,
+  and `is_sheared()` is true when the shear is non-zero. `is_axis_aligned()`
+  now also requires no shear. `spacing[2]` stays the plane distance, and the
+  slab stays along the normal (the sampler's `extent.z`). `content_hash`
+  includes the shear only when it is non-zero, so orthogonal grids hash and
+  render exactly as before (the determinism tests are unchanged).
+- **Sampler.** `center()` applies the shear. The culling ball of a box
+  widens by `(nk − 1)·|shear|` in-plane, since a sheared box is a
+  parallelepiped. Test: `sheared_grids_render_and_cull_correctly` (brick
+  culling equals the label at every centre, `render_labels` equals the full
+  render) and `sheared_slices_step_along_the_table` (grid).
+- **Geometry.** `ExportGeometry::Sheared` with `gantry_tilt_deg` (default
+  15°, form range ±30°). `PhantomExportSettings::turn()` returns a
+  `Turn { rotation, feed }`. *Tilted* uses feed = normal, *Sheared* uses
+  `Rx(tilt)` with feed = S–I. `ExportGrid::grid(…, Option<&Turn>)` is one
+  function, `turned()`, for both. It places points by `(u, v, t)` (in-plane
+  offset from the feed line, distance along the feed), covers the head's
+  corners in those coordinates, sets `dz = feed·cos(tilt)` and
+  `shear = feed·(f·row, f·col)`. The shear is exactly zero for *Tilted*.
+  The table feed is the preset's slice spacing (5 mm for *512² × 5 mm*).
+- **Headers.** IPP from `voxel_to_world`, so it steps along S–I. IOP is
+  tilted. `GantryDetectorTilt` is the tilt for *Sheared* and 0 otherwise
+  (`gantry_tilt()`). `SliceThickness` is the slab. `SpacingBetweenSlices`
+  is the plane distance `feed·cos(tilt)`, consistent with SliceLocation =
+  IPP·normal. SEG frame positions also come from `voxel_to_world`. The
+  descriptions read `… CT 5 mm gantry tilt 15°`.
+- **UIDs.** `geometry_key()` replaces the 9.5 tilt term. It is empty when
+  axial and otherwise names the angles in use, so deterministic UIDs of a
+  9.5 tilted export differ from before this step (never released).
+- Tests: `sheared_grids_step_along_the_table` (model) and
+  `a_sheared_export_keeps_its_geometry_per_instance`. The latter checks per
+  slice the IPP against the grid, IPP steps of exactly (0, 0, feed), IOP,
+  `GantryDetectorTilt`, SliceThickness, SpacingBetweenSlices, SliceLocation
+  and one pixel, then the BRTO contours per voxel in the sheared planes.
+  Also the sheared variant in the UID test.
+
+Manual check (adds to §13.19). The viewer shows the sheared stack wrongly
+until plan 62, so check the files, not the MPR:
+
+14. *Geometry: Sheared (gantry tilt)* 15°, *512² × 5 mm*, to the folder
+    connection. The series is `… CT 5 mm gantry tilt 15°`. In the attribute
+    view of two neighbouring slices, the IPP differs only in z (by 5), IOP
+    is `1\0\0\0\0.9659…\0.2588…`, GantryDetectorTilt is 15 and
+    SpacingBetweenSlices is 4.8296.
+15. Opening it in MPR shows the head sheared in the sagittal view. That is
+    the known loader limitation (plan 62), not an export bug.
+16. Optional: load it in an external viewer that corrects gantry tilt
+    (3D Slicer, or dcm2niix). The head should come out undistorted.
