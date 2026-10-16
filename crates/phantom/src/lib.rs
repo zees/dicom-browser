@@ -48,7 +48,7 @@ pub use anatomy::{Anatomy, PhantomParams};
 pub use ct::{
     CtOutput, CtParams, CtRenderer, Kernel, Progress, RenderError, Supersample, render_labels,
 };
-pub use geometric::{GeometricPhantom, ShapeKind, ShapeSpec};
+pub use geometric::{GeometricPhantom, ShapeKind, ShapeSpec, Template, window_for_materials};
 pub use grid::Grid;
 pub use model::Phantom;
 pub use roi::{RoiMask, roi_masks};

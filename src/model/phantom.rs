@@ -4,9 +4,11 @@
 //! The renderer itself lives in the `phantom` crate; nothing here samples
 //! anatomy.
 
+use ::phantom::geometric::GEOMETRY_VERSION;
 use ::phantom::glam::{DMat3, DVec3};
 use ::phantom::{
-    Aabb, Anatomy, CtParams, Grid, Phantom, PhantomParams, RoiMask, StructureInfo, Volume,
+    Aabb, Anatomy, CtParams, GeometricPhantom, Grid, Kernel, Phantom, PhantomParams, RoiMask,
+    StructureInfo, Supersample, Volume, window_for_materials,
 };
 use egui::Color32;
 use serde::{Deserialize, Serialize};
@@ -291,6 +293,8 @@ pub const MAX_NAME_FORM_CHARS: usize = 40;
 pub enum PhantomKind {
     /// The procedural head and neck (plan 58–60).
     Cranial(PhantomParams),
+    /// A box body with geometric inserts (plan-61 §5, after virtual-ct).
+    Geometric(GeometricPhantom),
 }
 
 impl Default for PhantomKind {
@@ -303,6 +307,7 @@ impl PhantomKind {
     pub fn tag(&self) -> KindTag {
         match self {
             PhantomKind::Cranial(_) => KindTag::Cranial,
+            PhantomKind::Geometric(_) => KindTag::Geometric,
         }
     }
 }
@@ -331,7 +336,8 @@ impl KindTag {
     pub fn new_recipe(self, seed: u64) -> Option<PhantomRecipe> {
         match self {
             KindTag::Cranial => Some(PhantomRecipe::from_seed(seed)),
-            KindTag::Abdominal | KindTag::Geometric => None,
+            KindTag::Geometric => Some(PhantomRecipe::geometric(GeometricPhantom::default())),
+            KindTag::Abdominal => None,
         }
     }
 }
@@ -395,16 +401,78 @@ impl PhantomRecipe {
         }
     }
 
+    /// A geometric phantom with the kind's CT defaults: no blur, no noise,
+    /// partial volume on a regular 4³ lattice as virtual-ct samples
+    /// (plan-61 §8).
+    pub fn geometric(g: GeometricPhantom) -> Self {
+        Self {
+            kind: PhantomKind::Geometric(g),
+            ct: CtParams {
+                kernel: Kernel::None,
+                noise_sigma_hu: 0.0,
+                supersample: Supersample::Regular(4),
+                ..CtParams::default()
+            },
+            ..Self::default()
+        }
+    }
+
     /// The head's parameters, for a cranial recipe.
     pub fn cranial(&self) -> Option<&PhantomParams> {
         match &self.kind {
             PhantomKind::Cranial(p) => Some(p),
+            _ => None,
         }
     }
 
     pub fn cranial_mut(&mut self) -> Option<&mut PhantomParams> {
         match &mut self.kind {
             PhantomKind::Cranial(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// The shapes, for a geometric recipe.
+    pub fn geometric_part(&self) -> Option<&GeometricPhantom> {
+        match &self.kind {
+            PhantomKind::Geometric(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    pub fn geometric_mut(&mut self) -> Option<&mut GeometricPhantom> {
+        match &mut self.kind {
+            PhantomKind::Geometric(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    /// The window the preview opens with and the export writes first:
+    /// brain for a head, the materials' range for a geometric phantom.
+    pub fn window(&self) -> (f64, f64) {
+        match &self.kind {
+            PhantomKind::Cranial(_) => (40.0, 80.0),
+            PhantomKind::Geometric(g) => window_for_materials(&g.material_hu()),
+        }
+    }
+
+    /// Whether ROI `key` is shown when the preview opens: a few for the
+    /// head (the rest would build every mesh at once), all for a geometric
+    /// phantom.
+    pub fn initially_visible(&self, key: &str) -> bool {
+        match &self.kind {
+            PhantomKind::Cranial(_) => INITIALLY_VISIBLE.contains(&key),
+            PhantomKind::Geometric(_) => true,
+        }
+    }
+
+    /// The preview tab's label and ROI source: the name, or what the
+    /// phantom is ("Phantom 7", "Geometric").
+    pub fn tab_label(&self) -> String {
+        match (&self.kind, self.dicom_name()) {
+            (PhantomKind::Cranial(_), Some(name)) => name,
+            (PhantomKind::Cranial(p), None) => format!("Phantom {}", p.seed),
+            (PhantomKind::Geometric(_), _) => self.title(),
         }
     }
 
@@ -413,6 +481,23 @@ impl PhantomRecipe {
     pub fn default_patient_name(&self) -> String {
         match &self.kind {
             PhantomKind::Cranial(p) => default_patient_name(p.seed),
+            PhantomKind::Geometric(_) => {
+                let name: String = self
+                    .dicom_name()
+                    .unwrap_or_else(|| "GEOMETRIC".to_owned())
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+                    .map(|c| {
+                        if c == ' ' {
+                            '_'
+                        } else {
+                            c.to_ascii_uppercase()
+                        }
+                    })
+                    .take(MAX_NAME_CHARS - "PHANTOM^".len())
+                    .collect();
+                format!("PHANTOM^{name}")
+            }
         }
     }
 
@@ -420,6 +505,7 @@ impl PhantomRecipe {
     pub fn default_patient_id(&self) -> String {
         match &self.kind {
             PhantomKind::Cranial(p) => default_patient_id(p.seed),
+            PhantomKind::Geometric(_) => format!("PH-{}", self.phantom_fingerprint()),
         }
     }
 
@@ -427,6 +513,7 @@ impl PhantomRecipe {
     pub fn seed(&self) -> u64 {
         match &self.kind {
             PhantomKind::Cranial(p) => p.seed,
+            PhantomKind::Geometric(_) => 0,
         }
     }
 
@@ -434,6 +521,7 @@ impl PhantomRecipe {
     pub fn build(&self) -> Phantom {
         match &self.kind {
             PhantomKind::Cranial(p) => Anatomy::build(p),
+            PhantomKind::Geometric(g) => g.build(),
         }
     }
 
@@ -442,6 +530,7 @@ impl PhantomRecipe {
     pub fn model_version(&self) -> String {
         match &self.kind {
             PhantomKind::Cranial(p) => format!("anatomy v{}", p.version),
+            PhantomKind::Geometric(g) => format!("geometry v{}", g.version),
         }
     }
 
@@ -457,6 +546,10 @@ impl PhantomRecipe {
                 grid: self.grid,
                 ct: &self.ct,
             }),
+            _ => serde_json::to_vec(&Self {
+                name: String::new(),
+                ..self.clone()
+            }),
         }
         .unwrap_or_default();
         hex::encode(&Sha256::digest(&json)[..8])
@@ -470,6 +563,7 @@ impl PhantomRecipe {
     pub fn phantom_fingerprint(&self) -> String {
         let json = match &self.kind {
             PhantomKind::Cranial(anatomy) => serde_json::to_vec(anatomy),
+            kind => serde_json::to_vec(kind),
         }
         .unwrap_or_default();
         hex::encode(&Sha256::digest(&json)[..8])
@@ -488,10 +582,15 @@ impl PhantomRecipe {
     }
 
     /// What the phantom is called on screen and in exports: its name, or
-    /// "Phantom seed N".
+    /// "Phantom seed N"; a geometric one "Geometric <name>" or "Geometric
+    /// phantom" (plan-61 §7.7).
     pub fn title(&self) -> String {
-        self.dicom_name()
-            .unwrap_or_else(|| format!("Phantom seed {}", self.seed()))
+        match (&self.kind, self.dicom_name()) {
+            (PhantomKind::Geometric(_), Some(name)) => format!("Geometric {name}"),
+            (_, Some(name)) => name,
+            (PhantomKind::Cranial(p), None) => format!("Phantom seed {}", p.seed),
+            (PhantomKind::Geometric(_), None) => "Geometric phantom".to_owned(),
+        }
     }
 
     /// A file name stem for the recipe: the name with anything a file system
@@ -508,7 +607,10 @@ impl PhantomRecipe {
                     }
                 })
                 .collect(),
-            None => format!("phantom_seed_{}", self.seed()),
+            None => match &self.kind {
+                PhantomKind::Cranial(p) => format!("phantom_seed_{}", p.seed),
+                PhantomKind::Geometric(_) => "phantom_geometric".to_owned(),
+            },
         }
     }
 
@@ -548,6 +650,13 @@ impl PhantomRecipe {
                 let old = p.version;
                 (old != phantom::anatomy::ANATOMY_VERSION).then(|| {
                     p.version = phantom::anatomy::ANATOMY_VERSION;
+                    old
+                })
+            }
+            PhantomKind::Geometric(g) => {
+                let old = g.version;
+                (old != GEOMETRY_VERSION).then(|| {
+                    g.version = GEOMETRY_VERSION;
                     old
                 })
             }
@@ -743,6 +852,7 @@ pub fn to_structures(
     structures: &[StructureInfo],
     grid: &Grid,
     source: &StructureSource,
+    initially_visible: impl Fn(&str) -> bool,
 ) -> Vec<Structure3D> {
     if !grid.is_axis_aligned() {
         log::warn!("phantom: oblique grid, ROI masks not shown");
@@ -759,7 +869,7 @@ pub fn to_structures(
                 interpreted_type: interpreted_type(info).to_owned(),
                 roi_number: None,
                 color: Color32::from_rgb(r, g, b),
-                visible: INITIALLY_VISIBLE.contains(&info.key.as_str()),
+                visible: initially_visible(&info.key),
                 geometry: StructureGeometry::VoxelMask(SegMask {
                     origin_mm: [
                         m.min[0] as f32 * dx,
@@ -806,7 +916,10 @@ mod tests {
         let (out, grid) = small();
         let masks = roi_masks(&out.labels, &out.structures);
         let source = StructureSource::default();
-        let structures = to_structures(masks, &out.structures, &grid, &source);
+        let recipe = PhantomRecipe::default();
+        let structures = to_structures(masks, &out.structures, &grid, &source, |k| {
+            recipe.initially_visible(k)
+        });
         let brain = structures.iter().find(|s| s.name == "Brain").unwrap();
         let StructureGeometry::VoxelMask(m) = &brain.geometry else {
             panic!("voxel mask expected")
@@ -1083,6 +1196,43 @@ mod tests {
             loaded.cranial().unwrap().version,
             phantom::anatomy::ANATOMY_VERSION
         );
+    }
+
+    /// Plan-61 G2: a geometric recipe round-trips, has its kind's CT
+    /// defaults, names itself by its kind, and its patient defaults follow
+    /// its name and contents.
+    #[test]
+    fn geometric_recipes_describe_themselves() {
+        use ::phantom::Template;
+        let r = KindTag::Geometric.new_recipe(0).unwrap();
+        assert_eq!(r.kind.tag(), KindTag::Geometric);
+        assert_eq!(r.ct.kernel, Kernel::None);
+        assert_eq!(r.ct.noise_sigma_hu, 0.0);
+        assert_eq!(r.ct.supersample, Supersample::Regular(4));
+        assert_eq!(PhantomRecipe::from_json(&r.to_json()).unwrap().0, r);
+        assert!(r.to_json().contains("\"Geometric\""));
+        assert_eq!(r.title(), "Geometric phantom");
+        assert_eq!(r.tab_label(), "Geometric phantom");
+        assert_eq!(r.window(), (50.0, 220.0));
+        assert_eq!(r.default_patient_name(), "PHANTOM^GEOMETRIC");
+        assert_eq!(
+            r.default_patient_id(),
+            format!("PH-{}", r.phantom_fingerprint())
+        );
+        assert_eq!(r.model_version(), "geometry v1");
+        assert!(r.initially_visible("shape_3"));
+        let named = PhantomRecipe {
+            name: "Mixed inserts".into(),
+            ..r.clone()
+        };
+        assert_eq!(named.title(), "Geometric Mixed inserts");
+        assert_eq!(named.default_patient_name(), "PHANTOM^MIXED_INSERTS");
+        assert_eq!(named.fingerprint(), r.fingerprint());
+        let mut other = r.clone();
+        *other.geometric_mut().unwrap() = Template::Overlaps.phantom();
+        assert_ne!(other.fingerprint(), r.fingerprint());
+        assert_ne!(other.default_patient_id(), r.default_patient_id());
+        assert_eq!(other.build().structures().len(), 5);
     }
 
     /// Plan-61 G0: a recipe saved before phantom kinds (its head in

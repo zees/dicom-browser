@@ -758,7 +758,7 @@ own commit. 👁 = manual GUI check by the user.
 |---|---|---|
 | G0 ✅ | `Phantom` (§4.1), `PhantomKind` in the recipe with legacy load (§4.2), `RoiRule`, fixed HU, `Kernel::None`, `Supersample` (§4.3–4.4). Tab gets the kind selector with only *Cranial* enabled | Cranial hashes and fingerprints unchanged; old recipes load |
 | G1 ✅ | New SDF primitives; `geometric.rs` (§5.1–5.3); `Own` ROI masks | Shape tests, overlap tests, partial-volume test |
-| G2 👁 | Geometric section of the tab (§8), templates, preview, auto window | Shapes appear where entered, overlaps resolve by order, every ROI whole |
+| G2 ✅👁 | Geometric section of the tab (§8), templates, preview, auto window | Shapes appear where entered, overlaps resolve by order, every ROI whole |
 | G3 | `.vct.json` import/export | Round trip; virtual-ct sample imports |
 | G4 👁 | Export of the geometric kind through the existing P2/P3 pipeline (CT, SEG, RTSTRUCT on the grid), QC markers, codes, patient defaults | Round trips; opens from the tree |
 
@@ -930,3 +930,48 @@ Still to settle during implementation:
   `partial_volume_matches_the_analytic_volume` (sphere within 0.5 %, a
   voxel-aligned cube without partial voxels), `a_torus_has_its_volume_and_its_hole`
   (virtual-ct's `test_torus`), rotation and serde round trips.
+
+### 13.3 G2 (geometric section, templates, preview)
+
+- `PhantomKind::Geometric(GeometricPhantom)`. A new geometric recipe
+  (`PhantomRecipe::geometric`) has kernel *None*, noise 0 and
+  `Regular(4)`. Its fingerprint hashes the whole recipe without the name;
+  `seed()` is 0; `model_version()` "geometry v1".
+- Naming: `title()` "Geometric <name>" / "Geometric phantom",
+  `tab_label()` the same; cranial unchanged ("Phantom 7"). Patient defaults
+  `PHANTOM^<NAME>` (upper case, `_` for spaces) or `PHANTOM^GEOMETRIC`, ID
+  `PH-<phantom fingerprint>`. The tab now lets both follow every recipe
+  change (seed, kind, shape edits, load) for as long as they are at their
+  defaults (`follow_patient_defaults`).
+- `PhantomRecipe::window()` (brain 40/80, or `window_for_materials`) and
+  `initially_visible()` (all ROIs for geometric) drive the preview;
+  `to_structures` takes the visibility as a predicate.
+- Crate: `geometric::Template` (*Empty body*, *One of each*, *Overlaps*,
+  *Thin and small*), `window_for_materials` (virtual-ct's), and
+  `GeometricPhantom::warnings()` so the form shows them without building.
+- Form (`ui/phantom_tab/geometric.rs`): template combo + *Use* (replaces
+  the shapes, keeps the body), body grid (name, size, HU, colour,
+  background HU), shape table (shown, swatch, name, kind, HU, summary) with
+  *Add ▾*, *Duplicate*, *Delete*, *Up*, *Down*, and the editor for the
+  selected row (kind change keeps centre, HU and rotation; dose; turn by n°
+  about X / Y / Z, *Reset*, the matrix read-only). List changes are
+  deferred until the table closure returns; rows are keyed by a serial per
+  shape.
+- The internal grid is still `Grid::iso` from the bounds' minimum; the
+  centred grid comes with X1.
+
+Manual check (👁):
+
+1. *Tools → Generate Phantom…*, *Kind: Geometric*. The form shows
+   *Template*, *Body* and one sphere. Kernel *None*, noise off, *Partial
+   volume: Regular n = 4³*.
+2. *Preview*: a tab "Geometric phantom", window about 50/220; the body and
+   the sphere as ROIs, both visible; the sphere in the centre.
+3. *Template: Overlaps → Use*, *Preview*. Where cuboid and sphere overlap
+   the cuboid's value shows; the sphere's ROI is a whole ball (contour in
+   the cuboid), the cylinder's ROI is whole inside the torus.
+4. Add a cone, set its centre to (50, 50, 0), turn it 90° about X: the
+   apex points along −y? (+90° about X turns local +z towards −y.) Move it
+   up and down the list; the preview follows the order.
+5. Switch to *Cranial* and back: both forms keep their edits; the patient
+   name follows the kind unless edited.

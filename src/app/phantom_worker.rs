@@ -28,9 +28,6 @@ const PROGRESS_STEPS: usize = 200;
 /// Dedup-key prefix of a phantom's MPR tab: `phantom:<recipe fingerprint>`.
 pub(super) const PHANTOM_TAB_PREFIX: &str = "phantom:";
 
-/// Brain window (centre, width) the phantom opens with.
-const BRAIN_WINDOW: (f64, f64) = (40.0, 80.0);
-
 impl DicomBrowserApp {
     /// *Tools → Generate Phantom…*: focus the phantom form, or open one.
     pub(super) fn open_phantom_tab(&mut self) {
@@ -58,7 +55,7 @@ impl DicomBrowserApp {
     /// recipe again focuses the tab it already has.
     pub(super) fn open_phantom_preview(&mut self, recipe: PhantomRecipe, ctx: &egui::Context) {
         let series_uid = format!("{PHANTOM_TAB_PREFIX}{}", recipe.fingerprint());
-        let label = tab_label(&recipe);
+        let label = recipe.tab_label();
         if let Some(idx) = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == series_uid),
         ) {
@@ -127,13 +124,6 @@ impl DicomBrowserApp {
     }
 }
 
-/// A phantom's viewer tab and ROI source: its name, or "Phantom N".
-fn tab_label(recipe: &PhantomRecipe) -> String {
-    recipe
-        .dicom_name()
-        .unwrap_or_else(|| format!("Phantom {}", recipe.seed()))
-}
-
 /// Render `recipe` and hand the result to tab `tab_id`. Stops early once
 /// `cancel` is set (the tab was closed).
 pub(super) fn render_into_tab(
@@ -146,6 +136,9 @@ pub(super) fn render_into_tab(
     let started = Instant::now();
     let phantom = recipe.build();
     let grid = recipe.grid.grid(&phantom.bounds());
+    for w in phantom.warnings() {
+        warn!("[PHANTOM] {w}");
+    }
     info!(
         "[PHANTOM] seed {} on {:?} ({:.1} M voxels), recipe {}",
         recipe.seed(),
@@ -190,7 +183,7 @@ pub(super) fn render_into_tab(
     };
     let rendered = started.elapsed();
 
-    let (wc, ww) = BRAIN_WINDOW;
+    let (wc, ww) = recipe.window();
     let _ = tx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
     let _ = tx.send(TaskResult::MprVolumeReady {
         tab_id,
@@ -198,14 +191,16 @@ pub(super) fn render_into_tab(
     });
     ctx.request_repaint();
 
-    let label = tab_label(&recipe);
+    let label = recipe.tab_label();
     let source = StructureSource {
         modality: "PHANTOM".to_owned(),
         label: label.clone(),
         key: recipe.fingerprint(),
     };
     let masks = phantom.roi_masks(&out.labels);
-    let structures = to_structures(masks, &out.structures, &grid, &source);
+    let structures = to_structures(masks, &out.structures, &grid, &source, |k| {
+        recipe.initially_visible(k)
+    });
     let _ = tx.send(TaskResult::Structures3DReady {
         tab_id,
         structures,

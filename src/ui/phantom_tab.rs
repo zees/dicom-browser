@@ -16,6 +16,7 @@ use crate::model::phantom::{
 };
 
 mod cranial;
+mod geometric;
 mod metastases;
 
 /// Seeds the dice draws stay below this, so names like `PHANTOM^SEED_123456`
@@ -98,6 +99,7 @@ pub struct PhantomTab {
     export_rx: Option<Receiver<ExportEvent>>,
     export_cancel: Arc<AtomicBool>,
     cranial: cranial::CranialForm,
+    geometric: geometric::GeometricForm,
 }
 
 impl Drop for PhantomTab {
@@ -128,19 +130,23 @@ impl PhantomTab {
             export_rx: None,
             export_cancel: Arc::new(AtomicBool::new(false)),
             cranial: Default::default(),
+            geometric: Default::default(),
         }
     }
 
-    /// Show `recipe` instead of the current one. A patient name or ID still
-    /// at the old recipe's default follows the new one's; an edited one
-    /// stays.
+    /// A patient name or ID still at `before`, the recipe's defaults before
+    /// a change, follows the recipe's defaults now; an edited one stays.
+    fn follow_patient_defaults(&mut self, before: (String, String)) {
+        if self.export.patient_name == before.0 {
+            self.export.patient_name = self.recipe.default_patient_name();
+        }
+        if self.export.patient_id == before.1 {
+            self.export.patient_id = self.recipe.default_patient_id();
+        }
+    }
+
+    /// Show `recipe` instead of the current one.
     fn replace_recipe(&mut self, recipe: PhantomRecipe) {
-        if self.export.patient_name == self.recipe.default_patient_name() {
-            self.export.patient_name = recipe.default_patient_name();
-        }
-        if self.export.patient_id == self.recipe.default_patient_id() {
-            self.export.patient_id = recipe.default_patient_id();
-        }
         if recipe.ct.noise_sigma_hu > 0.0 {
             self.noise_sigma_when_on = recipe.ct.noise_sigma_hu;
         }
@@ -185,6 +191,16 @@ impl PhantomTab {
     }
 
     pub fn show_inline(&mut self, ui: &mut egui::Ui) -> Option<PhantomRequest> {
+        let defaults = (
+            self.recipe.default_patient_name(),
+            self.recipe.default_patient_id(),
+        );
+        let request = self.show_form(ui);
+        self.follow_patient_defaults(defaults);
+        request
+    }
+
+    fn show_form(&mut self, ui: &mut egui::Ui) -> Option<PhantomRequest> {
         self.poll_export(ui.ctx());
         if let Some(p) = self.recipe.cranial() {
             self.cranial.poll(p, ui.ctx());
@@ -205,6 +221,9 @@ impl PhantomTab {
                 let mut new_seed = None;
                 if let Some(p) = self.recipe.cranial_mut() {
                     new_seed = self.cranial.show(ui, p);
+                }
+                if let Some(g) = self.recipe.geometric_mut() {
+                    self.geometric.show(ui, g);
                 }
                 if let Some(seed) = new_seed {
                     self.set_seed(seed);

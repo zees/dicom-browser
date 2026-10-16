@@ -411,25 +411,28 @@ impl GeometricPhantom {
     /// the body, in reverse list order (the first sibling wins in the tree,
     /// the last shape in virtual-ct), numbered body first and then the
     /// shapes in list order (plan-61 §5.3).
+    /// What [`build`](Self::build) will warn about: shapes left out for a
+    /// dimension that is not positive, rotations it corrects. In list order.
+    pub fn warnings(&self) -> Vec<String> {
+        self.visible()
+            .filter_map(|(_, s)| {
+                if !s.kind.is_valid() {
+                    Some(format!("{}: a dimension is not positive; left out", s.name))
+                } else {
+                    s.rotation_matrix().1
+                }
+            })
+            .collect()
+    }
+
     pub fn build(&self) -> Phantom {
-        let mut warnings = Vec::new();
+        let warnings = self.warnings();
         let mut roots = Vec::new();
         let mut keys = vec![BODY_KEY.to_owned()];
         let mut bounds = self.body_box();
-        let built: Vec<(usize, &ShapeSpec)> = self
-            .visible()
-            .filter(|(_, s)| {
-                let ok = s.kind.is_valid();
-                if !ok {
-                    warnings.push(format!("{}: a dimension is not positive; left out", s.name));
-                }
-                ok
-            })
-            .collect();
+        let built: Vec<(usize, &ShapeSpec)> =
+            self.visible().filter(|(_, s)| s.kind.is_valid()).collect();
         for &(i, s) in built.iter().rev() {
-            if let (_, Some(w)) = s.rotation_matrix() {
-                warnings.push(w);
-            }
             let sdf = s.sdf();
             bounds = bounds.union(&sdf.bbox());
             roots.push(
@@ -452,12 +455,140 @@ impl GeometricPhantom {
             .own_roi()
             .hu(body.hu),
         );
-        warnings.reverse(); // list order
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
         let tree = StructureTree::build(roots).renumbered(&keys);
         Phantom::new(tree, bounds.grow(MARGIN_MM), 0)
             .with_background_hu(self.background_hu)
             .with_warnings(warnings)
+    }
+}
+
+/// A window (centre, width) that spans `material_hu`, the CT values of the
+/// body and the inserts (virtual-ct's `window_for_materials`): centred on
+/// their range, widened by 20 % plus 100 HU so the lowest and highest land
+/// on distinct greys. Background air is left out on purpose.
+pub fn window_for_materials(material_hu: &[f32]) -> (f64, f64) {
+    let lo = material_hu.iter().copied().fold(f32::INFINITY, f32::min) as f64;
+    let hi = material_hu
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max) as f64;
+    if !lo.is_finite() {
+        return (0.0, 400.0);
+    }
+    ((lo + hi) / 2.0, (hi - lo).max(1.0) * 1.2 + 100.0)
+}
+
+/// Ready-made sets of inserts (plan-61 §5.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Template {
+    /// The body alone.
+    EmptyBody,
+    /// Every kind once, in a ring, each with its own HU.
+    OneOfEach,
+    /// A sphere half inside a cuboid, a torus round a cylinder: checks that
+    /// overlapping inserts keep whole ROIs.
+    Overlaps,
+    /// A 1 mm cylinder and a 2 mm sphere: partial volume and contour limits.
+    ThinAndSmall,
+}
+
+impl Template {
+    pub const ALL: [Template; 4] = [
+        Template::EmptyBody,
+        Template::OneOfEach,
+        Template::Overlaps,
+        Template::ThinAndSmall,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Template::EmptyBody => "Empty body",
+            Template::OneOfEach => "One of each",
+            Template::Overlaps => "Overlaps",
+            Template::ThinAndSmall => "Thin and small",
+        }
+    }
+
+    /// The template's inserts in the default body.
+    pub fn phantom(self) -> GeometricPhantom {
+        let shapes = match self {
+            Template::EmptyBody => Vec::new(),
+            Template::OneOfEach => {
+                // The torus in the middle, the rest on a ring 70 mm out.
+                let ring: Vec<ShapeKind> = ShapeKind::ALL
+                    .into_iter()
+                    .filter(|k| !matches!(k, ShapeKind::Torus { .. }))
+                    .collect();
+                let hu = [-500.0, -100.0, 50.0, 200.0, 400.0, 700.0, 1000.0, 1500.0];
+                let mut v: Vec<ShapeSpec> = ring
+                    .iter()
+                    .zip(hu)
+                    .enumerate()
+                    .map(|(i, (k, hu))| {
+                        let a = std::f64::consts::TAU * i as f64 / ring.len() as f64;
+                        ShapeSpec::new(k.name(), *k, [70.0 * a.cos(), 70.0 * a.sin(), 0.0], hu)
+                    })
+                    .collect();
+                v.push(ShapeSpec::new(
+                    "Torus",
+                    ShapeKind::Torus {
+                        major: 20.0,
+                        minor: 6.0,
+                    },
+                    [0.0; 3],
+                    300.0,
+                ));
+                v
+            }
+            Template::Overlaps => vec![
+                ShapeSpec::new(
+                    "Sphere",
+                    ShapeKind::Sphere { r: 20.0 },
+                    [-40.0, 0.0, 0.0],
+                    100.0,
+                ),
+                ShapeSpec::new(
+                    "Cuboid",
+                    ShapeKind::Cuboid { size: [40.0; 3] },
+                    [-20.0, 0.0, 0.0],
+                    400.0,
+                ),
+                ShapeSpec::new(
+                    "Cylinder",
+                    ShapeKind::Cylinder { r: 16.0, h: 60.0 },
+                    [45.0, 0.0, 0.0],
+                    200.0,
+                ),
+                ShapeSpec::new(
+                    "Torus",
+                    ShapeKind::Torus {
+                        major: 20.0,
+                        minor: 6.0,
+                    },
+                    [45.0, 0.0, 0.0],
+                    800.0,
+                ),
+            ],
+            Template::ThinAndSmall => vec![
+                ShapeSpec::new(
+                    "Cylinder 1 mm",
+                    ShapeKind::Cylinder { r: 0.5, h: 60.0 },
+                    [-20.0, 0.0, 0.0],
+                    1000.0,
+                ),
+                ShapeSpec::new(
+                    "Sphere 2 mm",
+                    ShapeKind::Sphere { r: 1.0 },
+                    [20.0, 0.0, 0.0],
+                    1000.0,
+                ),
+            ],
+        };
+        GeometricPhantom {
+            shapes,
+            ..GeometricPhantom::default()
+        }
     }
 }
 
@@ -757,6 +888,42 @@ mod tests {
         assert_eq!(t.label_at(Vec3::ZERO), 1, "the hole is body");
         assert_eq!(t.label_at(Vec3::new(20.0, 0.0, 0.0)), 2);
         assert_eq!(t.label_at(Vec3::new(20.0, 0.0, 6.5)), 1);
+    }
+
+    /// virtual-ct's `test_ct_windowing`: centred on the materials, 20 %
+    /// plus 100 HU wider than their range.
+    #[test]
+    fn the_window_spans_the_materials() {
+        assert_eq!(window_for_materials(&[0.0, 100.0]), (50.0, 220.0));
+        assert_eq!(window_for_materials(&[-500.0, 1500.0]), (500.0, 2500.0));
+        assert_eq!(window_for_materials(&[40.0]), (40.0, 101.2));
+        assert_eq!(window_for_materials(&[]), (0.0, 400.0));
+    }
+
+    /// Every template builds without warnings, every shape inside the
+    /// body, every shape its own structure; the overlaps really overlap.
+    #[test]
+    fn templates_build() {
+        for t in Template::ALL {
+            let g = t.phantom();
+            let p = g.build();
+            assert!(p.warnings().is_empty(), "{t:?}: {:?}", p.warnings());
+            assert_eq!(p.structures().len(), 1 + g.shapes.len(), "{t:?}");
+            for s in &g.shapes {
+                assert!(
+                    g.body_box().contains_box(&s.sdf().bbox()),
+                    "{t:?}: {}",
+                    s.name
+                );
+            }
+        }
+        let g = Template::Overlaps.phantom();
+        let p = g.build();
+        let t = p.tree();
+        // Inside the sphere where the cuboid covers it, and inside the
+        // cylinder where the torus tube passes.
+        assert_eq!(t.label_at(Vec3::new(-30.0, 0.0, 0.0)), 3);
+        assert_eq!(t.label_at(Vec3::new(45.0 + 15.0, 0.0, 0.0)), 5);
     }
 
     #[test]
