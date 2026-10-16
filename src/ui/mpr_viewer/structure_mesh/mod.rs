@@ -1040,3 +1040,66 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod torus_probe {
+    use super::*;
+    use crate::model::{SamplingGeometry, SamplingGeometrySource};
+
+    /// Annulus cross-sections of a torus (R, r) at planes z = phase + n·dz,
+    /// as polygons of `nv` vertices (outer + inner ring).
+    fn torus(major: f32, minor: f32, phase: f32, dz: f32, nv: usize, grow: f32) -> Vec<ResolvedContourSampling> {
+        let geometry = SamplingGeometry {
+            source: SamplingGeometrySource::ReferencedImage,
+            image_orientation: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            image_position: Some([0.0, 0.0, 0.0]),
+            pixel_spacing: Some((1.0, 1.0)),
+            slice_spacing: Some(dz),
+        };
+        let mut out = Vec::new();
+        for n in -5..=5 {
+            let z = phase + n as f32 * dz;
+            if z.abs() >= minor {
+                continue;
+            }
+            let w = (minor * minor - z * z).sqrt() + grow;
+            for r in [major + w, major - w] {
+                let points = (0..nv)
+                    .map(|k| {
+                        let a = k as f32 * std::f32::consts::TAU / nv as f32;
+                        [r * a.cos(), r * a.sin(), z]
+                    })
+                    .collect();
+                out.push(ResolvedContourSampling {
+                    contour_index: out.len(),
+                    points_mm: points,
+                    geometry: geometry.clone(),
+                    plane_offset_mm: z,
+                });
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn probe() {
+        for (phase, grow) in [(0.0, 0.0), (0.5, 0.0), (0.25, 0.0), (0.0, 0.5), (0.5, 0.5)] {
+            let resolved = torus(20.0, 1.0, phase, 1.0, 256, grow);
+            let planes: Vec<f32> = resolved.iter().step_by(2).map(|r| r.plane_offset_mm).collect();
+            let Some(mesh) = build_structure_mesh(&resolved, (1.0, 1.0, 1.0)) else {
+                println!("phase {phase} grow {grow}: planes {planes:?}: no mesh");
+                continue;
+            };
+            let seg = query::intersect_mesh_with_axis_plane(&mesh, crate::ui::mpr_viewer::types::Plane::Coronal, 0.0);
+            let (mut x0, mut x1, mut z0, mut z1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+            for (a, b) in &seg {
+                for p in [a, b] {
+                    if p[0] > 10.0 {
+                        x0 = x0.min(p[0]); x1 = x1.max(p[0]); z0 = z0.min(p[1]); z1 = z1.max(p[1]);
+                    }
+                }
+            }
+            println!("phase {phase} grow {grow}: planes {planes:?}: coronal x {x0:.2}..{x1:.2} ({:.2}), z {z0:.2}..{z1:.2} ({:.2})", x1 - x0, z1 - z0);
+        }
+    }
+}

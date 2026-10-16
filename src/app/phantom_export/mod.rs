@@ -838,11 +838,11 @@ pub(super) fn run_export(
                     &ct,
                     &rtstruct::Planes::Internal(&internal),
                     &masks,
-                    &out.structures,
+                    &phantom,
                 )
             } else {
                 let masks = export_masks.as_deref().unwrap_or_default();
-                rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, masks, &out.structures)
+                rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, masks, &phantom)
             };
             match built {
                 Ok(extra) => extras.push(extra),
@@ -1240,7 +1240,7 @@ mod tests {
             let ct = CtSeries::new(&out.hu, &header, recipe);
             let slice = ct.slice(0);
             let seg = seg::build(&header, &ct, &masks, &out.structures).object;
-            let rts = rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+            let rts = rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &recipe.build())
                 .unwrap()
                 .object;
             let text = |obj: &DefaultDicomObject, tag: Tag| {
@@ -1434,7 +1434,7 @@ mod tests {
         let (header, masks) = derived(&out, &recipe, &settings);
         let ct = CtSeries::new(&out.hu, &header, &recipe);
         let rts = reread(
-            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &recipe.build())
                 .unwrap()
                 .object,
         );
@@ -1476,7 +1476,7 @@ mod tests {
         let (header, masks) = derived(&out, &recipe, &settings);
         let ct = CtSeries::new(&out.hu, &header, &recipe);
         let rts = reread(
-            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &recipe.build())
                 .unwrap()
                 .object,
         );
@@ -1587,7 +1587,7 @@ mod tests {
 
         // RT Structure Set.
         let rts = reread(
-            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &anatomy)
                 .unwrap()
                 .object,
         );
@@ -1660,7 +1660,7 @@ mod tests {
         let seg = seg::build(&header, &ct, &masks, &out.structures);
         let t_seg = t.elapsed();
         let rts =
-            rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures).unwrap();
+            rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &recipe.build()).unwrap();
         let t_rts = t.elapsed();
         let size = |o: &DefaultDicomObject| {
             let mut v = Vec::new();
@@ -1688,7 +1688,7 @@ mod tests {
         let ct = CtSeries::new(&out.hu, &header, &recipe);
         let slice = ct.slice(0);
         let rts = reread(
-            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &recipe.build())
                 .unwrap()
                 .object,
         );
@@ -1746,7 +1746,7 @@ mod tests {
                 &ct,
                 &rtstruct::Planes::Internal(&internal),
                 &masks,
-                &out.structures,
+                &anatomy,
             )
             .unwrap()
             .object,
@@ -1842,7 +1842,7 @@ mod tests {
         masks.retain(|m| m.id != brain.id);
         let ct = CtSeries::new(&out.hu, &header, &recipe);
         let rts = reread(
-            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &recipe.build())
                 .unwrap()
                 .object,
         );
@@ -1924,7 +1924,7 @@ mod tests {
 
         // BRTO: contours in the oblique image planes, per voxel.
         let rts = reread(
-            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &anatomy)
                 .unwrap()
                 .object,
         );
@@ -1944,7 +1944,7 @@ mod tests {
                 &ct,
                 &rtstruct::Planes::Internal(&internal),
                 &internal_masks,
-                &out.structures,
+                &anatomy,
             )
             .unwrap()
             .object,
@@ -2045,7 +2045,7 @@ mod tests {
 
         // BRTO: contours per voxel in the tilted, sheared image planes.
         let rts = reread(
-            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &anatomy)
                 .unwrap()
                 .object,
         );
@@ -2149,7 +2149,7 @@ mod tests {
 
         // BRTO: per voxel, body EXTERNAL, inserts ORGAN.
         let rts = reread(
-            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &phantom)
                 .unwrap()
                 .object,
         );
@@ -2195,7 +2195,7 @@ mod tests {
         let (header, masks) = derived(&out, &recipe, &settings);
         let ct = CtSeries::new(&out.hu, &header, &recipe);
         let rts = reread(
-            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &recipe.build())
                 .unwrap()
                 .object,
         );

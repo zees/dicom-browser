@@ -14,6 +14,119 @@ pub type Loop = Vec<[f64; 2]>;
 
 /// The loops around the set pixels of a `width × height` mask (row-major).
 pub fn trace(mask: &[bool], width: usize, height: usize) -> Vec<Loop> {
+    let loops = raw_loops(mask, width, height)
+        .into_iter()
+        .map(|pts| {
+            // Drop vertices on straight runs; corners and diagonals stay.
+            let n = pts.len();
+            (0..n)
+                .filter(|&k| {
+                    let (a, b, c) = (pts[(k + n - 1) % n], pts[k], pts[(k + 1) % n]);
+                    (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0) != 0
+                })
+                // Back from the doubled, padded frame to pixel coordinates.
+                .map(|k| [pts[k].0 as f64 / 2.0 - 1.0, pts[k].1 as f64 / 2.0 - 1.0])
+                .collect()
+        })
+        .collect();
+    sorted(loops)
+}
+
+/// Like [`trace`], but each vertex lies where `crossing` puts it on its
+/// pixel edge instead of half-way: `crossing(set, unset)` gets the set pixel
+/// and its unset 4-neighbour (which may lie one pixel outside the frame) and
+/// returns the boundary's position between their centres as a fraction in
+/// `(0, 1)` from the set one. Pixel centres stay inside the loops exactly
+/// when they are set, whatever fractions come back.
+pub fn trace_refined(
+    mask: &[bool],
+    width: usize,
+    height: usize,
+    crossing: impl Fn([isize; 2], [isize; 2]) -> f64,
+) -> Vec<Loop> {
+    let set = |i: isize, j: isize| {
+        i >= 0
+            && j >= 0
+            && (i as usize) < width
+            && (j as usize) < height
+            && mask[j as usize * width + i as usize]
+    };
+    let loops = raw_loops(mask, width, height)
+        .into_iter()
+        .map(|pts| {
+            let refined: Loop = pts
+                .iter()
+                .map(|&(x, y)| {
+                    // An edge midpoint: one doubled coordinate is odd. Its
+                    // two pixels, in unpadded pixel coordinates.
+                    let (a, b) = if x % 2 != 0 {
+                        let j = (y / 2 - 1) as isize;
+                        (
+                            [((x - 1) / 2 - 1) as isize, j],
+                            [((x + 1) / 2 - 1) as isize, j],
+                        )
+                    } else {
+                        let i = (x / 2 - 1) as isize;
+                        (
+                            [i, ((y - 1) / 2 - 1) as isize],
+                            [i, ((y + 1) / 2 - 1) as isize],
+                        )
+                    };
+                    let (inn, out) = if set(a[0], a[1]) { (a, b) } else { (b, a) };
+                    // Kept off the centres, so neither dropping
+                    // near-collinear vertices nor rounding the coordinates
+                    // a little can move one across.
+                    let t = crossing(inn, out).clamp(0.05, 0.95);
+                    [
+                        inn[0] as f64 + t * (out[0] - inn[0]) as f64,
+                        inn[1] as f64 + t * (out[1] - inn[1]) as f64,
+                    ]
+                })
+                .collect();
+            drop_collinear(refined)
+        })
+        .collect();
+    sorted(loops)
+}
+
+/// Without the vertices that lie on the line through their neighbours
+/// (within 10⁻⁴ pixel, far less than any vertex's distance from a pixel
+/// centre): a flat face keeps only its ends.
+fn drop_collinear(pts: Loop) -> Loop {
+    let n = pts.len();
+    let kept: Loop = (0..n)
+        .filter(|&k| {
+            let (a, b, c) = (pts[(k + n - 1) % n], pts[k], pts[(k + 1) % n]);
+            let (ux, uy) = (c[0] - a[0], c[1] - a[1]);
+            let len = ux.hypot(uy);
+            let off = (ux * (b[1] - a[1]) - uy * (b[0] - a[0])).abs();
+            len == 0.0 || off > 1e-4 * len
+        })
+        .map(|k| pts[k])
+        .collect();
+    if kept.len() >= 3 { kept } else { pts }
+}
+
+/// Deterministic order: each loop starts at its topmost, then leftmost
+/// point, and the loops are sorted by it.
+fn sorted(mut loops: Vec<Loop>) -> Vec<Loop> {
+    let key = |p: &[f64; 2], q: &[f64; 2]| p[1].total_cmp(&q[1]).then(p[0].total_cmp(&q[0]));
+    for l in &mut loops {
+        if let Some(first) = (0..l.len()).min_by(|&a, &b| key(&l[a], &l[b])) {
+            l.rotate_left(first);
+        }
+    }
+    loops.sort_by(|a: &Loop, b: &Loop| {
+        a[0][1]
+            .total_cmp(&b[0][1])
+            .then(a[0][0].total_cmp(&b[0][0]))
+    });
+    loops
+}
+
+/// The loops as edge midpoints in doubled coordinates of the one-pixel
+/// padded frame, every vertex kept.
+fn raw_loops(mask: &[bool], width: usize, height: usize) -> Vec<Vec<(i64, i64)>> {
     assert_eq!(mask.len(), width * height, "mask size");
     // Doubled coordinates: pixel (i, j) of a one-pixel padded frame sits at
     // (2i, 2j); edge midpoints land on odd coordinates, all integers.
@@ -56,28 +169,8 @@ pub fn trace(mask: &[bool], width: usize, height: usize) -> Vec<Loop> {
             pts.push(p);
             p = q;
         }
-        // Drop vertices on straight runs; corners and diagonals stay.
-        let n = pts.len();
-        let kept: Vec<P> = (0..n)
-            .filter(|&k| {
-                let (a, b, c) = (pts[(k + n - 1) % n], pts[k], pts[(k + 1) % n]);
-                (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0) != 0
-            })
-            .map(|k| pts[k])
-            .collect();
-        loops.push(
-            kept.into_iter()
-                // Back from the doubled, padded frame to pixel coordinates.
-                .map(|(x, y)| [x as f64 / 2.0 - 1.0, y as f64 / 2.0 - 1.0])
-                .collect(),
-        );
+        loops.push(pts);
     }
-    // Deterministic order: by first point.
-    loops.sort_by(|a: &Loop, b: &Loop| {
-        a[0][1]
-            .total_cmp(&b[0][1])
-            .then(a[0][0].total_cmp(&b[0][0]))
-    });
     loops
 }
 
@@ -219,6 +312,44 @@ mod tests {
             );
             let m: Vec<bool> = (0..w * h).map(|_| rng.unit() < 0.45).collect();
             check(&m, w, h);
+        }
+    }
+
+    /// Any crossing in `(0, 1)` keeps every pixel centre on its side.
+    #[test]
+    fn refined_loops_keep_every_pixel_on_its_side() {
+        let mut rng = SplitMix64::new(9);
+        for round in 0..200u64 {
+            let (w, h) = (
+                1 + (rng.next_u64() % 12) as usize,
+                1 + (rng.next_u64() % 12) as usize,
+            );
+            let m: Vec<bool> = (0..w * h).map(|_| rng.unit() < 0.45).collect();
+            let crossing = |a: [isize; 2], b: [isize; 2]| {
+                let mut r =
+                    SplitMix64::new(round ^ ((a[0] + 31 * a[1]) * 977 + b[0] + 7 * b[1]) as u64);
+                r.unit()
+            };
+            let loops = trace_refined(&m, w, h, crossing);
+            for j in 0..h {
+                for i in 0..w {
+                    assert_eq!(inside(&loops, i as f64, j as f64), m[j * w + i]);
+                }
+            }
+        }
+    }
+
+    /// Half-way crossings are plain marching squares.
+    #[test]
+    fn refined_at_half_way_is_the_plain_trace() {
+        let mut rng = SplitMix64::new(5);
+        for _ in 0..100 {
+            let (w, h) = (
+                1 + (rng.next_u64() % 10) as usize,
+                1 + (rng.next_u64() % 10) as usize,
+            );
+            let m: Vec<bool> = (0..w * h).map(|_| rng.unit() < 0.5).collect();
+            assert_eq!(trace_refined(&m, w, h, |_, _| 0.5), trace(&m, w, h));
         }
     }
 

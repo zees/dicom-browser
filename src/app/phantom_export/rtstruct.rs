@@ -1,5 +1,7 @@
 //! The ROIs as an RT Structure Set (plan-58 §7.3): per ROI and CT slice, the
-//! marching-squares contours of its mask.
+//! marching-squares contours of its mask, each vertex moved onto the ROI's
+//! boundary between the two pixel centres it separates
+//! ([`Phantom::roi_contours`]).
 //!
 //! A pixel centre lies inside a slice's contours (even-odd) exactly when the
 //! voxel is in the ROI. Holes are separate, nested loops. Contours are
@@ -15,9 +17,9 @@
 
 use dicom_core::{Tag, VR};
 use dicom_object::InMemDicomObject;
-use phantom::contour::{signed_area, trace};
+use phantom::contour::signed_area;
 use phantom::glam::DVec3;
-use phantom::{Grid, RoiMask, StructureInfo};
+use phantom::{Grid, Phantom, RoiMask, StructureInfo};
 
 use crate::model::phantom::interpreted_type;
 use rayon::prelude::*;
@@ -104,32 +106,38 @@ struct RoiContours {
     has_hole: bool,
 }
 
-fn contours_of(mask: &RoiMask, g: &Grid) -> RoiContours {
-    let [w, h, d] = mask.dims;
-    let mut loops = Vec::new();
+fn contours_of(phantom: &Phantom, mask: &RoiMask, g: &Grid) -> RoiContours {
     let mut has_hole = false;
-    for kk in 0..d {
-        let k = mask.min[2] + kk;
-        let plane = &mask.occupancy[kk * w * h..(kk + 1) * w * h];
-        if !plane.iter().any(|v| *v) {
-            continue;
-        }
-        for l in trace(plane, w, h) {
+    let loops = phantom
+        .roi_contours(mask, g)
+        .into_iter()
+        .map(|(k, l)| {
             has_hole |= signed_area(&l) < 0.0;
             let points = l
                 .iter()
-                .map(|[x, y]| {
-                    g.voxel_to_world(DVec3::new(
-                        mask.min[0] as f64 + x,
-                        mask.min[1] as f64 + y,
-                        k as f64,
-                    ))
-                })
+                .map(|[x, y]| g.voxel_to_world(DVec3::new(*x, *y, k as f64)))
                 .collect();
-            loops.push((k, points));
-        }
-    }
+            (k, points)
+        })
+        .collect();
     RoiContours { loops, has_hole }
+}
+
+/// Contour Data of `points`: to the micrometre, or to 10 µm where that
+/// would not fit the 64 KiB a DS value can hold in explicit VR (a body
+/// outline on a fine grid). Both are far below a pixel; vertices keep at
+/// least 0.05 pixel from every pixel centre, so neither moves one across.
+fn contour_data(points: &[DVec3]) -> Vec<String> {
+    const MAX_LEN: usize = 65534;
+    let at = |scale: f64| -> Vec<String> {
+        points
+            .iter()
+            .flat_map(|p| p.to_array().map(|v| ds((v * scale).round() / scale)))
+            .collect()
+    };
+    let fine = at(1e3);
+    let len = fine.iter().map(|s| s.len() + 1).sum::<usize>();
+    if len <= MAX_LEN { fine } else { at(1e2) }
 }
 
 /// One Source Series Information item (3006,004C) for the image series
@@ -207,17 +215,18 @@ fn source_pixel_planes(g: &Grid) -> InMemDicomObject {
     item
 }
 
-/// Build the RT Structure Set of `masks` (on the grid `planes` names) for
-/// the CT series `ct`. Fails when the CT series lacks a value the Source
+/// Build the RT Structure Set of `masks`, the ROI masks of `phantom` (on
+/// the grid `planes` names), for the CT series `ct`. Fails when the CT series lacks a value the Source
 /// Series Information needs.
 pub(super) fn build(
     header: &Header,
     ct: &CtSeries,
     planes: &Planes,
     masks: &[RoiMask],
-    structures: &[StructureInfo],
+    phantom: &Phantom,
 ) -> Result<Extra, String> {
     let uids = &header.uids;
+    let structures = phantom.structures();
     let contour_grid = match planes {
         Planes::Ct => ct.grid(),
         Planes::Internal(g) => g,
@@ -236,7 +245,7 @@ pub(super) fn build(
             let contours = masks
                 .iter()
                 .find(|m| m.id == info.id)
-                .map(|m| contours_of(m, contour_grid))
+                .map(|m| contours_of(phantom, m, contour_grid))
                 .unwrap_or_default();
             (info, contours)
         })
@@ -349,12 +358,7 @@ pub(super) fn build(
                             VR::IS,
                             text(&points.len().to_string()),
                         );
-                        put(
-                            &mut c,
-                            TAG_CONTOUR_DATA,
-                            VR::DS,
-                            strs(points.iter().flat_map(|p| p.to_array().map(ds))),
-                        );
+                        put(&mut c, TAG_CONTOUR_DATA, VR::DS, strs(contour_data(points)));
                         c
                     })
                     .collect::<Vec<_>>();
