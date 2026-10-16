@@ -11,15 +11,13 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use log::{info, warn};
-use phantom::{Anatomy, CtRenderer, RenderError, roi_masks};
+use phantom::{CtRenderer, RenderError};
 
 use super::DicomBrowserApp;
 use super::tab_ids::CancelOnDrop;
 use super::tree_actions::patient_info_from_tag;
 use super::types::{PatientTag, TabContent, TabGroup, TabId, TaskResult, ViewerTabInit};
-use crate::model::phantom::{
-    PhantomRecipe, default_patient_id, default_patient_name, to_image_volume, to_structures,
-};
+use crate::model::phantom::{PhantomRecipe, to_image_volume, to_structures};
 use crate::model::structures::StructureSource;
 use crate::ui::mpr_viewer::MprViewer;
 use crate::ui::phantom_tab::PhantomTab;
@@ -71,10 +69,9 @@ impl DicomBrowserApp {
             return;
         }
 
-        let seed = recipe.seed();
         let patient = PatientTag {
-            id: default_patient_id(seed),
-            name: default_patient_name(seed),
+            id: recipe.default_patient_id(),
+            name: recipe.default_patient_name(),
             birth_date: String::new(),
             sex: String::new(),
         };
@@ -147,8 +144,8 @@ pub(super) fn render_into_tab(
     cancel: Arc<AtomicBool>,
 ) {
     let started = Instant::now();
-    let anatomy = Anatomy::build(&recipe.anatomy);
-    let grid = recipe.grid.grid(&anatomy.bounds());
+    let phantom = recipe.build();
+    let grid = recipe.grid.grid(&phantom.bounds());
     info!(
         "[PHANTOM] seed {} on {:?} ({:.1} M voxels), recipe {}",
         recipe.seed(),
@@ -175,7 +172,7 @@ pub(super) fn render_into_tab(
         ControlFlow::Continue(())
     };
 
-    let out = match CtRenderer::new(recipe.ct.clone()).render(&anatomy, &grid, Some(&progress)) {
+    let out = match CtRenderer::new(recipe.ct.clone()).render(&phantom, &grid, Some(&progress)) {
         Ok(out) => out,
         Err(RenderError::Cancelled) => {
             info!("[PHANTOM] tab {tab_id} closed, render cancelled");
@@ -207,7 +204,7 @@ pub(super) fn render_into_tab(
         label: label.clone(),
         key: recipe.fingerprint(),
     };
-    let masks = roi_masks(&out.labels, &out.structures);
+    let masks = phantom.roi_masks(&out.labels);
     let structures = to_structures(masks, &out.structures, &grid, &source);
     let _ = tx.send(TaskResult::Structures3DReady {
         tab_id,

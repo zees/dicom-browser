@@ -13,8 +13,8 @@ use glam::Vec3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::anatomy::Anatomy;
 use crate::grid::Grid;
+use crate::model::Phantom;
 use crate::noise::{NoiseKind, NoiseSpec};
 use crate::rng::{gaussian_from_key, hash3, mix32, mix64};
 use crate::tissue::Tissue;
@@ -39,10 +39,13 @@ pub enum Kernel {
     #[default]
     Standard,
     Bone,
+    /// No point spread at all: edges as sharp as the partial volume leaves
+    /// them (the geometric phantom's default, plan-61 §4.4).
+    None,
 }
 
 impl Kernel {
-    pub const ALL: [Kernel; 3] = [Kernel::Soft, Kernel::Standard, Kernel::Bone];
+    pub const ALL: [Kernel; 4] = [Kernel::Soft, Kernel::Standard, Kernel::Bone, Kernel::None];
 
     /// PSF standard deviation in mm.
     pub fn sigma_mm(self) -> f64 {
@@ -50,6 +53,7 @@ impl Kernel {
             Kernel::Soft => 0.7,
             Kernel::Standard => 0.5,
             Kernel::Bone => 0.3,
+            Kernel::None => 0.0,
         }
     }
 
@@ -59,7 +63,26 @@ impl Kernel {
             Kernel::Soft => "SOFT",
             Kernel::Standard => "STANDARD",
             Kernel::Bone => "BONE",
+            Kernel::None => "NONE",
         }
+    }
+}
+
+/// How a voxel a boundary passes through is sampled for its partial volume.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Supersample {
+    /// 2 × 2 in-plane and as many through the slab as keep the samples about
+    /// as dense, stratified with a small jitter (plan-58 §13).
+    #[default]
+    Auto,
+    /// `n³` on a regular lattice, without jitter: virtual-ct's sampling, so
+    /// partial-volume values agree with it (plan-61 §4.4).
+    Regular(u8),
+}
+
+impl Supersample {
+    pub fn is_auto(&self) -> bool {
+        *self == Supersample::Auto
     }
 }
 
@@ -167,6 +190,10 @@ pub struct CtParams {
     /// Standard deviation of the image noise in HU; 0 switches it off.
     pub noise_sigma_hu: f32,
     pub tissues: TissueTable,
+    /// Not written while `Auto`, so a recipe saved before it existed keeps
+    /// its JSON and fingerprint.
+    #[serde(skip_serializing_if = "Supersample::is_auto")]
+    pub supersample: Supersample,
 }
 
 impl Default for CtParams {
@@ -175,6 +202,7 @@ impl Default for CtParams {
             kernel: Kernel::Standard,
             noise_sigma_hu: 4.0,
             tissues: TissueTable::default(),
+            supersample: Supersample::Auto,
         }
     }
 }
@@ -209,12 +237,12 @@ impl CtRenderer {
         &self.params
     }
 
-    /// Render `anatomy` onto `grid`. Any grid works, oblique and anisotropic
-    /// ones included. The result for a given anatomy, grid and parameters is
+    /// Render `phantom` onto `grid`. Any grid works, oblique and anisotropic
+    /// ones included. The result for a given phantom, grid and parameters is
     /// byte-identical on one platform and toolchain (plan-58 §8).
     pub fn render(
         &self,
-        anatomy: &Anatomy,
+        phantom: &Phantom,
         grid: &Grid,
         progress: Option<Progress>,
     ) -> Result<CtOutput, RenderError> {
@@ -224,7 +252,7 @@ impl CtRenderer {
             cancelled: AtomicBool::new(false),
         };
 
-        let sampler = Sampler::new(anatomy, grid, &self.params.tissues, true);
+        let sampler = Sampler::new(phantom, grid, &self.params, true);
         let (mut hu, labels) = sampler.voxelize(&reporter, 0.0..0.85)?;
 
         let sigma = self.params.kernel.sigma_mm();
@@ -238,7 +266,7 @@ impl CtRenderer {
         reporter.check()?;
 
         if self.params.noise_sigma_hu > 0.0 {
-            let key = mix64(anatomy.params().seed ^ grid.content_hash());
+            let key = mix64(phantom.seed() ^ grid.content_hash());
             add_noise(&mut hu, grid, self.params.noise_sigma_hu, psf_vox, key);
         }
         reporter.report(0.98);
@@ -258,17 +286,17 @@ impl CtRenderer {
                 grid: grid.clone(),
                 data: labels,
             },
-            structures: anatomy.structures().to_vec(),
+            structures: phantom.structures().to_vec(),
         })
     }
 }
 
-/// The labels of `anatomy` on `grid` without the CT: a voxel's label is the
+/// The labels of `phantom` on `grid` without the CT: a voxel's label is the
 /// structure at its centre, so this skips the supersampling, PSF and noise
 /// of [`CtRenderer::render`] and gives the same labels as it (plan-58 §7.4:
 /// the internal labels HDSS contours are traced from).
 pub fn render_labels(
-    anatomy: &Anatomy,
+    phantom: &Phantom,
     grid: &Grid,
     progress: Option<Progress>,
 ) -> Result<Volume<u16>, RenderError> {
@@ -277,7 +305,7 @@ pub fn render_labels(
         callback: progress,
         cancelled: AtomicBool::new(false),
     };
-    let sampler = Sampler::new(anatomy, grid, &TissueTable::default(), false);
+    let sampler = Sampler::new(phantom, grid, &CtParams::default(), false);
     let (_, labels) = sampler.voxelize(&reporter, 0.0..1.0)?;
     reporter.report(1.0);
     Ok(Volume {
@@ -327,20 +355,27 @@ struct Sampler<'a> {
     sub: [usize; 3],
     /// Tissue of each label (index 0 = outside).
     tissue_of: Vec<Tissue>,
+    /// Fixed CT value of each label, where it has one (plan-61 §4.4).
+    fixed_hu: Vec<Option<f32>>,
     hu: [TissueHu; Tissue::COUNT],
     texture: [Option<NoiseSpec>; Tissue::COUNT],
     jitter_seed: u32,
+    /// Stratified samples are jittered; a regular lattice is not.
+    jittered: bool,
     /// Compute HU; off for a label-only pass, which leaves HU at 0.
     with_hu: bool,
 }
 
 impl<'a> Sampler<'a> {
-    fn new(anatomy: &'a Anatomy, grid: &'a Grid, table: &TissueTable, with_hu: bool) -> Self {
-        let tree = anatomy.tree();
-        let seed = anatomy.params().seed;
+    fn new(phantom: &'a Phantom, grid: &'a Grid, params: &CtParams, with_hu: bool) -> Self {
+        let tree = phantom.tree();
+        let table = &params.tissues;
+        let seed = phantom.seed();
         let seed32 = mix32(seed as u32 ^ (seed >> 32) as u32);
         let mut tissue_of = vec![Tissue::Air];
         tissue_of.extend(tree.structures().iter().map(|s| s.tissue));
+        let mut fixed_hu = vec![None];
+        fixed_hu.extend(tree.structures().iter().map(|s| s.hu));
         let texture = Tissue::ALL.map(|t| {
             let h = table.get(t);
             (h.texture > 0.0).then(|| NoiseSpec {
@@ -361,7 +396,13 @@ impl<'a> Sampler<'a> {
         // slices. Measured at 1 mm: 3.5 s with 2³, 18 s with 3³, and with the
         // jitter, blur and noise on top the coarser steps are not visible.
         let inplane = dx.min(dy);
-        let sz = ((2.0 * slab / inplane).floor() as usize).clamp(2, 12);
+        let (sub, jittered) = match params.supersample {
+            Supersample::Auto => {
+                let sz = ((2.0 * slab / inplane).floor() as usize).clamp(2, 12);
+                ([2, 2, sz], true)
+            }
+            Supersample::Regular(n) => ([n.max(1) as usize; 3], false),
+        };
         Self {
             tree,
             grid,
@@ -369,11 +410,13 @@ impl<'a> Sampler<'a> {
             axes: grid.axes_f32(),
             extent,
             voxel_radius: 0.5 * extent.length(),
-            sub: [2, 2, sz],
+            sub,
             tissue_of,
+            fixed_hu,
             hu: table.entries,
             texture,
             jitter_seed: mix32(seed32 ^ 0x5EED),
+            jittered,
             with_hu,
         }
     }
@@ -390,6 +433,9 @@ impl<'a> Sampler<'a> {
 
     #[inline]
     fn hu_at(&self, label: StructureId, p: Vec3) -> f32 {
+        if let Some(hu) = self.fixed_hu[label as usize] {
+            return hu;
+        }
         let t = self.tissue_of[label as usize];
         let base = self.hu[t.index()];
         match &self.texture[t.index()] {
@@ -419,10 +465,21 @@ impl<'a> Sampler<'a> {
         for a in 0..sx {
             for b in 0..sy {
                 for w in 0..sz {
-                    // Stratified, with a small deterministic jitter per sample.
-                    let h = hash3(self.jitter_seed, index as i32, (index >> 31) as i32, s);
+                    // Stratified, with a small deterministic jitter per sample
+                    // (none on a regular lattice).
+                    let h = if self.jittered {
+                        hash3(self.jitter_seed, index as i32, (index >> 31) as i32, s)
+                    } else {
+                        0
+                    };
                     s += 1;
-                    let jit = |shift: u32| ((h >> shift) & 0x3FF) as f32 / 1023.0 - 0.5;
+                    let jit = |shift: u32| {
+                        if self.jittered {
+                            ((h >> shift) & 0x3FF) as f32 / 1023.0 - 0.5
+                        } else {
+                            0.0
+                        }
+                    };
                     let u = (a as f32 + 0.5 + 0.6 * jit(0)) / sx as f32 - 0.5;
                     let v = (b as f32 + 0.5 + 0.6 * jit(10)) / sy as f32 - 0.5;
                     let t = (w as f32 + 0.5 + 0.6 * jit(20)) / sz as f32 - 0.5;
@@ -431,6 +488,10 @@ impl<'a> Sampler<'a> {
                         + self.axes[1] * (v * self.extent.y)
                         + self.axes[2] * (t * self.extent.z);
                     let l = self.tree.label_in(&ball, p);
+                    if let Some(hu) = self.fixed_hu[l as usize] {
+                        sum += hu;
+                        continue;
+                    }
                     let t = self.tissue_of[l as usize].index();
                     if hu_of[t].is_nan() {
                         hu_of[t] = self.hu_at(l, c);
@@ -667,11 +728,11 @@ fn add_noise(hu: &mut [f32], grid: &Grid, sigma_hu: f32, psf_vox: [f32; 3], key:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::anatomy::PhantomParams;
+    use crate::anatomy::{Anatomy, PhantomParams};
     use glam::DVec3;
 
-    fn coarse(anatomy: &Anatomy, mm: f64) -> Grid {
-        Grid::iso(&anatomy.bounds(), mm)
+    fn coarse(phantom: &Phantom, mm: f64) -> Grid {
+        Grid::iso(&phantom.bounds(), mm)
     }
 
     fn hash(v: &[i16]) -> u64 {
@@ -691,6 +752,28 @@ mod tests {
         assert_ne!(hash(&x.hu.data), 0);
     }
 
+    /// Plan-61 G0: making the phantom kind-independent changed no cranial
+    /// render. The hashes were recorded before the refactor.
+    #[test]
+    fn cranial_renders_are_unchanged() {
+        for (seed, hu, labels) in [
+            (0, 0x3e38_e890_50b2_340b, 0x8c2b_4667_0d39_2618),
+            (1, 0x0e09_a30b_8542_2f77, 0x89a7_16d1_917a_9ceb),
+        ] {
+            let a = Anatomy::build(&PhantomParams::from_seed(seed));
+            let out = CtRenderer::new(CtParams::default())
+                .render(&a, &coarse(&a, 4.0), None)
+                .unwrap();
+            let label_hash = out
+                .labels
+                .data
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325u64, |h, x| mix64(h ^ *x as u64));
+            assert_eq!(hash(&out.hu.data), hu, "seed {seed}: HU");
+            assert_eq!(label_hash, labels, "seed {seed}: labels");
+        }
+    }
+
     #[test]
     fn culling_matches_brute_force_labels() {
         let a = Anatomy::build(&PhantomParams::from_seed(9));
@@ -699,7 +782,7 @@ mod tests {
             .render(&a, &g, None)
             .unwrap();
         let tree = a.tree();
-        let s = Sampler::new(&a, &g, &TissueTable::default(), true);
+        let s = Sampler::new(&a, &g, &CtParams::default(), true);
         for k in 0..g.nz() {
             for j in 0..g.ny() {
                 for i in 0..g.nx() {
@@ -842,7 +925,7 @@ mod tests {
             .unwrap();
         assert!(out.labels.data.iter().any(|l| *l != 0));
         let tree = a.tree();
-        let s = Sampler::new(&a, &g, &TissueTable::default(), true);
+        let s = Sampler::new(&a, &g, &CtParams::default(), true);
         for k in 0..g.nz() {
             for j in 0..g.ny() {
                 for i in 0..g.nx() {

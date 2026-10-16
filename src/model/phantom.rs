@@ -5,7 +5,9 @@
 //! anatomy.
 
 use ::phantom::glam::{DMat3, DVec3};
-use ::phantom::{Aabb, CtParams, Grid, PhantomParams, RoiMask, StructureInfo, Volume};
+use ::phantom::{
+    Aabb, Anatomy, CtParams, Grid, Phantom, PhantomParams, RoiMask, StructureInfo, Volume,
+};
 use egui::Color32;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -283,54 +285,193 @@ pub const MAX_NAME_CHARS: usize = 64;
 /// " RTSS BRTO 0.625 mm". A longer suffix cuts the name, never itself.
 pub const MAX_NAME_FORM_CHARS: usize = 40;
 
-/// Everything that reproduces a phantom exactly: anatomy, grid and CT
-/// settings. Saved and loaded as JSON.
+/// What kind of phantom a recipe builds, with that kind's parameters
+/// (plan-61 §4.2). Saved externally tagged: `"kind": {"Cranial": {…}}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PhantomKind {
+    /// The procedural head and neck (plan 58–60).
+    Cranial(PhantomParams),
+}
+
+impl Default for PhantomKind {
+    fn default() -> Self {
+        PhantomKind::Cranial(PhantomParams::default())
+    }
+}
+
+impl PhantomKind {
+    pub fn tag(&self) -> KindTag {
+        match self {
+            PhantomKind::Cranial(_) => KindTag::Cranial,
+        }
+    }
+}
+
+/// The kinds of phantom, to choose one by (plan-61 §8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KindTag {
+    Cranial,
+    Abdominal,
+    Geometric,
+}
+
+impl KindTag {
+    pub const ALL: [KindTag; 3] = [KindTag::Cranial, KindTag::Abdominal, KindTag::Geometric];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            KindTag::Cranial => "Cranial",
+            KindTag::Abdominal => "Abdominal",
+            KindTag::Geometric => "Geometric",
+        }
+    }
+
+    /// A new recipe of this kind with the kind's defaults; `None` for a
+    /// kind this build cannot make yet.
+    pub fn new_recipe(self, seed: u64) -> Option<PhantomRecipe> {
+        match self {
+            KindTag::Cranial => Some(PhantomRecipe::from_seed(seed)),
+            KindTag::Abdominal | KindTag::Geometric => None,
+        }
+    }
+}
+
+/// Everything that reproduces a phantom exactly: kind and its parameters,
+/// grid and CT settings. Saved and loaded as JSON.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "RecipeFile")]
 pub struct PhantomRecipe {
     /// What the user calls this phantom; empty: none. A label only: it is
     /// not part of the [`fingerprint`](Self::fingerprint).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
-    pub anatomy: PhantomParams,
+    pub kind: PhantomKind,
     pub grid: GridPreset,
     pub ct: CtParams,
 }
 
+/// A recipe as saved: today's layout, or one saved before phantom kinds
+/// existed, whose head parameters sit in `anatomy` (plan-61 §4.2).
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RecipeFile {
+    name: String,
+    kind: Option<PhantomKind>,
+    anatomy: Option<PhantomParams>,
+    grid: GridPreset,
+    ct: CtParams,
+}
+
+impl From<RecipeFile> for PhantomRecipe {
+    fn from(f: RecipeFile) -> Self {
+        Self {
+            name: f.name,
+            kind: f
+                .kind
+                .or(f.anatomy.map(PhantomKind::Cranial))
+                .unwrap_or_default(),
+            grid: f.grid,
+            ct: f.ct,
+        }
+    }
+}
+
+/// The layout a cranial recipe had before phantom kinds, which its
+/// fingerprint keeps hashing: the same head keeps its preview tab and its
+/// deterministic UIDs.
+#[derive(Serialize)]
+struct LegacyCranial<'a> {
+    anatomy: &'a PhantomParams,
+    grid: GridPreset,
+    ct: &'a CtParams,
+}
+
 impl PhantomRecipe {
+    /// A cranial phantom drawn from `seed`.
     pub fn from_seed(seed: u64) -> Self {
         Self {
-            anatomy: PhantomParams::from_seed(seed),
+            kind: PhantomKind::Cranial(PhantomParams::from_seed(seed)),
             ..Self::default()
         }
     }
 
+    /// The head's parameters, for a cranial recipe.
+    pub fn cranial(&self) -> Option<&PhantomParams> {
+        match &self.kind {
+            PhantomKind::Cranial(p) => Some(p),
+        }
+    }
+
+    pub fn cranial_mut(&mut self) -> Option<&mut PhantomParams> {
+        match &mut self.kind {
+            PhantomKind::Cranial(p) => Some(p),
+        }
+    }
+
+    /// A patient name that says what this is: `PHANTOM^SEED_<n>` for a
+    /// head (plan-61 §7.7).
+    pub fn default_patient_name(&self) -> String {
+        match &self.kind {
+            PhantomKind::Cranial(p) => default_patient_name(p.seed),
+        }
+    }
+
+    /// The patient ID that goes with [`default_patient_name`](Self::default_patient_name).
+    pub fn default_patient_id(&self) -> String {
+        match &self.kind {
+            PhantomKind::Cranial(p) => default_patient_id(p.seed),
+        }
+    }
+
+    /// The seed the phantom is drawn from; 0 for a kind with nothing random.
     pub fn seed(&self) -> u64 {
-        self.anatomy.seed
+        match &self.kind {
+            PhantomKind::Cranial(p) => p.seed,
+        }
+    }
+
+    /// Build the phantom: its tree, extent and warnings. Cheap; no render.
+    pub fn build(&self) -> Phantom {
+        match &self.kind {
+            PhantomKind::Cranial(p) => Anatomy::build(p),
+        }
+    }
+
+    /// The version of the kind's model this recipe was made for ("anatomy
+    /// v6"), as it names the model in the form and the exports.
+    pub fn model_version(&self) -> String {
+        match &self.kind {
+            PhantomKind::Cranial(p) => format!("anatomy v{}", p.version),
+        }
     }
 
     /// A short stable fingerprint: the same recipe gives the same phantom.
     /// The name is left out, so renaming a phantom keeps its identity (its
-    /// preview tab, its deterministic UIDs).
+    /// preview tab, its deterministic UIDs). A cranial recipe hashes the
+    /// layout it had before phantom kinds existed, so it keeps its
+    /// fingerprint.
     pub fn fingerprint(&self) -> String {
-        let json = if self.name.is_empty() {
-            serde_json::to_vec(self)
-        } else {
-            serde_json::to_vec(&Self {
-                name: String::new(),
-                ..self.clone()
-            })
+        let json = match &self.kind {
+            PhantomKind::Cranial(anatomy) => serde_json::to_vec(&LegacyCranial {
+                anatomy,
+                grid: self.grid,
+                ct: &self.ct,
+            }),
         }
         .unwrap_or_default();
         hex::encode(&Sha256::digest(&json)[..8])
     }
 
-    /// A fingerprint of the anatomy alone (seed + `PhantomParams`): the same
-    /// head, whatever grid and CT settings it is rendered with. It keys the
-    /// UIDs that stay fixed per phantom (study, frame of reference;
-    /// plan-58 §7.4).
-    pub fn anatomy_fingerprint(&self) -> String {
-        let json = serde_json::to_vec(&self.anatomy).unwrap_or_default();
+    /// A fingerprint of the phantom alone (the kind and its parameters): the
+    /// same phantom, whatever grid and CT settings it is rendered with. It
+    /// keys the UIDs that stay fixed per phantom (study, frame of reference;
+    /// plan-58 §7.4). A cranial recipe hashes its head parameters, as before
+    /// phantom kinds.
+    pub fn phantom_fingerprint(&self) -> String {
+        let json = match &self.kind {
+            PhantomKind::Cranial(anatomy) => serde_json::to_vec(anatomy),
+        }
+        .unwrap_or_default();
         hex::encode(&Sha256::digest(&json)[..8])
     }
 
@@ -375,10 +516,11 @@ impl PhantomRecipe {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
 
-    /// Parse a saved recipe. A recipe saved before the export grid existed
-    /// may name a scanner-like grid (`HeadCt`, `Thick`); it loads with the
-    /// *Preview* internal grid, and that grid comes back as the export preset
-    /// to use.
+    /// Parse a saved recipe, in today's layout or one saved before phantom
+    /// kinds (a cranial recipe). A recipe saved before the export grid
+    /// existed may name a scanner-like grid (`HeadCt`, `Thick`); it loads
+    /// with the *Preview* internal grid, and that grid comes back as the
+    /// export preset to use.
     pub fn from_json(text: &str) -> Result<(Self, Option<ExportGrid>), String> {
         let bad = |e: serde_json::Error| format!("not a phantom recipe: {e}");
         let mut value: serde_json::Value = serde_json::from_str(text).map_err(bad)?;
@@ -390,20 +532,26 @@ impl PhantomRecipe {
             value["grid"] = serde_json::to_value(GridPreset::Preview).map_err(bad)?;
         }
         let mut recipe: Self = serde_json::from_value(value).map_err(bad)?;
-        recipe.anatomy.metastases.clamp();
+        if let Some(p) = recipe.cranial_mut() {
+            p.metastases.clamp();
+        }
         Ok((recipe, legacy))
     }
 
-    /// Mark a recipe from an older anatomy as rendered by this build's. The
-    /// head it gives differs from the one it was saved with (fields added
-    /// since take their defaults), so the old version is returned for the
-    /// user to be told; `None` when it already matches.
-    pub fn upgrade_anatomy(&mut self) -> Option<u32> {
-        let old = self.anatomy.version;
-        (old != phantom::anatomy::ANATOMY_VERSION).then(|| {
-            self.anatomy.version = phantom::anatomy::ANATOMY_VERSION;
-            old
-        })
+    /// Mark a recipe from an older model of its kind as rendered by this
+    /// build's. The phantom it gives differs from the one it was saved with
+    /// (fields added since take their defaults), so the old version is
+    /// returned for the user to be told; `None` when it already matches.
+    pub fn upgrade_model(&mut self) -> Option<u32> {
+        match &mut self.kind {
+            PhantomKind::Cranial(p) => {
+                let old = p.version;
+                (old != phantom::anatomy::ANATOMY_VERSION).then(|| {
+                    p.version = phantom::anatomy::ANATOMY_VERSION;
+                    old
+                })
+            }
+        }
     }
 }
 
@@ -507,11 +655,16 @@ impl PhantomExportSettings {
         }
     }
 
-    /// Clearly synthetic patient identity for a seed.
+    /// Clearly synthetic patient identity for a cranial phantom's seed.
     pub fn for_seed(seed: u64) -> Self {
+        Self::for_recipe(&PhantomRecipe::from_seed(seed))
+    }
+
+    /// The defaults for `recipe`, with its kind's synthetic patient.
+    pub fn for_recipe(recipe: &PhantomRecipe) -> Self {
         Self {
-            patient_name: default_patient_name(seed),
-            patient_id: default_patient_id(seed),
+            patient_name: recipe.default_patient_name(),
+            patient_id: recipe.default_patient_id(),
             signed_pixels: false,
             export_grid: ExportGrid::Internal,
             geometry: ExportGeometry::Axial,
@@ -922,10 +1075,39 @@ mod tests {
     #[test]
     fn old_recipes_are_upgraded_and_reported() {
         let mut r = PhantomRecipe::from_seed(3);
-        assert_eq!(r.upgrade_anatomy(), None);
-        r.anatomy.version = 1;
+        assert_eq!(r.upgrade_model(), None);
+        r.cranial_mut().unwrap().version = 1;
         let mut loaded = PhantomRecipe::from_json(&r.to_json()).unwrap().0;
-        assert_eq!(loaded.upgrade_anatomy(), Some(1));
-        assert_eq!(loaded.anatomy.version, phantom::anatomy::ANATOMY_VERSION);
+        assert_eq!(loaded.upgrade_model(), Some(1));
+        assert_eq!(
+            loaded.cranial().unwrap().version,
+            phantom::anatomy::ANATOMY_VERSION
+        );
+    }
+
+    /// Plan-61 G0: a recipe saved before phantom kinds (its head in
+    /// `anatomy`) loads as a cranial recipe with the fingerprints it had,
+    /// so its preview tab and deterministic UIDs stay. Saved again, it uses
+    /// the `kind` layout and still loads to the same recipe.
+    #[test]
+    fn recipes_saved_before_kinds_load_as_cranial() {
+        let old = include_str!("testdata/phantom_recipe_cranial_v1.json");
+        assert!(old.contains("\"anatomy\"") && !old.contains("\"kind\""));
+        let (r, legacy) = PhantomRecipe::from_json(old).unwrap();
+        assert_eq!(legacy, None);
+        assert_eq!(r, PhantomRecipe::from_seed(17));
+        assert!(matches!(r.kind, PhantomKind::Cranial(_)));
+        // Recorded before the refactor.
+        assert_eq!(r.fingerprint(), "35a782a5410104a1");
+        assert_eq!(r.phantom_fingerprint(), "0bf758aae7e13264");
+        assert_eq!(
+            PhantomRecipe::from_seed(0).fingerprint(),
+            "d7c7592330a788d1"
+        );
+        let json = r.to_json();
+        assert!(json.contains("\"kind\"") && json.contains("\"Cranial\""));
+        assert!(!json.contains("\"anatomy\""));
+        assert!(!json.contains("supersample"), "Auto is not written");
+        assert_eq!(PhantomRecipe::from_json(&json).unwrap().0, r);
     }
 }

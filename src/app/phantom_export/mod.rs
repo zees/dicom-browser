@@ -20,7 +20,7 @@ use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_object::{DefaultDicomObject, FileMetaTableBuilder, InMemDicomObject};
 use log::{info, warn};
 use phantom::glam::DVec3;
-use phantom::{Anatomy, CtRenderer, Grid, RenderError, Volume, render_labels, roi_masks};
+use phantom::{CtRenderer, Grid, Phantom, RenderError, Volume, render_labels};
 use sha2::{Digest, Sha256};
 
 use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
@@ -135,7 +135,7 @@ const TAG_CODE_MEANING: Tag = Tag(0x0008, 0x0104);
 /// `sha256(key ‖ role ‖ index)`, the scheme `dicomhelper::deident::uids`
 /// uses (plan-58 §7.4).
 ///
-/// Two keys. Study and frame of reference take the *phantom* key (anatomy +
+/// Two keys. Study and frame of reference take the *phantom* key (phantom +
 /// patient ID), so every export of one phantom lands in the same study and
 /// frame of reference. Series and instances take the *series* key (phantom
 /// key + recipe + export grid + geometry + profile + the other export settings
@@ -158,7 +158,7 @@ impl ExportUids {
     pub fn new(recipe: &PhantomRecipe, settings: &PhantomExportSettings, salt: u128) -> Self {
         let phantom: [u8; 32] = Sha256::new()
             .chain_update("phantom")
-            .chain_update(recipe.anatomy_fingerprint())
+            .chain_update(recipe.phantom_fingerprint())
             .chain_update(settings.patient_id.as_bytes())
             .finalize()
             .into();
@@ -309,7 +309,8 @@ pub(super) struct Header<'a> {
     /// The name, or "Phantom seed N".
     title: String,
     fingerprint: String,
-    anatomy_version: u32,
+    /// "anatomy v6": the model of the phantom's kind that built it.
+    model_version: String,
     date: String,
     time: String,
 }
@@ -328,7 +329,7 @@ impl<'a> Header<'a> {
             name: recipe.dicom_name(),
             title: recipe.title(),
             fingerprint: recipe.fingerprint(),
-            anatomy_version: recipe.anatomy.version,
+            model_version: recipe.model_version(),
             date: now.format("%Y%m%d").to_string(),
             time: now.format("%H%M%S").to_string(),
         }
@@ -418,7 +419,7 @@ impl<'a> Header<'a> {
             VR::LO,
             strs([
                 format!("dicom-browser {}", env!("CARGO_PKG_VERSION")),
-                format!("anatomy v{}", self.anatomy_version),
+                self.model_version.clone(),
             ]),
         );
         put(o, TAG_STUDY_INSTANCE_UID, VR::UI, text(&self.uids.study));
@@ -744,8 +745,8 @@ pub(super) fn run_export(
     };
 
     progress("Rendering", 0.0);
-    let anatomy = Anatomy::build(&recipe.anatomy);
-    let (internal, grid) = grids_of(&recipe, &settings, &anatomy);
+    let phantom = recipe.build();
+    let (internal, grid) = grids_of(&recipe, &settings, &phantom);
     let on_render = |f: f32| {
         if cancel.load(Ordering::Relaxed) {
             return std::ops::ControlFlow::Break(());
@@ -753,7 +754,7 @@ pub(super) fn run_export(
         progress("Rendering", f * RENDER_SHARE);
         std::ops::ControlFlow::Continue(())
     };
-    let out = match CtRenderer::new(recipe.ct.clone()).render(&anatomy, &grid, Some(&on_render)) {
+    let out = match CtRenderer::new(recipe.ct.clone()).render(&phantom, &grid, Some(&on_render)) {
         Ok(out) => out,
         Err(RenderError::Cancelled) => return,
         Err(e) => {
@@ -775,8 +776,7 @@ pub(super) fn run_export(
         progress("Deriving structures", RENDER_SHARE);
         // The SEG and BRTO contours follow the CT; HDSS contours the
         // internal labels, rendered here without HU.
-        let export_masks =
-            (settings.include_seg || !hdss).then(|| roi_masks(&out.labels, &out.structures));
+        let export_masks = (settings.include_seg || !hdss).then(|| phantom.roi_masks(&out.labels));
         if settings.include_seg
             && let Some(masks) = &export_masks
         {
@@ -791,7 +791,7 @@ pub(super) fn run_export(
                     progress("Internal labels", RENDER_SHARE + f * DERIVE_SHARE);
                     std::ops::ControlFlow::Continue(())
                 };
-                let labels = match render_labels(&anatomy, &internal, Some(&on_labels)) {
+                let labels = match render_labels(&phantom, &internal, Some(&on_labels)) {
                     Ok(labels) => labels,
                     Err(RenderError::Cancelled) => return,
                     Err(e) => {
@@ -800,7 +800,7 @@ pub(super) fn run_export(
                     }
                 };
                 progress("Deriving structures", RENDER_SHARE + DERIVE_SHARE);
-                let masks = roi_masks(&labels, &out.structures);
+                let masks = phantom.roi_masks(&labels);
                 rtstruct::build(
                     &header,
                     &ct,
@@ -866,9 +866,9 @@ pub(super) fn run_export(
 fn grids_of(
     recipe: &PhantomRecipe,
     settings: &PhantomExportSettings,
-    anatomy: &Anatomy,
+    phantom: &Phantom,
 ) -> (Grid, Grid) {
-    let bounds = anatomy.bounds();
+    let bounds = phantom.bounds();
     let internal = recipe.grid.grid(&bounds);
     let export = settings
         .export_grid
@@ -1010,18 +1010,18 @@ mod tests {
     use crate::config::FileSystemConfig;
     use crate::model::SliceOrigin;
     use phantom::glam::DMat3;
-    use phantom::{CtOutput, CtParams, Grid, PhantomParams};
+    use phantom::{CtOutput, CtParams, Grid, PhantomParams, roi_masks};
 
-    fn render(grid_of: impl Fn(&Anatomy) -> Grid) -> (PhantomRecipe, CtOutput) {
+    fn render(grid_of: impl Fn(&Phantom) -> Grid) -> (PhantomRecipe, CtOutput) {
         let recipe = PhantomRecipe::from_seed(3);
-        let anatomy = Anatomy::build(&recipe.anatomy);
+        let phantom = recipe.build();
         let out = CtRenderer::new(CtParams::default())
-            .render(&anatomy, &grid_of(&anatomy), None)
+            .render(&phantom, &grid_of(&phantom), None)
             .unwrap();
         (recipe, out)
     }
 
-    fn coarse(a: &Anatomy) -> Grid {
+    fn coarse(a: &Phantom) -> Grid {
         Grid::iso(&a.bounds(), 4.0)
     }
 
@@ -1524,7 +1524,7 @@ mod tests {
         use phantom::anatomy::{Metastases, Metastasis, MetastasisMode};
 
         let mut recipe = PhantomRecipe::from_seed(3);
-        recipe.anatomy.metastases = Metastases {
+        recipe.cranial_mut().unwrap().metastases = Metastases {
             mode: MetastasisMode::Defined,
             defined: vec![
                 Metastasis {
@@ -1542,7 +1542,7 @@ mod tests {
             ],
             ..Metastases::default()
         };
-        let anatomy = Anatomy::build(&recipe.anatomy);
+        let anatomy = recipe.build();
         assert!(anatomy.warnings().is_empty(), "{:?}", anatomy.warnings());
         let out = CtRenderer::new(CtParams::default())
             .render(&anatomy, &Grid::iso(&anatomy.bounds(), 2.0), None)
@@ -1705,7 +1705,7 @@ mod tests {
     #[test]
     fn hdss_contours_lie_on_the_internal_planes() {
         let recipe = PhantomRecipe::from_seed(3);
-        let anatomy = Anatomy::build(&recipe.anatomy);
+        let anatomy = recipe.build();
         let bounds = anatomy.bounds();
         let internal = Grid::iso(&bounds, 2.0);
         let mut ct_grid = Grid::iso(&bounds, 4.0);
@@ -1863,7 +1863,7 @@ mod tests {
         use crate::model::phantom::{ExportGeometry, ExportGrid};
 
         let recipe = PhantomRecipe::from_seed(3);
-        let anatomy = Anatomy::build(&recipe.anatomy);
+        let anatomy = recipe.build();
         let bounds = anatomy.bounds();
         let internal = Grid::iso(&bounds, 4.0);
         let settings = PhantomExportSettings {
@@ -1953,7 +1953,7 @@ mod tests {
         use crate::model::phantom::{ExportGeometry, ExportGrid};
 
         let recipe = PhantomRecipe::from_seed(3);
-        let anatomy = Anatomy::build(&recipe.anatomy);
+        let anatomy = recipe.build();
         let bounds = anatomy.bounds();
         let internal = Grid::iso(&bounds, 4.0);
         let settings = PhantomExportSettings {
@@ -2077,7 +2077,7 @@ mod tests {
         assert_ne!(c.series, d.series);
         // Another recipe never shares deterministic UIDs either.
         let other = PhantomRecipe {
-            anatomy: PhantomParams::from_seed(4),
+            kind: crate::model::phantom::PhantomKind::Cranial(PhantomParams::from_seed(4)),
             ..recipe
         };
         assert_ne!(ExportUids::for_export(&other, &det).series, a.series);
@@ -2186,7 +2186,7 @@ mod tests {
         use crate::model::phantom::{ExportGrid, GridPreset};
 
         let recipe = PhantomRecipe::from_seed(3);
-        let anatomy = Anatomy::build(&recipe.anatomy);
+        let anatomy = recipe.build();
         let internal = GridPreset::Preview.grid(&anatomy.bounds());
         let g = |export_grid| {
             let s = PhantomExportSettings {
@@ -2238,7 +2238,7 @@ mod tests {
             ExportEvent::Progress { .. } => None,
         });
 
-        let bounds = Anatomy::build(&recipe.anatomy).bounds();
+        let bounds = recipe.build().bounds();
         let internal = recipe.grid.grid(&bounds);
         let files: Vec<PathBuf> = walk(&dir);
         assert_eq!(Some(files.len()), written);

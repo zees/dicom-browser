@@ -18,8 +18,9 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::aabb::Aabb;
+use crate::model::Phantom;
 use crate::rng::SplitMix64;
-use crate::tree::{StructureInfo, StructureTree};
+use crate::tree::StructureTree;
 
 pub use brain::CortexParams;
 pub use head::tooth_bit;
@@ -216,58 +217,20 @@ pub fn place_lesions(params: &PhantomParams) -> (Vec<Lesion>, Vec<String>) {
 /// Step of the coarse sampling that finds the head's extent, mm.
 const BOUNDS_STEP_MM: f32 = 3.0;
 
-/// A built head: the structure tree plus the field of view it fills.
-pub struct Anatomy {
-    params: PhantomParams,
-    tree: StructureTree,
-    bounds: Aabb,
-    lesions: Vec<Lesion>,
-    warnings: Vec<String>,
-}
+/// The head's builder: parameters in, [`Phantom`] out.
+pub struct Anatomy;
 
 impl Anatomy {
     /// Build the SDF tree and find its extent. Cheap: a coarse sampling, no
-    /// rendering.
-    pub fn build(params: &PhantomParams) -> Self {
+    /// rendering. The region worth rendering is the whole head down to the
+    /// inferior edge of the field of view, with a few mm of air around it.
+    pub fn build(params: &PhantomParams) -> Phantom {
         let (lesions, warnings) = place_lesions(params);
         let tree = StructureTree::build(vec![head::head(params, &lesions)]);
         let bounds = sampled_bounds(&tree, params.fov_inferior_mm);
-        Self {
-            params: params.clone(),
-            tree,
-            bounds,
-            lesions,
-            warnings,
-        }
-    }
-
-    /// The metastases as placed, in ROI order (`GTV1` first).
-    pub fn lesions(&self) -> &[Lesion] {
-        &self.lesions
-    }
-
-    /// What the user should know about how the anatomy came out ("Placed 8
-    /// of 10 metastases").
-    pub fn warnings(&self) -> &[String] {
-        &self.warnings
-    }
-
-    pub fn params(&self) -> &PhantomParams {
-        &self.params
-    }
-
-    pub fn tree(&self) -> &StructureTree {
-        &self.tree
-    }
-
-    pub fn structures(&self) -> &[StructureInfo] {
-        self.tree.structures()
-    }
-
-    /// The region worth rendering: the whole head down to the inferior edge
-    /// of the field of view, with a few mm of air around it.
-    pub fn bounds(&self) -> Aabb {
-        self.bounds
+        Phantom::new(tree, bounds, params.seed)
+            .with_lesions(lesions)
+            .with_warnings(warnings)
     }
 }
 
@@ -520,7 +483,8 @@ mod tests {
 
     #[test]
     fn landmarks_land_in_the_right_structures() {
-        let a = Anatomy::build(&PhantomParams::default());
+        let params = PhantomParams::default();
+        let a = Anatomy::build(&params);
         let t = a.tree();
         let key = |p: Vec3| {
             t.info(t.label_at(p))
@@ -611,7 +575,7 @@ mod tests {
         assert!(key(Vec3::new(0.0, 9.0, -79.0)).starts_with("c1"));
         // Soft tissue and viscera scale with the neck's girth.
         let soft =
-            |x: f32, y: f32, z: f32| key(neck::soft_tissue_point(a.params(), Vec3::new(x, y, z)));
+            |x: f32, y: f32, z: f32| key(neck::soft_tissue_point(&params, Vec3::new(x, y, z)));
         assert_eq!(soft(0.0, -4.5, -100.0), "pharynx");
         assert_eq!(soft(0.0, -20.0, -132.0), "larynx_air");
         assert_eq!(soft(0.0, -16.0, -185.0), "tracheal_air");
@@ -634,9 +598,10 @@ mod tests {
     #[test]
     fn the_neck_is_connected() {
         for seed in [0, 1] {
-            let a = Anatomy::build(&PhantomParams::from_seed(seed));
+            let params = PhantomParams::from_seed(seed);
+            let a = Anatomy::build(&params);
             let t = a.tree();
-            let s = Vec3::from(a.params().head_scale);
+            let s = Vec3::from(params.head_scale);
             let at = |p: Vec3| {
                 t.info(t.label_at(p))
                     .map_or("outside".to_owned(), |i| i.key.clone())
@@ -662,7 +627,7 @@ mod tests {
                 Vec3::new(0.0, -16.0, -185.0),
                 Vec3::new(0.0, -12.0, -240.0),
             ] {
-                let k = at(neck::soft_tissue_point(a.params(), p));
+                let k = at(neck::soft_tissue_point(&params, p));
                 assert!(air.contains(&k.as_str()), "seed {seed}: {p} is {k}");
             }
         }

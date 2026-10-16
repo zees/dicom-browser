@@ -756,7 +756,7 @@ own commit. 👁 = manual GUI check by the user.
 
 | Step | Content | Done when |
 |---|---|---|
-| G0 | `Phantom` (§4.1), `PhantomKind` in the recipe with legacy load (§4.2), `RoiRule`, fixed HU, `Kernel::None`, `Supersample` (§4.3–4.4). Tab gets the kind selector with only *Cranial* enabled | Cranial hashes and fingerprints unchanged; old recipes load |
+| G0 ✅ | `Phantom` (§4.1), `PhantomKind` in the recipe with legacy load (§4.2), `RoiRule`, fixed HU, `Kernel::None`, `Supersample` (§4.3–4.4). Tab gets the kind selector with only *Cranial* enabled | Cranial hashes and fingerprints unchanged; old recipes load |
 | G1 | New SDF primitives; `geometric.rs` (§5.1–5.3); `Own` ROI masks | Shape tests, overlap tests, partial-volume test |
 | G2 👁 | Geometric section of the tab (§8), templates, preview, auto window | Shapes appear where entered, overlaps resolve by order, every ROI whole |
 | G3 | `.vct.json` import/export | Round trip; virtual-ct sample imports |
@@ -858,3 +858,42 @@ Still to settle during implementation:
 - The SEG codes for geometric shapes (§7.7), checked against the standard.
 - Whether the cranial GTVs get a per-lesion dose like the geometric shapes
   (v1: 1 Gy each, §7.5).
+
+---
+
+## 13. What the code does (implementation notes)
+
+### 13.1 G0 (kind-independent phantom)
+
+- **`phantom::Phantom`** (`model.rs`): tree, bounds, seed, warnings,
+  lesions. `Anatomy` is a unit builder: `Anatomy::build(&PhantomParams) ->
+  Phantom`. The renderer, `render_labels` and `Phantom::roi_masks` take
+  `&Phantom`. The pose (§4.1) is not there yet; it comes with X4.
+- **`StructureInfo`** gained `roi_rule: RoiRule` (`Subtree` default, `Own`)
+  and `hu: Option<f32>`, both `#[serde(default)]`. `Node::own_roi()` /
+  `Node::hu()` set them; the tree builder refuses `Own` on anything but a
+  top-level node with its own SDF. `Phantom::roi_masks` evaluates `Own`
+  from G1 on; in G0 it is the plain subtree rule.
+- **Sampler**: a per-label fixed HU bypasses the tissue table and the
+  per-voxel tissue cache (a fixed label never enters the cache, so the sum
+  order for the head is unchanged). `Kernel::None` (σ 0, `NONE`) and
+  `CtParams::supersample` (`Auto` / `Regular(n)`: n³, no jitter) are new;
+  `supersample` is not serialised while `Auto`.
+- **Recipe**: `PhantomRecipe { name, kind: PhantomKind, grid, ct }`, kind
+  externally tagged. Deserialisation goes through `RecipeFile`, which takes
+  a legacy `anatomy` as `Cranial`. `fingerprint()` hashes the legacy layout
+  for a cranial recipe; `phantom_fingerprint()` (was
+  `anatomy_fingerprint`) hashes the kind's parameters, for a head its
+  `PhantomParams` as before. `upgrade_model()` is per kind, `model_version()`
+  names the model ("anatomy v6") for the form and SoftwareVersions.
+- **Tab**: a *Kind* row (Cranial; the others disabled until they exist),
+  per-kind recipes stashed while another kind is shown (name shared), the
+  cranial form in `ui/phantom_tab/cranial.rs`, a *Partial volume* row
+  (Adaptive / Regular n³), kernel *None*. Patient defaults come from the
+  recipe (`default_patient_name/id`) and follow kind and seed changes until
+  edited.
+- Tests: `cranial_renders_are_unchanged` (HU and label hashes at 4 mm for
+  seeds 0 and 1, recorded before the refactor),
+  `recipes_saved_before_kinds_load_as_cranial` (a recipe saved before G0,
+  `src/model/testdata/phantom_recipe_cranial_v1.json`, loads with both
+  fingerprints as recorded).

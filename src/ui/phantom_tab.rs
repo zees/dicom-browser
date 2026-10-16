@@ -1,5 +1,6 @@
-//! *Tools → Generate Phantom…* (plan-58 §6.1): the form that sets up a
-//! synthetic head phantom, opens it in an MPR tab and exports it as DICOM.
+//! *Tools → Generate Phantom…* (plan-58 §6.1, plan-61 §8): the form that
+//! sets up a synthetic phantom of one of the kinds, opens it in an MPR tab
+//! and exports it as DICOM.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,13 +8,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 
 use egui::RichText;
-use phantom::{Kernel, PhantomParams};
+use phantom::{Kernel, Supersample};
 
 use crate::model::phantom::{
-    ExportGeometry, ExportGrid, GridPreset, MAX_NAME_FORM_CHARS, PhantomExportSettings,
-    PhantomRecipe, StructureSetProfile, default_patient_id, default_patient_name,
+    ExportGeometry, ExportGrid, GridPreset, KindTag, MAX_NAME_FORM_CHARS, PhantomExportSettings,
+    PhantomRecipe, StructureSetProfile,
 };
 
+mod cranial;
 mod metastases;
 
 /// Seeds the dice draws stay below this, so names like `PHANTOM^SEED_123456`
@@ -82,6 +84,10 @@ enum ExportState {
 
 pub struct PhantomTab {
     pub recipe: PhantomRecipe,
+    /// The other kinds' recipes while another kind is shown, so switching
+    /// back and forth loses no edits (plan-61 §8). Their names are unused:
+    /// the name is shared.
+    other_kinds: Vec<PhantomRecipe>,
     /// Noise σ to restore when the checkbox is switched back on.
     noise_sigma_when_on: f32,
     /// Outcome of the last recipe load or save.
@@ -91,7 +97,7 @@ pub struct PhantomTab {
     export_state: ExportState,
     export_rx: Option<Receiver<ExportEvent>>,
     export_cancel: Arc<AtomicBool>,
-    metastases: metastases::MetastasisForm,
+    cranial: cranial::CranialForm,
 }
 
 impl Drop for PhantomTab {
@@ -108,34 +114,70 @@ impl Default for PhantomTab {
 }
 
 impl PhantomTab {
-    /// A form with a random seed.
+    /// A form for a cranial phantom with a random seed.
     pub fn new() -> Self {
         let recipe = PhantomRecipe::from_seed(random_seed());
         Self {
             noise_sigma_when_on: recipe.ct.noise_sigma_hu.max(DEFAULT_NOISE_HU),
-            export: PhantomExportSettings::for_seed(recipe.seed()),
+            export: PhantomExportSettings::for_recipe(&recipe),
             recipe,
+            other_kinds: Vec::new(),
             status: None,
             destination: DestinationKind::Folder,
             export_state: ExportState::Idle,
             export_rx: None,
             export_cancel: Arc::new(AtomicBool::new(false)),
-            metastases: Default::default(),
+            cranial: Default::default(),
         }
     }
 
-    /// Switch to another seed's anatomy. A patient name or id still at the
-    /// old seed's default follows the seed; an edited one stays. The
-    /// metastases stay: they are not drawn from the seed.
+    /// Show `recipe` instead of the current one. A patient name or ID still
+    /// at the old recipe's default follows the new one's; an edited one
+    /// stays.
+    fn replace_recipe(&mut self, recipe: PhantomRecipe) {
+        if self.export.patient_name == self.recipe.default_patient_name() {
+            self.export.patient_name = recipe.default_patient_name();
+        }
+        if self.export.patient_id == self.recipe.default_patient_id() {
+            self.export.patient_id = recipe.default_patient_id();
+        }
+        if recipe.ct.noise_sigma_hu > 0.0 {
+            self.noise_sigma_when_on = recipe.ct.noise_sigma_hu;
+        }
+        self.recipe = recipe;
+    }
+
+    /// Switch to another kind's seed. The metastases stay: they are not
+    /// drawn from the seed.
     fn set_seed(&mut self, seed: u64) {
-        let old = self.recipe.seed();
-        if self.export.patient_name == default_patient_name(old) {
-            self.export.patient_name = default_patient_name(seed);
+        let mut recipe = self.recipe.clone();
+        if let Some(p) = recipe.cranial_mut() {
+            *p = cranial::from_seed_keeping_metastases(seed, p);
         }
-        if self.export.patient_id == default_patient_id(old) {
-            self.export.patient_id = default_patient_id(seed);
+        self.replace_recipe(recipe);
+    }
+
+    /// Show the form of another kind: its last state in this tab, or its
+    /// defaults. The name stays.
+    fn switch_kind(&mut self, tag: KindTag) {
+        if self.recipe.kind.tag() == tag {
+            return;
         }
-        self.recipe.anatomy = from_seed_keeping_metastases(seed, &self.recipe.anatomy);
+        let next = match self.other_kinds.iter().position(|r| r.kind.tag() == tag) {
+            Some(i) => self.other_kinds.remove(i),
+            None => match tag.new_recipe(random_seed()) {
+                Some(r) => r,
+                None => return,
+            },
+        };
+        let next = PhantomRecipe {
+            name: self.recipe.name.clone(),
+            ..next
+        };
+        let current = self.recipe.clone();
+        self.replace_recipe(next);
+        self.other_kinds.push(current);
+        self.status = None;
     }
 
     pub fn context_label(&self) -> String {
@@ -144,7 +186,9 @@ impl PhantomTab {
 
     pub fn show_inline(&mut self, ui: &mut egui::Ui) -> Option<PhantomRequest> {
         self.poll_export(ui.ctx());
-        self.metastases.poll(&self.recipe.anatomy, ui.ctx());
+        if let Some(p) = self.recipe.cranial() {
+            self.cranial.poll(p, ui.ctx());
+        }
         let mut request = None;
         egui::ScrollArea::vertical()
             .id_salt("phantom_tab")
@@ -152,21 +196,20 @@ impl PhantomTab {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong("Generate Phantom");
-                    ui.weak("Synthetic head CT — not patient data");
+                    ui.weak("Synthetic CT — not patient data");
                 });
                 ui.add_space(4.0);
 
+                self.kind_row(ui);
                 self.name_row(ui);
-                self.seed_row(ui);
-                ui.add_space(4.0);
-                egui::CollapsingHeader::new("Anatomy parameters")
-                    .id_salt("phantom_anatomy")
-                    .default_open(false)
-                    .show(ui, |ui| anatomy_grid(ui, &mut self.recipe.anatomy));
-                egui::CollapsingHeader::new("Brain metastases")
-                    .id_salt("phantom_metastases")
-                    .default_open(false)
-                    .show(ui, |ui| self.metastases.show(ui, &mut self.recipe.anatomy));
+                let mut new_seed = None;
+                if let Some(p) = self.recipe.cranial_mut() {
+                    new_seed = self.cranial.show(ui, p);
+                }
+                if let Some(seed) = new_seed {
+                    self.set_seed(seed);
+                    self.status = None;
+                }
                 ui.add_space(4.0);
                 self.acquisition_grid(ui);
 
@@ -207,18 +250,47 @@ impl PhantomTab {
                     });
                 ui.add_space(4.0);
                 ui.weak(format!(
-                    "Anatomy v{} · recipe {}",
-                    self.recipe.anatomy.version,
+                    "{} · recipe {}",
+                    capitalized(&self.recipe.model_version()),
                     self.recipe.fingerprint()
                 ));
             });
         request
     }
 
+    /// *Kind*: what to generate. A kind this build cannot make yet is shown
+    /// disabled.
+    fn kind_row(&mut self, ui: &mut egui::Ui) {
+        let current = self.recipe.kind.tag();
+        let mut chosen = None;
+        ui.horizontal(|ui| {
+            ui.label("Kind");
+            for tag in KindTag::ALL {
+                let available = tag.new_recipe(0).is_some();
+                let response = ui
+                    .add_enabled(
+                        available,
+                        egui::Button::selectable(current == tag, tag.label()),
+                    )
+                    .on_disabled_hover_text("Not available yet");
+                if response.clicked() {
+                    chosen = Some(tag);
+                }
+            }
+        });
+        if let Some(tag) = chosen {
+            self.switch_kind(tag);
+        }
+    }
+
     fn name_row(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label("Name");
-            let hint = format!("Phantom seed {}", self.recipe.seed());
+            let hint = PhantomRecipe {
+                name: String::new(),
+                ..self.recipe.clone()
+            }
+            .title();
             ui.add(
                 egui::TextEdit::singleline(&mut self.recipe.name)
                     .id_salt("phantom_name")
@@ -231,37 +303,6 @@ impl PhantomTab {
                  descriptions of an export and saved with the recipe. It does not \
                  change the phantom.",
             );
-        });
-    }
-
-    fn seed_row(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Seed");
-            let mut seed = self.recipe.seed();
-            let changed = ui
-                .add(egui::DragValue::new(&mut seed).speed(1.0))
-                .on_hover_text("Every value of the anatomy is drawn from this seed")
-                .changed();
-            let rolled = ui.button("🎲").on_hover_text("New random seed").clicked();
-            if rolled {
-                seed = random_seed();
-            }
-            if changed || rolled {
-                self.set_seed(seed);
-                self.status = None;
-            }
-            let pristine =
-                self.recipe.anatomy == from_seed_keeping_metastases(seed, &self.recipe.anatomy);
-            if ui
-                .add_enabled(!pristine, egui::Button::new("Reset parameters"))
-                .on_hover_text("Discard edited parameters and use the seed's values")
-                .clicked()
-            {
-                self.recipe.anatomy = from_seed_keeping_metastases(seed, &self.recipe.anatomy);
-            }
-            if !pristine {
-                ui.weak("(parameters edited)");
-            }
         });
     }
 
@@ -317,6 +358,37 @@ impl PhantomTab {
                     );
                 });
                 ui.end_row();
+
+                ui.label("Partial volume");
+                ui.horizontal(|ui| {
+                    let ss = &mut self.recipe.ct.supersample;
+                    ui.radio_value(ss, Supersample::Auto, "Adaptive")
+                        .on_hover_text(
+                            "2 × 2 samples in-plane and as many through the slice as \
+                             keep them about as dense, slightly jittered",
+                        );
+                    let regular = matches!(ss, Supersample::Regular(_));
+                    if ui
+                        .radio(regular, "Regular")
+                        .on_hover_text(
+                            "n³ samples on a regular lattice without jitter, as \
+                             virtual-ct samples",
+                        )
+                        .clicked()
+                        && !regular
+                    {
+                        *ss = Supersample::Regular(4);
+                    }
+                    if let Supersample::Regular(n) = ss {
+                        ui.add(
+                            egui::DragValue::new(n)
+                                .range(1..=8)
+                                .prefix("n = ")
+                                .suffix("³"),
+                        );
+                    }
+                });
+                ui.end_row();
             });
     }
 
@@ -332,12 +404,16 @@ impl PhantomTab {
                 .map_err(|e| format!("Reading {}: {e}", path.display()))
                 .and_then(|text| PhantomRecipe::from_json(&text))
                 .map(|(mut recipe, legacy_grid)| {
-                    if recipe.ct.noise_sigma_hu > 0.0 {
-                        self.noise_sigma_when_on = recipe.ct.noise_sigma_hu;
+                    let upgraded = recipe.upgrade_model();
+                    let before = recipe.model_version();
+                    // Another kind's form state goes to the stash.
+                    if recipe.kind.tag() != self.recipe.kind.tag() {
+                        let current = self.recipe.clone();
+                        self.other_kinds
+                            .retain(|r| r.kind.tag() != recipe.kind.tag());
+                        self.other_kinds.push(current);
                     }
-                    let upgraded = recipe.upgrade_anatomy();
-                    self.set_seed(recipe.seed());
-                    self.recipe = recipe;
+                    self.replace_recipe(recipe);
                     let mut msg = format!("Loaded {}.", path.display());
                     if let Some(grid) = legacy_grid {
                         self.export.export_grid = grid;
@@ -349,8 +425,8 @@ impl PhantomTab {
                     }
                     if let Some(old) = upgraded {
                         msg += &format!(
-                            " It was made with anatomy v{old}; this version builds \
-                             a different head from it."
+                            " It was made with v{old}; this version ({before}) \
+                             builds a different phantom from it."
                         );
                     }
                     msg
@@ -372,6 +448,14 @@ impl PhantomTab {
                 .map_err(|e| format!("Writing {}: {e}", path.display())),
         );
     }
+}
+
+/// "anatomy v6" → "Anatomy v6".
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
 }
 
 impl PhantomTab {
@@ -702,203 +786,10 @@ fn kernel_label(k: Kernel) -> &'static str {
         Kernel::Soft => "Soft (σ 0.7 mm)",
         Kernel::Standard => "Standard (σ 0.5 mm)",
         Kernel::Bone => "Bone (σ 0.3 mm)",
+        Kernel::None => "None (no blur)",
     }
 }
 
-/// The seed's anatomy with the metastases of `current`.
-fn from_seed_keeping_metastases(seed: u64, current: &PhantomParams) -> PhantomParams {
-    PhantomParams {
-        metastases: current.metastases.clone(),
-        ..PhantomParams::from_seed(seed)
-    }
-}
-
-fn random_seed() -> u64 {
+pub(super) fn random_seed() -> u64 {
     uuid::Uuid::new_v4().as_u64_pair().0 % DICE_SEEDS
-}
-
-/// One editable row per anatomy parameter.
-fn anatomy_grid(ui: &mut egui::Ui, p: &mut PhantomParams) {
-    fn row(
-        ui: &mut egui::Ui,
-        label: &str,
-        value: &mut f32,
-        range: std::ops::RangeInclusive<f32>,
-        suffix: &str,
-    ) {
-        ui.label(label);
-        let span = range.end() - range.start();
-        ui.add(
-            egui::DragValue::new(value)
-                .range(range)
-                .speed(span / 300.0)
-                .max_decimals(2)
-                .suffix(suffix),
-        );
-        ui.end_row();
-    }
-    egui::Grid::new("phantom_anatomy_grid")
-        .num_columns(2)
-        .spacing([12.0, 4.0])
-        .striped(true)
-        .show(ui, |ui| {
-            let [lr, ap, si] = &mut p.head_scale;
-            row(ui, "Head width (L–R)", lr, 0.85..=1.15, " ×");
-            row(ui, "Head length (A–P)", ap, 0.85..=1.15, " ×");
-            row(ui, "Head height (S–I)", si, 0.85..=1.15, " ×");
-            row(
-                ui,
-                "Skull thickness",
-                &mut p.skull_thickness_mm,
-                3.0..=12.0,
-                " mm",
-            );
-            row(ui, "Diploë fraction", &mut p.diploe_fraction, 0.2..=0.7, "");
-            row(
-                ui,
-                "Scalp thickness",
-                &mut p.scalp_thickness_mm,
-                2.0..=12.0,
-                " mm",
-            );
-            row(ui, "CSF layer", &mut p.csf_gap_mm, 0.5..=6.0, " mm");
-            row(
-                ui,
-                "Cortex thickness",
-                &mut p.cortex_thickness_mm,
-                1.5..=4.5,
-                " mm",
-            );
-            let c = &mut p.cortex;
-            row(
-                ui,
-                "Gyral period",
-                &mut c.gyral_period_mm,
-                8.0..=30.0,
-                " mm",
-            );
-            row(
-                ui,
-                "Sulcal depth",
-                &mut c.sulcal_depth_mm,
-                5.0..=20.0,
-                " mm",
-            );
-            // The fundus keeps its share of the surface width.
-            let [surface, fundus] = &mut c.sulcal_halfwidth_mm;
-            let ratio = if *surface > 0.0 {
-                *fundus / *surface
-            } else {
-                0.4
-            };
-            let before = *surface;
-            row(ui, "Sulcal width (half)", surface, 0.3..=3.0, " mm");
-            if *surface != before {
-                *fundus = *surface * ratio;
-            }
-            row(
-                ui,
-                "Sylvian fissure depth",
-                &mut c.sylvian_depth_mm,
-                15.0..=35.0,
-                " mm",
-            );
-            row(
-                ui,
-                "Cerebellar folia period",
-                &mut c.folia_period_mm,
-                2.0..=6.0,
-                " mm",
-            );
-            row(
-                ui,
-                "Ventricle size",
-                &mut p.ventricle_scale,
-                0.5..=2.5,
-                " ×",
-            );
-            row(
-                ui,
-                "Globe diameter",
-                &mut p.globe_diameter_mm,
-                20.0..=28.0,
-                " mm",
-            );
-            row(
-                ui,
-                "Eye distance",
-                &mut p.interocular_mm,
-                50.0..=75.0,
-                " mm",
-            );
-            row(
-                ui,
-                "Face soft tissue",
-                &mut p.face_soft_tissue_mm,
-                4.0..=20.0,
-                " mm",
-            );
-            row(ui, "Nose length", &mut p.nose_length_mm, 35.0..=65.0, " mm");
-            row(
-                ui,
-                "Nose projection",
-                &mut p.nose_projection_mm,
-                12.0..=32.0,
-                " mm",
-            );
-            row(
-                ui,
-                "Frontal sinus (0 = none)",
-                &mut p.frontal_sinus_scale,
-                0.0..=1.5,
-                " ×",
-            );
-            row(
-                ui,
-                "Maxillary sinuses",
-                &mut p.maxillary_sinus_scale,
-                0.7..=1.3,
-                " ×",
-            );
-            row(
-                ui,
-                "Jaw half-width",
-                &mut p.mandible_width_mm,
-                40.0..=56.0,
-                " mm",
-            );
-            row(ui, "Ear length", &mut p.ear_length_mm, 48.0..=75.0, " mm");
-            row(
-                ui,
-                "Ear protrusion",
-                &mut p.ear_protrusion_deg,
-                5.0..=45.0,
-                "°",
-            );
-            ui.label("Missing teeth");
-            ui.horizontal(|ui| {
-                ui.label(p.missing_teeth.count_ones().to_string());
-                if p.missing_teeth != 0 && ui.small_button("Restore all").clicked() {
-                    p.missing_teeth = 0;
-                }
-            });
-            ui.end_row();
-            row(ui, "Neck radius", &mut p.neck_radius_mm, 42.0..=66.0, " mm");
-            row(ui, "Thyroid", &mut p.thyroid_scale, 0.6..=1.6, " ×");
-            row(ui, "Parotids", &mut p.parotid_scale, 0.7..=1.3, " ×");
-            row(
-                ui,
-                "Jugular veins, right / left",
-                &mut p.jugular_ratio,
-                0.6..=1.8,
-                " ×",
-            );
-            row(
-                ui,
-                "Lowest slice (z)",
-                &mut p.fov_inferior_mm,
-                -250.0..=-80.0,
-                " mm",
-            );
-        });
 }

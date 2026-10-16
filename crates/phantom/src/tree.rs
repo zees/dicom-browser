@@ -52,6 +52,27 @@ pub struct StructureInfo {
     /// cerebral and in cerebellar white matter).
     #[serde(default)]
     pub part_of: Option<StructureId>,
+    /// How its ROI is made from the phantom (plan-61 §4.3).
+    #[serde(default)]
+    pub roi_rule: RoiRule,
+    /// A fixed CT value: the sampler uses it instead of the tissue's table
+    /// entry and adds no texture (plan-61 §4.4). Geometric shapes have one.
+    #[serde(default)]
+    pub hu: Option<f32>,
+}
+
+/// Which voxels an ROI holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoiRule {
+    /// The voxels whose label lies in the structure's subtree (plan-58
+    /// §4.2): one label volume gives every ROI.
+    #[default]
+    Subtree,
+    /// The voxels whose centre is inside the structure's *own* shape,
+    /// whatever label wins there: a geometric insert half covered by a later
+    /// one still has its whole shape as its ROI. Only for a top-level node
+    /// with a shape of its own; evaluated by [`crate::Phantom::roi_masks`].
+    Own,
 }
 
 /// A node's shape.
@@ -108,6 +129,8 @@ pub struct Node {
     target: bool,
     /// Key of the node whose ROI this one belongs to.
     part_of: Option<Cow<'static, str>>,
+    roi_rule: RoiRule,
+    hu: Option<f32>,
     shape: Shape,
     children: Vec<Node>,
 }
@@ -129,6 +152,8 @@ impl Node {
             roi: false,
             target: false,
             part_of: None,
+            roi_rule: RoiRule::Subtree,
+            hu: None,
             shape: Shape::Own(sdf),
             children: Vec::new(),
         }
@@ -184,6 +209,18 @@ impl Node {
     /// (built earlier), as if it lay in that node's subtree.
     pub fn part_of(mut self, key: impl Into<Cow<'static, str>>) -> Self {
         self.part_of = Some(key.into());
+        self
+    }
+
+    /// Make its ROI its own shape's occupancy ([`RoiRule::Own`]).
+    pub fn own_roi(mut self) -> Self {
+        self.roi_rule = RoiRule::Own;
+        self
+    }
+
+    /// Give it a fixed CT value, without texture.
+    pub fn hu(mut self, hu: f32) -> Self {
+        self.hu = Some(hu);
         self
     }
 
@@ -296,6 +333,12 @@ impl StructureTree {
         mut cache: Option<&mut GridCache>,
     ) -> Built {
         let id = StructureId::try_from(infos.len() + 1).expect("more than 65535 structures");
+        assert!(
+            n.roi_rule == RoiRule::Subtree
+                || (parent.is_none() && matches!(n.shape, Shape::Own(_))),
+            "{}: an own-shape ROI needs a top-level node with a shape of its own",
+            n.key
+        );
         if let Some(key) = &n.part_of {
             part_of.push((id, key.clone()));
         }
@@ -310,6 +353,8 @@ impl StructureTree {
             roi: n.roi,
             target: n.target,
             part_of: None,
+            roi_rule: n.roi_rule,
+            hu: n.hu,
         });
         let (bbox, inv_lipschitz) = match (&n.shape, parent) {
             (Shape::Own(sdf), _) => (

@@ -11,10 +11,10 @@
 //! use phantom::{Anatomy, CtParams, CtRenderer, Grid, PhantomParams};
 //!
 //! let params = PhantomParams::from_seed(42);
-//! let anatomy = Anatomy::build(&params);
-//! let grid = Grid::iso(&anatomy.bounds(), 1.0);
+//! let phantom = Anatomy::build(&params);
+//! let grid = Grid::iso(&phantom.bounds(), 1.0);
 //! let out = CtRenderer::new(CtParams::default())
-//!     .render(&anatomy, &grid, None)
+//!     .render(&phantom, &grid, None)
 //!     .unwrap();
 //! assert_eq!(out.hu.data.len(), grid.len());
 //! ```
@@ -29,6 +29,7 @@ pub mod bound_grid;
 pub mod contour;
 pub mod ct;
 pub mod grid;
+pub mod model;
 pub mod noise;
 pub mod rng;
 pub mod roi;
@@ -43,9 +44,12 @@ pub use glam;
 
 pub use aabb::Aabb;
 pub use anatomy::{Anatomy, PhantomParams};
-pub use ct::{CtOutput, CtParams, CtRenderer, Kernel, Progress, RenderError, render_labels};
+pub use ct::{
+    CtOutput, CtParams, CtRenderer, Kernel, Progress, RenderError, Supersample, render_labels,
+};
 pub use grid::Grid;
+pub use model::Phantom;
 pub use roi::{RoiMask, roi_masks};
 pub use tissue::Tissue;
-pub use tree::{StructureId, StructureInfo};
+pub use tree::{RoiRule, StructureId, StructureInfo};
 pub use volume::Volume;
