@@ -20,7 +20,7 @@ use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_object::{DefaultDicomObject, FileMetaTableBuilder, InMemDicomObject};
 use log::{info, warn};
 use phantom::glam::DVec3;
-use phantom::{CtRenderer, Grid, Phantom, RenderError, Volume, render_labels};
+use phantom::{CtRenderer, Grid, RenderError, Volume, render_labels};
 use sha2::{Digest, Sha256};
 
 use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
@@ -778,7 +778,7 @@ pub(super) fn run_export(
 
     progress("Rendering", 0.0);
     let phantom = recipe.build();
-    let (internal, grid) = grids_of(&recipe, &settings, &phantom);
+    let (internal, grid) = recipe.grids(&settings, &phantom.bounds());
     let on_render = |f: f32| {
         if cancel.load(Ordering::Relaxed) {
             return std::ops::ControlFlow::Break(());
@@ -890,22 +890,6 @@ pub(super) fn run_export(
             report(ExportEvent::Failed(e));
         }
     }
-}
-
-/// The recipe's internal grid and the grid the export's CT is rendered on:
-/// the export grid of the settings, placed relative to the internal one
-/// (plan-58 §7.4).
-fn grids_of(
-    recipe: &PhantomRecipe,
-    settings: &PhantomExportSettings,
-    phantom: &Phantom,
-) -> (Grid, Grid) {
-    let bounds = phantom.bounds();
-    let internal = recipe.grid.grid(&bounds);
-    let export = settings
-        .export_grid
-        .grid(&internal, &bounds, settings.turn().as_ref());
-    (internal, export)
 }
 
 /// Write every object under `root` in the store layout. Returns the files
@@ -1042,7 +1026,7 @@ mod tests {
     use crate::config::FileSystemConfig;
     use crate::model::SliceOrigin;
     use phantom::glam::DMat3;
-    use phantom::{CtOutput, CtParams, Grid, PhantomParams, roi_masks};
+    use phantom::{CtOutput, CtParams, Grid, Phantom, PhantomParams, roi_masks};
 
     fn render(grid_of: impl Fn(&Phantom) -> Grid) -> (PhantomRecipe, CtOutput) {
         let recipe = PhantomRecipe::from_seed(3);
@@ -1664,7 +1648,8 @@ mod tests {
         use crate::model::phantom::{ExportGrid, GridPreset};
         let (recipe, out) = render(|a| {
             let b = a.bounds();
-            ExportGrid::Ct0625.grid(&GridPreset::Preview.grid(&b), &b, None)
+            let layout = PhantomRecipe::default().grid_layout();
+            ExportGrid::Ct0625.grid(&GridPreset::Preview.grid(&b, layout), &b, layout, None)
         });
         println!("render {:.2} s", t.elapsed().as_secs_f64());
         let settings = settings();
@@ -1904,7 +1889,12 @@ mod tests {
             tilt_deg: [15.0, -5.0, 10.0],
             ..settings()
         };
-        let grid = ExportGrid::Internal.grid(&internal, &bounds, settings.turn().as_ref());
+        let grid = ExportGrid::Internal.grid(
+            &internal,
+            &bounds,
+            recipe.grid_layout(),
+            settings.turn().as_ref(),
+        );
         assert!(!grid.is_axis_aligned());
         let out = CtRenderer::new(CtParams::default())
             .render(&anatomy, &grid, None)
@@ -1994,7 +1984,12 @@ mod tests {
             gantry_tilt_deg: 20.0,
             ..settings()
         };
-        let grid = ExportGrid::Internal.grid(&internal, &bounds, settings.turn().as_ref());
+        let grid = ExportGrid::Internal.grid(
+            &internal,
+            &bounds,
+            recipe.grid_layout(),
+            settings.turn().as_ref(),
+        );
         assert!(grid.is_sheared());
         let out = CtRenderer::new(CtParams::default())
             .render(&anatomy, &grid, None)
@@ -2070,10 +2065,23 @@ mod tests {
     fn a_geometric_export_round_trips() {
         use crate::model::structures::{StructureGeometry, StructureSource};
 
-        let recipe = PhantomRecipe::geometric(phantom::Template::Overlaps.phantom());
+        // On its own internal grid, centred on the body (plan-61 X1).
+        let recipe = PhantomRecipe {
+            grid: crate::model::phantom::GridPreset::Custom {
+                xy_mm: 4.0,
+                z_mm: 4.0,
+            },
+            ..PhantomRecipe::geometric(phantom::Template::Overlaps.phantom())
+        };
         let phantom = recipe.build();
+        let grid = recipe.internal_grid(&phantom.bounds());
+        assert!(
+            grid.voxel_to_world(DVec3::from_array(grid.dims.map(|n| (n - 1) as f64 / 2.0)))
+                .length()
+                < 1e-9
+        );
         let out = CtRenderer::new(recipe.ct.clone())
-            .render(&phantom, &Grid::iso(&phantom.bounds(), 4.0), None)
+            .render(&phantom, &grid, None)
             .unwrap();
         let settings = PhantomExportSettings {
             deterministic_uids: true,
@@ -2146,6 +2154,10 @@ mod tests {
                 .object,
         );
         assert_eq!(text(&rts, TAG_QUALITY_CONTROL_SUBJECT), "YES");
+        let source = &rts.element(Tag(0x3006, 0x004C)).unwrap().items().unwrap()[0];
+        for tag in [TAG_SERIES_INSTANCE_UID, TAG_SERIES_DESCRIPTION] {
+            assert_eq!(text(source, tag), text(&slice, tag));
+        }
         let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
         assert_eq!(structures.len(), 5);
         for (s, m) in structures.iter().zip(&masks) {
@@ -2320,23 +2332,59 @@ mod tests {
         let b = ExportUids::for_export(&recipe, &other_patient);
         assert_ne!(b.study, a.study);
         assert_ne!(b.frame_of_reference, a.frame_of_reference);
+
+        // The same for a geometric phantom (plan-61 X1), whose window is
+        // not part of it.
+        let geometric = PhantomRecipe::geometric(phantom::Template::Overlaps.phantom());
+        let det = PhantomExportSettings {
+            deterministic_uids: true,
+            ..PhantomExportSettings::for_recipe(&geometric)
+        };
+        let a = ExportUids::for_export(&geometric, &det);
+        let mut windowed = geometric.clone();
+        windowed.geometric_mut().unwrap().window = Some([0.0, 500.0]);
+        for (r, export_grid) in [
+            (&geometric, ExportGrid::Ct5),
+            (
+                &geometric,
+                ExportGrid::Custom {
+                    pixel_mm: 0.5,
+                    slice_mm: 2.0,
+                    length_mm: 150.0,
+                },
+            ),
+            (&windowed, ExportGrid::Internal),
+        ] {
+            let b = ExportUids::for_export(
+                r,
+                &PhantomExportSettings {
+                    export_grid,
+                    ..det.clone()
+                },
+            );
+            assert_eq!(b.study, a.study);
+            assert_eq!(b.frame_of_reference, a.frame_of_reference);
+            assert_ne!(b.series, a.series);
+        }
+        let b = ExportUids::for_export(&PhantomRecipe::geometric(Default::default()), &det);
+        assert_ne!(b.study, a.study);
     }
 
     /// Plan-58 P9 step 9.2: the export renders on the export grid, not the
     /// recipe's (internal) one.
     #[test]
     fn export_uses_the_export_grid() {
-        use crate::model::phantom::{ExportGrid, GridPreset};
+        use crate::model::phantom::ExportGrid;
 
         let recipe = PhantomRecipe::from_seed(3);
         let anatomy = recipe.build();
-        let internal = GridPreset::Preview.grid(&anatomy.bounds());
+        let internal = recipe.internal_grid(&anatomy.bounds());
         let g = |export_grid| {
             let s = PhantomExportSettings {
                 export_grid,
                 ..settings()
             };
-            grids_of(&recipe, &s, &anatomy).1
+            recipe.grids(&s, &anatomy.bounds()).1
         };
         assert_eq!(g(ExportGrid::Internal), internal);
         let thick = g(ExportGrid::Ct5);
@@ -2382,7 +2430,7 @@ mod tests {
         });
 
         let bounds = recipe.build().bounds();
-        let internal = recipe.grid.grid(&bounds);
+        let internal = recipe.internal_grid(&bounds);
         let files: Vec<PathBuf> = walk(&dir);
         assert_eq!(Some(files.len()), written);
         let mut zs = Vec::new();

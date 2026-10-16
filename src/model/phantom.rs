@@ -23,7 +23,7 @@ const INITIALLY_VISIBLE: &[&str] = &["external", "brain", "eye_l", "eye_r", "spi
 
 /// The *internal* grid of a phantom (plan-58 §7.4): where the preview
 /// renders, and the reference that exports are compared against.
-/// Axis-aligned, starting at the phantom's lowest point.
+/// Axis-aligned; where it lies is the kind's [`GridLayout`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum GridPreset {
     /// 1 mm isotropic: the reference preview.
@@ -36,9 +36,60 @@ pub enum GridPreset {
     Custom { xy_mm: f64, z_mm: f64 },
 }
 
-/// Field of view of the scanner-like presets, mm.
-const CT_FOV_MM: f64 = 250.0;
+/// Field of view of a head's scanner-like presets, mm.
+const HEAD_FOV_MM: f64 = 250.0;
 const CT_MATRIX: u32 = 512;
+
+/// How a kind places its grids in patient space (plan-61 §7.2). Either way,
+/// when an export's slice spacing is a whole multiple of the internal one,
+/// every export slice centre is an internal plane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GridLayout {
+    /// The anatomical kinds (plan-58 §7.4): the internal grid starts at the
+    /// phantom's lowest point; an export stack starts on the internal grid's
+    /// first plane and is centred in-plane on the phantom over a field of
+    /// view of `fov_mm`.
+    Anchored { fov_mm: f64 },
+    /// The geometric kind, as virtual-ct: every grid is centred on the body
+    /// centre, patient (0, 0, 0). The internal grid has an odd count on each
+    /// axis, so a voxel centre lies there; an export stack gets the slice
+    /// count parity that puts its slice centres on internal planes; a 512²
+    /// preset spans 512 internal pixels.
+    Centred,
+}
+
+impl GridLayout {
+    /// What a grid is centred on, and what a tilted stack turns about.
+    fn centre(self, bounds: &Aabb) -> DVec3 {
+        match self {
+            GridLayout::Anchored { .. } => (bounds.min.as_dvec3() + bounds.max.as_dvec3()) / 2.0,
+            GridLayout::Centred => DVec3::ZERO,
+        }
+    }
+}
+
+/// Number of voxels, `mm` apart and centred on 0, that cover `-half..=half`:
+/// always odd.
+fn centred_count(half: f64, mm: f64) -> u32 {
+    2 * ((half / mm - 1e-9).ceil().max(0.0) as u32) + 1
+}
+
+/// `n` slices of `slice_mm`, centred on 0, adjusted so that each slice centre
+/// lies on a plane of a centred stack with spacing `internal_mm` and an odd
+/// count: virtual-ct's `aligned_slice_count`, with the roles swapped so the
+/// internal grid (the reference) never moves. An even count puts its
+/// centres at odd multiples of `slice_mm / 2`, which miss the planes when
+/// the ratio is odd; such a count goes up by one. Unaligned spacings keep `n`.
+fn aligned_slice_count(n: u32, slice_mm: f64, internal_mm: f64) -> u32 {
+    let ratio = slice_mm / internal_mm;
+    let m = ratio.round();
+    let aligned = m >= 1.0 && (ratio - m).abs() < 1e-6;
+    if aligned && !(m as u64).is_multiple_of(2) && n.is_multiple_of(2) {
+        n + 1
+    } else {
+        n
+    }
+}
 
 /// Smallest custom spacing the form and a loaded recipe allow, mm.
 pub const MIN_CUSTOM_SPACING_MM: f64 = 0.1;
@@ -86,9 +137,18 @@ impl GridPreset {
         }
     }
 
-    /// The grid for a phantom whose extent is `bounds`.
-    pub fn grid(self, bounds: &Aabb) -> Grid {
+    /// The grid for a phantom whose extent is `bounds`, placed by `layout`.
+    pub fn grid(self, bounds: &Aabb, layout: GridLayout) -> Grid {
         let (xy, z) = (self.pixel_mm(), self.slice_mm());
+        if layout == GridLayout::Centred {
+            let (min, max) = (bounds.min.as_dvec3(), bounds.max.as_dvec3());
+            let half = min.abs().max(max.abs());
+            let spacing = [xy, xy, z];
+            let dims = [0, 1, 2].map(|a| centred_count(half[a], spacing[a]));
+            let origin =
+                DVec3::from_array([0, 1, 2].map(|a| -spacing[a] * (dims[a] - 1) as f64 / 2.0));
+            return Grid::axis_aligned(dims, spacing, origin);
+        }
         if xy == z {
             return Grid::iso(bounds, xy);
         }
@@ -105,7 +165,7 @@ impl GridPreset {
 /// The grid an export's CT is rendered on (plan-58 §7.4): the internal
 /// grid, or a scanner-like axial 512² stack. The export renders the anatomy
 /// again on it, so its slices get partial volume over their own thickness.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum ExportGrid {
     /// The internal grid itself.
     #[default]
@@ -115,9 +175,20 @@ pub enum ExportGrid {
     Ct2,
     Ct3,
     Ct5,
+    /// A 512² stack with any pixel spacing, slice spacing (= thickness) and
+    /// length along z, as virtual-ct's *Export Resolution* (plan-61 §7.2).
+    Custom {
+        pixel_mm: f64,
+        slice_mm: f64,
+        length_mm: f64,
+    },
 }
 
+/// Longest custom export stack, mm: a whole-body scan.
+pub const MAX_CUSTOM_LENGTH_MM: f64 = 2000.0;
+
 impl ExportGrid {
+    /// The fixed presets (*Custom* comes with its own values).
     pub const ALL: [ExportGrid; 6] = [
         ExportGrid::Internal,
         ExportGrid::Ct0625,
@@ -127,18 +198,25 @@ impl ExportGrid {
         ExportGrid::Ct5,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            ExportGrid::Internal => "Internal grid",
-            ExportGrid::Ct0625 => "512² × 0.625 mm",
-            ExportGrid::Ct1 => "512² × 1 mm",
-            ExportGrid::Ct2 => "512² × 2 mm",
-            ExportGrid::Ct3 => "512² × 3 mm",
-            ExportGrid::Ct5 => "512² × 5 mm",
+            ExportGrid::Internal => "Internal grid".to_owned(),
+            ExportGrid::Ct0625 => "512² × 0.625 mm".to_owned(),
+            ExportGrid::Ct1 => "512² × 1 mm".to_owned(),
+            ExportGrid::Ct2 => "512² × 2 mm".to_owned(),
+            ExportGrid::Ct3 => "512² × 3 mm".to_owned(),
+            ExportGrid::Ct5 => "512² × 5 mm".to_owned(),
+            ExportGrid::Custom {
+                pixel_mm,
+                slice_mm,
+                length_mm,
+            } => format!(
+                "Custom — 512² × {pixel_mm} mm pixels, {slice_mm} mm slices over {length_mm} mm"
+            ),
         }
     }
 
-    /// Slice spacing (= thickness) of a 512² preset, mm; `None` for the
+    /// Slice spacing (= thickness) of a 512² stack, mm; `None` for the
     /// internal grid.
     pub fn slice_mm(self) -> Option<f64> {
         match self {
@@ -148,28 +226,58 @@ impl ExportGrid {
             ExportGrid::Ct2 => Some(2.0),
             ExportGrid::Ct3 => Some(3.0),
             ExportGrid::Ct5 => Some(5.0),
+            ExportGrid::Custom { slice_mm, .. } => Some(slice_mm.max(MIN_CUSTOM_SPACING_MM)),
         }
     }
 
-    /// The export grid for a head whose extent is `bounds`, rendered
-    /// internally on `internal`. With a `turn` (*Tilted*, *Sheared*), the
-    /// stack is turned about the head's centre and resized to cover the head
-    /// along its own axes; a 512² preset keeps its matrix and field of view.
-    pub fn grid(self, internal: &Grid, bounds: &Aabb, turn: Option<&Turn>) -> Grid {
+    /// The export grid for a phantom whose extent is `bounds`, rendered
+    /// internally on `internal` and placed by `layout`. With a `turn`
+    /// (*Tilted*, *Sheared*), the stack is turned about the layout's centre
+    /// and resized to cover the phantom along its own axes; a 512² stack
+    /// keeps its matrix and field of view.
+    pub fn grid(
+        self,
+        internal: &Grid,
+        bounds: &Aabb,
+        layout: GridLayout,
+        turn: Option<&Turn>,
+    ) -> Grid {
         let axial = match self.slice_mm() {
             None => internal.clone(),
-            Some(mm) => ct_grid(internal, bounds, mm),
+            Some(slice_mm) => {
+                let (pixel_mm, length_mm) = match self {
+                    ExportGrid::Custom {
+                        pixel_mm,
+                        length_mm,
+                        ..
+                    } => (
+                        pixel_mm.max(MIN_CUSTOM_SPACING_MM),
+                        Some(length_mm.clamp(slice_mm, MAX_CUSTOM_LENGTH_MM)),
+                    ),
+                    _ => match layout {
+                        GridLayout::Anchored { fov_mm } => (fov_mm / CT_MATRIX as f64, None),
+                        GridLayout::Centred => (internal.spacing[0], None),
+                    },
+                };
+                ct_grid(internal, bounds, layout, pixel_mm, slice_mm, length_mm)
+            }
         };
         match turn {
             None => axial,
-            Some(turn) => turned(&axial, bounds, turn, self != ExportGrid::Internal),
+            Some(turn) => turned(
+                &axial,
+                bounds,
+                layout.centre(bounds),
+                turn,
+                self != ExportGrid::Internal,
+            ),
         }
     }
 
     /// Whether every slice centre is a plane of an internal grid with
     /// spacing `internal_mm`: the slice spacing is a whole multiple of it
-    /// (the first slices coincide by construction). With HDSS each CT slice
-    /// then has its own contour plane.
+    /// (the layout makes one slice centre a plane by construction). With
+    /// HDSS each CT slice then has its own contour plane.
     pub fn slices_on_internal_planes(self, internal_mm: f64) -> bool {
         self.slice_mm().is_none_or(|mm| {
             let ratio = mm / internal_mm;
@@ -224,16 +332,14 @@ pub fn tilt_rotation(deg: [f64; 3]) -> Option<DMat3> {
     Some(DMat3::from_rotation_z(si) * DMat3::from_rotation_y(ap) * DMat3::from_rotation_x(lr))
 }
 
-/// `axial` turned about the centre `c` of `bounds`: image axes from the
-/// turn, slices `axial.spacing[2]` apart along the feed direction. Each
-/// point is placed by `(u, v, t)`: it lies `t` along the feed from `c` in
-/// some slice's plane, `(u, v)` from that slice's centre. The grid covers
-/// the corners of `bounds` in those coordinates (an affine map, so it then
-/// covers the whole box); with `fixed_matrix` the in-plane matrix stays as
-/// it is, centred on the feed line through `c`. A feed off the normal
-/// shears the stack.
-fn turned(axial: &Grid, bounds: &Aabb, turn: &Turn, fixed_matrix: bool) -> Grid {
-    let c = (bounds.min.as_dvec3() + bounds.max.as_dvec3()) / 2.0;
+/// `axial` turned about `c`: image axes from the turn, slices
+/// `axial.spacing[2]` apart along the feed direction. Each point is placed
+/// by `(u, v, t)`: it lies `t` along the feed from `c` in some slice's
+/// plane, `(u, v)` from that slice's centre. The grid covers the corners of
+/// `bounds` in those coordinates (an affine map, so it then covers the whole
+/// box); with `fixed_matrix` the in-plane matrix stays as it is, centred on
+/// the feed line through `c`. A feed off the normal shears the stack.
+fn turned(axial: &Grid, bounds: &Aabb, c: DVec3, turn: &Turn, fixed_matrix: bool) -> Grid {
     let rot = turn.rotation;
     let (x, y, n) = (rot.x_axis, rot.y_axis, rot.z_axis);
     let feed = turn.feed.unwrap_or(n);
@@ -303,19 +409,41 @@ impl StructureSetProfile {
     }
 }
 
-/// An axial 512² stack over a 250 mm field of view, centred on the head
-/// in-plane. Its first slice lies on the internal grid's first plane, and
-/// it covers the internal grid's slices upwards from there.
-fn ct_grid(internal: &Grid, bounds: &Aabb, slice_mm: f64) -> Grid {
-    let pixel = CT_FOV_MM / CT_MATRIX as f64;
-    let centre = (bounds.min.as_dvec3() + bounds.max.as_dvec3()) / 2.0;
-    let half = pixel * (CT_MATRIX as f64 - 1.0) / 2.0;
-    let z0 = internal.origin.z;
-    let height = internal.nz().saturating_sub(1) as f64 * internal.spacing[2];
-    let slices = ((height / slice_mm - 1e-9).ceil().max(0.0) as u32) + 1;
+/// An axial 512² stack of `pixel_mm` pixels, centred in-plane on the
+/// layout's centre, with `slice_mm` slices: `length_mm` long, or covering
+/// the internal grid's slices.
+///
+/// - *Anchored*: the first slice lies on the internal grid's first plane;
+///   the stack goes upwards from there.
+/// - *Centred*: centred on 0 too, with the count parity that keeps the
+///   slice centres on internal planes ([`aligned_slice_count`]).
+fn ct_grid(
+    internal: &Grid,
+    bounds: &Aabb,
+    layout: GridLayout,
+    pixel_mm: f64,
+    slice_mm: f64,
+    length_mm: Option<f64>,
+) -> Grid {
+    let centre = layout.centre(bounds);
+    let half = pixel_mm * (CT_MATRIX as f64 - 1.0) / 2.0;
+    let fixed = length_mm.map(|l| ((l / slice_mm).round() as u32).max(1));
+    let (slices, z0) = match layout {
+        GridLayout::Anchored { .. } => {
+            let height = internal.nz().saturating_sub(1) as f64 * internal.spacing[2];
+            let cover = ((height / slice_mm - 1e-9).ceil().max(0.0) as u32) + 1;
+            (fixed.unwrap_or(cover), internal.origin.z)
+        }
+        GridLayout::Centred => {
+            let half_z = internal.nz().saturating_sub(1) as f64 * internal.spacing[2] / 2.0;
+            let n = fixed.unwrap_or_else(|| centred_count(half_z, slice_mm));
+            let n = aligned_slice_count(n, slice_mm, internal.spacing[2]);
+            (n, centre.z - slice_mm * (n - 1) as f64 / 2.0)
+        }
+    };
     Grid::axis_aligned(
         [CT_MATRIX, CT_MATRIX, slices],
-        [pixel, pixel, slice_mm],
+        [pixel_mm, pixel_mm, slice_mm],
         DVec3::new(centre.x - half, centre.y - half, z0),
     )
 }
@@ -608,6 +736,36 @@ impl PhantomRecipe {
             PhantomKind::Cranial(p) => Anatomy::build(p),
             PhantomKind::Geometric(g) => g.build(),
         }
+    }
+
+    /// How the kind places its grids (plan-61 §7.2): a head as plan 58, with
+    /// a 250 mm field of view; a geometric phantom centred on its body.
+    pub fn grid_layout(&self) -> GridLayout {
+        match &self.kind {
+            PhantomKind::Cranial(_) => GridLayout::Anchored {
+                fov_mm: HEAD_FOV_MM,
+            },
+            PhantomKind::Geometric(_) => GridLayout::Centred,
+        }
+    }
+
+    /// The internal grid for a phantom of this recipe whose extent is
+    /// `bounds`: where the preview renders and HDSS contours lie.
+    pub fn internal_grid(&self, bounds: &Aabb) -> Grid {
+        self.grid.grid(bounds, self.grid_layout())
+    }
+
+    /// The internal grid and the grid the export's CT is rendered on, for a
+    /// phantom of this recipe whose extent is `bounds`.
+    pub fn grids(&self, settings: &PhantomExportSettings, bounds: &Aabb) -> (Grid, Grid) {
+        let internal = self.internal_grid(bounds);
+        let export = settings.export_grid.grid(
+            &internal,
+            bounds,
+            self.grid_layout(),
+            settings.turn().as_ref(),
+        );
+        (internal, export)
     }
 
     /// The version of the kind's model this recipe was made for ("anatomy
@@ -983,6 +1141,10 @@ mod tests {
     use super::*;
     use ::phantom::{Anatomy, CtRenderer, roi_masks};
 
+    const HEAD: GridLayout = GridLayout::Anchored {
+        fov_mm: HEAD_FOV_MM,
+    };
+
     fn small() -> (::phantom::CtOutput, Grid) {
         let a = Anatomy::build(&PhantomParams::default());
         let grid = Grid::iso(&a.bounds(), 4.0);
@@ -1049,24 +1211,53 @@ mod tests {
         assert!(!skull.visible);
     }
 
+    /// A cranial and a geometric recipe: the P9 grid tests run for every
+    /// kind (plan-61 X1).
+    fn every_kind() -> Vec<PhantomRecipe> {
+        vec![
+            PhantomRecipe::default(),
+            PhantomRecipe::geometric(::phantom::Template::Overlaps.phantom()),
+        ]
+    }
+
+    /// Custom export grids whose slice counts come out even and odd, with
+    /// spacings that are and are not multiples of 1 and 2 mm.
+    fn custom_exports() -> Vec<ExportGrid> {
+        [
+            (1.0, 20.0),
+            (2.0, 21.0),
+            (2.0, 40.0),
+            (3.0, 30.0),
+            (1.5, 33.0),
+        ]
+        .map(|(slice_mm, length_mm)| ExportGrid::Custom {
+            pixel_mm: 0.8,
+            slice_mm,
+            length_mm,
+        })
+        .to_vec()
+    }
+
     #[test]
-    fn grid_presets_cover_the_head() {
-        let a = Anatomy::build(&PhantomParams::default());
-        let b = a.bounds();
-        let covers = |g: &Grid, what: String| {
-            let gb = g.bounds();
-            assert!(gb.min.x <= b.min.x && gb.max.x >= b.max.x, "{what}");
-            assert!(gb.min.y <= b.min.y && gb.max.y >= b.max.y, "{what}");
-            assert!(gb.min.z <= b.min.z + 1e-3 && gb.max.z >= b.max.z, "{what}");
-        };
-        for internal in GridPreset::ALL {
-            let ig = internal.grid(&b);
-            covers(&ig, format!("{internal:?}"));
-            for export in ExportGrid::ALL {
-                covers(
-                    &export.grid(&ig, &b, None),
-                    format!("{internal:?} {export:?}"),
-                );
+    fn grid_presets_cover_the_phantom() {
+        for recipe in every_kind() {
+            let b = recipe.build().bounds();
+            let layout = recipe.grid_layout();
+            let covers = |g: &Grid, what: String| {
+                let gb = g.bounds();
+                assert!(gb.min.x <= b.min.x && gb.max.x >= b.max.x, "{what}");
+                assert!(gb.min.y <= b.min.y && gb.max.y >= b.max.y, "{what}");
+                assert!(gb.min.z <= b.min.z + 1e-3 && gb.max.z >= b.max.z, "{what}");
+            };
+            for internal in GridPreset::ALL {
+                let ig = internal.grid(&b, layout);
+                covers(&ig, format!("{layout:?} {internal:?}"));
+                for export in ExportGrid::ALL {
+                    covers(
+                        &export.grid(&ig, &b, layout, None),
+                        format!("{layout:?} {internal:?} {export:?}"),
+                    );
+                }
             }
         }
     }
@@ -1080,7 +1271,7 @@ mod tests {
             xy_mm: 0.75,
             z_mm: 2.5,
         };
-        let g = custom.grid(&b);
+        let g = custom.grid(&b, HEAD);
         assert_eq!(g.spacing, [0.75, 0.75, 2.5]);
         let gb = g.bounds();
         assert!(gb.min.cmple(b.min).all() && gb.max.cmpge(b.max).all());
@@ -1099,29 +1290,32 @@ mod tests {
     /// centres on internal planes; 3 mm on a 2 mm grid does not.
     #[test]
     fn export_slices_lie_on_internal_planes_when_aligned() {
-        let b = Anatomy::build(&PhantomParams::default()).bounds();
-        let on_planes = |internal: GridPreset, export: ExportGrid| {
-            let ig = internal.grid(&b);
-            let eg = export.grid(&ig, &b, None);
-            (0..eg.nz()).all(|k| {
-                let z = eg.voxel_to_world(DVec3::new(0.0, 0.0, k as f64)).z;
-                let plane = ig.world_to_voxel(DVec3::new(ig.origin.x, ig.origin.y, z)).z;
-                (plane - plane.round()).abs() < 1e-6
-            })
-        };
-        let preview = GridPreset::Preview;
-        let g = ExportGrid::Ct5.grid(&preview.grid(&b), &b, None);
-        assert_eq!((g.nx(), g.ny()), (512, 512));
-        assert_eq!(g.spacing[2], 5.0);
-        assert_eq!(g.slab_thickness_mm, 5.0);
-        for internal in GridPreset::ALL {
-            for export in ExportGrid::ALL {
-                let aligned = export.slices_on_internal_planes(internal.slice_mm());
-                assert_eq!(
-                    on_planes(internal, export),
-                    aligned,
-                    "{internal:?} {export:?}"
-                );
+        for recipe in every_kind() {
+            let b = recipe.build().bounds();
+            let layout = recipe.grid_layout();
+            let on_planes = |internal: GridPreset, export: ExportGrid| {
+                let ig = internal.grid(&b, layout);
+                let eg = export.grid(&ig, &b, layout, None);
+                (0..eg.nz()).all(|k| {
+                    let z = eg.voxel_to_world(DVec3::new(0.0, 0.0, k as f64)).z;
+                    let plane = ig.world_to_voxel(DVec3::new(ig.origin.x, ig.origin.y, z)).z;
+                    (plane - plane.round()).abs() < 1e-6
+                })
+            };
+            let preview = GridPreset::Preview;
+            let g = ExportGrid::Ct5.grid(&preview.grid(&b, layout), &b, layout, None);
+            assert_eq!((g.nx(), g.ny()), (512, 512));
+            assert_eq!(g.spacing[2], 5.0);
+            assert_eq!(g.slab_thickness_mm, 5.0);
+            for internal in GridPreset::ALL {
+                for export in ExportGrid::ALL.into_iter().chain(custom_exports()) {
+                    let aligned = export.slices_on_internal_planes(internal.slice_mm());
+                    assert_eq!(
+                        on_planes(internal, export),
+                        aligned,
+                        "{layout:?} {internal:?} {export:?}"
+                    );
+                }
             }
         }
         assert!(ExportGrid::Ct5.slices_on_internal_planes(1.0));
@@ -1129,6 +1323,116 @@ mod tests {
         assert!(!ExportGrid::Ct3.slices_on_internal_planes(2.0));
         assert!(!ExportGrid::Ct0625.slices_on_internal_planes(1.0));
         assert!(!ExportGrid::Ct1.slices_on_internal_planes(2.0));
+    }
+
+    /// Plan-61 §7.2: a geometric phantom's grids are centred on its body
+    /// centre, patient (0, 0, 0), as virtual-ct's: the internal grid has a
+    /// voxel there (odd counts), and every export stack is centred on it, for
+    /// odd and even slice counts (virtual-ct's `test_geometry_alignment`).
+    /// The slice count takes the parity that keeps the slice centres on
+    /// internal planes (`test_grid_alignment`).
+    #[test]
+    fn geometric_grids_are_centred_on_the_body() {
+        let recipe = every_kind().pop().unwrap();
+        assert_eq!(recipe.grid_layout(), GridLayout::Centred);
+        let b = recipe.build().bounds();
+        let centre_of =
+            |g: &Grid| g.voxel_to_world(DVec3::from_array(g.dims.map(|n| (n as f64 - 1.0) / 2.0)));
+        for internal in [
+            GridPreset::Preview,
+            GridPreset::Quick,
+            GridPreset::Custom {
+                xy_mm: 0.7,
+                z_mm: 2.5,
+            },
+        ] {
+            let ig = internal.grid(&b, GridLayout::Centred);
+            assert!(ig.dims.iter().all(|n| n % 2 == 1), "{:?}", ig.dims);
+            assert!(centre_of(&ig).length() < 1e-9);
+            let mut parities = std::collections::BTreeSet::new();
+            for export in ExportGrid::ALL.into_iter().chain(custom_exports()) {
+                let eg = export.grid(&ig, &b, GridLayout::Centred, None);
+                assert!(centre_of(&eg).length() < 1e-9, "{internal:?} {export:?}");
+                parities.insert(eg.nz() % 2);
+            }
+            assert_eq!(parities.len(), 2, "{internal:?}: odd and even counts");
+        }
+
+        // The parity rule on its own: a 3 mm stack on 1 mm planes needs an
+        // odd count, a 2 mm one may be even, an unaligned one is left alone.
+        assert_eq!(aligned_slice_count(10, 3.0, 1.0), 11);
+        assert_eq!(aligned_slice_count(11, 3.0, 1.0), 11);
+        assert_eq!(aligned_slice_count(10, 2.0, 1.0), 10);
+        assert_eq!(aligned_slice_count(10, 1.5, 1.0), 10);
+        assert_eq!(aligned_slice_count(10, 0.5, 1.0), 10);
+        assert_eq!(centred_count(10.0, 2.0), 11);
+        assert_eq!(centred_count(10.5, 2.0), 13);
+    }
+
+    /// Plan-61 §7.2: the field of view of the 512² presets is the kind's:
+    /// 250 mm for a head, 512 internal pixels for a geometric phantom.
+    #[test]
+    fn the_field_of_view_is_the_kinds() {
+        for (recipe, pixel) in every_kind().into_iter().zip([250.0 / 512.0, 1.0]) {
+            for internal in [GridPreset::Preview, GridPreset::Quick] {
+                let recipe = PhantomRecipe {
+                    grid: internal,
+                    ..recipe.clone()
+                };
+                let settings = PhantomExportSettings {
+                    export_grid: ExportGrid::Ct3,
+                    ..PhantomExportSettings::for_recipe(&recipe)
+                };
+                let (_, g) = recipe.grids(&settings, &recipe.build().bounds());
+                let want = match recipe.grid_layout() {
+                    GridLayout::Anchored { .. } => pixel,
+                    GridLayout::Centred => internal.pixel_mm(),
+                };
+                assert_eq!(g.spacing, [want, want, 3.0], "{recipe:?}");
+            }
+        }
+    }
+
+    /// Plan-61 §7.2: a *Custom* export grid is 512² with its own pixel and
+    /// slice spacing and a slice count from its length, placed by the kind's
+    /// layout; it round-trips through JSON.
+    #[test]
+    fn custom_export_grids_have_their_values() {
+        let custom = ExportGrid::Custom {
+            pixel_mm: 0.75,
+            slice_mm: 2.5,
+            length_mm: 100.0,
+        };
+        let json = serde_json::to_string(&custom).unwrap();
+        assert_eq!(serde_json::from_str::<ExportGrid>(&json).unwrap(), custom);
+        assert_eq!(custom.slice_mm(), Some(2.5));
+        for recipe in every_kind() {
+            let settings = PhantomExportSettings {
+                export_grid: custom,
+                ..PhantomExportSettings::for_recipe(&recipe)
+            };
+            let b = recipe.build().bounds();
+            let (internal, g) = recipe.grids(&settings, &b);
+            assert_eq!(g.dims, [512, 512, 40], "{:?}", recipe.grid_layout());
+            assert_eq!(g.spacing, [0.75, 0.75, 2.5]);
+            assert_eq!(g.slab_thickness_mm, 2.5);
+            let first_z = g.origin.z;
+            match recipe.grid_layout() {
+                // From the internal grid's first plane upwards.
+                GridLayout::Anchored { .. } => assert_eq!(first_z, internal.origin.z),
+                GridLayout::Centred => assert_eq!(first_z, -2.5 * 39.0 / 2.0),
+            }
+        }
+        // The length rounds to whole slices, never fewer than one.
+        let short = ExportGrid::Custom {
+            pixel_mm: 1.0,
+            slice_mm: 4.0,
+            length_mm: 1.0,
+        };
+        let recipe = PhantomRecipe::default();
+        let b = recipe.build().bounds();
+        let ig = recipe.internal_grid(&b);
+        assert_eq!(short.grid(&ig, &b, recipe.grid_layout(), None).nz(), 1);
     }
 
     /// Plan-58 P9 step 9.5: a tilted export grid is the rotation, turned
@@ -1144,7 +1448,7 @@ mod tests {
                 rotation: rot,
                 feed: None,
             };
-            let g = ExportGrid::Internal.grid(&internal, &b, Some(&turn));
+            let g = ExportGrid::Internal.grid(&internal, &b, HEAD, Some(&turn));
             assert!(!g.is_sheared());
             assert_eq!(g.direction, rot);
             assert_eq!(g.spacing, internal.spacing);
@@ -1158,7 +1462,8 @@ mod tests {
                     );
                 }
             }
-            let ct = ExportGrid::Ct5.grid(&GridPreset::Preview.grid(&b), &b, Some(&turn));
+            let ct =
+                ExportGrid::Ct5.grid(&GridPreset::Preview.grid(&b, HEAD), &b, HEAD, Some(&turn));
             assert_eq!((ct.nx(), ct.ny(), ct.spacing[2]), (512, 512, 5.0));
             assert_eq!(ct.slab_thickness_mm, 5.0);
             // In-plane centred on the head, slices covering it along the normal.
@@ -1193,9 +1498,9 @@ mod tests {
             let base = if export == ExportGrid::Internal {
                 internal.clone()
             } else {
-                GridPreset::Preview.grid(&b)
+                GridPreset::Preview.grid(&b, HEAD)
             };
-            let g = export.grid(&base, &b, Some(&turn));
+            let g = export.grid(&base, &b, HEAD, Some(&turn));
             g.validate().unwrap();
             assert!(g.is_sheared(), "{export:?}");
             assert!(g.direction.abs_diff_eq(DMat3::from_rotation_x(tilt), 1e-12));

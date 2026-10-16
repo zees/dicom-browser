@@ -497,6 +497,12 @@ writer, SEG, the RTSTRUCT encoder, the codes table, the series numbering
   `aligned_slice_count`'s parity rule. The anatomical kinds keep plan 58's
   bottom-anchored scheme. Both guarantee P9's property: with a whole-multiple
   spacing, every export slice centre is an internal plane.
+  *As built (X1):* the parity rule is applied to the **export** stack, not to
+  the internal grid. virtual-ct picks the internal count's parity from the
+  export; here the internal grid is the recipe's reference (preview tab, HDSS
+  planes) and must not move with export settings. It always has odd counts
+  (a voxel on the body centre), and an export count goes up by one when its
+  parity would put the slice centres between planes (§13.6).
 - **Export grid**: P9's presets, with the field of view per kind (head 250
   mm, abdomen 400 or 450 mm from the habitus, geometric 512 × pixel), plus
   **Custom**: pixel spacing, slice thickness = increment, z length, matrix
@@ -770,7 +776,7 @@ step, that part drops out.
 
 | Step | Content | Done when |
 |---|---|---|
-| X1 | P9's UIDs, export grid and Source Series Information for the abdominal and geometric kinds; export grid **Custom** preset; centred grids for the geometric kind; per-kind FOV | P9's tests run for every kind; centred-grid parity test |
+| X1 ✅ | P9's UIDs, export grid and Source Series Information for the abdominal and geometric kinds; export grid **Custom** preset; centred grids for the geometric kind; per-kind FOV | P9's tests run for every kind; centred-grid parity test |
 | X2 👁 | HDSS (`render_labels`) with `Own` ROIs; **BRTO and HDSS in one export** | HDSS round trip on the *Overlaps* template; both sets reference the same CT |
 | X3 👁 | P9's *Tilted* and *Sheared* for every kind | P9's tests per kind; virtual-ct's tilt cases |
 | X4 👁 | Pose / FoR rotation (§7.3), FoR UID takes the pose; REG to the unrotated frame | Pose and REG tests; aligned overlay in the viewer |
@@ -1046,3 +1052,73 @@ Manual check (👁):
    whole ball, crossing into the cuboid. Attributes of a CT slice:
    QualityControlSubject YES, ContentQualification RESEARCH, no
    BodyPartExamined, PatientSex O.
+
+### 13.6 X1 (grids per kind, *Custom* export grid)
+
+- Most of X1 was already in place after G4. P9's UIDs (study and frame of
+  reference from `phantom_fingerprint()` + patient ID) and the Source Series
+  Information Sequence go through the shared pipeline, so they hold for the
+  geometric kind as built. X1 adds the per-kind grid layout and the *Custom*
+  export grid. The abdominal kind does not exist yet; A0 gives it an
+  `Anchored` layout with its field of view.
+- **`GridLayout`** (`model/phantom.rs`), from `PhantomRecipe::grid_layout()`:
+  - `Anchored { fov_mm }`: plan 58's scheme for the anatomical kinds. The
+    internal grid starts at the bounds' minimum; an export stack starts on
+    its first plane and is centred in-plane on the bounds. Head: 250 mm.
+  - `Centred`: the geometric kind. Every grid is centred on patient
+    (0, 0, 0), the body centre. The internal grid has an odd count on each
+    axis (`centred_count`), so a voxel centre lies there; it covers
+    `max(|min|, |max|)` of the bounds per axis. A 512² preset has the
+    internal pixel spacing (field of view 512 × pixel, virtual-ct's).
+    *Tilted*/*Sheared* turn about (0, 0, 0) instead of the bounds' centre.
+- **Parity on the export side.** `aligned_slice_count(n, slice, internal)`
+  is virtual-ct's rule with the roles swapped: when the slice spacing is an
+  odd multiple of the internal spacing, an even count would put every slice
+  centre halfway between planes, so it goes up by one. With an even
+  multiple, either parity works and `n` stays. Unaligned spacings are left
+  alone (the form warns as before). Consequence for X7: virtual-ct's own
+  even-count CTs (512 mm at 1 mm, say) come out here with one more slice,
+  shifted by half a slice. The reference comparison has to use settings
+  where both agree (an odd count, or an even multiple), or match slices by
+  position.
+- **`ExportGrid::Custom { pixel_mm, slice_mm, length_mm }`**: 512², slice
+  spacing = thickness, `round(length / slice)` slices (at least one),
+  placed by the layout. It is no longer `Eq` (f64). `label()` now returns a
+  `String`. Tilted and sheared stacks ignore the length and cover the
+  phantom, as the presets do.
+- **Call sites**: `PhantomRecipe::internal_grid(bounds)` (preview worker)
+  and `PhantomRecipe::grids(settings, bounds)` (export, the form) replace
+  `recipe.grid.grid(…)` and the export's `grids_of`.
+- **Form**: *Image grid* has a *Custom* entry with *pixel*, *slice* and
+  *length*. Picking it starts from the grid in use. The tooltip names the
+  kind's field of view. The line under the export section now shows the
+  export grid's size (voxels, spacing, extent), cached per recipe
+  fingerprint and export grid.
+- Tests: `grid_presets_cover_the_phantom` and
+  `export_slices_lie_on_internal_planes_when_aligned` run for both kinds and
+  include custom grids with odd and even counts;
+  `geometric_grids_are_centred_on_the_body` (virtual-ct's
+  `test_geometry_alignment` and `test_grid_alignment`: internal and export
+  grids centred on (0, 0, 0), both parities reached, the parity rule);
+  `the_field_of_view_is_the_kinds`; `custom_export_grids_have_their_values`;
+  the UID test has a geometric block (study and frame of reference shared
+  across export grids and windows, another phantom gives another study);
+  `a_geometric_export_round_trips` now renders on the centred internal grid
+  and checks the Source Series Information.
+
+Manual check:
+
+1. *Kind: Geometric*, *Preview*. The sphere sits exactly in the middle of
+   the volume in all three views (the grid is centred on it).
+2. *Export DICOM → Image grid: 512² × 5 mm*: the line below the export
+   section shows `512 × 512 × N voxels of 1 × 1 × 5 mm` with N odd and the
+   extent covering the 150 mm body. Switching the internal grid to *Quick*
+   makes it 2 × 2 × 5 mm.
+3. *Image grid: Custom*: *pixel*, *slice* and *length* appear, starting
+   from the previous grid. Set 0.5 / 3 / 150 on the 1 mm internal grid: the
+   line shows 51 slices (50 rounded up to an odd count) and no warning. Set
+   slice 2.5: the ⚠ warning appears.
+4. Export with *Custom* to the folder connection: the CT has 512² slices at
+   the custom spacing, and the SEG/RTSTRUCT overlay it.
+5. *Kind: Cranial*: the tooltip says 250 mm; *Custom* works there too, its
+   first slice on the internal grid's first plane.

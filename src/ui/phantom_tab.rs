@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 
 use egui::RichText;
-use phantom::{Kernel, Supersample};
+use phantom::{Grid, Kernel, Supersample};
 
 use crate::model::phantom::{
-    ExportGeometry, ExportGrid, GridPreset, KindTag, MAX_NAME_FORM_CHARS, MIN_CUSTOM_SPACING_MM,
-    PhantomExportSettings, PhantomRecipe, StructureSetProfile,
+    ExportGeometry, ExportGrid, GridLayout, GridPreset, KindTag, MAX_CUSTOM_LENGTH_MM,
+    MAX_NAME_FORM_CHARS, MIN_CUSTOM_SPACING_MM, PhantomExportSettings, PhantomRecipe,
+    StructureSetProfile,
 };
 use crate::model::vct_project;
 
@@ -101,6 +102,9 @@ pub struct PhantomTab {
     export_cancel: Arc<AtomicBool>,
     cranial: cranial::CranialForm,
     geometric: geometric::GeometricForm,
+    /// The export's image grid as the form shows it, with what it was
+    /// computed from; rebuilt when recipe or export grid change.
+    export_grid_cache: Option<(String, Grid)>,
 }
 
 impl Drop for PhantomTab {
@@ -132,6 +136,7 @@ impl PhantomTab {
             export_cancel: Arc::new(AtomicBool::new(false)),
             cranial: Default::default(),
             geometric: Default::default(),
+            export_grid_cache: None,
         }
     }
 
@@ -606,20 +611,79 @@ impl PhantomTab {
 
                 ui.label("Image grid");
                 ui.horizontal(|ui| {
+                    let current = self.export_grid_now().clone();
+                    let custom = matches!(self.export.export_grid, ExportGrid::Custom { .. });
+                    let hover = match self.recipe.grid_layout() {
+                        GridLayout::Anchored { fov_mm } => format!(
+                            "The grid the exported CT is rendered on. The 512² presets \
+                             cover a {fov_mm} mm field of view; their first slice lies on \
+                             the internal grid's first plane."
+                        ),
+                        GridLayout::Centred => "The grid the exported CT is rendered on, \
+                             centred on the body. The 512² presets have the internal \
+                             grid's pixel spacing."
+                            .to_owned(),
+                    };
                     egui::ComboBox::from_id_salt("phantom_export_grid")
-                        .selected_text(self.export_grid_label(self.export.export_grid))
+                        .selected_text(if custom {
+                            "Custom".to_owned()
+                        } else {
+                            self.export_grid_label(self.export.export_grid)
+                        })
                         .show_ui(ui, |ui| {
                             for g in ExportGrid::ALL {
                                 let label = self.export_grid_label(g);
                                 ui.selectable_value(&mut self.export.export_grid, g, label);
                             }
+                            if ui
+                                .selectable_label(custom, "Custom — 512², any spacing")
+                                .clicked()
+                                && !custom
+                            {
+                                // Start from the grid in use.
+                                self.export.export_grid = ExportGrid::Custom {
+                                    pixel_mm: current.spacing[0],
+                                    slice_mm: current.spacing[2],
+                                    length_mm: current.nz() as f64 * current.spacing[2],
+                                };
+                            }
                         })
                         .response
+                        .on_hover_text(hover);
+                    if let ExportGrid::Custom {
+                        pixel_mm,
+                        slice_mm,
+                        length_mm,
+                    } = &mut self.export.export_grid
+                    {
+                        for (label, v, max, hint) in [
+                            ("pixel", pixel_mm, 10.0, "Pixel spacing; the matrix is 512²"),
+                            ("slice", slice_mm, 20.0, "Slice spacing = slice thickness"),
+                        ] {
+                            ui.label(label);
+                            ui.add(
+                                egui::DragValue::new(v)
+                                    .range(MIN_CUSTOM_SPACING_MM..=max)
+                                    .speed(0.05)
+                                    .max_decimals(3)
+                                    .suffix(" mm"),
+                            )
+                            .on_hover_text(hint);
+                        }
+                        ui.label("length");
+                        ui.add(
+                            egui::DragValue::new(length_mm)
+                                .range(1.0..=MAX_CUSTOM_LENGTH_MM)
+                                .speed(1.0)
+                                .max_decimals(1)
+                                .suffix(" mm"),
+                        )
                         .on_hover_text(
-                            "The grid the exported CT is rendered on. The 512² \
-                             presets cover a 250 mm field of view; their first \
-                             slice lies on the internal grid's first plane.",
+                            "Length of the stack along S–I: the slice count is \
+                             length / slice, rounded. Ignored when tilted or \
+                             sheared, which cover the phantom.",
                         );
+                    }
                     let internal_mm = self.recipe.grid.slice_mm();
                     // A tilted stack crosses the internal planes on purpose.
                     if self.export.turn().is_none()
@@ -773,9 +837,19 @@ impl PhantomTab {
                 );
                 ui.end_row();
             });
+        let g = self.export_grid_now();
+        let [nx, ny, nz] = g.dims;
+        let [dx, dy, dz] = g.spacing;
+        let mm = |v: f64| (v * 1000.0).round() / 1000.0;
         ui.weak(format!(
-            "Image grid: {} — marked SyntheticData = YES, manufacturer IHERO",
-            self.export_grid_label(self.export.export_grid)
+            "Image grid: {nx} × {ny} × {nz} voxels of {} × {} × {} mm, \
+             {} × {} × {} mm — marked SyntheticData = YES, manufacturer IHERO",
+            mm(dx),
+            mm(dy),
+            mm(dz),
+            mm(nx as f64 * dx),
+            mm(ny as f64 * dy),
+            mm(nz as f64 * dz),
         ));
 
         let mut request = None;
@@ -817,6 +891,27 @@ impl PhantomTab {
             }
         }
         request
+    }
+
+    /// The grid the export's CT would be rendered on now. Building the
+    /// phantom for its extent is cheap but not free, so it is cached.
+    fn export_grid_now(&mut self) -> &Grid {
+        let key = format!(
+            "{} {:?} {}",
+            self.recipe.fingerprint(),
+            self.export.export_grid,
+            self.export.geometry_key()
+        );
+        if self
+            .export_grid_cache
+            .as_ref()
+            .is_none_or(|(k, _)| *k != key)
+        {
+            let bounds = self.recipe.build().bounds();
+            let grid = self.recipe.grids(&self.export, &bounds).1;
+            self.export_grid_cache = Some((key, grid));
+        }
+        &self.export_grid_cache.as_ref().expect("just filled").1
     }
 
     /// An export grid's label; the internal one names its spacing.

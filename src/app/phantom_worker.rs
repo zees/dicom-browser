@@ -135,7 +135,7 @@ pub(super) fn render_into_tab(
 ) {
     let started = Instant::now();
     let phantom = recipe.build();
-    let grid = recipe.grid.grid(&phantom.bounds());
+    let grid = recipe.internal_grid(&phantom.bounds());
     for w in phantom.warnings() {
         warn!("[PHANTOM] {w}");
     }
