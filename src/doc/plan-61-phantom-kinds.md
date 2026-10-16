@@ -757,7 +757,7 @@ own commit. 👁 = manual GUI check by the user.
 | Step | Content | Done when |
 |---|---|---|
 | G0 ✅ | `Phantom` (§4.1), `PhantomKind` in the recipe with legacy load (§4.2), `RoiRule`, fixed HU, `Kernel::None`, `Supersample` (§4.3–4.4). Tab gets the kind selector with only *Cranial* enabled | Cranial hashes and fingerprints unchanged; old recipes load |
-| G1 | New SDF primitives; `geometric.rs` (§5.1–5.3); `Own` ROI masks | Shape tests, overlap tests, partial-volume test |
+| G1 ✅ | New SDF primitives; `geometric.rs` (§5.1–5.3); `Own` ROI masks | Shape tests, overlap tests, partial-volume test |
 | G2 👁 | Geometric section of the tab (§8), templates, preview, auto window | Shapes appear where entered, overlaps resolve by order, every ROI whole |
 | G3 | `.vct.json` import/export | Round trip; virtual-ct sample imports |
 | G4 👁 | Export of the geometric kind through the existing P2/P3 pipeline (CT, SEG, RTSTRUCT on the grid), QC markers, codes, patient defaults | Round trips; opens from the tree |
@@ -897,3 +897,36 @@ Still to settle during implementation:
   `recipes_saved_before_kinds_load_as_cranial` (a recipe saved before G0,
   `src/model/testdata/phantom_recipe_cranial_v1.json`, loads with both
   fingerprints as recorded).
+
+### 13.2 G1 (shapes, geometric phantom, `Own` ROIs)
+
+- **SDF primitives** (`sdf.rs`): `CappedCylinder`, `CappedCone` (Quilez,
+  exact; a cone is `r_top = 0`) and `Torus`, all along local `z` and centred
+  on the origin, plus `Sdf::frustum(h, bottom, top)` for both pyramids: the
+  intersection of the four slanted face planes and the bounding box
+  (exact inside, a lower bound outside). The gradient-estimate Lipschitz
+  test skips frusta (central differences across the apex creases read
+  1.01); `frusta_are_lipschitz_one` checks `|f(a) − f(b)| ≤ |a − b|`
+  on point pairs instead.
+- **`phantom::geometric`**: `GeometricPhantom { version, body: BodyBox,
+  background_hu, shapes: Vec<ShapeSpec> }`, `ShapeSpec` and `ShapeKind` as
+  §5.1 (`GEOMETRY_VERSION` 1). `build()` puts the visible, valid shapes as
+  top-level nodes in reverse list order before the body box, each
+  `own_roi()` with its fixed HU; the body is keyed `external` (so the
+  exporters type it `EXTERNAL`), the shapes `shape_<list index>`.
+  `StructureTree::renumbered(keys)` then numbers body, shape 0 … n−1.
+  Rotations are orthonormalised (Gram–Schmidt) with a warning when off by
+  more than 1e-6 or mirrored. `background_hu` becomes the label-0 value
+  through `Phantom::with_background_hu`.
+- **`Own` masks**: `Phantom::roi_masks` runs the subtree rule for the rest
+  and evaluates each `Own` structure's own SDF
+  (`StructureTree::own_shape`, the same clamped value and sign `label_at`
+  uses) at the voxel centres in its box, computed by `Grid::center_f32`
+  exactly as the renderer does, then crops.
+- Tests (`geometric::tests`): `shapes_match_virtual_ct` (every kind, three
+  random poses, 20 000 points against the transcribed `inside_local`),
+  `overlaps_resolve_by_list_order_and_rois_stay_whole`,
+  `materials_render_at_their_values`,
+  `partial_volume_matches_the_analytic_volume` (sphere within 0.5 %, a
+  voxel-aligned cube without partial voxels), `a_torus_has_its_volume_and_its_hole`
+  (virtual-ct's `test_torus`), rotation and serde round trips.

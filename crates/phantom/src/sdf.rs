@@ -49,6 +49,26 @@ pub enum Sdf {
         ra: f32,
         rb: f32,
     },
+    /// A cylinder along local `z`, centred on the origin: radius `radius`,
+    /// `z` from `−half_height` to `half_height`. Exact.
+    CappedCylinder {
+        radius: f32,
+        half_height: f32,
+    },
+    /// A cone frustum along local `z`, centred on the origin: radius
+    /// `r_bottom` at `z = −half_height`, `r_top` at `+half_height` (0: a
+    /// cone). Exact (after Inigo Quilez).
+    CappedCone {
+        half_height: f32,
+        r_bottom: f32,
+        r_top: f32,
+    },
+    /// A torus about local `z`: a tube of radius `minor` swept along the
+    /// circle of radius `major` in the `xy` plane. Exact.
+    Torus {
+        major: f32,
+        minor: f32,
+    },
     /// Inside where `p · normal < offset`. `normal` is a unit vector.
     HalfSpace {
         normal: Vec3,
@@ -167,6 +187,9 @@ impl Sdf {
             | Sdf::RoundedBox { .. }
             | Sdf::Capsule { .. }
             | Sdf::RoundCone { .. }
+            | Sdf::CappedCylinder { .. }
+            | Sdf::CappedCone { .. }
+            | Sdf::Torus { .. }
             | Sdf::HalfSpace { .. } => 1,
             Sdf::Union(v) => v.iter().map(|p| p.sdf.cost()).sum::<u32>() + 1,
             Sdf::Intersection(v) => v.iter().map(Sdf::cost).sum::<u32>() + 1,
@@ -237,6 +260,66 @@ impl Sdf {
 
     pub fn round_cone(a: Vec3, b: Vec3, ra: f32, rb: f32) -> Sdf {
         Sdf::RoundCone { a, b, ra, rb }
+    }
+
+    /// A cylinder of radius `r` and height `h` along local `z`, centred on
+    /// the origin.
+    pub fn capped_cylinder(r: f32, h: f32) -> Sdf {
+        Sdf::CappedCylinder {
+            radius: r,
+            half_height: h / 2.0,
+        }
+    }
+
+    /// A cone frustum of height `h` along local `z`, centred on the origin:
+    /// radius `r_bottom` at its base (`z = −h/2`), `r_top` at its top (0 for
+    /// a cone with its apex at `z = h/2`).
+    pub fn capped_cone(h: f32, r_bottom: f32, r_top: f32) -> Sdf {
+        Sdf::CappedCone {
+            half_height: h / 2.0,
+            r_bottom,
+            r_top,
+        }
+    }
+
+    /// A torus about local `z` (major radius `major`, tube radius `minor`).
+    pub fn torus(major: f32, minor: f32) -> Sdf {
+        Sdf::Torus { major, minor }
+    }
+
+    /// A rectangular frustum of height `h` along local `z`, centred on the
+    /// origin: `bottom` (width along `x`, depth along `y`) at `z = −h/2`,
+    /// `top` at `z = h/2` (`[0, 0]` for a pyramid). The intersection of its
+    /// six face planes and its bounding box: exact inside, a lower bound
+    /// outside, Lipschitz 1.
+    pub fn frustum(h: f32, bottom: [f32; 2], top: [f32; 2]) -> Sdf {
+        let half = h / 2.0;
+        let mut parts = vec![Sdf::rounded_box(
+            Vec3::ZERO,
+            Vec3::new(
+                bottom[0].max(top[0]) / 2.0,
+                bottom[1].max(top[1]) / 2.0,
+                half,
+            ),
+            0.0,
+        )];
+        // |x| ≤ a + b·z on each slanted pair: the half-width is the mean at
+        // z = 0 and changes by (top − bottom) / 2 over the height.
+        for (axis, (wb, wt)) in [
+            (Vec3::X, (bottom[0], top[0])),
+            (Vec3::Y, (bottom[1], top[1])),
+        ] {
+            let a = (wb + wt) / 4.0;
+            let b = (wt - wb) / (2.0 * h);
+            let len = (1.0 + b * b).sqrt();
+            for sign in [1.0, -1.0] {
+                parts.push(Sdf::HalfSpace {
+                    normal: (axis * sign - Vec3::Z * b) / len,
+                    offset: a / len,
+                });
+            }
+        }
+        Sdf::Intersection(parts)
     }
 
     /// A tube along a polyline whose radius changes along it: one round cone
@@ -364,6 +447,21 @@ impl Sdf {
                 (pa - ba * h).length() - radius
             }
             Sdf::RoundCone { a, b, ra, rb } => round_cone(p, *a, *b, *ra, *rb),
+            Sdf::CappedCylinder {
+                radius,
+                half_height,
+            } => {
+                let d = glam::Vec2::new(p.truncate().length() - radius, p.z.abs() - half_height);
+                d.max_element().min(0.0) + d.max(glam::Vec2::ZERO).length()
+            }
+            Sdf::CappedCone {
+                half_height,
+                r_bottom,
+                r_top,
+            } => capped_cone(p, *half_height, *r_bottom, *r_top),
+            Sdf::Torus { major, minor } => {
+                glam::Vec2::new(p.truncate().length() - major, p.z).length() - minor
+            }
             Sdf::HalfSpace { normal, offset } => p.dot(*normal) - offset,
             Sdf::Union(v) => {
                 // Parts around `p` first: they set a low bar for the rest.
@@ -542,6 +640,9 @@ impl Sdf {
             | Sdf::RoundedBox { .. }
             | Sdf::Capsule { .. }
             | Sdf::RoundCone { .. }
+            | Sdf::CappedCylinder { .. }
+            | Sdf::CappedCone { .. }
+            | Sdf::Torus { .. }
             | Sdf::HalfSpace { .. }
             | Sdf::NoiseSheet { .. } => 1.0,
             Sdf::Union(v) => v.iter().map(|p| p.sdf.lipschitz()).fold(1.0, f32::max),
@@ -581,6 +682,21 @@ impl Sdf {
             Sdf::Capsule { a, b, radius } => Aabb::from_points([*a, *b]).grow(*radius),
             Sdf::RoundCone { a, b, ra, rb } => {
                 Aabb::around(*a, Vec3::splat(*ra)).union(&Aabb::around(*b, Vec3::splat(*rb)))
+            }
+            Sdf::CappedCylinder {
+                radius,
+                half_height,
+            } => Aabb::around(Vec3::ZERO, Vec3::new(*radius, *radius, *half_height)),
+            Sdf::CappedCone {
+                half_height,
+                r_bottom,
+                r_top,
+            } => {
+                let r = r_bottom.max(*r_top);
+                Aabb::around(Vec3::ZERO, Vec3::new(r, r, *half_height))
+            }
+            Sdf::Torus { major, minor } => {
+                Aabb::around(Vec3::ZERO, Vec3::new(major + minor, major + minor, *minor))
             }
             Sdf::HalfSpace { .. } | Sdf::NoiseSheet { .. } => Aabb::INFINITE,
             Sdf::Union(v) => v.iter().fold(Aabb::EMPTY, |b, s| b.union(&s.bbox)),
@@ -723,6 +839,22 @@ fn ellipsoid_distance(q: Vec3, radii: Vec3) -> f32 {
     if level < 0.0 { -d as f32 } else { d as f32 }
 }
 
+/// Exact distance to a capped cone along `z` (after Inigo Quilez): radius
+/// `r1` at `z = −h`, `r2` at `z = h`.
+fn capped_cone(p: Vec3, h: f32, r1: f32, r2: f32) -> f32 {
+    use glam::Vec2;
+    let q = Vec2::new(p.truncate().length(), p.z);
+    let k1 = Vec2::new(r2, h);
+    let k2 = Vec2::new(r2 - r1, 2.0 * h);
+    let ca = Vec2::new(
+        q.x - q.x.min(if q.y < 0.0 { r1 } else { r2 }),
+        q.y.abs() - h,
+    );
+    let cb = q - k1 + k2 * ((k1 - q).dot(k2) / k2.length_squared()).clamp(0.0, 1.0);
+    let s = if cb.x < 0.0 && ca.y < 0.0 { -1.0 } else { 1.0 };
+    s * ca.length_squared().min(cb.length_squared()).sqrt()
+}
+
 /// Exact distance to a round cone (after Inigo Quilez).
 fn round_cone(p: Vec3, a: Vec3, b: Vec3, r1: f32, r2: f32) -> f32 {
     let ba = b - a;
@@ -821,6 +953,15 @@ mod tests {
                 .warp_x(NoiseSpec::fbm(5, 1.0 / 20.0, 2), 4.0),
             Sdf::ellipsoid(c, Vec3::new(30.0, 20.0, 12.0)).shell(1.5),
             Sdf::ellipsoid(c, Vec3::new(25.0, 15.0, 10.0)).offset(6.0),
+            Sdf::capped_cylinder(12.0, 30.0),
+            Sdf::capped_cone(30.0, 15.0, 0.0),
+            Sdf::capped_cone(24.0, 6.0, 14.0).transformed(Affine3A::from_rotation_translation(
+                Quat::from_rotation_x(0.7),
+                Vec3::new(3.0, -4.0, 2.0),
+            )),
+            Sdf::torus(20.0, 6.0),
+            Sdf::frustum(30.0, [30.0, 20.0], [0.0, 0.0]),
+            Sdf::frustum(25.0, [30.0, 20.0], [12.0, 26.0]),
             Sdf::ellipsoid(c, Vec3::new(25.0, 15.0, 10.0))
                 .offset(-3.0)
                 .smooth_union(Sdf::ellipsoid(-c, Vec3::new(10.0, 20.0, 8.0)), 6.0)
@@ -830,9 +971,36 @@ mod tests {
 
     #[test]
     fn lipschitz_bounds_hold() {
-        for s in shapes() {
+        // Frusta: see `frusta_are_lipschitz_one`.
+        let frustum = |s: &Sdf| matches!(s, Sdf::Intersection(v) if v.iter().any(|p| matches!(p, Sdf::HalfSpace { .. })));
+        for s in shapes().into_iter().filter(|s| !frustum(s)) {
             let g = max_gradient(&s, 45.0);
             assert!(g <= s.lipschitz() * 1.001, "{s:?}: {g} > {}", s.lipschitz());
+        }
+    }
+
+    /// Lipschitz by its definition, on pairs of points: a pyramid's apex
+    /// creases fool the gradient estimate of `lipschitz_bounds_hold`.
+    #[test]
+    fn frusta_are_lipschitz_one() {
+        let mut r = SplitMix64::new(12);
+        for s in [
+            Sdf::frustum(30.0, [30.0, 20.0], [0.0, 0.0]),
+            Sdf::frustum(25.0, [30.0, 20.0], [12.0, 26.0]),
+            Sdf::frustum(10.0, [4.0, 30.0], [30.0, 4.0]),
+        ] {
+            for a in points(20_000, 13, 40.0) {
+                let b = a + Vec3::new(
+                    r.range_f32(-3.0, 3.0),
+                    r.range_f32(-3.0, 3.0),
+                    r.range_f32(-3.0, 3.0),
+                );
+                let (fa, fb) = (s.eval(a), s.eval(b));
+                assert!(
+                    (fa - fb).abs() <= (a - b).length() * 1.0001 + 1e-4,
+                    "{a} {b}"
+                );
+            }
         }
     }
 

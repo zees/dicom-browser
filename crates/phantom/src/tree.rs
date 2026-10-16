@@ -414,6 +414,49 @@ impl StructureTree {
         built
     }
 
+    /// Number the structures in `keys` order instead of depth-first: the
+    /// tree tests siblings in one order, the structure list (whose index is
+    /// identity downstream) keeps another. `keys` must name every structure
+    /// once. Parents and `part_of` follow their structures.
+    pub fn renumbered(mut self, keys: &[&str]) -> Self {
+        assert_eq!(keys.len(), self.infos.len(), "renumbered: every key once");
+        let mut new_id = vec![OUTSIDE; self.infos.len() + 1];
+        for (i, key) in keys.iter().enumerate() {
+            let old = self
+                .infos
+                .iter()
+                .find(|s| s.key == *key)
+                .unwrap_or_else(|| panic!("renumbered: no structure {key}"))
+                .id;
+            assert_eq!(new_id[old as usize], OUTSIDE, "renumbered: {key} twice");
+            new_id[old as usize] = (i + 1) as StructureId;
+        }
+        let map = |id: StructureId| new_id[id as usize];
+        fn walk(n: &mut Built, map: &dyn Fn(StructureId) -> StructureId) {
+            n.id = map(n.id);
+            n.children.iter_mut().for_each(|c| walk(c, map));
+        }
+        self.roots.iter_mut().for_each(|n| walk(n, &map));
+        for info in &mut self.infos {
+            info.id = map(info.id);
+            info.parent = info.parent.map(map);
+            info.part_of = info.part_of.map(map);
+        }
+        self.infos.sort_by_key(|s| s.id);
+        self
+    }
+
+    /// The own shape of top-level structure `id` ([`RoiRule::Own`]): whether
+    /// `p` is inside it, by the sign [`label_at`](Self::label_at) uses, and
+    /// the box outside which it is not. `None` for any other structure.
+    pub fn own_shape(&self, id: StructureId) -> Option<(impl Fn(Vec3) -> bool + '_, Aabb)> {
+        let n = self.roots.iter().find(|n| n.id == id)?;
+        match &n.shape {
+            Shape::Own(sdf) => Some((move |p: Vec3| sdf.eval_clamped(p, n.clamp) < 0.0, n.bbox)),
+            _ => None,
+        }
+    }
+
     /// Every structure; `structures()[i].id == i + 1`.
     pub fn structures(&self) -> &[StructureInfo] {
         &self.infos

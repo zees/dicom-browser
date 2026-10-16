@@ -28,6 +28,7 @@ pub mod anatomy;
 pub mod bound_grid;
 pub mod contour;
 pub mod ct;
+pub mod geometric;
 pub mod grid;
 pub mod model;
 pub mod noise;
@@ -47,6 +48,7 @@ pub use anatomy::{Anatomy, PhantomParams};
 pub use ct::{
     CtOutput, CtParams, CtRenderer, Kernel, Progress, RenderError, Supersample, render_labels,
 };
+pub use geometric::{GeometricPhantom, ShapeKind, ShapeSpec};
 pub use grid::Grid;
 pub use model::Phantom;
 pub use roi::{RoiMask, roi_masks};

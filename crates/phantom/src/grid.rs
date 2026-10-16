@@ -93,6 +93,17 @@ impl Grid {
         self.origin + self.direction * local
     }
 
+    /// The centre of voxel `(i, j, k)` in `f32`, computed exactly as the
+    /// renderer computes it, so a test there agrees with the label volume
+    /// bit for bit.
+    #[inline]
+    pub fn center_f32(&self, i: f32, j: f32, k: f32) -> Vec3 {
+        let [dx, dy, dz] = self.spacing.map(|s| s as f32);
+        let [sx, sy] = self.shear.map(|s| s as f32);
+        let [x, y, z] = self.axes_f32();
+        self.origin.as_vec3() + x * (i * dx + k * sx) + y * (j * dy + k * sy) + z * (k * dz)
+    }
+
     /// Fractional voxel index of a patient position.
     pub fn world_to_voxel(&self, p: DVec3) -> DVec3 {
         let [dx, dy, dz] = self.spacing;

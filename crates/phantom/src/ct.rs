@@ -374,7 +374,7 @@ impl<'a> Sampler<'a> {
         let seed32 = mix32(seed as u32 ^ (seed >> 32) as u32);
         let mut tissue_of = vec![Tissue::Air];
         tissue_of.extend(tree.structures().iter().map(|s| s.tissue));
-        let mut fixed_hu = vec![None];
+        let mut fixed_hu = vec![phantom.background_hu()];
         fixed_hu.extend(tree.structures().iter().map(|s| s.hu));
         let texture = Tissue::ALL.map(|t| {
             let h = table.get(t);
