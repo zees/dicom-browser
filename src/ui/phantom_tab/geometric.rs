@@ -64,6 +64,7 @@ impl GeometricForm {
         self.sync(g.shapes.len());
         self.template_row(ui, g);
         ui.add_space(4.0);
+        window_row(ui, g);
         egui::CollapsingHeader::new("Body")
             .id_salt("phantom_geo_body")
             .default_open(true)
@@ -456,4 +457,42 @@ fn body_grid(ui: &mut egui::Ui, body: &mut BodyBox, background_hu: &mut f32) {
             .on_hover_text("Outside the body");
             ui.end_row();
         });
+}
+
+/// *Window*: from the materials, or fixed.
+fn window_row(ui: &mut egui::Ui, g: &mut GeometricPhantom) {
+    ui.horizontal(|ui| {
+        ui.label("Window");
+        let mut auto = g.window.is_none();
+        if ui
+            .checkbox(&mut auto, "from the materials")
+            .on_hover_text(
+                "Centred on the CT values of the body and the shapes, 20 % plus \
+                 100 HU wider than their range (virtual-ct's rule)",
+            )
+            .changed()
+        {
+            g.window = if auto {
+                None
+            } else {
+                let (c, w) = g.window();
+                Some([c, w])
+            };
+        }
+        match &mut g.window {
+            Some([c, w]) => {
+                ui.add(egui::DragValue::new(c).speed(1.0).prefix("C "));
+                ui.add(
+                    egui::DragValue::new(w)
+                        .range(1.0..=10_000.0)
+                        .speed(1.0)
+                        .prefix("W "),
+                );
+            }
+            None => {
+                let (c, w) = g.window();
+                ui.weak(format!("C {c:.0} W {w:.0}"));
+            }
+        }
+    });
 }

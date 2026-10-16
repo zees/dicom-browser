@@ -11,9 +11,10 @@ use egui::RichText;
 use phantom::{Kernel, Supersample};
 
 use crate::model::phantom::{
-    ExportGeometry, ExportGrid, GridPreset, KindTag, MAX_NAME_FORM_CHARS, PhantomExportSettings,
-    PhantomRecipe, StructureSetProfile,
+    ExportGeometry, ExportGrid, GridPreset, KindTag, MAX_NAME_FORM_CHARS, MIN_CUSTOM_SPACING_MM,
+    PhantomExportSettings, PhantomRecipe, StructureSetProfile,
 };
+use crate::model::vct_project;
 
 mod cranial;
 mod geometric;
@@ -136,12 +137,15 @@ impl PhantomTab {
 
     /// A patient name or ID still at `before`, the recipe's defaults before
     /// a change, follows the recipe's defaults now; an edited one stays.
-    fn follow_patient_defaults(&mut self, before: (String, String)) {
+    fn follow_patient_defaults(&mut self, before: (String, String, String)) {
         if self.export.patient_name == before.0 {
             self.export.patient_name = self.recipe.default_patient_name();
         }
         if self.export.patient_id == before.1 {
             self.export.patient_id = self.recipe.default_patient_id();
+        }
+        if self.export.patient_sex == before.2 {
+            self.export.patient_sex = self.recipe.default_patient_sex();
         }
     }
 
@@ -194,6 +198,7 @@ impl PhantomTab {
         let defaults = (
             self.recipe.default_patient_name(),
             self.recipe.default_patient_id(),
+            self.recipe.default_patient_sex(),
         );
         let request = self.show_form(ui);
         self.follow_patient_defaults(defaults);
@@ -242,11 +247,29 @@ impl PhantomTab {
                         request = Some(PhantomRequest::Preview(self.recipe.clone()));
                     }
                     ui.separator();
-                    if ui.button("Load recipe…").clicked() {
+                    if ui
+                        .button("Load recipe or virtual-ct project…")
+                        .on_hover_text(
+                            "A phantom recipe (.json), or a virtual-ct project \
+                             (.vct.json), which becomes a geometric phantom",
+                        )
+                        .clicked()
+                    {
                         self.load_recipe();
                     }
                     if ui.button("Save recipe…").clicked() {
                         self.save_recipe();
+                    }
+                    if self.recipe.geometric_part().is_some()
+                        && ui
+                            .button("Export virtual-ct project…")
+                            .on_hover_text(
+                                "Save the shapes as a .vct.json for virtual-ct, with \
+                                 the export's patient and the internal grid's spacing",
+                            )
+                            .clicked()
+                    {
+                        self.export_vct();
                     }
                 });
                 match &self.status {
@@ -331,19 +354,45 @@ impl PhantomTab {
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
                 ui.label("Internal grid");
-                egui::ComboBox::from_id_salt("phantom_grid")
-                    .selected_text(self.recipe.grid.label())
-                    .show_ui(ui, |ui| {
-                        for p in GridPreset::ALL {
-                            ui.selectable_value(&mut self.recipe.grid, p, p.label());
+                ui.horizontal(|ui| {
+                    let grid = &mut self.recipe.grid;
+                    let custom = matches!(grid, GridPreset::Custom { .. });
+                    egui::ComboBox::from_id_salt("phantom_grid")
+                        .selected_text(if custom {
+                            "Custom".to_owned()
+                        } else {
+                            grid.label()
+                        })
+                        .show_ui(ui, |ui| {
+                            for p in GridPreset::ALL {
+                                ui.selectable_value(grid, p, p.label());
+                            }
+                            if ui.selectable_label(custom, "Custom").clicked() && !custom {
+                                *grid = GridPreset::Custom {
+                                    xy_mm: grid.pixel_mm(),
+                                    z_mm: grid.slice_mm(),
+                                };
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "Where the preview renders: the reference that exports \
+                             are compared against. The exported CT has its own image \
+                             grid (Export DICOM).",
+                        );
+                    if let GridPreset::Custom { xy_mm, z_mm } = grid {
+                        for (label, v) in [("pixel", xy_mm), ("slice", z_mm)] {
+                            ui.label(label);
+                            ui.add(
+                                egui::DragValue::new(v)
+                                    .range(MIN_CUSTOM_SPACING_MM..=10.0)
+                                    .speed(0.05)
+                                    .max_decimals(3)
+                                    .suffix(" mm"),
+                            );
                         }
-                    })
-                    .response
-                    .on_hover_text(
-                        "Where the preview renders: the reference that exports \
-                         are compared against. The exported CT has its own image \
-                         grid (Export DICOM).",
-                    );
+                    }
+                });
                 ui.end_row();
 
                 ui.label("Kernel");
@@ -411,45 +460,97 @@ impl PhantomTab {
             });
     }
 
+    /// *Load recipe or virtual-ct project…*: a recipe, or a `.vct.json`
+    /// imported as a geometric recipe.
     fn load_recipe(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Phantom recipe", &["json"])
+            .add_filter("Phantom recipe or virtual-ct project", &["json"])
             .pick_file()
         else {
             return;
         };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) => {
+                self.status = Some(Err(format!("Reading {}: {e}", path.display())));
+                return;
+            }
+        };
+        self.status = Some(if vct_project::is_vct_project(&text) {
+            vct_project::import(&text).map(|project| {
+                self.adopt(project.recipe);
+                if let Some(p) = project.patient {
+                    self.export.patient_name = p.name;
+                    self.export.patient_id = p.id;
+                    self.export.patient_sex = p.sex;
+                }
+                format!("Imported the virtual-ct project {}.", path.display())
+            })
+        } else {
+            PhantomRecipe::from_json(&text).map(|(mut recipe, legacy_grid)| {
+                let upgraded = recipe.upgrade_model();
+                let now = recipe.model_version();
+                self.adopt(recipe);
+                let mut msg = format!("Loaded {}.", path.display());
+                if let Some(grid) = legacy_grid {
+                    self.export.export_grid = grid;
+                    msg += &format!(
+                        " Its grid is now the export image grid ({}); the \
+                         internal grid is Preview.",
+                        grid.label()
+                    );
+                }
+                if let Some(old) = upgraded {
+                    msg += &format!(
+                        " It was made with v{old}; this version ({now}) \
+                         builds a different phantom from it."
+                    );
+                }
+                msg
+            })
+        });
+    }
+
+    /// Show a loaded recipe; the current one goes to the stash when it is
+    /// of another kind.
+    fn adopt(&mut self, recipe: PhantomRecipe) {
+        if recipe.kind.tag() != self.recipe.kind.tag() {
+            let current = self.recipe.clone();
+            self.other_kinds
+                .retain(|r| r.kind.tag() != recipe.kind.tag());
+            self.other_kinds.push(current);
+        }
+        self.replace_recipe(recipe);
+    }
+
+    /// *Export virtual-ct project…*: the geometric recipe as a `.vct.json`,
+    /// with the export's patient.
+    fn export_vct(&mut self) {
+        let patient = vct_project::VctPatient {
+            name: self.export.patient_name.clone(),
+            id: self.export.patient_id.clone(),
+            sex: self.export.patient_sex.clone(),
+        };
+        let Some((text, warnings)) = vct_project::export(&self.recipe, &patient) else {
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{}.vct.json", self.recipe.file_stem()))
+            .add_filter("virtual-ct project", &["json"])
+            .save_file()
+        else {
+            return;
+        };
         self.status = Some(
-            std::fs::read_to_string(&path)
-                .map_err(|e| format!("Reading {}: {e}", path.display()))
-                .and_then(|text| PhantomRecipe::from_json(&text))
-                .map(|(mut recipe, legacy_grid)| {
-                    let upgraded = recipe.upgrade_model();
-                    let before = recipe.model_version();
-                    // Another kind's form state goes to the stash.
-                    if recipe.kind.tag() != self.recipe.kind.tag() {
-                        let current = self.recipe.clone();
-                        self.other_kinds
-                            .retain(|r| r.kind.tag() != recipe.kind.tag());
-                        self.other_kinds.push(current);
-                    }
-                    self.replace_recipe(recipe);
-                    let mut msg = format!("Loaded {}.", path.display());
-                    if let Some(grid) = legacy_grid {
-                        self.export.export_grid = grid;
-                        msg += &format!(
-                            " Its grid is now the export image grid ({}); the \
-                             internal grid is Preview.",
-                            grid.label()
-                        );
-                    }
-                    if let Some(old) = upgraded {
-                        msg += &format!(
-                            " It was made with v{old}; this version ({before}) \
-                             builds a different phantom from it."
-                        );
+            std::fs::write(&path, text)
+                .map(|_| {
+                    let mut msg = format!("Exported {}", path.display());
+                    if !warnings.is_empty() {
+                        msg += &format!(" ({})", warnings.join("; "));
                     }
                     msg
-                }),
+                })
+                .map_err(|e| format!("Writing {}: {e}", path.display())),
         );
     }
 
@@ -490,6 +591,18 @@ impl PhantomTab {
                 ui.label("Patient ID");
                 ui.text_edit_singleline(&mut self.export.patient_id);
                 ui.end_row();
+                ui.label("Patient sex");
+                ui.horizontal(|ui| {
+                    for (value, label) in [("", "none"), ("M", "M"), ("F", "F"), ("O", "O")] {
+                        if ui
+                            .selectable_label(self.export.patient_sex == value, label)
+                            .clicked()
+                        {
+                            self.export.patient_sex = value.to_owned();
+                        }
+                    }
+                });
+                ui.end_row();
 
                 ui.label("Image grid");
                 ui.horizontal(|ui| {
@@ -507,7 +620,7 @@ impl PhantomTab {
                              presets cover a 250 mm field of view; their first \
                              slice lies on the internal grid's first plane.",
                         );
-                    let internal_mm = self.recipe.grid.spacing_mm();
+                    let internal_mm = self.recipe.grid.slice_mm();
                     // A tilted stack crosses the internal planes on purpose.
                     if self.export.turn().is_none()
                         && !self
@@ -614,10 +727,7 @@ impl PhantomTab {
                                  carries fine contours.",
                             );
                         if *profile == StructureSetProfile::Hdss {
-                            ui.weak(format!(
-                                "contours every {} mm",
-                                self.recipe.grid.spacing_mm()
-                            ));
+                            ui.weak(format!("contours every {} mm", self.recipe.grid.slice_mm()));
                         }
                     });
                 });
@@ -712,11 +822,9 @@ impl PhantomTab {
     /// An export grid's label; the internal one names its spacing.
     fn export_grid_label(&self, grid: ExportGrid) -> String {
         match grid {
-            ExportGrid::Internal => format!(
-                "{} ({} mm isotropic)",
-                grid.label(),
-                self.recipe.grid.spacing_mm()
-            ),
+            ExportGrid::Internal => {
+                format!("{} ({})", grid.label(), self.recipe.grid.spacing_label())
+            }
             _ => grid.label().to_owned(),
         }
     }

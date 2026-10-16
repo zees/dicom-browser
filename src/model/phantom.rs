@@ -8,7 +8,7 @@ use ::phantom::geometric::GEOMETRY_VERSION;
 use ::phantom::glam::{DMat3, DVec3};
 use ::phantom::{
     Aabb, Anatomy, CtParams, GeometricPhantom, Grid, Kernel, Phantom, PhantomParams, RoiMask,
-    StructureInfo, Supersample, Volume, window_for_materials,
+    StructureInfo, Supersample, Volume,
 };
 use egui::Color32;
 use serde::{Deserialize, Serialize};
@@ -23,41 +23,82 @@ const INITIALLY_VISIBLE: &[&str] = &["external", "brain", "eye_l", "eye_r", "spi
 
 /// The *internal* grid of a phantom (plan-58 §7.4): where the preview
 /// renders, and the reference that exports are compared against.
-/// Axis-aligned and isotropic, starting at the head's lowest point.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Axis-aligned, starting at the phantom's lowest point.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum GridPreset {
     /// 1 mm isotropic: the reference preview.
     #[default]
     Preview,
     /// 2 mm isotropic: a quick look while trying parameters.
     Quick,
+    /// Any pixel and slice spacing: what a virtual-ct project brings
+    /// (plan-61 §7.2).
+    Custom { xy_mm: f64, z_mm: f64 },
 }
 
 /// Field of view of the scanner-like presets, mm.
 const CT_FOV_MM: f64 = 250.0;
 const CT_MATRIX: u32 = 512;
 
+/// Smallest custom spacing the form and a loaded recipe allow, mm.
+pub const MIN_CUSTOM_SPACING_MM: f64 = 0.1;
+
 impl GridPreset {
+    /// The fixed presets (*Custom* comes with its own values).
     pub const ALL: [GridPreset; 2] = [GridPreset::Preview, GridPreset::Quick];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            GridPreset::Preview => "Preview — 1 mm isotropic",
-            GridPreset::Quick => "Quick — 2 mm isotropic",
+            GridPreset::Preview => "Preview — 1 mm isotropic".to_owned(),
+            GridPreset::Quick => "Quick — 2 mm isotropic".to_owned(),
+            GridPreset::Custom { xy_mm, z_mm } => {
+                format!("Custom — {xy_mm} × {xy_mm} × {z_mm} mm")
+            }
         }
     }
 
-    /// The voxel size, mm.
-    pub fn spacing_mm(self) -> f64 {
+    /// The pixel spacing, mm.
+    pub fn pixel_mm(self) -> f64 {
         match self {
             GridPreset::Preview => 1.0,
             GridPreset::Quick => 2.0,
+            GridPreset::Custom { xy_mm, .. } => xy_mm.max(MIN_CUSTOM_SPACING_MM),
         }
     }
 
-    /// The grid for a head whose extent is `bounds`.
+    /// The slice spacing, mm: how far apart the internal planes are.
+    pub fn slice_mm(self) -> f64 {
+        match self {
+            GridPreset::Preview => 1.0,
+            GridPreset::Quick => 2.0,
+            GridPreset::Custom { z_mm, .. } => z_mm.max(MIN_CUSTOM_SPACING_MM),
+        }
+    }
+
+    /// The spacing as it names the grid: "1 mm isotropic", "0.5 × 0.5 ×
+    /// 2 mm".
+    pub fn spacing_label(self) -> String {
+        let (xy, z) = (self.pixel_mm(), self.slice_mm());
+        if xy == z {
+            format!("{xy} mm isotropic")
+        } else {
+            format!("{xy} × {xy} × {z} mm")
+        }
+    }
+
+    /// The grid for a phantom whose extent is `bounds`.
     pub fn grid(self, bounds: &Aabb) -> Grid {
-        Grid::iso(bounds, self.spacing_mm())
+        let (xy, z) = (self.pixel_mm(), self.slice_mm());
+        if xy == z {
+            return Grid::iso(bounds, xy);
+        }
+        let size = bounds.size().as_dvec3();
+        let n = |s: f64, mm: f64| ((s / mm).ceil() as u32).max(1) + 1;
+        Grid::axis_aligned(
+            [n(size.x, xy), n(size.y, xy), n(size.z, z)],
+            [xy, xy, z],
+            bounds.min.as_dvec3(),
+        )
     }
 }
 
@@ -452,7 +493,7 @@ impl PhantomRecipe {
     pub fn window(&self) -> (f64, f64) {
         match &self.kind {
             PhantomKind::Cranial(_) => (40.0, 80.0),
-            PhantomKind::Geometric(g) => window_for_materials(&g.material_hu()),
+            PhantomKind::Geometric(g) => g.window(),
         }
     }
 
@@ -506,6 +547,15 @@ impl PhantomRecipe {
         match &self.kind {
             PhantomKind::Cranial(p) => default_patient_id(p.seed),
             PhantomKind::Geometric(_) => format!("PH-{}", self.phantom_fingerprint()),
+        }
+    }
+
+    /// The patient sex an export writes by default: none for a head (it
+    /// moves nothing in the anatomy), `O` for a geometric phantom.
+    pub fn default_patient_sex(&self) -> String {
+        match &self.kind {
+            PhantomKind::Cranial(_) => String::new(),
+            PhantomKind::Geometric(_) => "O".to_owned(),
         }
     }
 
@@ -563,7 +613,11 @@ impl PhantomRecipe {
     pub fn phantom_fingerprint(&self) -> String {
         let json = match &self.kind {
             PhantomKind::Cranial(anatomy) => serde_json::to_vec(anatomy),
-            kind => serde_json::to_vec(kind),
+            // The window is a display setting, not part of the phantom.
+            PhantomKind::Geometric(g) => serde_json::to_vec(&GeometricPhantom {
+                window: None,
+                ..g.clone()
+            }),
         }
         .unwrap_or_default();
         hex::encode(&Sha256::digest(&json)[..8])
@@ -670,6 +724,8 @@ impl PhantomRecipe {
 pub struct PhantomExportSettings {
     pub patient_name: String,
     pub patient_id: String,
+    /// `M`, `F`, `O` or empty.
+    pub patient_sex: String,
     /// Signed pixels with intercept 0, instead of the more common unsigned
     /// pixels with intercept −1024.
     pub signed_pixels: bool,
@@ -774,6 +830,7 @@ impl PhantomExportSettings {
         Self {
             patient_name: recipe.default_patient_name(),
             patient_id: recipe.default_patient_id(),
+            patient_sex: recipe.default_patient_sex(),
             signed_pixels: false,
             export_grid: ExportGrid::Internal,
             geometry: ExportGeometry::Axial,
@@ -979,6 +1036,30 @@ mod tests {
         }
     }
 
+    /// Plan-61 §7.2: a custom internal grid has its own pixel and slice
+    /// spacing and still covers the phantom; old presets keep their JSON.
+    #[test]
+    fn custom_internal_grids_cover_the_phantom() {
+        let b = Anatomy::build(&PhantomParams::default()).bounds();
+        let custom = GridPreset::Custom {
+            xy_mm: 0.75,
+            z_mm: 2.5,
+        };
+        let g = custom.grid(&b);
+        assert_eq!(g.spacing, [0.75, 0.75, 2.5]);
+        let gb = g.bounds();
+        assert!(gb.min.cmple(b.min).all() && gb.max.cmpge(b.max).all());
+        assert_eq!(custom.spacing_label(), "0.75 × 0.75 × 2.5 mm");
+        assert_eq!(GridPreset::Quick.spacing_label(), "2 mm isotropic");
+        assert_eq!(
+            serde_json::to_string(&GridPreset::Quick).unwrap(),
+            "\"Quick\""
+        );
+        let json = serde_json::to_string(&custom).unwrap();
+        assert_eq!(serde_json::from_str::<GridPreset>(&json).unwrap(), custom);
+        assert!(ExportGrid::Ct5.slices_on_internal_planes(custom.slice_mm()));
+    }
+
     /// Plan-58 P9 step 9.2: a 5 mm export of a 1 mm phantom has its slice
     /// centres on internal planes; 3 mm on a 2 mm grid does not.
     #[test]
@@ -1000,7 +1081,7 @@ mod tests {
         assert_eq!(g.slab_thickness_mm, 5.0);
         for internal in GridPreset::ALL {
             for export in ExportGrid::ALL {
-                let aligned = export.slices_on_internal_planes(internal.spacing_mm());
+                let aligned = export.slices_on_internal_planes(internal.slice_mm());
                 assert_eq!(
                     on_planes(internal, export),
                     aligned,

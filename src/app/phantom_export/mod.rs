@@ -412,7 +412,7 @@ impl<'a> Header<'a> {
         );
         put(o, TAG_PATIENT_ID, VR::LO, text(&self.settings.patient_id));
         put(o, TAG_PATIENT_BIRTH_DATE, VR::DA, text(""));
-        put(o, TAG_PATIENT_SEX, VR::CS, text(""));
+        put(o, TAG_PATIENT_SEX, VR::CS, text(&self.settings.patient_sex));
         put(
             o,
             TAG_SOFTWARE_VERSIONS,

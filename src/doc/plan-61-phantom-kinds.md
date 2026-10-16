@@ -759,7 +759,7 @@ own commit. 👁 = manual GUI check by the user.
 | G0 ✅ | `Phantom` (§4.1), `PhantomKind` in the recipe with legacy load (§4.2), `RoiRule`, fixed HU, `Kernel::None`, `Supersample` (§4.3–4.4). Tab gets the kind selector with only *Cranial* enabled | Cranial hashes and fingerprints unchanged; old recipes load |
 | G1 ✅ | New SDF primitives; `geometric.rs` (§5.1–5.3); `Own` ROI masks | Shape tests, overlap tests, partial-volume test |
 | G2 ✅👁 | Geometric section of the tab (§8), templates, preview, auto window | Shapes appear where entered, overlaps resolve by order, every ROI whole |
-| G3 | `.vct.json` import/export | Round trip; virtual-ct sample imports |
+| G3 ✅ | `.vct.json` import/export | Round trip; virtual-ct sample imports |
 | G4 👁 | Export of the geometric kind through the existing P2/P3 pipeline (CT, SEG, RTSTRUCT on the grid), QC markers, codes, patient defaults | Round trips; opens from the tree |
 
 ### X: P9 for all kinds, and the virtual-ct export features
@@ -970,8 +970,39 @@ Manual check (👁):
 3. *Template: Overlaps → Use*, *Preview*. Where cuboid and sphere overlap
    the cuboid's value shows; the sphere's ROI is a whole ball (contour in
    the cuboid), the cylinder's ROI is whole inside the torus.
-4. Add a cone, set its centre to (50, 50, 0), turn it 90° about X: the
-   apex points along −y? (+90° about X turns local +z towards −y.) Move it
-   up and down the list; the preview follows the order.
+4. Add a cone, set its centre to (50, 50, 0), turn it 90° about X: its
+   apex points along −y (anterior; +90° about X turns local +z to −y).
+   Move it up and down the list; the preview follows the order.
 5. Switch to *Cranial* and back: both forms keep their edits; the patient
    name follows the kind unless edited.
+
+### 13.4 G3 (`.vct.json`)
+
+- `model/vct_project.rs`: `import(text) -> VctProject { recipe, patient }`
+  and `export(recipe, patient) -> (text, warnings)`. `is_vct_project`
+  tells a project (top-level `shapes` array) from a recipe, so one button,
+  *Load recipe or virtual-ct project…*, takes both. *Export virtual-ct
+  project…* appears for a geometric recipe.
+- Mapping: `PhantomBody` → `body` (wherever it is in the list), every
+  other entry → a shape in order (dose 1 Gy, virtual-ct's), `spacing` →
+  internal grid `GridPreset::Custom { xy_mm, z_mm }` (new, §7.2; the form
+  has a *Custom* entry with both spacings), `patient` → the export's
+  name, ID and sex, `windowing` → `GeometricPhantom::window`. Background is
+  −1000 HU. The export writes the body first, leaves ellipsoids out and
+  warns about them, about doses other than 1 Gy and about a background
+  other than air.
+- `GeometricPhantom::window: Option<[f64; 2]>` (form: *Window — from the
+  materials* or C/W). It is left out of `phantom_fingerprint()`, so
+  changing the window never moves study, frame of reference or default
+  patient ID.
+- `PhantomExportSettings::patient_sex` (form: none/M/F/O), default from
+  the recipe (empty for a head, `O` for a geometric phantom), written as
+  PatientSex. It follows the recipe like name and ID.
+- `GridPreset::spacing_mm` became `pixel_mm`/`slice_mm`; `spacing_label`
+  names the internal grid in the export form.
+- Tests: `a_project_saved_by_virtual_ct_imports` (a project as
+  `save_project` writes it, with an unknown field),
+  `unknown_types_and_missing_fields_are_named`,
+  `import_export_import_is_identity` (exact for that project; the *One of
+  each* template within 1e-9, since serde_json's default float parser is
+  not exact to the last bit), `custom_internal_grids_cover_the_phantom`.

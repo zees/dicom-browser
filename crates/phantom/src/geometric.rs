@@ -38,6 +38,11 @@ pub struct GeometricPhantom {
     pub background_hu: f32,
     /// In paint order: a later shape wins where two overlap.
     pub shapes: Vec<ShapeSpec>,
+    /// A fixed window (centre, width) for the preview and the export;
+    /// `None`: from the materials ([`window_for_materials`]). A display
+    /// setting: it changes nothing in the phantom.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<[f64; 2]>,
 }
 
 impl Default for GeometricPhantom {
@@ -54,6 +59,7 @@ impl Default for GeometricPhantom {
                 [0.0; 3],
                 100.0,
             )],
+            window: None,
         }
     }
 }
@@ -396,6 +402,15 @@ impl GeometricPhantom {
                 .max(Vec3::splat(1e-3))
                 / 2.0,
         )
+    }
+
+    /// The window the phantom is shown and exported with: the fixed one,
+    /// or one spanning the materials.
+    pub fn window(&self) -> (f64, f64) {
+        match self.window {
+            Some([c, w]) => (c, w),
+            None => window_for_materials(&self.material_hu()),
+        }
     }
 
     /// The CT values of the body and the visible shapes (background left
