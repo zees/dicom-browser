@@ -159,7 +159,7 @@ pub(super) fn build(
             .enumerate()
             .filter_map(|(n, m)| {
                 let info = structures.get((m.id as usize).checked_sub(1)?)?;
-                Some(segment_item((n + 1) as u16, info))
+                Some(segment_item((n + 1) as u16, info, header.geometric()))
             })
             .collect(),
     );
@@ -326,7 +326,7 @@ pub(super) fn build(
 }
 
 /// One item of the Segment Sequence.
-fn segment_item(number: u16, info: &StructureInfo) -> InMemDicomObject {
+fn segment_item(number: u16, info: &StructureInfo, geometric: bool) -> InMemDicomObject {
     let mut item = InMemDicomObject::new_empty();
     put(
         &mut item,
@@ -347,7 +347,7 @@ fn segment_item(number: u16, info: &StructureInfo) -> InMemDicomObject {
         VR::LO,
         text("dicom-browser phantom"),
     );
-    let codes = codes::segment(info);
+    let codes = codes::segment(info, geometric);
     put_seq(
         &mut item,
         TAG_SEGMENTED_PROPERTY_CATEGORY_CODE_SEQ,

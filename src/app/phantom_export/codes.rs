@@ -8,6 +8,10 @@
 //! with the GTV code (CID 9580 → CID 9534), and the same pair as its
 //! therapeutic role (PS3.3 Table C.8.8.8.3.1-2). Checked against PS3.3 and
 //! PS3.16 2026d.
+//!
+//! The parts of a geometric phantom (plan-61 §7.7) are "Physical object" /
+//! "Phantom"; its body, an RT ROI of type EXTERNAL, is the External Body
+//! Model like a head's.
 
 use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
@@ -41,9 +45,30 @@ fn gtv() -> InMemDicomObject {
     code("228791009", "SCT", "GTV")
 }
 
-/// For a SEG segment: an anatomical structure (CID 7150), or a lesion and
-/// its oedema as morphologically abnormal structures.
-pub(super) fn segment(info: &StructureInfo) -> Codes {
+/// SCT "Physical object" (CID 7150).
+fn physical_object() -> InMemDicomObject {
+    code("260787004", "SCT", "Physical object")
+}
+
+/// SCT "Phantom": the type of every part of a geometric phantom, body and
+/// inserts. CID 7193 (via CID 7157) has no phantom; this is DICOM's own
+/// code for one (CID 4052 "Dose Phantom Devices", PS3.16 2026d) and CID
+/// 7193 is extensible.
+fn phantom() -> InMemDicomObject {
+    code("706342009", "SCT", "Phantom")
+}
+
+/// For a SEG segment: an anatomical structure (CID 7150), a lesion and its
+/// oedema as morphologically abnormal structures, or a part of a geometric
+/// phantom (`geometric`) as a physical object.
+pub(super) fn segment(info: &StructureInfo, geometric: bool) -> Codes {
+    if geometric {
+        return Codes {
+            category: physical_object(),
+            kind: phantom(),
+            role: None,
+        };
+    }
     if info.target {
         return Codes {
             category: abnormal(),
@@ -83,7 +108,7 @@ pub(super) fn segment(info: &StructureInfo) -> Codes {
 /// from the group it names (C.8.8.8.3): the body outline is an External
 /// Body Model (CID 9507), a metastasis an RT Target (CID 9534) with the
 /// matching therapeutic role, every other ROI coded as in the SEG.
-pub(super) fn roi(info: &StructureInfo) -> Codes {
+pub(super) fn roi(info: &StructureInfo, geometric: bool) -> Codes {
     if info.key == "external" {
         return Codes {
             category: code("130047", "DCM", "External Body Model"),
@@ -98,7 +123,7 @@ pub(super) fn roi(info: &StructureInfo) -> Codes {
             role: Some((rt_target(), gtv())),
         };
     }
-    segment(info)
+    segment(info, geometric)
 }
 
 /// SNOMED CT code of a structure, by its key without laterality.

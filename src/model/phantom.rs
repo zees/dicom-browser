@@ -497,6 +497,41 @@ impl PhantomRecipe {
         }
     }
 
+    /// The windows an export writes, first the one viewers open with:
+    /// (centre, width, explanation).
+    pub fn window_presets(&self) -> Vec<(f64, f64, &'static str)> {
+        match &self.kind {
+            PhantomKind::Cranial(_) => vec![(40.0, 80.0, "BRAIN"), (400.0, 2000.0, "BONE")],
+            PhantomKind::Geometric(g) => {
+                let (c, w) = g.window();
+                vec![(c, w, "PHANTOM")]
+            }
+        }
+    }
+
+    /// What the study is when the phantom has no name.
+    pub fn study_kind(&self) -> &'static str {
+        match &self.kind {
+            PhantomKind::Cranial(_) => "Phantom head CT",
+            PhantomKind::Geometric(_) => "Geometric phantom",
+        }
+    }
+
+    /// Body Part Examined of the CT; none for a geometric phantom (CID 4031
+    /// has no term for one, and virtual-ct writes none).
+    pub fn body_part(&self) -> Option<&'static str> {
+        match &self.kind {
+            PhantomKind::Cranial(_) => Some("HEAD"),
+            PhantomKind::Geometric(_) => None,
+        }
+    }
+
+    /// A QA phantom (plan-61 §7.7): marked `QualityControlSubject YES` and
+    /// `ContentQualification RESEARCH` besides `SyntheticData YES`.
+    pub fn is_qc_subject(&self) -> bool {
+        matches!(self.kind, PhantomKind::Geometric(_))
+    }
+
     /// Whether ROI `key` is shown when the preview opens: a few for the
     /// head (the rest would build every mesh at once), all for a geometric
     /// phantom.

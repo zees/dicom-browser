@@ -81,6 +81,8 @@ const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
 const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
 const TAG_PATIENT_BIRTH_DATE: Tag = Tag(0x0010, 0x0030);
 const TAG_PATIENT_SEX: Tag = Tag(0x0010, 0x0040);
+const TAG_QUALITY_CONTROL_SUBJECT: Tag = Tag(0x0010, 0x0200);
+const TAG_CONTENT_QUALIFICATION: Tag = Tag(0x0018, 0x9004);
 const TAG_BODY_PART_EXAMINED: Tag = Tag(0x0018, 0x0015);
 const TAG_SLICE_THICKNESS: Tag = Tag(0x0018, 0x0050);
 const TAG_KVP: Tag = Tag(0x0018, 0x0060);
@@ -311,6 +313,12 @@ pub(super) struct Header<'a> {
     fingerprint: String,
     /// "anatomy v6": the model of the phantom's kind that built it.
     model_version: String,
+    /// "Phantom head CT", "Geometric phantom": the study without a name.
+    study_kind: &'static str,
+    /// A QA phantom: QualityControlSubject and ContentQualification.
+    qc_subject: bool,
+    /// Shapes coded as phantom parts, not anatomy.
+    geometric: bool,
     date: String,
     time: String,
 }
@@ -330,14 +338,23 @@ impl<'a> Header<'a> {
             title: recipe.title(),
             fingerprint: recipe.fingerprint(),
             model_version: recipe.model_version(),
+            study_kind: recipe.study_kind(),
+            qc_subject: recipe.is_qc_subject(),
+            geometric: recipe.geometric_part().is_some(),
             date: now.format("%Y%m%d").to_string(),
             time: now.format("%H%M%S").to_string(),
         }
     }
 
-    /// The phantom's name, or "Phantom head CT".
+    /// The phantom's name, or what it is ("Phantom head CT").
     pub fn study_description(&self) -> &str {
-        self.name.as_deref().unwrap_or("Phantom head CT")
+        self.name.as_deref().unwrap_or(self.study_kind)
+    }
+
+    /// Whether the ROIs are a geometric phantom's parts (coded as phantom,
+    /// not as anatomy).
+    pub fn geometric(&self) -> bool {
+        self.geometric
     }
 
     /// A series description: the phantom's title with `suffix` (modality,
@@ -413,6 +430,10 @@ impl<'a> Header<'a> {
         put(o, TAG_PATIENT_ID, VR::LO, text(&self.settings.patient_id));
         put(o, TAG_PATIENT_BIRTH_DATE, VR::DA, text(""));
         put(o, TAG_PATIENT_SEX, VR::CS, text(&self.settings.patient_sex));
+        if self.qc_subject {
+            put(o, TAG_QUALITY_CONTROL_SUBJECT, VR::CS, text("YES"));
+            put(o, TAG_CONTENT_QUALIFICATION, VR::CS, text("RESEARCH"));
+        }
         put(
             o,
             TAG_SOFTWARE_VERSIONS,
@@ -435,12 +456,17 @@ impl<'a> Header<'a> {
             o,
             TAG_IMAGE_COMMENTS,
             VR::LT,
-            text(&match &self.name {
-                Some(name) => format!(
+            text(&match (&self.name, self.geometric) {
+                (Some(name), true) => format!(
+                    "Synthetic geometric phantom \"{name}\", recipe {}",
+                    self.fingerprint
+                ),
+                (None, true) => format!("Synthetic geometric phantom, recipe {}", self.fingerprint),
+                (Some(name), false) => format!(
                     "Synthetic phantom \"{name}\", seed {}, recipe {}",
                     self.seed, self.fingerprint
                 ),
-                None => format!(
+                (None, false) => format!(
                     "Synthetic phantom, seed {}, recipe {}",
                     self.seed, self.fingerprint
                 ),
@@ -477,6 +503,8 @@ pub(super) struct CtSeries<'a> {
     header: &'a Header<'a>,
     signed: bool,
     kernel: &'static str,
+    windows: Vec<(f64, f64, &'static str)>,
+    body_part: Option<&'static str>,
 }
 
 impl<'a> CtSeries<'a> {
@@ -486,6 +514,8 @@ impl<'a> CtSeries<'a> {
             header,
             signed: header.settings.signed_pixels,
             kernel: recipe.ct.kernel.name(),
+            windows: recipe.window_presets(),
+            body_part: recipe.body_part(),
         }
     }
 
@@ -557,7 +587,9 @@ impl<'a> CtSeries<'a> {
             VR::CS,
             strs(["ORIGINAL", "PRIMARY", "AXIAL"].map(String::from)),
         );
-        put(o, TAG_BODY_PART_EXAMINED, VR::CS, text("HEAD"));
+        if let Some(part) = self.body_part {
+            put(o, TAG_BODY_PART_EXAMINED, VR::CS, text(part));
+        }
         put(
             o,
             TAG_SLICE_THICKNESS,
@@ -656,13 +688,13 @@ impl<'a> CtSeries<'a> {
             o,
             TAG_WINDOW_CENTER,
             VR::DS,
-            strs(["40", "400"].map(String::from)),
+            strs(self.windows.iter().map(|w| ds(w.0))),
         );
         put(
             o,
             TAG_WINDOW_WIDTH,
             VR::DS,
-            strs(["80", "2000"].map(String::from)),
+            strs(self.windows.iter().map(|w| ds(w.1))),
         );
         put(o, TAG_RESCALE_INTERCEPT, VR::DS, text(intercept));
         put(o, TAG_RESCALE_SLOPE, VR::DS, text("1"));
@@ -671,7 +703,7 @@ impl<'a> CtSeries<'a> {
             o,
             TAG_WINDOW_EXPLANATION,
             VR::LO,
-            strs(["BRAIN", "BONE"].map(String::from)),
+            strs(self.windows.iter().map(|w| w.2.to_owned())),
         );
         put(
             o,
@@ -1079,7 +1111,8 @@ mod tests {
             &header.uids.series,
         )
         .expect("series loads");
-        assert_eq!(window, Some((40.0, 80.0)));
+        let (c, w, _) = recipe.window_presets()[0];
+        assert_eq!(window, Some((c, w)));
         let _ = std::fs::remove_dir_all(&dir);
         volume
     }
@@ -2026,6 +2059,116 @@ mod tests {
         for (s, m) in structures.iter().zip(&masks) {
             assert_contours_match(s, m, &grid);
         }
+    }
+
+    /// Plan-61 G4: a geometric phantom exports through the same pipeline.
+    /// The *Overlaps* template at 4 mm: the CT loads back with the
+    /// materials' window, the QA markers are set, every part is coded as a
+    /// phantom, and SEG and BRTO carry the whole own-shape ROIs, the sphere
+    /// that the cuboid half covers included.
+    #[test]
+    fn a_geometric_export_round_trips() {
+        use crate::model::structures::{StructureGeometry, StructureSource};
+
+        let recipe = PhantomRecipe::geometric(phantom::Template::Overlaps.phantom());
+        let phantom = recipe.build();
+        let out = CtRenderer::new(recipe.ct.clone())
+            .render(&phantom, &Grid::iso(&phantom.bounds(), 4.0), None)
+            .unwrap();
+        let settings = PhantomExportSettings {
+            deterministic_uids: true,
+            ..PhantomExportSettings::for_recipe(&recipe)
+        };
+        let v = round_trip(&out, &recipe, &settings, None);
+        assert_same_geometry(&v, &out.hu.grid);
+        assert_eq!(v.data[[10, 12, 14]], out.hu.get(14, 12, 10) as f32);
+
+        let header = Header::new(
+            &recipe,
+            &settings,
+            ExportUids::for_export(&recipe, &settings),
+            now(),
+        );
+        let ct = CtSeries::new(&out.hu, &header, &recipe);
+        let slice = ct.slice(0);
+        let text = |obj: &InMemDicomObject, tag: Tag| {
+            obj.element(tag)
+                .map(|e| e.to_str().unwrap().trim().to_owned())
+                .unwrap_or_default()
+        };
+        assert_eq!(text(&slice, TAG_QUALITY_CONTROL_SUBJECT), "YES");
+        assert_eq!(text(&slice, TAG_CONTENT_QUALIFICATION), "RESEARCH");
+        assert_eq!(text(&slice, TAG_SYNTHETIC_DATA), "YES");
+        assert_eq!(text(&slice, TAG_PATIENT_NAME), "PHANTOM^GEOMETRIC");
+        assert_eq!(text(&slice, TAG_PATIENT_SEX), "O");
+        assert!(slice.element(TAG_BODY_PART_EXAMINED).is_err());
+        assert_eq!(text(&slice, TAG_CONVOLUTION_KERNEL), "NONE");
+        assert_eq!(text(&slice, TAG_WINDOW_EXPLANATION), "PHANTOM");
+        assert_eq!(text(&slice, TAG_STUDY_DESCRIPTION), "Geometric phantom");
+        assert!(text(&slice, TAG_SERIES_DESCRIPTION).starts_with("Geometric phantom CT 4 mm"));
+        assert!(text(&slice, TAG_SOFTWARE_VERSIONS).contains("geometry v1"));
+
+        let masks = phantom.roi_masks(&out.labels);
+        assert_eq!(masks.len(), 5);
+        let sphere = &masks[1];
+        let sphere_labels = out.labels.data.iter().filter(|l| **l == sphere.id).count();
+        assert!(sphere.voxel_count() > sphere_labels + sphere_labels / 2);
+
+        // SEG: whole masks, physical object / phantom.
+        let seg = reread(&seg::build(&header, &ct, &masks, &out.structures).object);
+        let segments = seg.element(Tag(0x0062, 0x0002)).unwrap().items().unwrap();
+        assert_eq!(segments.len(), 5);
+        for s in segments {
+            let code = |tag: Tag| {
+                let item = &s.element(tag).unwrap().items().unwrap()[0];
+                text(item, TAG_CODE_VALUE)
+            };
+            assert_eq!(code(Tag(0x0062, 0x0003)), "260787004");
+            assert_eq!(code(Tag(0x0062, 0x000F)), "706342009");
+        }
+        let parsed = super::super::seg_worker::parse_seg_instance(&seg).unwrap();
+        let segments = super::super::seg_worker::materialize_segments(
+            parsed.segments,
+            [0.0; 3],
+            &StructureSource::default(),
+        );
+        for (s, m) in segments.iter().zip(&masks) {
+            let StructureGeometry::VoxelMask(sm) = &s.geometry else {
+                panic!("voxel mask expected")
+            };
+            assert_eq!(sm.occupancy.iter().filter(|v| **v).count(), m.voxel_count());
+        }
+
+        // BRTO: per voxel, body EXTERNAL, inserts ORGAN.
+        let rts = reread(
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &out.structures)
+                .unwrap()
+                .object,
+        );
+        assert_eq!(text(&rts, TAG_QUALITY_CONTROL_SUBJECT), "YES");
+        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        assert_eq!(structures.len(), 5);
+        for (s, m) in structures.iter().zip(&masks) {
+            assert_contours_match(s, m, &out.hu.grid);
+            let want = if m.id == 1 { "EXTERNAL" } else { "ORGAN" };
+            assert_eq!(s.interpreted_type, want, "{}", s.name);
+        }
+        assert_eq!(structures[0].name, "External");
+        assert_eq!(structures[1].name, "Sphere");
+
+        // A head carries no QA markers.
+        let (cranial, out) = render(coarse);
+        let head_settings = self::settings();
+        let header = Header::new(
+            &cranial,
+            &head_settings,
+            ExportUids::for_export(&cranial, &head_settings),
+            now(),
+        );
+        let slice = CtSeries::new(&out.hu, &header, &cranial).slice(0);
+        assert!(slice.element(TAG_QUALITY_CONTROL_SUBJECT).is_err());
+        assert_eq!(text(&slice, TAG_BODY_PART_EXAMINED), "HEAD");
+        assert_eq!(text(&slice, TAG_WINDOW_CENTER), "40\\400");
     }
 
     #[test]

@@ -760,7 +760,7 @@ own commit. 👁 = manual GUI check by the user.
 | G1 ✅ | New SDF primitives; `geometric.rs` (§5.1–5.3); `Own` ROI masks | Shape tests, overlap tests, partial-volume test |
 | G2 ✅👁 | Geometric section of the tab (§8), templates, preview, auto window | Shapes appear where entered, overlaps resolve by order, every ROI whole |
 | G3 ✅ | `.vct.json` import/export | Round trip; virtual-ct sample imports |
-| G4 👁 | Export of the geometric kind through the existing P2/P3 pipeline (CT, SEG, RTSTRUCT on the grid), QC markers, codes, patient defaults | Round trips; opens from the tree |
+| G4 ✅👁 | Export of the geometric kind through the existing P2/P3 pipeline (CT, SEG, RTSTRUCT on the grid), QC markers, codes, patient defaults | Round trips; opens from the tree |
 
 ### X: P9 for all kinds, and the virtual-ct export features
 
@@ -1006,3 +1006,43 @@ Manual check (👁):
   `import_export_import_is_identity` (exact for that project; the *One of
   each* template within 1e-9, since serde_json's default float parser is
   not exact to the last bit), `custom_internal_grids_cover_the_phantom`.
+
+### 13.5 G4 (export of the geometric kind)
+
+- The existing pipeline (CT, SEG, BRTO/HDSS) takes a geometric recipe as
+  is; ROIs come from `Phantom::roi_masks`, so the `Own` shapes are whole.
+- **Header per kind** (`PhantomRecipe`): `study_kind()` ("Geometric
+  phantom" when unnamed), `window_presets()` (geometric: one window from
+  the materials or the fixed one, explanation `PHANTOM`; head: BRAIN and
+  BONE as before), `body_part()` (none for geometric: CID 4031 has no
+  term and virtual-ct writes none), `is_qc_subject()`: a geometric export
+  writes `QualityControlSubject YES` (0010,0200) and `ContentQualification
+  RESEARCH` (0018,9004) in every instance. ImageComments read "Synthetic
+  geometric phantom, recipe …". Series descriptions come from `title()`:
+  `Geometric <name> CT 2 mm …`.
+- **Codes** (§7.7, decided): SEG segments of a geometric phantom are
+  category SCT 260787004 "Physical object" (CID 7150) with type SCT
+  706342009 "Phantom". CID 7193 → CID 7157 has no phantom; 706342009 is
+  DICOM's own code for one (CID 4052 "Dose Phantom Devices", CP-2425) and
+  CID 7193 is extensible. RT ROI Observations carry the same, except the
+  body (`external`), which stays the External Body Model. RT ROI
+  Interpreted Type: body `EXTERNAL`, inserts `ORGAN` (the `PTV` typing of
+  shapes with a dose comes with X5).
+- Test: `a_geometric_export_round_trips` (*Overlaps* at 4 mm: CT through
+  the folder backend with the materials' window, QA markers, patient
+  `PHANTOM^GEOMETRIC` / sex `O`, no body part, kernel `NONE`; SEG codes and
+  whole masks; BRTO per voxel; a head has no QA markers).
+- Noted, not changed: the anatomical category the head uses,
+  SCT 123037004, is listed as 91723000 "Anatomical Structure" in the
+  current CID 7150.
+
+Manual check (👁):
+
+1. Geometric, *Template: Overlaps → Use*, *Export DICOM*, internal grid,
+   SEG and RT Structure Set ticked, to the folder connection.
+2. The tree shows patient `PHANTOM^GEOMETRIC`, study "Geometric phantom",
+   series `Geometric phantom CT 1 mm`, `… SEG 1 mm`, `… RTSS BRTO 1 mm`.
+3. The CT opens with the materials' window. The RTSTRUCT's sphere is a
+   whole ball, crossing into the cuboid. Attributes of a CT slice:
+   QualityControlSubject YES, ContentQualification RESEARCH, no
+   BodyPartExamined, PatientSex O.

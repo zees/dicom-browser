@@ -415,7 +415,7 @@ pub(super) fn build(
                 put(&mut item, TAG_ROI_INTERPRETER, VR::PN, text(""));
                 // What the ROI is, coded as in the SEG; laterality as a
                 // modifier inside the identification code.
-                let codes = codes::roi(info);
+                let codes = codes::roi(info, header.geometric());
                 put_seq(
                     &mut item,
                     TAG_SEGMENTED_PROPERTY_CATEGORY_CODE_SEQ,
