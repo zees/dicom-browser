@@ -5,6 +5,9 @@
 //! its [`super::PdfViewer`] over a private pair of channels. Closing the tab
 //! drops the viewer and with it the request sender, so the thread's `recv`
 //! fails and it exits; a reply into a dropped receiver ends it the same way.
+//!
+//! It also answers Ctrl+F: each page's text layer is extracted the first time
+//! a search needs it and kept for the tab's lifetime.
 
 use std::collections::{HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -14,6 +17,7 @@ use std::time::Instant;
 use log::{debug, warn};
 
 use crate::model::pdf_doc::{PdfDoc, RgbaPage};
+use crate::model::pdf_text::{PageRect, PageText, Query};
 
 pub(super) enum Request {
     /// Render these pages, in this order, at `width_px`. Replaces whatever was
@@ -23,6 +27,16 @@ pub(super) enum Request {
     /// The viewer dropped these pages' textures; render them again if they
     /// are wanted later.
     Evicted(Vec<usize>),
+    /// Search every page for `query`. Supersedes an unfinished search, and
+    /// goes ahead of queued renders.
+    Find { seq: u64, query: String },
+}
+
+/// One occurrence: the page and a box per line it spans, in page points.
+#[derive(Clone, Debug)]
+pub(super) struct Match {
+    pub page: usize,
+    pub rects: Vec<PageRect>,
 }
 
 pub(super) enum Reply {
@@ -32,6 +46,13 @@ pub(super) enum Reply {
         page: usize,
         width_px: u32,
         result: Result<RgbaPage, String>,
+    },
+    /// The answer to the `Find` numbered `seq`, matches in reading order.
+    /// `has_text` is false when no page has a text layer (a plain scan).
+    Found {
+        seq: u64,
+        matches: Vec<Match>,
+        has_text: bool,
     },
 }
 
@@ -81,6 +102,8 @@ impl Queue {
                     self.done.remove(&p);
                 }
             }
+            // Taken by `route` before it gets here.
+            Request::Find { .. } => {}
         }
     }
 
@@ -88,6 +111,15 @@ impl Queue {
         let page = self.pending.pop_front()?;
         self.done.insert(page);
         Some(page)
+    }
+}
+
+/// File a request: a search waits in `find` (the newest wins), the rest go
+/// to the render queue.
+fn route(req: Request, queue: &mut Queue, find: &mut Option<(u64, String)>) {
+    match req {
+        Request::Find { seq, query } => *find = Some((seq, query)),
+        req => queue.apply(req),
     }
 }
 
@@ -126,16 +158,37 @@ fn run(
 
     let renderer = doc.renderer();
     let mut queue = Queue::default();
+    let mut find = None;
+    let mut texts: Vec<Option<PageText>> = vec![None; doc.page_count()];
     loop {
-        if queue.pending.is_empty() {
+        if queue.pending.is_empty() && find.is_none() {
             match requests.recv() {
-                Ok(req) => queue.apply(req),
+                Ok(req) => route(req, &mut queue, &mut find),
                 Err(_) => return,
             }
         }
         // Before each render, take everything that arrived meanwhile.
         while let Ok(req) = requests.try_recv() {
-            queue.apply(req);
+            route(req, &mut queue, &mut find);
+        }
+        if let Some((seq, query)) = find.take() {
+            let Some((matches, has_text)) = search(
+                &renderer, &mut texts, &query, &requests, &mut queue, &mut find,
+            ) else {
+                continue; // superseded by a newer search
+            };
+            if replies
+                .send(Reply::Found {
+                    seq,
+                    matches,
+                    has_text,
+                })
+                .is_err()
+            {
+                return;
+            }
+            ctx.request_repaint();
+            continue;
         }
         let Some(page) = queue.next() else {
             continue;
@@ -171,6 +224,53 @@ fn run(
         }
         ctx.request_repaint();
     }
+}
+
+/// Search every page, extracting text layers not yet cached. Requests that
+/// arrive meanwhile are filed between pages; `None` once a newer search is
+/// waiting, so typing never queues up stale work.
+fn search(
+    renderer: &crate::model::pdf_doc::PdfRenderer<'_>,
+    texts: &mut [Option<PageText>],
+    query: &str,
+    requests: &mpsc::Receiver<Request>,
+    queue: &mut Queue,
+    find: &mut Option<(u64, String)>,
+) -> Option<(Vec<Match>, bool)> {
+    let query = Query::new(query);
+    let started = Instant::now();
+    let mut matches = Vec::new();
+    let mut has_text = false;
+    for (page, slot) in texts.iter_mut().enumerate() {
+        while let Ok(req) = requests.try_recv() {
+            route(req, queue, find);
+        }
+        if find.is_some() {
+            return None;
+        }
+        let text = slot.get_or_insert_with(|| {
+            catch_unwind(AssertUnwindSafe(|| renderer.page_text(page))).unwrap_or_else(|p| {
+                warn!(
+                    "[PDF] text extraction panicked on page {}: {}",
+                    page + 1,
+                    panic_message(&p)
+                );
+                PageText::default()
+            })
+        });
+        has_text |= !text.is_empty();
+        matches.extend(
+            text.find(&query)
+                .into_iter()
+                .map(|rects| Match { page, rects }),
+        );
+    }
+    debug!(
+        "[PDF] search found {} matches in {:.0?}",
+        matches.len(),
+        started.elapsed()
+    );
+    Some((matches, has_text))
 }
 
 fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {

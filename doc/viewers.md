@@ -29,7 +29,7 @@ Opens automatically when you open a **Structured Report (SR)** instance — by d
 
 Opens when you open an **Encapsulated PDF** instance (treatment summaries, physics QA reports, scanned referrals, consent forms, usually modality `DOC`): by double-clicking it in the tree, double-clicking a `DOC` series (its first PDF is shown), **Preview PDF** from the instance context menu or an attribute tab's menu, or by opening such a file locally (File → Open, drag & drop, command line). The PDF is recognised by its SOP class, whatever the modality says.
 
-The preview is meant to tell the right document from the wrong one. It is not a full PDF reader: there is no zoom, search, text selection or printing. Use the system PDF viewer for those.
+The preview is meant to tell the right document from the wrong one. It is not a full PDF reader: there is no zoom, text selection or printing. Use the system PDF viewer for those.
 
 **What it shows:**
 
@@ -42,6 +42,13 @@ The preview is meant to tell the right document from the wrong one. It is not a 
 
 - **Open in PDF viewer** opens the document in the application your system uses for PDFs. Double-clicking a page does the same.
 - **Save PDF…** writes the document to a file you choose, named after its title.
+
+**Find (Ctrl+F):** with the pointer over the preview, **Ctrl+F** opens a search bar under the header. Type to search all pages at once. Case is ignored, and a phrase also matches where it wraps onto the next line. Every match is highlighted in yellow and the current one in orange. The view scrolls to the current match if it isn't already on screen. The first match shown is the one on or after the page you are looking at.
+
+- **Enter** / **F3** or **▶** goes to the next match; **Shift+Enter** / **Shift+F3** or **◀** goes to the previous one. The counter shows `n / total`.
+- **Esc** or **✕** closes the bar. The search text is kept for the next **Ctrl+F**.
+- Only text stored in the PDF can be found. A scanned document without an OCR text layer shows *No searchable text*. An OCR layer (invisible text over the scan) is searched.
+- Highlights are placed from the font's nominal size, so they can sit a little high or low on unusual fonts.
 
 If the preview can't show the document (it is password-protected, damaged, or not a PDF at all), the tab says so. **Open in PDF viewer** is still available, and your PDF viewer can ask for a password.
 

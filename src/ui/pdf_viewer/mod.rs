@@ -1,9 +1,10 @@
 //! Preview of an Encapsulated PDF instance (plan-63 §5).
 //!
 //! A *brief* preview — title, page count and the pages at fit-width, enough to
-//! tell the right report from the wrong one. Real reading is one click away in
-//! the system PDF viewer (*Open in PDF viewer*, or a double-click on a page),
-//! so there is deliberately no zoom, search or text selection here.
+//! tell the right report from the wrong one, plus Ctrl+F to find a word in it
+//! ([`search`]). Real reading is one click away in the system PDF viewer
+//! (*Open in PDF viewer*, or a double-click on a page), so there is
+//! deliberately no zoom or text selection here.
 //!
 //! Pages are rasterised off the UI thread by a per-tab render thread
 //! ([`render`]); only the visible pages ±2 hold textures, the rest are white
@@ -11,6 +12,7 @@
 //! the start and memory stays bounded however long the document is.
 
 mod render;
+mod search;
 
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
@@ -87,6 +89,10 @@ pub struct PdfViewer {
     current_page: usize,
     /// Result of the last *Save PDF…*: message and whether it is an error.
     status: Option<(String, bool)>,
+    search: search::Search,
+    /// The scroll viewport last frame, in content coordinates: a match already
+    /// inside it is not scrolled to.
+    last_viewport: Option<egui::Rect>,
 }
 
 impl PdfViewer {
@@ -112,8 +118,23 @@ impl PdfViewer {
 
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<PdfViewerAction> {
         self.poll(ui.ctx());
+        let ready = matches!(self.state, State::Ready);
+        let search_id = egui::Id::new(("pdf_search", &self.sop_uid));
+        // Ctrl+F belongs to the tree when the pointer is over it, so take it
+        // only over this tab or from the search field itself.
+        let ours = ui.rect_contains_pointer(ui.max_rect()) || ui.memory(|m| m.has_focus(search_id));
+        if ready && ours && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+        {
+            self.search.open();
+        }
         let mut action = None;
         self.header(ui, &mut action);
+        if ready
+            && self.search.open
+            && let Some(link) = &self.link
+        {
+            self.search.bar(ui, search_id, &link.requests);
+        }
         ui.separator();
         match &self.state {
             State::Empty => {
@@ -219,6 +240,11 @@ impl PdfViewer {
                 } => {
                     self.page_errors.insert(page, e);
                 }
+                Reply::Found {
+                    seq,
+                    matches,
+                    has_text,
+                } => self.search.found(seq, matches, has_text, self.current_page),
             }
         }
         if !evicted.is_empty() {
@@ -352,67 +378,115 @@ impl PdfViewer {
         }
         let total = y;
         let bottoms: Vec<f32> = tops.iter().zip(&heights).map(|(t, h)| t + h).collect();
+        // Page points → display points, per page.
+        let scales: Vec<f32> = self
+            .page_sizes
+            .iter()
+            .map(|&(w, _)| if w > 0.0 { disp_w / w } else { 1.0 })
+            .collect();
+
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt("pdf_viewer_scroll")
+            .auto_shrink([false, false]);
+        if std::mem::take(&mut self.search.reveal)
+            && let Some(m) = self.search.current()
+            && let Some(r) = m.rects.first()
+            && m.page < n
+        {
+            let top = tops[m.page] + r.y0 * scales[m.page];
+            let bottom = tops[m.page] + r.y1 * scales[m.page];
+            let visible = self
+                .last_viewport
+                .is_some_and(|v| top >= v.min.y && bottom <= v.max.y);
+            if !visible {
+                // A third of the way down, like most readers place a hit.
+                let view_h = ui.available_height();
+                scroll = scroll.vertical_scroll_offset((top - view_h / 3.0).max(0.0));
+            }
+        }
 
         let textures = &self.textures;
         let page_errors = &self.page_errors;
-        let output = egui::ScrollArea::vertical()
-            .id_salt("pdf_viewer_scroll")
-            .auto_shrink([false, false])
-            .show_viewport(ui, |ui, viewport| {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail, total), Sense::click());
-                let first = bottoms.partition_point(|&b| b < viewport.min.y).min(n - 1);
-                let last = tops
-                    .partition_point(|&t| t <= viewport.max.y)
-                    .saturating_sub(1)
-                    .clamp(first, n - 1);
-                // The indicator follows the page that fills the top of the
-                // view, not one whose last few points are still showing.
-                let current = bottoms
-                    .partition_point(|&b| b < viewport.min.y + 0.25 * viewport.height())
-                    .min(n - 1);
+        let search = &self.search;
+        let output = scroll.show_viewport(ui, |ui, viewport| {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail, total), Sense::click());
+            let first = bottoms.partition_point(|&b| b < viewport.min.y).min(n - 1);
+            let last = tops
+                .partition_point(|&t| t <= viewport.max.y)
+                .saturating_sub(1)
+                .clamp(first, n - 1);
+            // The indicator follows the page that fills the top of the
+            // view, not one whose last few points are still showing.
+            let current = bottoms
+                .partition_point(|&b| b < viewport.min.y + 0.25 * viewport.height())
+                .min(n - 1);
 
-                let painter = ui.painter();
-                let border = ui.visuals().widgets.noninteractive.bg_stroke.color;
-                for i in first..=last {
-                    let page_rect = egui::Rect::from_min_size(
-                        rect.min + Vec2::new(SIDE_PAD, tops[i]),
-                        Vec2::new(disp_w, heights[i]),
+            let painter = ui.painter();
+            let border = ui.visuals().widgets.noninteractive.bg_stroke.color;
+            for i in first..=last {
+                let page_rect = egui::Rect::from_min_size(
+                    rect.min + Vec2::new(SIDE_PAD, tops[i]),
+                    Vec2::new(disp_w, heights[i]),
+                );
+                painter.rect_stroke(
+                    page_rect.expand(1.0),
+                    0.0,
+                    Stroke::new(1.0, border),
+                    egui::StrokeKind::Outside,
+                );
+                if let Some(tex) = textures.get(&i) {
+                    painter.image(
+                        tex.texture.id(),
+                        page_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
                     );
-                    painter.rect_stroke(
-                        page_rect.expand(1.0),
-                        0.0,
-                        Stroke::new(1.0, border),
-                        egui::StrokeKind::Outside,
+                } else {
+                    painter.rect_filled(page_rect, 0.0, Color32::WHITE);
+                    let (text, color) = match page_errors.get(&i) {
+                        Some(e) => (
+                            format!("Page {}: {e}", i + 1),
+                            Color32::from_rgb(200, 80, 80),
+                        ),
+                        None => (format!("Rendering page {}…", i + 1), Color32::GRAY),
+                    };
+                    painter.text(
+                        page_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        text,
+                        egui::FontId::proportional(13.0),
+                        color,
                     );
-                    if let Some(tex) = textures.get(&i) {
-                        painter.image(
-                            tex.texture.id(),
-                            page_rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                    } else {
-                        painter.rect_filled(page_rect, 0.0, Color32::WHITE);
-                        let (text, color) = match page_errors.get(&i) {
-                            Some(e) => (
-                                format!("Page {}: {e}", i + 1),
-                                Color32::from_rgb(200, 80, 80),
-                            ),
-                            None => (format!("Rendering page {}…", i + 1), Color32::GRAY),
-                        };
-                        painter.text(
-                            page_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            text,
-                            egui::FontId::proportional(13.0),
-                            color,
-                        );
+                }
+                let (start, hits) = search.on_page(i);
+                for (k, hit) in hits.iter().enumerate() {
+                    let is_current = search.is_current(start + k);
+                    for r in &hit.rects {
+                        let s = scales[i];
+                        let hit_rect = egui::Rect::from_min_max(
+                            page_rect.min + Vec2::new(r.x0 * s, r.y0 * s),
+                            page_rect.min + Vec2::new(r.x1 * s, r.y1 * s),
+                        )
+                        .expand(1.0);
+                        if is_current {
+                            painter.rect_filled(hit_rect, 1.0, search::CURRENT_FILL);
+                            painter.rect_stroke(
+                                hit_rect,
+                                1.0,
+                                Stroke::new(1.5, search::CURRENT_STROKE),
+                                egui::StrokeKind::Outside,
+                            );
+                        } else {
+                            painter.rect_filled(hit_rect, 1.0, search::MATCH_FILL);
+                        }
                     }
                 }
-                (first, last, current, resp.double_clicked())
-            });
-        let (first, last, current, open) = output.inner;
+            }
+            (first, last, current, resp.double_clicked(), viewport)
+        });
+        let (first, last, current, open, viewport) = output.inner;
         self.current_page = current;
+        self.last_viewport = Some(viewport);
         if open {
             *action = Some(PdfViewerAction::OpenExternally);
         }

@@ -12,6 +12,7 @@ pub mod overlay;
 pub mod overview_view;
 pub mod patient_position;
 pub mod pdf_doc;
+pub mod pdf_text;
 pub mod phantom;
 pub mod radial_series;
 pub mod raw_frame;
