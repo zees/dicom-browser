@@ -118,7 +118,7 @@ A `D` action writes a fixed value that is valid for the attribute's VR:
 | UI | The replacement UID of the original value (8.4.4.5) |
 | SQ, AT, OB and other binary VRs | Zero-length value |
 
-A `D` action on a sequence therefore leaves an **empty sequence**. This applies to Content Sequence (0040,A730): de-identified Structured Reports and Key Object Selection documents have no content items.
+A `D` action on a sequence therefore leaves an **empty sequence**. The exception is Content Sequence (0040,A730), whose content tree is kept so that Structured Reports and Key Object Selection documents still reference their images. The profile is applied inside each content item like anywhere else: referenced and observation UIDs are replaced (8.4.4.5), and Date, Time, DateTime and Person Name values get the dummy values above. Text Value (0040,A160) is not listed in Table E.1-1; inside a content item it is replaced with `ANONYMIZED`, in every preset. Coded entries (Concept Name and Concept Code Sequences) are kept as they are.
 
 #### 8.4.4.3 Option Columns
 
@@ -225,7 +225,7 @@ With no retain options selected, Table E.1-1 has the following results. They are
 
 | Object | Attribute | Result |
 |--------|-----------|--------|
-| SR, Key Object Selection | Content Sequence (0040,A730) | Empty sequence (8.4.4.2) |
+| SR, Key Object Selection | Content Sequence (0040,A730) | Kept, with the profile applied inside; Text Value `ANONYMIZED` (8.4.4.2) |
 | RT Structure Set | Structure Set Label (3006,0002) | `ANONYMIZED` |
 | RT Structure Set | ROI Name (3006,0026), ROI Interpreter (3006,00A6) | Zero-length |
 | RT Structure Set | ROI Observation Label (3006,0085) | Removed |
@@ -249,7 +249,7 @@ Compared with *Full de-identification*:
 | Retain options | None. The objects claim `113100` only, plus `113102` when defaced. |
 | UIDs | Replaced from a random seed that is never shown, saved or exported. |
 | Change table, rules | Not available. |
-| Unlisted names, text and URLs | Every PN attribute that Table E.1-1 does not list is emptied, and every LT, ST, UT, UC and UR attribute it does not list is removed, at every nesting level. This includes Text Value (0040,A160) and Retrieve URL (0008,1190). |
+| Unlisted names, text and URLs | Every PN attribute that Table E.1-1 does not list is emptied, and every LT, ST, UT, UC and UR attribute it does not list is removed, at every nesting level. This includes Text Value (0040,A160) and Retrieve URL (0008,1190). A content item's own Text Value is the exception: it has already been replaced with `ANONYMIZED` (8.4.4.2) and is kept, because a TEXT content item requires it. |
 | Defacing | Always on, and *Write unmasked* is not offered. Each frame of reference is handled by the largest face risk of its images (below). **Yes:** the frame must be defaced or left out. **No:** the frame is written without defacing and without a defacing claim. **Unknown:** the frame must be defaced or left out, unless the operator opens it in the MPR viewer from the coverage table and confirms there, in the defacing section, that its images show no face. The frame is then written without defacing, and the run report lists it as "No face — confirmed by the operator". A frame that has only RT Structure Sets or Segmentations, and no image in the job, counts as Yes. Series without plane geometry cannot be shown in the viewer: with face risk No they are written without defacing; otherwise they must be left out. |
 | Burned-in text | An instance with pixel data is not written if Burned In Annotation (0028,0301) is `YES`. It is also not written if the attribute is missing and the instance is a Secondary Capture or a Visible Light image (SOP Class UID under `1.2.840.10008.5.1.4.1.1.7`), or has modality US, XA, RF, ES, XC, GM, OP, SM, OT, SC, CR, DX, IO or PX. |
 

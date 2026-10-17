@@ -9,7 +9,8 @@
 //! Pixel data is **not** cleaned of burned-in text: annotations survive (the
 //! Strict preset refuses objects likely to carry them instead). A job
 //! with a [`DefaceJob`] removes the face (plan-57), nothing else. Structured
-//! content is treated as ordinary attributes, not parsed for free-text PHI.
+//! content is treated as ordinary attributes, not parsed for free-text PHI;
+//! only a content item's TextValue is replaced, since the table omits it.
 //! This is not a certified de-identifier — its output must be reviewed before
 //! release.
 //!
@@ -99,6 +100,8 @@ const TAG_MANUFACTURER_MODEL_NAME: Tag = Tag(0x0008, 0x1090);
 const TAG_SOFTWARE_VERSIONS: Tag = Tag(0x0018, 0x1020);
 const TAG_CONTRIBUTION_DESCRIPTION: Tag = Tag(0x0018, 0xA003);
 const TAG_PURPOSE_OF_REFERENCE_CODE_SEQ: Tag = Tag(0x0040, 0xA170);
+const TAG_TEXT_VALUE: Tag = Tag(0x0040, 0xA160);
+const TAG_CONTENT_SEQUENCE: Tag = Tag(0x0040, 0xA730);
 const TAG_LONGITUDINAL_TEMPORAL_INFO_MODIFIED: Tag = Tag(0x0028, 0x0303);
 const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
 const TAG_FLOAT_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0008);
@@ -351,7 +354,7 @@ impl Deidentifier {
             // Step 3b — Strict: what the table does not list cannot carry a
             // name or free text either.
             if self.strict {
-                self.strip_unlisted_text(obj, 0, &mut report);
+                self.strip_unlisted_text(obj, 0, false, &mut report);
             }
         }
 
@@ -529,6 +532,21 @@ impl Deidentifier {
                     ds.put(DataElement::new(tag, vr, replacement));
                     report.record(tag, depth, action, before_len, after_len);
                 }
+                // Emptying Content Sequence would leave an SR or KOS without
+                // its content tree — a KOS without its IMAGE items references
+                // nothing. The recursion above has already applied the table
+                // to every content item (UIDs mapped; date, time, datetime and
+                // person name values replaced), so the tree is kept and only
+                // the free text the table does not list is replaced.
+                Action::Dummy if tag == TAG_CONTENT_SEQUENCE && vr == VR::SQ => {
+                    ds.update_value(tag, |value| {
+                        if let Some(items) = value.items_mut() {
+                            for item in items.iter_mut() {
+                                self.dummy_text_value(item, depth + 1, report);
+                            }
+                        }
+                    });
+                }
                 Action::Dummy => {
                     let current = element.value().to_str().unwrap_or_default().into_owned();
                     let replacement = self.dummy_value(vr, &current);
@@ -562,6 +580,28 @@ impl Deidentifier {
                 }
             }
         }
+    }
+
+    /// Replace a content item's TextValue (0040,A160) with the `UT` dummy.
+    /// Table E.1-1 does not list it, so nothing else touches it outside
+    /// Strict, and a TEXT item cannot lose it: it is Type 1 there. Nested
+    /// content items are reached by `apply_profile`'s own recursion, which
+    /// meets their Content Sequence one level down.
+    fn dummy_text_value(&self, item: &mut InMemDicomObject, depth: u8, report: &mut DeidReport) {
+        let Some(element) = item.get(TAG_TEXT_VALUE) else {
+            return;
+        };
+        let vr = element.header().vr();
+        let before_len = value_len(element.value());
+        let replacement = self.dummy_value(vr, "");
+        let after_len = value_len(&replacement);
+        let effective = if after_len == 0 {
+            Action::Zero
+        } else {
+            Action::Dummy
+        };
+        item.put(DataElement::new(TAG_TEXT_VALUE, vr, replacement));
+        report.record(TAG_TEXT_VALUE, depth, effective, before_len, after_len);
     }
 
     /// A non-empty value valid for `vr`. `current` is the value being replaced,
@@ -613,7 +653,17 @@ impl Deidentifier {
     ///
     /// The short text VRs are left alone: too many technical attributes are
     /// `LO`, `SH` or `CS` to remove the unlisted ones without breaking objects.
-    fn strip_unlisted_text(&self, ds: &mut InMemDicomObject, depth: u8, report: &mut DeidReport) {
+    ///
+    /// `content_item` is true for the items of a Content Sequence, whose
+    /// TextValue the profile step has already replaced with a dummy: it is
+    /// Type 1 in a TEXT item, so removing it would break the item.
+    fn strip_unlisted_text(
+        &self,
+        ds: &mut InMemDicomObject,
+        depth: u8,
+        content_item: bool,
+        report: &mut DeidReport,
+    ) {
         if depth > MAX_SEQUENCE_DEPTH {
             report.refuse(TOO_DEEP);
             return;
@@ -622,16 +672,17 @@ impl Deidentifier {
         for tag in tags {
             let Some(element) = ds.get(tag) else { continue };
             if matches!(element.value(), DicomValue::Sequence(_)) {
+                let items_are_content = tag == TAG_CONTENT_SEQUENCE;
                 ds.update_value(tag, |value| {
                     if let Some(items) = value.items_mut() {
                         for item in items.iter_mut() {
-                            self.strip_unlisted_text(item, depth + 1, report);
+                            self.strip_unlisted_text(item, depth + 1, items_are_content, report);
                         }
                     }
                 });
                 continue;
             }
-            if self.table.row(tag).is_some() {
+            if self.table.row(tag).is_some() || (content_item && tag == TAG_TEXT_VALUE) {
                 continue;
             }
             let vr = element.header().vr();

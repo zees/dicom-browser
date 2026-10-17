@@ -44,7 +44,10 @@ which runs **after** the profile so the user can always override it.
   (§14) rather than implying the tool checks.
 - **Clean Structured Content** is out of scope: SR content items and encapsulated
   documents are treated as ordinary attributes (removed/kept per the table), not
-  parsed for free-text PHI.
+  parsed for free-text PHI. The one exception: Content Sequence's `D` keeps the
+  tree (the table applied inside) instead of emptying it, which would leave a
+  KOS referencing nothing, and a content item's unlisted TextValue gets the
+  `UT` dummy.
 - **Not a certified de-identifier.** The output must be reviewed before release.
   The tool reduces work, it does not discharge responsibility.
 - **Nothing is ever pushed back to a remote archive.** A local folder is the one
