@@ -15,7 +15,6 @@ use crate::model::phantom::{
     MAX_NAME_FORM_CHARS, MIN_CUSTOM_SPACING_MM, PhantomExportSettings, PhantomRecipe,
     StructureSetProfile,
 };
-use crate::model::vct_project;
 
 mod cranial;
 mod geometric;
@@ -252,29 +251,11 @@ impl PhantomTab {
                         request = Some(PhantomRequest::Preview(self.recipe.clone()));
                     }
                     ui.separator();
-                    if ui
-                        .button("Load recipe or virtual-ct project…")
-                        .on_hover_text(
-                            "A phantom recipe (.json), or a virtual-ct project \
-                             (.vct.json), which becomes a geometric phantom",
-                        )
-                        .clicked()
-                    {
+                    if ui.button("Load recipe…").clicked() {
                         self.load_recipe();
                     }
                     if ui.button("Save recipe…").clicked() {
                         self.save_recipe();
-                    }
-                    if self.recipe.geometric_part().is_some()
-                        && ui
-                            .button("Export virtual-ct project…")
-                            .on_hover_text(
-                                "Save the shapes as a .vct.json for virtual-ct, with \
-                                 the export's patient and the internal grid's spacing",
-                            )
-                            .clicked()
-                    {
-                        self.export_vct();
                     }
                 });
                 match &self.status {
@@ -465,11 +446,10 @@ impl PhantomTab {
             });
     }
 
-    /// *Load recipe or virtual-ct project…*: a recipe, or a `.vct.json`
-    /// imported as a geometric recipe.
+    /// *Load recipe…*: a recipe of any kind.
     fn load_recipe(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Phantom recipe or virtual-ct project", &["json"])
+            .add_filter("Phantom recipe", &["json"])
             .pick_file()
         else {
             return;
@@ -481,17 +461,7 @@ impl PhantomTab {
                 return;
             }
         };
-        self.status = Some(if vct_project::is_vct_project(&text) {
-            vct_project::import(&text).map(|project| {
-                self.adopt(project.recipe);
-                if let Some(p) = project.patient {
-                    self.export.patient_name = p.name;
-                    self.export.patient_id = p.id;
-                    self.export.patient_sex = p.sex;
-                }
-                format!("Imported the virtual-ct project {}.", path.display())
-            })
-        } else {
+        self.status = Some(
             PhantomRecipe::from_json(&text).map(|(mut recipe, legacy_grid)| {
                 let upgraded = recipe.upgrade_model();
                 let now = recipe.model_version();
@@ -512,8 +482,8 @@ impl PhantomTab {
                     );
                 }
                 msg
-            })
-        });
+            }),
+        );
     }
 
     /// Show a loaded recipe; the current one goes to the stash when it is
@@ -526,37 +496,6 @@ impl PhantomTab {
             self.other_kinds.push(current);
         }
         self.replace_recipe(recipe);
-    }
-
-    /// *Export virtual-ct project…*: the geometric recipe as a `.vct.json`,
-    /// with the export's patient.
-    fn export_vct(&mut self) {
-        let patient = vct_project::VctPatient {
-            name: self.export.patient_name.clone(),
-            id: self.export.patient_id.clone(),
-            sex: self.export.patient_sex.clone(),
-        };
-        let Some((text, warnings)) = vct_project::export(&self.recipe, &patient) else {
-            return;
-        };
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name(format!("{}.vct.json", self.recipe.file_stem()))
-            .add_filter("virtual-ct project", &["json"])
-            .save_file()
-        else {
-            return;
-        };
-        self.status = Some(
-            std::fs::write(&path, text)
-                .map(|_| {
-                    let mut msg = format!("Exported {}", path.display());
-                    if !warnings.is_empty() {
-                        msg += &format!(" ({})", warnings.join("; "));
-                    }
-                    msg
-                })
-                .map_err(|e| format!("Writing {}: {e}", path.display())),
-        );
     }
 
     fn save_recipe(&mut self) {

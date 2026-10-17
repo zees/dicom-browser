@@ -139,7 +139,7 @@ PySide6 + numpy + pydicom, about 5 k lines. Read for this plan:
 | interpolated / crack contours | existing tracer (all loops, holes kept) + a *pixel edges* style (§7.6) | the longest-path-only behaviour is not ported |
 | auto window from materials | preview and export window of the geometric kind | |
 | `QualityControlSubject`, `ContentQualification` | written for the geometric kind (§7.7) | settles plan 58 open point 1 for this kind |
-| `.vct.json` | import into a geometric recipe; export back (§5.5) | |
+| `.vct.json` | not supported: the recipe is the only file format (§5.5) | import/export existed (G3) and was removed |
 | root UID field | optional UID root in the export settings (§7.7) | |
 
 ---
@@ -159,7 +159,6 @@ crates/phantom/src/
   sdf.rs          + Torus, CappedCylinder, CappedCone primitives (§5.2)
   tissue.rs       + abdominal tissues, appended (§6.4)
 src/model/phantom.rs        PhantomRecipe gets PhantomKind (§4.2)
-src/model/vct_project.rs    .vct.json import/export (§5.5)
 src/ui/phantom_tab.rs       kind selector; per-kind sections move to
 src/ui/phantom_tab/{cranial,abdominal,geometric}.rs
 src/app/phantom_export/     + rtplan.rs, rtdose.rs, reg.rs; export grid, pose, profiles
@@ -353,18 +352,14 @@ root
   round a cylinder: checks the `Own` ROIs); *Thin and small* (a 1 mm
   cylinder, a 2 mm sphere: partial volume and contour limits).
 
-### 5.5 `.vct.json`
+### 5.5 `.vct.json` (removed)
 
-- **Import** (`model/vct_project.rs`, serde_json): shapes as above,
-  `PhantomBody` → `body`, `spacing.xy` / `spacing.z` → an internal grid
-  *Custom* spacing (§7.2), `patient` → patient name, ID and sex for the
-  export, `windowing` → the preview and export window. Unknown shape types
-  fail with a message naming the type. Unknown fields are ignored.
-- **Export** as `.vct.json` (Ellipsoid is left out with a warning, since
-  virtual-ct does not know it), so a phantom can be checked in the Python
-  tool as well.
-- The app's own recipe JSON stays the primary format. The import lives
-  next to the recipe load button ("Load recipe or virtual-ct project…").
+- G3 shipped a `.vct.json` import and export (`model/vct_project.rs`). It
+  was removed so that the phantom tab has **one** file format: the recipe
+  JSON (`PhantomRecipe::to_json` / `from_json`), which holds every kind
+  (`"kind": {"Cranial": …}` or `{"Geometric": …}`). *Load recipe…* and
+  *Save recipe…* are the only file buttons. A virtual-ct project is no
+  longer read; rebuild it from a template or enter its shapes.
 
 ---
 
@@ -491,8 +486,7 @@ writer, SEG, the RTSTRUCT encoder, the codes table, the series numbering
 ### 7.2 Grids
 
 - **Internal grid** (the recipe): *Preview* 1 mm, *Quick* 2 mm, and new
-  *Custom* (xy and z spacing), needed for `.vct.json` imports, which carry
-  their own internal spacing. For the geometric kind the internal grid is
+  *Custom* (xy and z spacing), for an arbitrary internal spacing. For the geometric kind the internal grid is
   **centred** on the body centre (virtual-ct's convention), with
   `aligned_slice_count`'s parity rule. The anatomical kinds keep plan 58's
   bottom-anchored scheme. Both guarantee P9's property: with a whole-multiple
@@ -646,7 +640,7 @@ is inside exactly when the pixel is set); a test checks it for both.
   `ContentQualification RESEARCH` in every instance, besides
   `SyntheticData YES`: it is a QA phantom, and virtual-ct writes them.
   Patient defaults: `PHANTOM^<name>` (or `PHANTOM^GEOMETRIC`), ID
-  `PH-<fingerprint>`, sex `O`, or the values from an imported `.vct.json`.
+  `PH-<fingerprint>`, sex `O`.
   Window: from the materials (`window_for_materials`: centred on the HU
   range of body and inserts, width range × 1.2 + 100).
   `Manufacturer IHERO`, model `Phantom`, as for the other kinds.
@@ -679,8 +673,7 @@ is inside exactly when the pixel is set); a test checks it for both.
   - *Abdominal*: seed + 🎲, preset, parameter grid (§6.5), as the cranial
     one.
   - *Geometric*:
-    - Template combo, *Import virtual-ct project…*, *Export virtual-ct
-      project…*.
+    - Template combo.
     - Body: size x/y/z, HU.
     - Shape table (one row per shape: visible ☑, colour swatch, name, kind,
       HU, a one-line summary like virtual-ct's `describe()`), with *Add*
@@ -737,9 +730,7 @@ Machine-independent, no fixture paths (CLAUDE.md).
 - **REG**: parsed by `reg_worker`, item 2's matrix maps an insert centre in
   the rotated frame onto the unrotated one (within 0.01 mm); the REG's frame
   of reference equals an unrotated export's; no REG for rotation 0.
-- **`.vct.json`**: import → export → import is identity; a project saved by
-  virtual-ct (a small JSON written into the test as a string) imports.
-- **Reference comparison against virtual-ct (opt-in)**: with `VCT_REFERENCE_DIR`
+- **Reference comparison against virtual-ct (opt-in; not implemented, and would need the `.vct.json` import removed in §5.5)**: with `VCT_REFERENCE_DIR`
   set to a folder exported by virtual-ct from a `.vct.json` in the same
   folder, import the project, export with the same settings and compare:
   CT geometry exactly, HU within 2 (partial-volume order, §4.4), every
@@ -765,7 +756,7 @@ own commit. 👁 = manual GUI check by the user.
 | G0 ✅ | `Phantom` (§4.1), `PhantomKind` in the recipe with legacy load (§4.2), `RoiRule`, fixed HU, `Kernel::None`, `Supersample` (§4.3–4.4). Tab gets the kind selector with only *Cranial* enabled | Cranial hashes and fingerprints unchanged; old recipes load |
 | G1 ✅ | New SDF primitives; `geometric.rs` (§5.1–5.3); `Own` ROI masks | Shape tests, overlap tests, partial-volume test |
 | G2 ✅👁 | Geometric section of the tab (§8), templates, preview, auto window | Shapes appear where entered, overlaps resolve by order, every ROI whole |
-| G3 ✅ | `.vct.json` import/export | Round trip; virtual-ct sample imports |
+| G3 ✅ | `.vct.json` import/export (later removed, §5.5) | Round trip; virtual-ct sample imports |
 | G4 ✅👁 | Export of the geometric kind through the existing P2/P3 pipeline (CT, SEG, RTSTRUCT on the grid), QC markers, codes, patient defaults | Round trips; opens from the tree |
 
 ### X: P9 for all kinds, and the virtual-ct export features
@@ -984,7 +975,7 @@ Manual check (👁):
 5. Switch to *Cranial* and back: both forms keep their edits; the patient
    name follows the kind unless edited.
 
-### 13.4 G3 (`.vct.json`)
+### 13.4 G3 (`.vct.json`; removed since, see §5.5)
 
 - `model/vct_project.rs`: `import(text) -> VctProject { recipe, patient }`
   and `export(recipe, patient) -> (text, warnings)`. `is_vct_project`
