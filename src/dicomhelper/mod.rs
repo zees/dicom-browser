@@ -5,6 +5,7 @@ pub mod dicom_edit;
 pub mod dicom_file;
 pub mod diff;
 pub mod embedded_decode;
+pub mod encapsulated_doc;
 pub mod open;
 pub mod private_attributes;
 pub mod seg_geometry;

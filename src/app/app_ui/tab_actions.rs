@@ -137,12 +137,25 @@ impl DicomBrowserApp {
                         }
                     }
                 }
+                TabAction::ViewPdf(tab_idx) => {
+                    let Some(tab) = self.instance_tabs.get(tab_idx) else {
+                        continue;
+                    };
+                    let source = match &tab.content {
+                        TabContent::Attribute { diff_source, .. } => diff_source.clone(),
+                        _ => continue,
+                    };
+                    let label = tab.label.clone();
+                    self.open_pdf_view(source, label, ui.ctx());
+                }
+                TabAction::OpenPdfExternally(tab_idx) => self.open_tab_pdf_externally(tab_idx),
                 TabAction::ViewInstanceAttributes(tab_idx) => {
                     let Some(tab) = self.instance_tabs.get(tab_idx) else {
                         continue;
                     };
                     let source = match &tab.content {
-                        TabContent::StructuredReport { diff_source, .. } => diff_source.clone(),
+                        TabContent::StructuredReport { diff_source, .. }
+                        | TabContent::EncapsulatedPdf { diff_source, .. } => diff_source.clone(),
                         _ => continue,
                     };
 
@@ -157,12 +170,12 @@ impl DicomBrowserApp {
                                 );
                             } else {
                                 self.status =
-                                    "Could not resolve the selected structured report instance."
+                                    "Could not resolve the selected instance in the tree."
                                         .to_owned();
                             }
                         }
                         DiffSource::Local { path, .. } => {
-                            self.open_local_instance_file(path);
+                            self.open_local_instance_attributes(path);
                         }
                     }
                 }

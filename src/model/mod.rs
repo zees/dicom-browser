@@ -11,6 +11,7 @@ pub mod object_download;
 pub mod overlay;
 pub mod overview_view;
 pub mod patient_position;
+pub mod pdf_doc;
 pub mod phantom;
 pub mod vct_project;
 pub mod radial_series;

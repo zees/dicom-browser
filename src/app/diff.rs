@@ -77,6 +77,12 @@ impl DicomBrowserApp {
                     diff_source,
                     loading,
                     ..
+                }
+                | TabContent::EncapsulatedPdf {
+                    sop_uid: open_uid,
+                    diff_source,
+                    loading,
+                    ..
                 } if !*loading && *open_uid == sop_uid => Some(diff_source.clone()),
                 _ => None,
             })
@@ -92,6 +98,11 @@ impl DicomBrowserApp {
                     ..
                 }
                 | TabContent::StructuredReport {
+                    diff_source,
+                    loading,
+                    ..
+                }
+                | TabContent::EncapsulatedPdf {
                     diff_source,
                     loading,
                     ..

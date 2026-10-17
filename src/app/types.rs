@@ -224,6 +224,11 @@ pub(super) enum TaskResult {
         /// connection that may edit it (plan-55 §1).
         edit_path: Option<std::path::PathBuf>,
     },
+    /// The tree's *Open in PDF viewer* finished (plan-63 §6): the status-line
+    /// text, or why it failed.
+    PdfExternalOpened {
+        result: Result<String, String>,
+    },
     /// Initial window/level determined for a series viewer tab.
     SeriesViewerWl {
         tab_id: TabId,
@@ -827,11 +832,16 @@ pub(super) enum SpecializedViewAction {
     Registration,
     StructuredReport,
     RtPlan,
+    EncapsulatedPdf,
 }
 
 impl SpecializedViewAction {
     pub fn for_instance(modality: &str, sop_class_uid: &str) -> Option<Self> {
-        if crate::backend::is_spatial_reg(modality)
+        // By SOP Class before anything modality-based: an Encapsulated PDF
+        // may carry `SR` or `OT` as its modality (plan-63 §2).
+        if crate::dicomhelper::encapsulated_doc::is_encapsulated_pdf(sop_class_uid, None) {
+            Some(Self::EncapsulatedPdf)
+        } else if crate::backend::is_spatial_reg(modality)
             || sop_class_uid == "1.2.840.10008.5.1.4.1.1.66.1"
             || sop_class_uid == "1.2.840.10008.5.1.4.1.1.66.3"
         {
@@ -911,6 +921,16 @@ pub(super) enum TabContent {
         sop_uid: String,
         diff_source: DiffSource,
         viewer: SrViewer,
+        loading: bool,
+    },
+    /// Preview of an Encapsulated PDF instance (plan-63). Shaped like
+    /// `StructuredReport`, so dedup, diff, workspaces and *View DICOM
+    /// attributes* take the same paths.
+    EncapsulatedPdf {
+        /// SOP Instance UID – used for deduplication.
+        sop_uid: String,
+        diff_source: DiffSource,
+        viewer: Box<crate::ui::pdf_viewer::PdfViewer>,
         loading: bool,
     },
     ExtractData {

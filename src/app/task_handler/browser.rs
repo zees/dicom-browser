@@ -1230,6 +1230,16 @@ impl DicomBrowserApp {
                             *loading = false;
                             true
                         }
+                        TabContent::EncapsulatedPdf {
+                            viewer,
+                            loading,
+                            sop_uid,
+                            ..
+                        } => {
+                            viewer.load_object(&obj, sop_uid);
+                            *loading = false;
+                            true
+                        }
                         _ => false,
                     };
                     if retitle {
@@ -1246,7 +1256,8 @@ impl DicomBrowserApp {
                 if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id) {
                     match &mut tab.content {
                         TabContent::Attribute { loading, .. }
-                        | TabContent::StructuredReport { loading, .. } => {
+                        | TabContent::StructuredReport { loading, .. }
+                        | TabContent::EncapsulatedPdf { loading, .. } => {
                             *loading = false;
                         }
                         _ => {}

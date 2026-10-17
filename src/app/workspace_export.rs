@@ -507,6 +507,7 @@ mod tests {
             mpr: None,
             diff: Some(DiffRecipe { left, right }),
             patient: None,
+            pdf_preview: false,
         }
     }
 

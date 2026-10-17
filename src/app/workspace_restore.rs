@@ -563,6 +563,20 @@ impl DicomBrowserApp {
                 let sop_class = recipe.sop_class_uid.clone().unwrap_or_default();
                 Some(self.ws_open_kos(backend, study, series, sop, sop_class, &recipe.label, ctx))
             }
+            TabKind::Attribute if recipe.pdf_preview => {
+                let source = DiffSource::Remote {
+                    selection: DiffSelection {
+                        study_uid: study,
+                        series_uid: series,
+                        sop_uid: recipe.sop_uid.clone()?,
+                        sop_class_uid: recipe.sop_class_uid.clone().unwrap_or_default(),
+                        label: recipe.label.clone(),
+                    },
+                    backend,
+                    group: TabGroup::Unresolved,
+                };
+                self.open_pdf_view(source, recipe.label.clone(), ctx)
+            }
             TabKind::Attribute | TabKind::Sr => {
                 let sop = recipe.sop_uid.clone()?;
                 let sop_class = recipe.sop_class_uid.clone().unwrap_or_default();

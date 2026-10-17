@@ -14,13 +14,32 @@ use super::types::{
 };
 
 impl DicomBrowserApp {
+    /// Open a loose DICOM file in the viewer that suits it: an Encapsulated
+    /// PDF in its preview (plan-63 §6), anything else in the attribute tree.
     pub(super) fn open_local_instance_file(&mut self, path: std::path::PathBuf) {
+        self.open_local_file(path, true);
+    }
+
+    /// Open a loose DICOM file in the attribute tree, whatever it holds.
+    pub(super) fn open_local_instance_attributes(&mut self, path: std::path::PathBuf) {
+        self.open_local_file(path, false);
+    }
+
+    fn open_local_file(&mut self, path: std::path::PathBuf, preview_pdf: bool) {
         let obj = open_lenient(&path).ok();
         let recent_metadata = obj
             .as_ref()
             .map(|obj| RecentItemMetadata::from_dicom_object(&path, obj))
             .unwrap_or_else(|| RecentItemMetadata::for_local_path(&path));
         self.record_recent_local_file(&path, Some(&recent_metadata));
+        if preview_pdf
+            && let Some(obj) = obj
+                .as_ref()
+                .filter(|o| crate::dicomhelper::encapsulated_doc::object_is_encapsulated_pdf(o))
+        {
+            self.open_local_pdf_object(&path, obj);
+            return;
+        }
         let sop_uid = obj
             .as_ref()
             .and_then(|o| {

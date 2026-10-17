@@ -87,7 +87,9 @@ These entries appear only when the instance belongs to the corresponding SOP cla
 | **View Dose** | RT Dose Storage | Opens the MPR viewer with this dose grid as the primary volume. |
 | **View MLC Leaves** | RT Plan Storage | Opens the [MLC viewer](viewers.md#mlc-viewer) tab for the treatment plan associated with this instance. |
 | **View Dose References** | RT Plan Storage | Opens the [Dose Reference viewer](viewers.md#dose-reference-viewer) listing the plan's dose reference points/prescriptions and per-beam dose contributions. |
-| **View DICOM attributes** | Structured Report Storage (SR) | Opens the attribute viewer for this instance, showing the raw DICOM tree rather than the SR-specific rendering. |
+| **Preview PDF** | Encapsulated PDF Storage (1.2.840.10008.5.1.4.1.1.104.1) | Opens the [PDF preview](viewers.md#pdf-preview) tab. Same as double-clicking the instance. |
+| **Open in PDF viewer** | Encapsulated PDF Storage | Fetches the instance and opens the document in your system PDF viewer, without opening a tab. |
+| **View DICOM attributes** | Structured Report Storage (SR), Encapsulated PDF Storage | Opens the attribute viewer for this instance, showing the raw DICOM tree rather than the SR or PDF rendering. |
 
 ### General entries (always present)
 

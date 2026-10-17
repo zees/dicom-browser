@@ -25,6 +25,32 @@ Opens automatically when you open a **Structured Report (SR)** instance — by d
 
 ---
 
+## PDF Preview
+
+Opens when you open an **Encapsulated PDF** instance (treatment summaries, physics QA reports, scanned referrals, consent forms, usually modality `DOC`): by double-clicking it in the tree, double-clicking a `DOC` series (its first PDF is shown), **Preview PDF** from the instance context menu or an attribute tab's menu, or by opening such a file locally (File → Open, drag & drop, command line). The PDF is recognised by its SOP class, whatever the modality says.
+
+The preview is meant to tell the right document from the wrong one. It is not a full PDF reader: there is no zoom, search, text selection or printing. Use the system PDF viewer for those.
+
+**What it shows:**
+
+- The document title (from *Document Title*), its type (concept name) and the page count.
+- A **Burned-in annotation: YES** badge when the instance declares that the content identifies the patient.
+- A ⚠ marker when something about the document looks wrong (a MIME type other than `application/pdf`, a missing `%PDF-` header, a length attribute that doesn't match). Hover over it for the details.
+- The pages, scaled to the width of the panel, in one vertical scroll. The indicator on the right shows the page at the top of the view. Pages render in the background, so a dense scan may stay a white placeholder for a moment. After you resize the window, the pages render again at the new width.
+
+**Buttons:**
+
+- **Open in PDF viewer** opens the document in the application your system uses for PDFs. Double-clicking a page does the same.
+- **Save PDF…** writes the document to a file you choose, named after its title.
+
+If the preview can't show the document (it is password-protected, damaged, or not a PDF at all), the tab says so. **Open in PDF viewer** is still available, and your PDF viewer can ask for a password.
+
+**Temporary copies.** **Open in PDF viewer** writes the document to a folder named `dicom-browser-pdf-…` in your system's temporary directory, under the document title. On Linux and macOS only your user account can read that folder. Closing the preview tab leaves the file in place, so a document open in your PDF viewer stays open. The folder is deleted when the app exits. If the app crashes instead, the next start deletes any such folder that is more than a day old. The copies contain patient data, so if you copy one somewhere else, it is yours to look after.
+
+> To inspect the instance's DICOM attributes, use **View DICOM attributes** from the tab menu or the instance context menu.
+
+---
+
 ## Dose Reference Viewer
 
 Opened from **View Dose References** — available on an **RT Plan** instance's context menu, or from the tab menu of an open RT Plan. It opens a **Dose Ref** tab summarising the plan's dose reference objects.

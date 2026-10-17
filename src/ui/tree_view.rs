@@ -297,6 +297,11 @@ pub enum TreeAction {
     /// User selected "View DICOM attributes" on an instance – always opens the
     /// raw attribute tree, regardless of modality (e.g. for SR instances).
     ViewInstanceAttributes(usize, usize, usize, usize),
+    /// *Preview PDF* on an Encapsulated PDF instance (plan-63).
+    PreviewPdf(usize, usize, usize, usize),
+    /// *Open in PDF viewer* on an Encapsulated PDF instance: no tab, the
+    /// system viewer opens the document (plan-63 §6).
+    OpenPdfExternally(usize, usize, usize, usize),
     /// User clicked "Open" on an RT Bundle item – open the raw AttributeEditor
     /// for that SOP instance, addressed by UIDs rather than tree indices
     /// (the instance may not be present in the in-memory patient tree).
@@ -1073,9 +1078,25 @@ pub fn instance_menu(
         }
         ui.separator();
     }
-    // "View DICOM attributes" for SR instances so the raw attribute tree is
-    // still accessible.
-    if crate::backend::is_structured_report(modality) {
+    // An Encapsulated PDF is told by its SOP Class, not its modality (plan-63
+    // §2). Double-click previews it, so the raw attribute tree needs an entry
+    // here too.
+    let is_pdf =
+        crate::dicomhelper::encapsulated_doc::is_encapsulated_pdf(&instance.sop_class_uid, None);
+    if is_pdf {
+        if ui.button("Preview PDF").clicked() {
+            actions.push(TreeAction::PreviewPdf(pi, si, ri, ii));
+            ui.close();
+        }
+        if ui.button("Open in PDF viewer").clicked() {
+            actions.push(TreeAction::OpenPdfExternally(pi, si, ri, ii));
+            ui.close();
+        }
+        ui.separator();
+    }
+    // "View DICOM attributes" for SR and PDF instances so the raw attribute
+    // tree is still accessible.
+    if is_pdf || crate::backend::is_structured_report(modality) {
         if ui.button("View DICOM attributes").clicked() {
             actions.push(TreeAction::ViewInstanceAttributes(pi, si, ri, ii));
             ui.close();

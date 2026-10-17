@@ -233,6 +233,16 @@ pub(super) fn show_active_tab_content(
             TabContent::StructuredReport { viewer, .. } => {
                 viewer.show(ui);
             }
+            TabContent::EncapsulatedPdf { loading: true, .. } => {
+                show_loading_spinner(ui, "Fetching PDF instance...");
+            }
+            TabContent::EncapsulatedPdf { viewer, .. } => {
+                if let Some(crate::ui::pdf_viewer::PdfViewerAction::OpenExternally) =
+                    viewer.show(ui)
+                {
+                    actions.push(TabAction::OpenPdfExternally(active));
+                }
+            }
             TabContent::Diff {
                 loading,
                 viewer,

@@ -1,8 +1,9 @@
 # Plan 63 — Previewing Encapsulated PDF instances
 
-Status: **proposal**. Rendering engine decided: **hayro** (§3). Scope
-decided: the in-app view is a **brief preview**; real reading happens in the
-OS PDF viewer, one click away (§5).
+Status: **implemented** (P1–P7), pending the manual test (§9). Rendering
+engine: **hayro** (§3). Scope: the in-app view is a **brief preview**; real
+reading happens in the OS PDF viewer, one click away (§5). Where the code
+departs from the text below, §10 says how and why.
 
 ---
 
@@ -309,3 +310,47 @@ sidebar in the preview. If those are wanted, the system viewer is the answer.
     PDF viewer* lets the system viewer ask for the password.
 14. A corrupt or non-PDF payload labelled PDF: an error appears in the tab
     and nothing panics.
+
+## 10. Implementation notes
+
+What was built differs from the text above in these places:
+
+- **Render replies don't go through `TaskResult` (§4).** The render thread
+  answers over a channel the `PdfViewer` owns (`ui/pdf_viewer/render.rs`), the
+  way the MPR structure-mask builder does. The viewer drains it at the start of
+  `show` and uploads textures there. That removes `PdfOpened` /
+  `PdfPageRendered` and the `TabId` lookup: the channel *is* the tab, and
+  closing the tab drops both ends, so the thread exits. The thread is spawned
+  lazily on the first `show` after extraction, because it needs the
+  `egui::Context` for repaints. The only new `TaskResult` is
+  `PdfExternalOpened` (tree *Open in PDF viewer*).
+- **Requests replace the queue.** The viewer sends `Want { pages, width_px }`
+  (visible pages first, then one prefetch) only when that list changes. The
+  thread replaces its queue with each one, and keeps a `done` set so that a
+  `Want` crossing a reply in flight doesn't render the same page twice. The
+  viewer reports evicted textures (`Evicted`) so those pages can be rendered
+  again later.
+- **Workspaces (§6 item 7).** `TabKind` is a strict serde enum: an unknown
+  kind fails the whole workspace in older builds. So a preview tab is saved as
+  `kind: "attribute"` plus `pdf_preview: true` (omitted when false). Older
+  builds ignore the unknown field and open an attribute tab. No schema bump,
+  and no `TabKind::Pdf`.
+- **Local files (§6 item 6).** The dispatch sits in `open_local_instance_file`
+  itself (`open_local_file(path, preview_pdf)`).
+  `open_local_instance_attributes` is the non-dispatching variant, used by
+  *View DICOM attributes* on a local preview tab so it doesn't loop back.
+- **Tab titles.** `instance_title` labels an Encapsulated PDF by *Document
+  Title* (then Series Description), keyed by SOP Class, for preview and
+  attribute tabs alike.
+- **Dev builds** compile hayro and vello at `opt-level = 2`
+  (`Cargo.toml`). Unoptimised, a dense page takes seconds to render.
+- **`extract_pdf`** takes `&InMemDicomObject` (a `DefaultDicomObject` derefs
+  to it), so the unit tests can build bare objects. `extension_for_mime` moved
+  from `binary.rs` into `encapsulated_doc`, and `report_dicom` re-exports
+  `ENCAPSULATED_PDF_STORAGE` from there.
+- **Temp directory (§5.1)** lives in `app/pdf_external.rs`
+  (`PdfSessionDir`, shared as an `Arc` with the tree workers; it is removed
+  when the last holder drops, i.e. at app exit). A title clash gets
+  `" <last 8 of SOP UID>"` appended. The stale sweep runs on the startup
+  cache-pruning thread.
+

@@ -55,6 +55,7 @@ notify = "8"
 notify-debouncer-mini = "0.7"
 i_overlay = "=9.0.0"
 pdf-writer = "0.15"
+hayro = "0.8"
 gethostname = "1.1"
 
 [target.'cfg(unix)'.dependencies]
@@ -72,3 +73,22 @@ rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs",
 # takes minutes instead of seconds, in debug runs and in `cargo test` alike.
 [profile.dev.package.phantom]
 opt-level = 3
+
+# The PDF preview (plan-63) rasterises on the CPU; unoptimised, a dense page
+# takes seconds instead of a fraction of one.
+[profile.dev.package.hayro]
+opt-level = 2
+[profile.dev.package.hayro-interpret]
+opt-level = 2
+[profile.dev.package.hayro-syntax]
+opt-level = 2
+[profile.dev.package.hayro-jbig2]
+opt-level = 2
+[profile.dev.package.hayro-jpeg2000]
+opt-level = 2
+[profile.dev.package.hayro-ccitt]
+opt-level = 2
+[profile.dev.package.vello_cpu]
+opt-level = 2
+[profile.dev.package.vello_common]
+opt-level = 2

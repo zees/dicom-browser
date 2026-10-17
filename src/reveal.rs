@@ -1,8 +1,9 @@
 //! Showing a path in the operating system's file manager.
 //!
-//! Two operations over one per-platform matrix: [`open_folder`] opens a
-//! directory, [`reveal_in_file_manager`] opens the directory *containing* a
-//! file with that file selected.
+//! Three operations over one per-platform matrix: [`open_folder`] opens a
+//! directory, [`open_file`] opens a file in its associated application, and
+//! [`reveal_in_file_manager`] opens the directory *containing* a file with
+//! that file selected.
 //!
 //! Both are best-effort and never fatal: a missing or misconfigured file
 //! manager comes back as an `Err` for the caller to put in the status line.
@@ -48,6 +49,24 @@ pub fn open_folder(dir: &Path) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Could not open {}: {e}", dir.display()))
+}
+
+/// Open `path` in the application the OS associates with it — for a PDF, the
+/// user's PDF viewer (plan-63 §5.1).
+pub fn open_file(path: &Path) -> Result<(), String> {
+    // `explorer.exe <file>` opens a file with its associated program.
+    #[cfg(target_os = "windows")]
+    let program = "explorer.exe";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let program = "xdg-open";
+
+    Command::new(program)
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open {}: {e}", path.display()))
 }
 
 /// Open the folder containing `path` with `path` itself selected.

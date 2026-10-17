@@ -246,6 +246,7 @@ impl DicomBrowserApp {
                 }
                 TabContent::Attribute { sop_uid, .. }
                 | TabContent::StructuredReport { sop_uid, .. }
+                | TabContent::EncapsulatedPdf { sop_uid, .. }
                 | TabContent::MlcLeaves { sop_uid, .. }
                 | TabContent::DoseReference { sop_uid, .. } => hit(sop_uid),
                 TabContent::Diff {

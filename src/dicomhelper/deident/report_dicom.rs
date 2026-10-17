@@ -61,7 +61,7 @@ const TAG_ENCAPSULATED_DOCUMENT: Tag = Tag(0x0042, 0x0011);
 const TAG_MIME_TYPE_OF_ENCAPSULATED_DOCUMENT: Tag = Tag(0x0042, 0x0012);
 const TAG_ENCAPSULATED_DOCUMENT_LENGTH: Tag = Tag(0x0042, 0x0015);
 
-pub const ENCAPSULATED_PDF_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.104.1";
+pub use crate::dicomhelper::encapsulated_doc::ENCAPSULATED_PDF_STORAGE;
 const EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
 
 /// The report instance's series: a number no scanner is likely to use, so it
