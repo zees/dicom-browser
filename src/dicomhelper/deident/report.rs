@@ -10,7 +10,7 @@
 //! wants to see that the rename happened. The engine fills them only in
 //! Modify mode.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use dicom_core::Tag;
 
@@ -47,6 +47,14 @@ pub struct DeidReport {
     /// an original UID only for an instance that failed.
     pub original_sop_uid: String,
     pub new_sop_uid: String,
+    /// Patient's Name, Study and Series Instance UID as written, for the
+    /// report's list of written instances.
+    pub new_patient_name: String,
+    pub new_study_uid: String,
+    pub new_series_uid: String,
+    /// Modality and SOP Class UID, for the same list.
+    pub modality: String,
+    pub sop_class_uid: String,
     /// Things a custom rule could not do and would not guess at — a missing
     /// intermediate sequence, an out-of-range item index, a value that does not
     /// fit the attribute's VR. Carries tags and reasons, never values.
@@ -102,15 +110,27 @@ pub struct AttributeSummary {
     pub more_examples: bool,
 }
 
+/// One written instance in [`WrittenTree`].
+#[derive(Debug, Clone, Default)]
+struct WrittenInstance {
+    sop_uid: String,
+    modality: String,
+    sop_class_uid: String,
+}
+
+type WrittenTree = BTreeMap<String, BTreeMap<String, BTreeMap<String, Vec<WrittenInstance>>>>;
+
 /// What a whole job did, aggregated.
 ///
 /// Per-instance detail is deliberately **not** kept: 500 CT slices produce 500
 /// near-identical rows per tag, and the useful statement is "PatientName was
 /// removed from 500 objects", not the same line 500 times. Aggregating also
 /// keeps the report from becoming a UID map — the de-identification report
-/// names no UID at all, since a Strict run's travels with the output. Which
-/// instances failed is the tab's to show, where the operator can still act on
-/// it.
+/// names no original UID, since a Strict run's travels with the output. It
+/// does list the written instances as the output identifies them (patient
+/// name, study, series, SOP Instance UIDs), which the output says anyway.
+/// Which instances failed is the tab's to show, where the operator can still
+/// act on it.
 #[derive(Debug, Clone, Default)]
 pub struct RunReport {
     /// Modify or de-identify: decides the title and whether values appear.
@@ -131,6 +151,10 @@ pub struct RunReport {
     attributes: HashMap<(Tag, &'static str), AttributeSummary>,
     /// Engine notes, deduplicated with the number of instances that hit them.
     notes: HashMap<String, usize>,
+    /// The written instances by their new identity: Patient's Name → Study
+    /// Instance UID → Series Instance UID → SOP Instance UIDs, in the order
+    /// they were written.
+    written: WrittenTree,
     /// `(original SOP Instance UID, error)` for the instances that failed.
     /// The de-identification report states only [`failure_reason`]s.
     pub failures: Vec<(String, String)>,
@@ -397,6 +421,60 @@ impl RunReport {
         if let Some(deface) = &mut self.deface {
             deface.add(&report.deface);
         }
+        if !report.new_sop_uid.is_empty() {
+            self.written
+                .entry(report.new_patient_name.clone())
+                .or_default()
+                .entry(report.new_study_uid.clone())
+                .or_default()
+                .entry(report.new_series_uid.clone())
+                .or_default()
+                .push(WrittenInstance {
+                    sop_uid: report.new_sop_uid.clone(),
+                    modality: report.modality.clone(),
+                    sop_class_uid: report.sop_class_uid.clone(),
+                });
+        }
+    }
+
+    /// The written instances as a nested Markdown list, one level per
+    /// Patient's Name, study, series and instance.
+    fn written_section(&self) -> String {
+        fn or_none(value: &str) -> String {
+            if value.is_empty() {
+                "(none)".to_owned()
+            } else {
+                md_cell(value)
+            }
+        }
+        let mut out = String::from("\n## De-identified instances\n\n");
+        out.push_str(
+            "The written objects as the output identifies them: Patient's Name, Study \
+             Instance UID, Series Instance UID and SOP Instance UIDs, each with its \
+             Modality and SOP Class.\n\n",
+        );
+        for (patient, studies) in &self.written {
+            out.push_str(&format!("- Patient: {}\n", or_none(patient)));
+            for (study, series) in studies {
+                out.push_str(&format!("  - Study: {}\n", or_none(study)));
+                for (series_uid, sops) in series {
+                    out.push_str(&format!(
+                        "    - Series: {} ({} instance(s))\n",
+                        or_none(series_uid),
+                        sops.len()
+                    ));
+                    for sop in sops {
+                        out.push_str(&format!(
+                            "      - {} — {}, {}\n",
+                            md_cell(&sop.sop_uid),
+                            or_none(&sop.modality),
+                            or_none(&sop_class_name(&sop.sop_class_uid))
+                        ));
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn add_failure(&mut self, sop_uid: String, error: String) {
@@ -569,10 +647,14 @@ impl RunReport {
             out.push_str(&self.regulatory_section(audit));
         }
 
+        if !self.written.is_empty() {
+            out.push_str(&self.written_section());
+        }
+
         out.push_str(
-            "\n---\n\nThis report records tags, actions and counts only — never \
-             attribute values. It is evidence of what was done, not a copy of what was \
-             removed. ",
+            "\n---\n\nThis report records tags, actions and counts, and names the \
+             written objects as the output identifies them — it quotes no other \
+             attribute value. It is evidence of what was done, not a copy of what was removed. ",
         );
         if self.audit.is_some() {
             out.push_str(
@@ -991,6 +1073,16 @@ fn short(value: &str) -> String {
     }
 }
 
+/// A SOP Class UID by its standard name (`CT Image Storage`), or the UID
+/// itself for a class the dictionary does not know.
+fn sop_class_name(uid: &str) -> String {
+    use dicom_core::dictionary::UidDictionary as _;
+    dicom_dictionary_std::StandardSopClassDictionary
+        .by_uid(uid)
+        .map(|entry| entry.name.to_owned())
+        .unwrap_or_else(|| uid.to_owned())
+}
+
 /// Keep a value from breaking the Markdown table.
 fn md_cell(value: &str) -> String {
     value
@@ -1271,7 +1363,7 @@ mod tests {
         }
         assert!(
             !md.contains("1.2.5") && !md.contains("1.2.6"),
-            "the report travels with the output and names no UID"
+            "the report travels with the output and names no original UID"
         );
         assert!(run.to_pdf().starts_with(b"%PDF-"));
     }
@@ -1317,9 +1409,37 @@ mod tests {
         assert!(!md.contains("1.2.840.99.4"), "no UID: {md}");
         assert!(!md.contains(r"C:\temp"), "no path: {md}");
         assert!(
-            md.contains("never"),
+            md.contains("quotes no other attribute value"),
             "the closing caveat is part of the report"
         );
+    }
+
+    /// The written instances are listed by their new identity, nested patient
+    /// → study → series → instance; the original UIDs appear nowhere.
+    #[test]
+    fn markdown_lists_the_written_instances_as_a_tree() {
+        let mut run = RunReport::new("now".into(), "Full".into(), vec![]);
+        for (i, series) in ["2.25.20", "2.25.20", "2.25.21"].iter().enumerate() {
+            let mut report = instance(&format!("1.2.840.7.{i}"), &[], &[]);
+            report.new_sop_uid = format!("2.25.3{i}");
+            report.new_patient_name = "ANON^1".into();
+            report.new_study_uid = "2.25.10".into();
+            report.new_series_uid = (*series).into();
+            report.modality = "CT".into();
+            report.sop_class_uid = "1.2.840.10008.5.1.4.1.1.2".into();
+            run.add(&report);
+        }
+        let md = run.to_markdown();
+        let section = &md[md.find("## De-identified instances").expect("section")..];
+        assert!(
+            section.contains(
+                "- Patient: ANON^1\n  - Study: 2.25.10\n    - Series: 2.25.20 (2 instance(s))\n      \
+                 - 2.25.30 — CT, CT Image Storage\n      - 2.25.31 — CT, CT Image Storage\n    \
+                 - Series: 2.25.21 (1 instance(s))\n      - 2.25.32 — CT, CT Image Storage\n"
+            ),
+            "{section}"
+        );
+        assert!(!md.contains("1.2.840.7."), "no original UID: {md}");
     }
 
     /// The reasons the report may carry into the output name no UID and no

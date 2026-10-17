@@ -141,7 +141,7 @@ Not covered by defacing: ears and other features, deformable registrations (such
 - **Another folder…** / **Download to folder…** — writes `Patient/Study/Series/<SOP UID>.dcm`, with folder names from the written values.
 - **Zip archive…**
 
-**Run report** — *Save run report…* after a run. In Modify mode it lists, per attribute, the action, how many instances it affected and up to five *before → after* values. In De-identify mode it records no values, only tags, actions and counts, plus the PS3.15 option codes the objects claim.
+**Run report** — *Save run report…* after a run. In Modify mode it lists, per attribute, the action, how many instances it affected and up to five *before → after* values. In De-identify mode it records no removed values, only tags, actions and counts, plus the PS3.15 option codes the objects claim and a tree of the written instances as the output identifies them (Patient's Name → Study Instance UID → Series Instance UID → SOP Instance UIDs), each instance with its Modality and SOP Class.
 
 Not covered: burned-in text is never removed (only defacing changes pixel data), and the de-identification is not certified — review the output before releasing it.
 

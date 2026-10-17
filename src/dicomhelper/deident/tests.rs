@@ -800,8 +800,16 @@ fn report_has_no_values() {
 
     // The whole report, rendered — no attribute value may appear in it. The
     // two SOP Instance UIDs are the documented exception (the worker needs
-    // them to correlate), so they are not in this list.
-    let dump = format!("{report:?}");
+    // them to correlate), so they are not in this list; so is the identity
+    // the object was written with, which the run report lists.
+    assert_eq!(report.new_patient_name, "ANONYMOUS");
+    let dump = format!(
+        "{:?}",
+        DeidReport {
+            new_patient_name: String::new(),
+            ..report.clone()
+        }
+    );
     for phi in [
         PHI_NAME,
         PHI_ID,

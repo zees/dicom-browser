@@ -78,10 +78,14 @@ pub use report::{
 pub use rules::{Rule, RuleError};
 pub use uids::UidMapper;
 
+const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
 const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
+const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
 const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
 const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
 const TAG_PATIENT_BIRTH_DATE: Tag = Tag(0x0010, 0x0030);
+const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
+const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
 const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
 const TAG_ACCESSION_NUMBER: Tag = Tag(0x0008, 0x0050);
 const TAG_STUDY_ID: Tag = Tag(0x0020, 0x0010);
@@ -390,6 +394,11 @@ impl Deidentifier {
         }
 
         report.new_sop_uid = string_at(obj, TAG_SOP_INSTANCE_UID);
+        report.new_patient_name = string_at(obj, TAG_PATIENT_NAME);
+        report.new_study_uid = string_at(obj, TAG_STUDY_INSTANCE_UID);
+        report.new_series_uid = string_at(obj, TAG_SERIES_INSTANCE_UID);
+        report.modality = string_at(obj, TAG_MODALITY);
+        report.sop_class_uid = string_at(obj, TAG_SOP_CLASS_UID);
         match self.mode {
             JobMode::Deidentify => {
                 // Step 8 — provenance.

@@ -2574,8 +2574,9 @@ impl AnonymizeTab {
 
     /// Offer the finished job's report for saving.
     ///
-    /// It records tags, actions and counts — never values — so it is evidence
-    /// of what was done rather than a copy of what was removed.
+    /// It records tags, actions and counts and lists the written instances by
+    /// their output identity — never a removed value — so it is evidence of
+    /// what was done rather than a copy of what was removed.
     fn show_report_row(&mut self, ui: &mut Ui) {
         let Some(report) = &self.run_report else {
             return;

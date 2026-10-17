@@ -2,9 +2,10 @@
 //!
 //! The PDF is rendered from the report's own Markdown ([`RunReport::to_markdown`])
 //! so the two can never say different things. Only the subset that report
-//! writes is understood: `#` / `##` / `###` headings, `- ` bullets, paragraphs, pipe
-//! tables (with `<br>` inside cells), `---` rules, and `**bold**` / `` `code` ``
-//! markers, which are dropped.
+//! writes is understood: `#` / `##` / `###` headings, `- ` bullets, nested lists
+//! (two spaces per level, set a little smaller), paragraphs, pipe tables (with
+//! `<br>` inside cells), `---` rules, and `**bold**` / `` `code` `` markers,
+//! which are dropped.
 //!
 //! Text is set in WinAnsi encoding in a Helvetica-compatible font that is
 //! embedded in the file (see [`embed_font`]), so it looks the same in every
@@ -23,6 +24,8 @@ const TEXT_W: f32 = PAGE_W - 2.0 * MARGIN;
 
 const BODY: f32 = 9.5;
 const TABLE: f32 = 8.0;
+const TREE: f32 = 8.5;
+const TREE_INDENT: f32 = 12.0;
 const H1: f32 = 16.0;
 const H2: f32 = 12.5;
 const H3: f32 = 10.5;
@@ -51,6 +54,8 @@ enum Block {
     Heading(u8, String),
     Paragraph(String),
     Bullet(String),
+    /// A list with nested items: `(depth, text)`, depth 0 at the top.
+    Tree(Vec<(u8, String)>),
     Table(Vec<Vec<String>>),
     Rule,
 }
@@ -59,7 +64,16 @@ fn parse(markdown: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut paragraph: Vec<&str> = Vec::new();
     let mut table: Vec<Vec<String>> = Vec::new();
+    let mut list: Vec<(u8, String)> = Vec::new();
 
+    // A flat list stays bullets; one with nested items is a tree.
+    let flush_list = |list: &mut Vec<(u8, String)>, blocks: &mut Vec<Block>| {
+        if list.iter().all(|(depth, _)| *depth == 0) {
+            blocks.extend(list.drain(..).map(|(_, text)| Block::Bullet(text)));
+        } else {
+            blocks.push(Block::Tree(std::mem::take(list)));
+        }
+    };
     let flush_paragraph = |paragraph: &mut Vec<&str>, blocks: &mut Vec<Block>| {
         if !paragraph.is_empty() {
             blocks.push(Block::Paragraph(inline(&paragraph.join(" "))));
@@ -74,6 +88,15 @@ fn parse(markdown: &str) -> Vec<Block> {
 
     for raw in markdown.lines() {
         let line = raw.trim_end();
+        let unindented = line.trim_start();
+        if let Some(text) = unindented.strip_prefix("- ") {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            flush_table(&mut table, &mut blocks);
+            let depth = (line.len() - unindented.len()) / 2;
+            list.push((depth.min(u8::MAX as usize) as u8, inline(text)));
+            continue;
+        }
+        flush_list(&mut list, &mut blocks);
         if line.starts_with('|') {
             flush_paragraph(&mut paragraph, &mut blocks);
             let cells: Vec<String> = line
@@ -102,9 +125,6 @@ fn parse(markdown: &str) -> Vec<Block> {
         } else if let Some(text) = line.strip_prefix("# ") {
             flush_paragraph(&mut paragraph, &mut blocks);
             blocks.push(Block::Heading(1, inline(text)));
-        } else if let Some(text) = line.strip_prefix("- ") {
-            flush_paragraph(&mut paragraph, &mut blocks);
-            blocks.push(Block::Bullet(inline(text)));
         } else if line.trim() == "---" {
             flush_paragraph(&mut paragraph, &mut blocks);
             blocks.push(Block::Rule);
@@ -114,6 +134,7 @@ fn parse(markdown: &str) -> Vec<Block> {
     }
     flush_paragraph(&mut paragraph, &mut blocks);
     flush_table(&mut table, &mut blocks);
+    flush_list(&mut list, &mut blocks);
     blocks
 }
 
@@ -226,6 +247,20 @@ impl Layout {
                 self.y = top;
                 self.lines(MARGIN + 14.0, TEXT_W - 14.0, false, BODY, text);
                 self.y -= 1.5;
+            }
+            Block::Tree(items) => {
+                let leading = TREE * 1.3;
+                for (depth, text) in items {
+                    let x = MARGIN + 4.0 + f32::from(*depth) * TREE_INDENT;
+                    self.ensure(leading);
+                    let top = self.y;
+                    self.y -= leading;
+                    self.text(x, false, TREE, "\u{2022}");
+                    self.y = top;
+                    self.lines(x + 8.0, PAGE_W - MARGIN - x - 8.0, false, TREE, text);
+                    self.y -= 0.5;
+                }
+                self.y -= 4.0;
             }
             Block::Rule => {
                 self.ensure(10.0);
@@ -650,6 +685,28 @@ mod tests {
                 Block::Paragraph("End.".into()),
             ]
         );
+    }
+
+    /// A flat list stays bullets; a nested one is one tree block, its depth
+    /// taken from two spaces per level.
+    #[test]
+    fn parses_nested_lists_as_a_tree() {
+        let md = "- a\n- b\n\n- Patient: X\n  - Study: 1.2\n    - Series: 1.2.3\n      - 1.2.3.4\n\nEnd.\n";
+        assert_eq!(
+            parse(md),
+            vec![
+                Block::Bullet("a".into()),
+                Block::Bullet("b".into()),
+                Block::Tree(vec![
+                    (0, "Patient: X".into()),
+                    (1, "Study: 1.2".into()),
+                    (2, "Series: 1.2.3".into()),
+                    (3, "1.2.3.4".into()),
+                ]),
+                Block::Paragraph("End.".into()),
+            ]
+        );
+        assert!(markdown_to_pdf(md, "Report", "").starts_with(b"%PDF-"));
     }
 
     #[test]
