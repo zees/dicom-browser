@@ -21,7 +21,7 @@ mod mesher;
 mod mr_surface;
 mod shaders;
 
-pub(super) use camera::build_view_proj;
+pub(super) use camera::{DEFAULT_AZIMUTH_DEG, DEFAULT_ELEVATION_DEG, build_view_proj};
 pub(super) use gpu::{MeshUpload, ThreeDPaintCallback, ensure_renderer};
 pub(super) use iso::spawn_iso_build;
 pub(super) use isodose::{IsodoseBuildResult, IsodoseShell, spawn_isodose_build};
@@ -82,8 +82,8 @@ pub(super) struct ThreeDState {
 impl ThreeDState {
     pub(super) fn new() -> Self {
         Self {
-            azimuth_deg: 30.0,
-            elevation_deg: 15.0,
+            azimuth_deg: DEFAULT_AZIMUTH_DEG,
+            elevation_deg: DEFAULT_ELEVATION_DEG,
             radius: 600.0,
             target: [0.0, 0.0, 0.0],
             base_radius: 600.0,
