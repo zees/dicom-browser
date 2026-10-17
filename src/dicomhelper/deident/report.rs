@@ -142,6 +142,9 @@ pub struct RunReport {
     /// Where a Strict run put its PDF report — a path, or a file name in the
     /// zip — or why it could not. Not part of the report itself.
     pub saved_pdf: Option<Result<String, String>>,
+    /// Where a Strict run stored its report as Encapsulated PDF instances, one
+    /// per study (plan-64), or why it could not. Not part of the report itself.
+    pub saved_dicom: Option<Result<String, String>>,
 }
 
 /// The accountability lines of a Strict run's report.
@@ -462,6 +465,14 @@ impl RunReport {
     /// The attribute table is still a plain pipe table, so a spreadsheet import
     /// is a paste away.
     pub fn to_markdown(&self) -> String {
+        self.markdown(true)
+    }
+
+    /// [`Self::to_markdown`], with or without the Destination line. The copy
+    /// embedded in the data leaves it out: the operator chose the name, which
+    /// may well name the patient (`Mueller_anon.zip`), and inside the data set
+    /// the destination is self-evident (plan-64 decision 6).
+    fn markdown(&self, with_destination: bool) -> String {
         if self.mode == JobMode::Modify {
             return self.to_markdown_modify();
         }
@@ -477,10 +488,9 @@ impl RunReport {
             None => out.push_str(&format!("- **Run:** {}\n", self.started)),
         }
         out.push_str(&format!("- **Profile:** {}\n", self.profile));
-        out.push_str(&format!(
-            "- **Destination:** {}\n",
-            self.destination_name()
-        ));
+        if with_destination {
+            out.push_str(&format!("- **Destination:** {}\n", self.destination_name()));
+        }
         out.push_str(&format!(
             "- **Instances:** {} written, {} failed\n",
             self.instances_written, self.instances_failed
@@ -800,13 +810,23 @@ impl RunReport {
 
     /// The report as a PDF, rendered from [`Self::to_markdown`].
     pub fn to_pdf(&self) -> Vec<u8> {
+        self.pdf(true)
+    }
+
+    /// The PDF that goes into the report instances (plan-64): the same report
+    /// without the Destination line.
+    pub fn to_pdf_embedded(&self) -> Vec<u8> {
+        self.pdf(false)
+    }
+
+    fn pdf(&self, with_destination: bool) -> Vec<u8> {
         let author = self
             .audit
             .as_ref()
             .map(|a| a.operator.as_str())
             .unwrap_or("");
         super::report_pdf::markdown_to_pdf(
-            &self.to_markdown(),
+            &self.markdown(with_destination),
             &format!("De-identification run report — {}", self.started),
             author,
         )
@@ -1311,9 +1331,7 @@ mod tests {
             "Burned In Annotation is YES"
         );
         assert_eq!(
-            failure_reason(
-                "defacing: frame of reference …99.7 is not covered by the defacing job"
-            ),
+            failure_reason("defacing: frame of reference …99.7 is not covered by the defacing job"),
             "defacing: frame of reference (UID) is not covered by the defacing job"
         );
         assert_eq!(
@@ -1330,8 +1348,14 @@ mod tests {
         );
 
         let mut run = RunReport::new("now".into(), "Strict (locked)".into(), vec![]);
-        run.add_failure("1.2.5".into(), "not written: Burned In Annotation is YES".into());
-        run.add_failure("1.2.6".into(), "not written: Burned In Annotation is YES".into());
+        run.add_failure(
+            "1.2.5".into(),
+            "not written: Burned In Annotation is YES".into(),
+        );
+        run.add_failure(
+            "1.2.6".into(),
+            "not written: Burned In Annotation is YES".into(),
+        );
         assert_eq!(
             run.failure_reasons(),
             vec![("Burned In Annotation is YES".to_owned(), 2)]
@@ -1410,7 +1434,10 @@ mod tests {
 
         let md = run.to_markdown();
         assert!(md.contains("## Defacing"), "{md}");
-        assert!(!md.contains("3.7") && !md.contains("9.1"), "FoR UIDs are not named");
+        assert!(
+            !md.contains("3.7") && !md.contains("9.1"),
+            "FoR UIDs are not named"
+        );
         assert!(md.contains("| 1 | Authored |"));
         assert!(md.contains("| 2 | Write unmasked |"));
         assert!(md.contains("| 3 | Registered from frame 1 via 1 rigid REG(s) |"));

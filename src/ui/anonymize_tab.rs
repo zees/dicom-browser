@@ -2598,6 +2598,24 @@ impl AnonymizeTab {
             }
             None => {}
         }
+        // And as an Encapsulated PDF instance in each study (plan-64).
+        match &report.saved_dicom {
+            Some(Ok(where_)) => {
+                ui.label(
+                    RichText::new(format!("Report stored as DICOM {where_}")).color(OK_COLOR),
+                );
+            }
+            Some(Err(e)) => {
+                ui.label(
+                    RichText::new(format!(
+                        "⚠ The report could not be stored as DICOM in {e}. The PDF \
+                         file above still holds it."
+                    ))
+                    .color(Color32::RED),
+                );
+            }
+            None => {}
+        }
         if let Some(path) = save_to {
             let text = report.to_markdown();
             self.report_status = Some(match std::fs::write(&path, text) {

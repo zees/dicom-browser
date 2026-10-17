@@ -13,12 +13,15 @@
 //! deletes files as it goes, sequential and easy to reason about.
 
 use std::path::{Path, PathBuf};
+
+use dicom_object::InMemDicomObject;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use crate::backend::DicomBackend;
 use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
 use crate::config::StoreLayout;
+use crate::dicomhelper::deident::report_dicom::{self, ReportInstance};
 use crate::dicomhelper::deident::{
     DatePolicy, DefaceOutcome, DefaceSummary, DeidReport, Deidentifier, JobMode, RetainUids,
     RunAudit, RunReport, UidMapper, UidMode, UidSource,
@@ -127,6 +130,9 @@ pub(super) fn run_anonymize_worker(
     // the targeted re-index afterwards.
     let mut rewritten_paths: Vec<PathBuf> = Vec::new();
     let mut rewritten_sops: std::collections::HashSet<String> = Default::default();
+    // The first written instance's header per (new) study, in the order the
+    // studies first appear: each gets a report instance (plan-64 §4).
+    let mut study_headers: Vec<(String, InMemDicomObject)> = Vec::new();
 
     for (idx, item) in request.items.iter().enumerate() {
         match anonymize_one(&engine, item, out_root.as_deref(), originals.as_ref()) {
@@ -140,6 +146,7 @@ pub(super) fn run_anonymize_worker(
                     rewritten_sops.insert(outcome.report.new_sop_uid.clone());
                 }
                 run.add(&outcome.report);
+                keep_study_header(&mut study_headers, outcome.study_header);
                 if let (Some(root), Some(rel)) = (out_root.as_ref(), outcome.relative.as_ref()) {
                     zip_entries.push(ZipEntry {
                         archive_path: rel.clone(),
@@ -181,10 +188,15 @@ pub(super) fn run_anonymize_worker(
     // ── A Strict run's report goes with the output ───────────────────────
     // Into the folder, or into the zip as one more entry — without being
     // asked. Strict never replaces the originals, so there is always a root.
+    // And as an Encapsulated PDF instance in each study, so it also travels
+    // where only DICOM goes (plan-64). Before the zip is built, so the
+    // instances end up in it.
     let strict_pdf = engine.config().is_strict().then(|| strict_report(&mut run));
     if let (Some(report), Some(root)) = (&strict_pdf, out_root.as_deref()) {
         let entries = zip_dest.is_some().then_some(&mut zip_entries);
-        place_strict_report(&mut run, report, root, entries);
+        place_strict_report(&mut run, &report.name, &report.pdf, root, entries);
+        let entries = zip_dest.is_some().then_some(&mut zip_entries);
+        place_report_instances(&mut run, &engine, report, &study_headers, root, entries);
     }
 
     // ── Zip, if that is the destination ───────────────────────────────────
@@ -207,7 +219,7 @@ pub(super) fn run_anonymize_worker(
             // The report must not be lost with the archive.
             let saved = strict_pdf
                 .as_ref()
-                .and_then(|(name, bytes)| save_report_fallback(name, bytes).ok())
+                .and_then(|r| save_report_fallback(&r.name, &r.pdf).ok())
                 .map(|path| format!(" The run report was saved to {}.", path.display()))
                 .unwrap_or_default();
             fail(format!("writing the archive: {e}.{saved}"));
@@ -244,19 +256,118 @@ pub(super) fn run_anonymize_worker(
     notify();
 }
 
+/// A Strict run's report, rendered.
+struct StrictReport {
+    /// File name of the loose PDF.
+    name: String,
+    /// The loose PDF.
+    pdf: Vec<u8>,
+    /// The PDF the report instances carry: no Destination line.
+    embedded: Vec<u8>,
+    /// When the run finished, as the report states it.
+    finished: chrono::DateTime<chrono::Local>,
+}
+
 /// Stamp the Strict run's report with who ran it, where and when, and render
-/// it. Returns the PDF's file name and bytes.
-fn strict_report(run: &mut RunReport) -> (String, Vec<u8>) {
+/// it, once for the loose file and once for the report instances.
+fn strict_report(run: &mut RunReport) -> StrictReport {
     let now = chrono::Local::now();
     run.audit = Some(RunAudit {
         operator: crate::os_identity::operator_name(),
         workstation: crate::os_identity::workstation_name(),
         finished: now.format("%Y-%m-%d %H:%M:%S %:z").to_string(),
     });
-    let name = now
-        .format("deidentification-report_%Y%m%d-%H%M%S.pdf")
-        .to_string();
-    (name, run.to_pdf())
+    StrictReport {
+        name: now
+            .format("deidentification-report_%Y%m%d-%H%M%S.pdf")
+            .to_string(),
+        pdf: run.to_pdf(),
+        embedded: run.to_pdf_embedded(),
+        finished: now,
+    }
+}
+
+/// Keep `header` if it is the first of its study.
+fn keep_study_header(
+    headers: &mut Vec<(String, InMemDicomObject)>,
+    header: Option<(String, InMemDicomObject)>,
+) {
+    if let Some((study, header)) = header
+        && !headers.iter().any(|(s, _)| *s == study)
+    {
+        headers.push((study, header));
+    }
+}
+
+/// Write one report instance per study into the output, in the study's folder
+/// (`Patient/Study/DOC_<series>/<sop>.dcm`), with a zip entry when zipping.
+/// Records the result in `run.saved_dicom`. A failure here is not fatal: the
+/// loose PDF is the evidence (plan-64 decision 5).
+fn place_report_instances(
+    run: &mut RunReport,
+    engine: &Deidentifier,
+    report: &StrictReport,
+    study_headers: &[(String, InMemDicomObject)],
+    out_root: &Path,
+    mut zip_entries: Option<&mut Vec<ZipEntry>>,
+) {
+    if study_headers.is_empty() {
+        return;
+    }
+    let mut stored = 0;
+    let mut errors = Vec::new();
+    for (study, header) in study_headers {
+        let written = report_dicom::build_report_instance(&ReportInstance {
+            pdf: &report.embedded,
+            header,
+            finished: report.finished,
+        })
+        .and_then(|obj| {
+            let sop = text_of(&obj, 0x0008, 0x0018);
+            let mut dirs = output_dirs(engine, &obj, "DOC");
+            dirs.push(format!("{}.dcm", sanitize(&sop)));
+            let relative = dirs.join("/");
+            let dest = out_root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+            }
+            write_atomic(&obj, &dest)?;
+            Ok((relative, dest))
+        });
+        match written {
+            Ok((relative, dest)) => {
+                stored += 1;
+                if let Some(entries) = zip_entries.as_deref_mut() {
+                    entries.push(ZipEntry {
+                        archive_path: relative,
+                        source: dest,
+                    });
+                }
+            }
+            Err(e) => {
+                log::warn!("de-identification report instance for study {study}: {e}");
+                errors.push(e);
+            }
+        }
+    }
+    let studies = |n: usize| {
+        if n == 1 {
+            "1 study".to_owned()
+        } else {
+            format!("{n} studies")
+        }
+    };
+    run.saved_dicom = Some(if errors.is_empty() {
+        Ok(format!("in {}", studies(stored)))
+    } else {
+        Err(format!(
+            "{} of {}: {}",
+            studies(errors.len()),
+            study_headers.len(),
+            errors.join("; ")
+        ))
+    });
 }
 
 /// Where a Strict report goes when the output cannot take it: the
@@ -275,17 +386,17 @@ fn save_report_fallback(name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
 /// in `run.saved_pdf`; the configuration folder catches a failure.
 fn place_strict_report(
     run: &mut RunReport,
-    report: &(String, Vec<u8>),
+    name: &str,
+    bytes: &[u8],
     out_root: &Path,
     zip_entries: Option<&mut Vec<ZipEntry>>,
 ) {
-    let (name, bytes) = report;
     run.saved_pdf = Some(match write_new_file(&out_root.join(name), bytes) {
         Ok(written) => {
             let file_name = written
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| name.clone());
+                .unwrap_or_else(|| name.to_owned());
             match zip_entries {
                 Some(entries) => {
                     entries.push(ZipEntry {
@@ -472,6 +583,10 @@ struct Outcome {
     relative: Option<String>,
     /// `(original, written)` when the file replaced an original.
     replaced: Option<(PathBuf, PathBuf)>,
+    /// The de-identified Patient/Study/identity attributes of this instance,
+    /// keyed by its (new) StudyInstanceUID, for the study's report instance.
+    /// Taken after `engine.apply`, and only for a written Strict instance.
+    study_header: Option<(String, InMemDicomObject)>,
 }
 
 fn anonymize_one(
@@ -523,6 +638,7 @@ fn anonymize_one(
                 report,
                 relative: None,
                 replaced: Some((original.clone(), final_path)),
+                study_header: None,
             })
         }
         (Some(root), _) => {
@@ -533,10 +649,19 @@ fn anonymize_one(
                     .map_err(|e| format!("creating {}: {e}", parent.display()))?;
             }
             write_atomic(&obj, &dest)?;
+            let study_header = engine
+                .config()
+                .is_strict()
+                .then(|| {
+                    let study = text_of(&obj, 0x0020, 0x000D);
+                    (!study.is_empty()).then(|| (study, report_dicom::study_header(&obj)))
+                })
+                .flatten();
             Ok(Outcome {
                 report,
                 relative: Some(relative),
                 replaced: None,
+                study_header,
             })
         }
         (None, None) => Err("no destination".to_owned()),
@@ -584,27 +709,30 @@ fn replace_discarding(
 }
 
 /// `Patient/Study/Series/<new-sop-uid>.dcm`.
-///
-/// De-identify: every folder name built from the **anonymized** values — a
-/// folder tree named after the original patient would defeat the tool.
-/// Modify: from the written object itself, so the folders say what the files
-/// now say.
 fn output_relative_path(
     item: &AnonymizeItem,
     engine: &Deidentifier,
     obj: &dicom_object::DefaultDicomObject,
     new_sop_uid: &str,
 ) -> String {
-    let mut dirs = if engine.mode() == JobMode::Modify {
-        let text = |g: u16, e: u16| {
-            obj.element(dicom_core::Tag(g, e))
-                .ok()
-                .and_then(|el| el.to_str().ok().map(|s| s.trim().to_owned()))
-                .unwrap_or_default()
-        };
+    let mut dirs = output_dirs(engine, obj, &item.modality);
+    dirs.push(format!("{}.dcm", sanitize_or(new_sop_uid, &item.sop_uid)));
+    dirs.join("/")
+}
+
+/// The `Patient/Study/Series` folders of a written object, shared by the
+/// instances and the report instances that go next to them.
+///
+/// De-identify: every folder name built from the **anonymized** values — a
+/// folder tree named after the original patient would defeat the tool.
+/// Modify: from the written object itself, so the folders say what the files
+/// now say.
+fn output_dirs(engine: &Deidentifier, obj: &InMemDicomObject, modality: &str) -> Vec<String> {
+    let text = |g: u16, e: u16| text_of(obj, g, e);
+    let (study_uid, series_uid) = (text(0x0020, 0x000D), text(0x0020, 0x000E));
+    if engine.mode() == JobMode::Modify {
         let (patient_id, patient_name) = (text(0x0010, 0x0020), text(0x0010, 0x0010));
         let (study_date, study_description) = (text(0x0008, 0x0020), text(0x0008, 0x1030));
-        let (study_uid, series_uid) = (text(0x0020, 0x000D), text(0x0020, 0x000E));
         let series_description = text(0x0008, 0x103E);
         let parts = PathParts {
             patient_id: &patient_id,
@@ -612,7 +740,7 @@ fn output_relative_path(
             study_date: &study_date,
             study_description: &study_description,
             study_uid: &study_uid,
-            modality: &item.modality,
+            modality,
             series_description: &series_description,
             series_uid: &series_uid,
         };
@@ -620,22 +748,34 @@ fn output_relative_path(
     } else {
         let (patient_id, patient_name) = engine.replacement_identity();
         // Study and series descriptions are descriptors the profile removes,
-        // so the folder names fall back to the (already replaced) UIDs rather
-        // than leaking a description the object itself no longer carries.
+        // so the folder names fall back to the UIDs — the written, already
+        // replaced ones — rather than leaking a description the object itself
+        // no longer carries.
         let parts = PathParts {
             patient_id: &patient_id,
             patient_name: &patient_name,
             study_date: "",
             study_description: "",
-            study_uid: &item.study_uid,
-            modality: &item.modality,
+            study_uid: &study_uid,
+            modality,
             series_description: "",
-            series_uid: &item.series_uid,
+            series_uid: &series_uid,
         };
         relative_dirs(OUTPUT_LAYOUT, &parts)
-    };
-    dirs.push(format!("{}.dcm", sanitize_or(new_sop_uid, &item.sop_uid)));
-    dirs.join("/")
+    }
+}
+
+/// A top-level text attribute of `obj`, trimmed; empty when absent.
+fn text_of(obj: &InMemDicomObject, group: u16, element: u16) -> String {
+    obj.element(dicom_core::Tag(group, element))
+        .ok()
+        .and_then(|el| {
+            el.to_str().ok().map(|s| {
+                s.trim_matches(|c: char| c == '\0' || c.is_whitespace())
+                    .to_owned()
+            })
+        })
+        .unwrap_or_default()
 }
 
 /// Map every selected instance to its file in the archive.
@@ -691,21 +831,252 @@ mod tests {
     #[test]
     fn strict_report_goes_with_the_output() {
         let dir = std::env::temp_dir().join(format!("anon_place_{}", uuid::Uuid::new_v4()));
-        let report = ("report.pdf".to_owned(), b"%PDF-".to_vec());
+        let (name, pdf) = ("report.pdf", b"%PDF-");
 
         let mut run = RunReport::default();
         run.destination = dir.display().to_string();
-        place_strict_report(&mut run, &report, &dir, None);
+        place_strict_report(&mut run, name, pdf, &dir, None);
         assert!(dir.join("report.pdf").exists());
         assert!(matches!(&run.saved_pdf, Some(Ok(p)) if p.ends_with("report.pdf")));
 
         let mut entries = Vec::new();
         let mut zipped = RunReport::default();
         zipped.destination = "trial.zip".into();
-        place_strict_report(&mut zipped, &report, &dir, Some(&mut entries));
+        place_strict_report(&mut zipped, name, pdf, &dir, Some(&mut entries));
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].archive_path, "report-2.pdf", "never overwritten");
         assert!(matches!(&zipped.saved_pdf, Some(Ok(p)) if p == "report-2.pdf in trial.zip"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const MARKER: &str = "ZQXMARKER";
+    const CT: &str = "1.2.840.10008.5.1.4.1.1.2";
+
+    fn engine_for(strict: bool) -> Deidentifier {
+        use crate::dicomhelper::deident::{DeidConfig, Preset, ReplaceMode};
+        let mut config = if strict {
+            DeidConfig::preset(Preset::Strict)
+        } else {
+            DeidConfig::default()
+        };
+        config.patient_id = ReplaceMode::Fixed("SUBJ-001".to_owned());
+        let deface = strict.then(DefaceJob::default);
+        build_engine(&config, Some("20240115"), "PAT1", deface).unwrap()
+    }
+
+    /// A retrieved CT instance of `study`, its patient named after [`MARKER`].
+    fn ct_item(dir: &Path, study: &str, n: usize) -> AnonymizeItem {
+        let series = format!("{study}.1");
+        let sop = format!("{series}.{n}");
+        let obj = InMemDicomObject::from_element_iter(vec![
+            DataElement::new(Tag(0x0008, 0x0016), VR::UI, CT),
+            DataElement::new(Tag(0x0008, 0x0018), VR::UI, sop.as_str()),
+            DataElement::new(Tag(0x0008, 0x0020), VR::DA, "20240115"),
+            DataElement::new(Tag(0x0008, 0x0060), VR::CS, "CT"),
+            DataElement::new(
+                Tag(0x0010, 0x0010),
+                VR::PN,
+                format!("{MARKER}^Hans").as_str(),
+            ),
+            DataElement::new(Tag(0x0010, 0x0020), VR::LO, format!("{MARKER}-7").as_str()),
+            DataElement::new(Tag(0x0020, 0x000D), VR::UI, study),
+            DataElement::new(Tag(0x0020, 0x000E), VR::UI, series.as_str()),
+        ]);
+        let meta = FileMetaTableBuilder::new()
+            .transfer_syntax("1.2.840.10008.1.2.1")
+            .media_storage_sop_class_uid(CT)
+            .media_storage_sop_instance_uid(sop.as_str())
+            .build()
+            .unwrap();
+        let path = dir.join(format!("{sop}.dcm"));
+        obj.with_exact_meta(meta).write_to_file(&path).unwrap();
+        AnonymizeItem {
+            study_uid: study.to_owned(),
+            series_uid: series,
+            modality: "CT".to_owned(),
+            sop_uid: sop,
+            path,
+        }
+    }
+
+    /// The worker's run, without the backend, the channels and the zip: every
+    /// item through the engine into `out`, then the report and its instances.
+    fn run_job(
+        engine: &Deidentifier,
+        items: &[AnonymizeItem],
+        out: &Path,
+        zip: bool,
+    ) -> (RunReport, Vec<ZipEntry>, Option<StrictReport>) {
+        let mut run = RunReport::default();
+        let mut entries = Vec::new();
+        let mut headers = Vec::new();
+        for item in items {
+            match anonymize_one(engine, item, Some(out), None) {
+                Ok(outcome) => {
+                    run.add(&outcome.report);
+                    keep_study_header(&mut headers, outcome.study_header);
+                }
+                Err(e) => run.add_failure(item.sop_uid.clone(), e),
+            }
+        }
+        run.destination = format!("/data/{MARKER}_anon.zip");
+        let report = engine.config().is_strict().then(|| strict_report(&mut run));
+        if let Some(report) = &report {
+            let e = zip.then_some(&mut entries);
+            place_report_instances(&mut run, engine, report, &headers, out, e);
+        }
+        (run, entries, report)
+    }
+
+    fn doc_files(root: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "dcm") {
+                    let obj = dicom_object::open_file(&path).unwrap();
+                    if text_of(&obj, 0x0008, 0x0060) == "DOC" {
+                        found.push(path);
+                    }
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    fn contains(haystack: &[u8], needle: &str) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|w| w == needle.as_bytes())
+    }
+
+    /// The embedded report and its instance never name the patient, which is
+    /// what keeps `BurnedInAnnotation = NO` true (plan-64 §3).
+    #[test]
+    fn embedded_report_names_no_patient() {
+        let (dir, _) = temp();
+        let (src, out) = (dir.join("src"), dir.join("out"));
+        std::fs::create_dir_all(&src).unwrap();
+        let items = vec![ct_item(&src, "1.2.826.0.9.1", 1)];
+        let (run, _, report) = run_job(&engine_for(true), &items, &out, false);
+        let report = report.unwrap();
+        assert_eq!(run.instances_written, 1, "{:?}", run.failures);
+        assert!(
+            contains(&report.pdf, MARKER),
+            "the loose PDF names the destination, so the search is live"
+        );
+        assert!(!contains(&report.embedded, MARKER));
+        let docs = doc_files(&out);
+        assert_eq!(docs.len(), 1);
+        assert!(!contains(&std::fs::read(&docs[0]).unwrap(), MARKER));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two studies: one report instance in each study's folder, with that
+    /// study's (new) UID; zipped, both are entries.
+    #[test]
+    fn report_instances_go_with_each_study() {
+        let (dir, _) = temp();
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let items = vec![
+            ct_item(&src, "1.2.826.0.9.1", 1),
+            ct_item(&src, "1.2.826.0.9.1", 2),
+            ct_item(&src, "1.2.826.0.9.2", 1),
+        ];
+        let engine = engine_for(true);
+        let out = dir.join("folder");
+        let (run, entries, _) = run_job(&engine, &items, &out, false);
+        assert!(entries.is_empty());
+        assert_eq!(run.instances_written, 3, "report instances are not counted");
+        assert_eq!(run.saved_dicom, Some(Ok("in 2 studies".to_owned())));
+
+        let docs = doc_files(&out);
+        assert_eq!(docs.len(), 2);
+        for doc in &docs {
+            let report = dicom_object::open_file(doc).unwrap();
+            let study = text_of(&report, 0x0020, 0x000D);
+            assert!(!study.starts_with("1.2.826.0.9."), "the remapped UID");
+            // A CT of the same study sits in the same study folder.
+            let study_dir = doc.parent().unwrap().parent().unwrap();
+            let ct_dir = std::fs::read_dir(study_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p != doc.parent().unwrap())
+                .expect("a CT series beside the report");
+            let ct = std::fs::read_dir(ct_dir).unwrap().flatten().next().unwrap();
+            let ct = dicom_object::open_file(ct.path()).unwrap();
+            assert_eq!(text_of(&ct, 0x0020, 0x000D), study);
+            assert_eq!(
+                text_of(&ct, 0x0010, 0x0020),
+                text_of(&report, 0x0010, 0x0020)
+            );
+        }
+
+        let staged = dir.join("stage");
+        let (_, entries, _) = run_job(&engine, &items, &staged, true);
+        let docs = doc_files(&staged);
+        assert_eq!(entries.len(), 2);
+        for doc in docs {
+            assert!(entries.iter().any(|e| e.source == doc));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A study none of whose instances was written gets no report instance.
+    #[test]
+    fn failed_study_gets_no_report_instance() {
+        let (dir, _) = temp();
+        let (src, out) = (dir.join("src"), dir.join("out"));
+        std::fs::create_dir_all(&src).unwrap();
+        let mut gone = ct_item(&src, "1.2.826.0.9.2", 1);
+        gone.path = src.join("missing.dcm");
+        let items = vec![ct_item(&src, "1.2.826.0.9.1", 1), gone];
+        let (run, _, _) = run_job(&engine_for(true), &items, &out, false);
+        assert_eq!(run.instances_failed, 1);
+        assert_eq!(doc_files(&out).len(), 1);
+        assert_eq!(run.saved_dicom, Some(Ok("in 1 study".to_owned())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_strict_run_writes_no_report_instance() {
+        let (dir, _) = temp();
+        let (src, out) = (dir.join("src"), dir.join("out"));
+        std::fs::create_dir_all(&src).unwrap();
+        let items = vec![ct_item(&src, "1.2.826.0.9.1", 1)];
+        let (run, _, report) = run_job(&engine_for(false), &items, &out, false);
+        assert!(report.is_none());
+        assert_eq!(run.instances_written, 1, "{:?}", run.failures);
+        assert!(doc_files(&out).is_empty());
+        assert_eq!(run.saved_dicom, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The de-identified folder tree is named after the written UIDs, never
+    /// the originals: an original UID leads back to the source.
+    #[test]
+    fn output_folders_carry_no_original_uid() {
+        let (dir, _) = temp();
+        let (src, out) = (dir.join("src"), dir.join("out"));
+        std::fs::create_dir_all(&src).unwrap();
+        let items = vec![ct_item(&src, "1.2.826.0.9.1", 1)];
+        run_job(&engine_for(true), &items, &out, false);
+        let mut stack = vec![out.clone()];
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d).unwrap().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(!name.contains("1.2.826.0.9"), "{name}");
+                if entry.path().is_dir() {
+                    stack.push(entry.path());
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

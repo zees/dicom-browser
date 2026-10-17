@@ -1,6 +1,6 @@
 # Plan 64 — The de-identification report as an Encapsulated PDF instance
 
-Status: **proposal**.
+Status: **implemented** (R1–R4).
 
 ---
 
