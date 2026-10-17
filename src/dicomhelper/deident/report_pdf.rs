@@ -6,9 +6,10 @@
 //! tables (with `<br>` inside cells), `---` rules, and `**bold**` / `` `code` ``
 //! markers, which are dropped.
 //!
-//! Text is set in the standard Helvetica fonts with WinAnsi encoding, so no
-//! font file is needed and the file opens anywhere. Characters outside that
-//! encoding are replaced (an arrow by `->`, anything else by `?`).
+//! Text is set in WinAnsi encoding in a Helvetica-compatible font that is
+//! embedded in the file (see [`embed_font`]), so it looks the same in every
+//! viewer. Characters outside that encoding are replaced (an arrow by `->`,
+//! anything else by `?`).
 //!
 //! [`RunReport::to_markdown`]: super::RunReport::to_markdown
 
@@ -397,26 +398,58 @@ fn wrap(text: &str, width: f32, bold: bool, size: f32) -> Vec<String> {
     out
 }
 
-/// Helvetica advance widths, 1/1000 em, for ASCII 32..=126 (Adobe AFM).
-const HELVETICA: [u16; 95] = [
+/// First and last WinAnsi code the fonts carry widths for.
+const FIRST_CHAR: u8 = 32;
+const LAST_CHAR: u8 = 255;
+
+/// Helvetica advance widths, 1/1000 em, for WinAnsi codes 32..=255 (Adobe
+/// AFM, by glyph name through the WinAnsi encoding). 0 where WinAnsi has no
+/// glyph; [`win_ansi`] never writes those codes.
+const HELVETICA: [u16; 224] = [
     278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
     556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667,
     611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
     667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500,
     222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+    0, 556, 0, 222, 556, 333, 1000, 556, 556, 333, 1000, 667, 333, 1000, 0, 611, 0, 0, 222, 222,
+    333, 333, 350, 556, 1000, 333, 1000, 500, 333, 944, 0, 500, 667, 278, 333, 556, 556, 556, 556,
+    260, 556, 333, 737, 370, 556, 584, 333, 737, 333, 400, 584, 333, 333, 333, 556, 537, 278, 333,
+    333, 365, 556, 834, 834, 834, 611, 667, 667, 667, 667, 667, 667, 1000, 722, 667, 667, 667, 667,
+    278, 278, 278, 278, 722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667,
+    611, 556, 556, 556, 556, 556, 556, 889, 500, 556, 556, 556, 556, 278, 278, 278, 278, 556, 556,
+    556, 556, 556, 556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500,
 ];
 
+/// Helvetica-Bold, as [`HELVETICA`].
+const HELVETICA_BOLD: [u16; 224] = [
+    278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
+    556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722, 722, 667,
+    611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
+    667, 611, 333, 278, 333, 584, 556, 333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556,
+    278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
+    0, 556, 0, 278, 556, 500, 1000, 556, 556, 333, 1000, 667, 333, 1000, 0, 611, 0, 0, 278, 278,
+    500, 500, 350, 556, 1000, 333, 1000, 556, 333, 944, 0, 500, 667, 278, 333, 556, 556, 556, 556,
+    280, 556, 333, 737, 370, 556, 584, 333, 737, 333, 400, 584, 333, 333, 333, 611, 556, 278, 333,
+    333, 365, 556, 834, 834, 834, 611, 722, 722, 722, 722, 722, 722, 1000, 722, 667, 667, 667, 667,
+    278, 278, 278, 278, 722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667,
+    611, 556, 556, 556, 556, 556, 556, 889, 556, 556, 556, 556, 556, 278, 278, 278, 278, 611, 611,
+    611, 611, 611, 611, 611, 584, 611, 611, 611, 611, 611, 556, 611, 556,
+];
+
+fn widths(bold: bool) -> &'static [u16; 224] {
+    if bold { &HELVETICA_BOLD } else { &HELVETICA }
+}
+
 fn text_width(text: &str, bold: bool, size: f32) -> f32 {
-    let units: u32 = text
-        .chars()
-        .map(|c| match c as u32 {
-            32..=126 => HELVETICA[(c as u32 - 32) as usize] as u32,
-            _ => 556,
+    let widths = widths(bold);
+    let units: u32 = win_ansi(text)
+        .into_iter()
+        .map(|b| match b {
+            FIRST_CHAR..=LAST_CHAR => u32::from(widths[usize::from(b - FIRST_CHAR)]),
+            _ => 0,
         })
         .sum();
-    // Helvetica-Bold runs about 5 % wider; enough for line breaking.
-    let factor = if bold { 1.05 } else { 1.0 };
-    units as f32 * size / 1000.0 * factor
+    units as f32 * size / 1000.0
 }
 
 /// `text` as WinAnsi (Windows-1252) bytes, the encoding the fonts declare.
@@ -450,6 +483,58 @@ fn win_ansi(text: &str) -> Vec<u8> {
 // PDF
 // ---------------------------------------------------------------------------
 
+/// One of the two fonts, embedded: a font dictionary at `font_id`, its
+/// descriptor at `descriptor_id` and the font file right after it.
+///
+/// Embedded rather than named as a standard font, because a viewer that has
+/// no Helvetica substitutes whatever its font configuration picks, and the
+/// report then looks wrong. The font is hayro's substitute for Helvetica
+/// (Foxit Sans, a bare CFF font, BSD licence), drawn to Helvetica's metrics,
+/// so [`HELVETICA`] and [`HELVETICA_BOLD`] are its widths.
+fn embed_font(pdf: &mut Pdf, font_id: Ref, descriptor_id: Ref, bold: bool) {
+    use hayro::hayro_interpret::font::StandardFont;
+    use pdf_writer::types::FontFlags;
+
+    let file_id = Ref::new(descriptor_id.get() + 1);
+    let (standard, name, bbox, stem_v) = if bold {
+        (
+            StandardFont::HelveticaBold,
+            Name(b"ChromSansOTF-Bold"),
+            Rect::new(-170.0, -228.0, 1003.0, 962.0),
+            140.0,
+        )
+    } else {
+        (
+            StandardFont::Helvetica,
+            Name(b"ChromSansOTF"),
+            Rect::new(-166.0, -225.0, 1000.0, 931.0),
+            88.0,
+        )
+    };
+    let (data, _) = standard.get_font_data();
+    let bytes: &[u8] = (*data).as_ref();
+
+    pdf.type1_font(font_id)
+        .base_font(name)
+        .first_char(FIRST_CHAR)
+        .last_char(LAST_CHAR)
+        .widths(widths(bold).iter().map(|&w| f32::from(w)))
+        .font_descriptor(descriptor_id)
+        .encoding_predefined(Name(b"WinAnsiEncoding"));
+    pdf.font_descriptor(descriptor_id)
+        .name(name)
+        .flags(FontFlags::NON_SYMBOLIC)
+        .bbox(bbox)
+        .italic_angle(0.0)
+        .ascent(718.0)
+        .descent(-207.0)
+        .cap_height(718.0)
+        .stem_v(stem_v)
+        .font_file3(file_id);
+    pdf.stream(file_id, bytes)
+        .pair(Name(b"Subtype"), Name(b"Type1C"));
+}
+
 fn write_pdf(pages: &[Vec<Op>], title: &str, author: &str) -> Vec<u8> {
     let mut pdf = Pdf::new();
     let catalog_id = Ref::new(1);
@@ -457,21 +542,19 @@ fn write_pdf(pages: &[Vec<Op>], title: &str, author: &str) -> Vec<u8> {
     let regular_id = Ref::new(3);
     let bold_id = Ref::new(4);
     let info_id = Ref::new(5);
+    // Two fonts, each with a descriptor and a font file.
     let first = 6;
+    let first_page = first + 4;
     let page_ids: Vec<Ref> = (0..pages.len())
-        .map(|i| Ref::new(first + 2 * i as i32))
+        .map(|i| Ref::new(first_page + 2 * i as i32))
         .collect();
 
     pdf.catalog(catalog_id).pages(tree_id);
     pdf.pages(tree_id)
         .kids(page_ids.iter().copied())
         .count(pages.len() as i32);
-    pdf.type1_font(regular_id)
-        .base_font(Name(b"Helvetica"))
-        .encoding_predefined(Name(b"WinAnsiEncoding"));
-    pdf.type1_font(bold_id)
-        .base_font(Name(b"Helvetica-Bold"))
-        .encoding_predefined(Name(b"WinAnsiEncoding"));
+    embed_font(&mut pdf, regular_id, Ref::new(first), false);
+    embed_font(&mut pdf, bold_id, Ref::new(first + 2), true);
     pdf.document_info(info_id)
         .title(TextStr(title))
         .author(TextStr(author))
@@ -611,5 +694,26 @@ mod tests {
             !text.contains("Page 1 of 1)"),
             "200 rows need more than one page"
         );
+    }
+
+    /// Both fonts travel in the file: a viewer without Helvetica must not get
+    /// to pick a stand-in.
+    #[test]
+    fn fonts_are_embedded() {
+        let bytes = markdown_to_pdf("# Title\n\n**Bold** and plain.\n", "Report", "");
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(text.matches("/FontFile3").count(), 2);
+        assert_eq!(text.matches("/Subtype /Type1C").count(), 2);
+        assert!(!text.contains("/BaseFont /Helvetica"));
+    }
+
+    /// Exact widths: bold is wider than regular, and a WinAnsi letter
+    /// outside ASCII has its own width.
+    #[test]
+    fn widths_cover_win_ansi() {
+        assert!(text_width("Regular", true, 10.0) > text_width("Regular", false, 10.0));
+        assert_eq!(text_width("é", false, 1000.0), 556.0);
+        assert_eq!(text_width("Ä", true, 1000.0), 722.0);
+        assert_eq!(text_width("\u{A0}", false, 1000.0), 278.0);
     }
 }

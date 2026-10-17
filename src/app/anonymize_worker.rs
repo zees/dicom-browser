@@ -29,7 +29,9 @@ use crate::dicomhelper::deident::{
 use crate::dicomhelper::store_layout::{PathParts, relative_dirs, sanitize, sanitize_or};
 use crate::dicomhelper::write::write_atomic;
 use crate::model::deface::DefaceJob;
-use crate::ui::anonymize_tab::{AnonMsg, AnonymizeItem, AnonymizeRequest, Destination};
+use crate::ui::anonymize_tab::{
+    AnonMsg, AnonymizeItem, AnonymizeRequest, Destination, ReportInstanceView,
+};
 
 use super::types::{Rewrite, RewriteTargets, TaskResult};
 
@@ -192,11 +194,13 @@ pub(super) fn run_anonymize_worker(
     // where only DICOM goes (plan-64). Before the zip is built, so the
     // instances end up in it.
     let strict_pdf = engine.config().is_strict().then(|| strict_report(&mut run));
+    let mut report_view = None;
     if let (Some(report), Some(root)) = (&strict_pdf, out_root.as_deref()) {
         let entries = zip_dest.is_some().then_some(&mut zip_entries);
         place_strict_report(&mut run, &report.name, &report.pdf, root, entries);
         let entries = zip_dest.is_some().then_some(&mut zip_entries);
-        place_report_instances(&mut run, &engine, report, &study_headers, root, entries);
+        report_view =
+            place_report_instances(&mut run, &engine, report, &study_headers, root, entries);
     }
 
     // ── Zip, if that is the destination ───────────────────────────────────
@@ -208,6 +212,19 @@ pub(super) fn run_anonymize_worker(
         while let Ok(msg) = zip_rx.try_recv() {
             if let ZipResult::Error(e) = msg {
                 zip_error = Some(e);
+            }
+        }
+        // The report instance the tab shows outlives the stage in the tab's
+        // temp folder, so *View DICOM attributes* on its preview still finds
+        // a file while the tab is open.
+        if let Some(view) = report_view.as_mut() {
+            let kept = request
+                .temp_guard
+                .path
+                .join(view.path.file_name().unwrap_or_default());
+            match std::fs::copy(&view.path, &kept) {
+                Ok(_) => view.path = kept,
+                Err(e) => log::warn!("keeping the report instance for the tab: {e}"),
             }
         }
         // The staged copies are in the archive now, or the archive failed:
@@ -252,6 +269,7 @@ pub(super) fn run_anonymize_worker(
 
     let _ = tab_tx.send(AnonMsg::Done {
         report: Box::new(run),
+        report_instance: report_view.map(Box::new),
     });
     notify();
 }
@@ -302,7 +320,8 @@ fn keep_study_header(
 /// Write one report instance per study into the output, in the study's folder
 /// (`Patient/Study/DOC_<series>/<sop>.dcm`), with a zip entry when zipping.
 /// Records the result in `run.saved_dicom`. A failure here is not fatal: the
-/// loose PDF is the evidence (plan-64 decision 5).
+/// loose PDF is the evidence (plan-64 decision 5). Returns the first instance
+/// written, for the tab to show; the others carry the same PDF.
 fn place_report_instances(
     run: &mut RunReport,
     engine: &Deidentifier,
@@ -310,10 +329,11 @@ fn place_report_instances(
     study_headers: &[(String, InMemDicomObject)],
     out_root: &Path,
     mut zip_entries: Option<&mut Vec<ZipEntry>>,
-) {
+) -> Option<ReportInstanceView> {
     if study_headers.is_empty() {
-        return;
+        return None;
     }
+    let mut first = None;
     let mut stored = 0;
     let mut errors = Vec::new();
     for (study, header) in study_headers {
@@ -333,11 +353,17 @@ fn place_report_instances(
                     .map_err(|e| format!("creating {}: {e}", parent.display()))?;
             }
             write_atomic(&obj, &dest)?;
-            Ok((relative, dest))
+            Ok((relative, dest, obj))
         });
         match written {
-            Ok((relative, dest)) => {
+            Ok((relative, dest, obj)) => {
                 stored += 1;
+                if first.is_none() {
+                    first = Some(ReportInstanceView {
+                        path: dest.clone(),
+                        obj,
+                    });
+                }
                 if let Some(entries) = zip_entries.as_deref_mut() {
                     entries.push(ZipEntry {
                         archive_path: relative,
@@ -368,6 +394,7 @@ fn place_report_instances(
             errors.join("; ")
         ))
     });
+    first
 }
 
 /// Where a Strict report goes when the output cannot take it: the
@@ -923,7 +950,18 @@ mod tests {
         let report = engine.config().is_strict().then(|| strict_report(&mut run));
         if let Some(report) = &report {
             let e = zip.then_some(&mut entries);
-            place_report_instances(&mut run, engine, report, &headers, out, e);
+            if let Some(view) = place_report_instances(&mut run, engine, report, &headers, out, e) {
+                // What the tab previews is the first instance written, PDF and all.
+                let pdf = crate::dicomhelper::encapsulated_doc::extract_pdf(&view.obj).unwrap();
+                assert_eq!(pdf.bytes.as_slice(), report.embedded.as_slice());
+                assert!(pdf.warnings.is_empty(), "{:?}", pdf.warnings);
+                assert_eq!(pdf.burned_in_annotation, Some(false));
+                let on_disk = dicom_object::open_file(&view.path).unwrap();
+                assert_eq!(
+                    text_of(&on_disk, 0x0008, 0x0018),
+                    text_of(&view.obj, 0x0008, 0x0018)
+                );
+            }
         }
         (run, entries, report)
     }
