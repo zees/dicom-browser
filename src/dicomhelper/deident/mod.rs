@@ -185,6 +185,7 @@ struct Snapshot {
     /// the attributes they read ([`strict`]).
     face_risk: strict::FaceRisk,
     burned_in_risk: Option<String>,
+    encapsulated_document: bool,
     /// Anything defacing has a view on: an image, RTSTRUCT or SEG.
     defaceable: bool,
     /// The original frame of reference a defacing job is keyed by — the UID
@@ -200,6 +201,7 @@ impl Snapshot {
             patient_id: string_at(obj, TAG_PATIENT_ID),
             face_risk: strict::face_risk(obj),
             burned_in_risk: strict::burned_in_risk(obj),
+            encapsulated_document: strict::is_encapsulated_document(obj),
             defaceable: deface::classify(obj) != deface::ObjectKind::NotApplicable,
             for_uid: string_at(obj, TAG_FRAME_OF_REFERENCE_UID),
         }
@@ -1125,6 +1127,9 @@ impl Deidentifier {
         }
         if let Some(why) = &snapshot.burned_in_risk {
             report.refuse(why.clone());
+        }
+        if snapshot.encapsulated_document {
+            report.refuse("an encapsulated document's content cannot be de-identified");
         }
         // The tab always hands Strict a defacing job; an engine built without
         // one cannot tell a frame without a face from one nobody looked at.

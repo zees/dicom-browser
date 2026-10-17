@@ -20,6 +20,7 @@ const TAG_BURNED_IN_ANNOTATION: Tag = Tag(0x0028, 0x0301);
 const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
 const TAG_FLOAT_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0008);
 const TAG_DOUBLE_FLOAT_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0009);
+const TAG_ENCAPSULATED_DOCUMENT: Tag = Tag(0x0042, 0x0011);
 
 /// Modalities whose images reconstruct a face in 3-D.
 const VOLUMETRIC_MODALITIES: [&str; 3] = ["CT", "MR", "PT"];
@@ -68,6 +69,9 @@ const BURNED_IN_MODALITIES: &[&str] = &[
 
 /// Secondary Capture and the Visible Light image classes share this root.
 const SECONDARY_CAPTURE_ROOT: &str = "1.2.840.10008.5.1.4.1.1.7";
+
+/// The Encapsulated Document classes: PDF, CDA, STL, OBJ, MTL.
+const ENCAPSULATED_DOCUMENT_ROOT: &str = "1.2.840.10008.5.1.4.1.1.104.";
 
 /// Whether the replacement Patient ID still carries the original one. Compared
 /// case-insensitively and ignoring surrounding blanks; an empty original
@@ -146,6 +150,16 @@ pub fn burned_in_risk(obj: &InMemDicomObject) -> Option<String> {
             })
         }
     }
+}
+
+/// Whether the object carries an encapsulated document (a PDF, CDA, …).
+/// Nothing reads inside the document, so Strict cannot vouch for it — and the
+/// profile would blank (0042,0011) and write a hollow object claiming to be
+/// one. Matched by SOP class or by the attribute itself, since a document can
+/// arrive in a class that is not an Encapsulated Document one.
+pub fn is_encapsulated_document(obj: &InMemDicomObject) -> bool {
+    text(obj, TAG_SOP_CLASS_UID).starts_with(ENCAPSULATED_DOCUMENT_ROOT)
+        || obj.get(TAG_ENCAPSULATED_DOCUMENT).is_some()
 }
 
 #[cfg(test)]
@@ -244,5 +258,38 @@ mod tests {
         // No pixel data, nothing to burn text into.
         let sr = obj(&[(TAG_MODALITY, VR::CS, "US")], false);
         assert!(burned_in_risk(&sr).is_none());
+    }
+
+    #[test]
+    fn encapsulated_documents_by_class_or_attribute() {
+        let pdf = obj(
+            &[(TAG_SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.104.1")],
+            false,
+        );
+        assert!(is_encapsulated_document(&pdf));
+        let stl = obj(
+            &[(TAG_SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.104.3")],
+            false,
+        );
+        assert!(is_encapsulated_document(&stl));
+        // The document itself, in a class that is not an Encapsulated one.
+        let mut other = obj(&[(TAG_SOP_CLASS_UID, VR::UI, "1.2.3.4")], false);
+        other.put(DataElement::new(
+            TAG_ENCAPSULATED_DOCUMENT,
+            VR::OB,
+            PrimitiveValue::from(b"%PDF-".to_vec()),
+        ));
+        assert!(is_encapsulated_document(&other));
+        // A CT is not; nor is a class that merely shares the digits.
+        let ct = obj(
+            &[(TAG_SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.2")],
+            true,
+        );
+        assert!(!is_encapsulated_document(&ct));
+        let near = obj(
+            &[(TAG_SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.1041")],
+            false,
+        );
+        assert!(!is_encapsulated_document(&near));
     }
 }

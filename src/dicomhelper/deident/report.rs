@@ -598,6 +598,7 @@ impl RunReport {
         let burned_in = self.failures_mentioning(&["Burned In Annotation"]);
         let not_defaced = self.failures_mentioning(&["not defaced", DEFACE_PREFIX]);
         let pseudonym = self.failures_mentioning(&["replacement Patient ID"]);
+        let documents = self.failures_mentioning(&["encapsulated document"]);
         let refused = self.failures.len();
 
         let mut out = String::from("\n## Regulatory reference (informative)\n\n");
@@ -711,6 +712,14 @@ impl RunReport {
                      not declaring it ({burned_in} instance(s))"
                 ),
                 "Burned-in text in other images, e.g. CT or MR",
+            ),
+            (
+                "Encapsulated documents (any identifier)".into(),
+                format!(
+                    "Not written: the content of a PDF, CDA or other encapsulated \
+                     document is not examined ({documents} instance(s))"
+                ),
+                "—",
             ),
             (
                 "(b)(2)(ii) No actual knowledge of re-identifiability".into(),

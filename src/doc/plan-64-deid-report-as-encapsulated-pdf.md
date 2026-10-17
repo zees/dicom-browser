@@ -236,10 +236,11 @@ This goes against Strict's own rule ("writes nothing it cannot vouch for")
 (a treatment summary, a consent form) is silently gutted rather than refused.
 The other profiles do the same thing, but they don't promise anything more.
 
-Proposed fix (its own small change, ahead of R1):
+Fix (its own small change, ahead of R1). The Strict part is **implemented**:
 
-- **Strict refuses encapsulated documents.** In `strict.rs`, add a check
-  next to `burned_in_risk`, taken from the snapshot: the SOP class is under
+- **Strict refuses encapsulated documents** (implemented):
+  `strict::is_encapsulated_document`, taken into the snapshot and checked in
+  `check_strict` next to `burned_in_risk`. It matches when the SOP class is under
   `1.2.840.10008.5.1.4.1.1.104.` or (0042,0011) is present. The refusal
   reason is "an encapsulated document's content cannot be de-identified".
   This is honest, because Strict cannot inspect a PDF, and the run report
@@ -249,8 +250,12 @@ Proposed fix (its own small change, ahead of R1):
   rather than writing a hollow object. A user who wants to keep the document
   can say so with a custom rule. That decision belongs to plan-33. As the
   minimum, keep (0042,0015) consistent and say so in the report.
-- **Test** in `deident/tests.rs`: `strict_refuses_encapsulated_documents`
-  (the probe above as a real test, asserting `refused` is `Some`).
+- **Tests** (implemented): `strict_refuses_encapsulated_documents` in
+  `deident/tests.rs`, and `encapsulated_documents_by_class_or_attribute` in
+  `strict.rs`. The Safe Harbor table of the Strict report has a row
+  *Encapsulated documents* with the refused count.
+- **Later**: read the PDF's text and search it for PHI, instead of refusing
+  it outright.
 
 Consequence for this plan: once Strict refuses `…104.*`, re-running Strict
 on its own output refuses the old report instance (one failure line in the

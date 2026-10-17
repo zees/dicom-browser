@@ -2006,3 +2006,36 @@ fn nesting_past_the_limit_is_refused() {
             .is_none()
     );
 }
+
+/// An encapsulated document is refused: nothing reads the PDF, and the
+/// profile would blank (0042,0011) and write a hollow object claiming to be
+/// one — with BurnedInAnnotation and the original length still in place.
+#[test]
+fn strict_refuses_encapsulated_documents() {
+    let pdf = b"%PDF-1.4\n(DOE^JOHN treatment summary)\n%%EOF\n".to_vec();
+    let inner = InMemDicomObject::from_element_iter(vec![
+        str_el(Tag(0x0008, 0x0016), VR::UI, "1.2.840.10008.5.1.4.1.1.104.1"),
+        str_el(Tag(0x0008, 0x0018), VR::UI, ORIGINAL_SOP),
+        str_el(Tag(0x0008, 0x0060), VR::CS, "DOC"),
+        str_el(Tag(0x0010, 0x0010), VR::PN, PHI_NAME),
+        str_el(Tag(0x0010, 0x0020), VR::LO, PHI_ID),
+        str_el(Tag(0x0028, 0x0301), VR::CS, "NO"),
+        str_el(Tag(0x0042, 0x0012), VR::LO, "application/pdf"),
+        DataElement::new(
+            Tag(0x0042, 0x0015),
+            VR::UL,
+            PrimitiveValue::from(pdf.len() as u32),
+        ),
+        DataElement::new(Tag(0x0042, 0x0011), VR::OB, PrimitiveValue::from(pdf)),
+    ]);
+    let mut obj = as_file(inner);
+    let why = strict_engine("SUBJ-001")
+        .apply(&mut obj)
+        .refused
+        .expect("refused");
+    assert!(why.contains("encapsulated document"), "{why}");
+
+    // An ordinary image is not caught by it.
+    let mut ct = phi_object();
+    assert!(strict_engine("SUBJ-001").apply(&mut ct).refused.is_none());
+}
