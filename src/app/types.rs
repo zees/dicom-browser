@@ -772,6 +772,10 @@ pub(super) enum BrowseHint {
         /// False when the query that produced the snapshot was stopped or
         /// failed partway, so the list itself may be short.
         complete: bool,
+        /// The refresh behind it failed — typically the archive could not be
+        /// reached — with this error. The snapshot is then all there is, and
+        /// the header must say so rather than look like an ordinary cached view.
+        failure: Option<String>,
     },
 }
 

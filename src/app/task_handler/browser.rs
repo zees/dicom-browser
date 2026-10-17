@@ -980,6 +980,11 @@ impl DicomBrowserApp {
                 // `store_archive_snapshot`. The cached hint therefore stays up:
                 // nothing brought it up to date.
                 self.store_archive_snapshot(bi, false, SnapshotOrigin::Sweep);
+                // The status bar is overwritten by the next action; the header
+                // above a still-cached tree is where the failure must stay.
+                if let BrowseHint::Cached { failure, .. } = &mut self.browser_tabs[bi].browse_hint {
+                    *failure = Some(msg.clone());
+                }
                 if bi != self.active_browser || !self.try_open_tls_prompt_for_current_error(&msg) {
                     self.status = if shown > 0 {
                         format!("Error: {e} — showing the {shown} patient(s) found before it")
