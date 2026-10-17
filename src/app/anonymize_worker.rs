@@ -132,9 +132,9 @@ pub(super) fn run_anonymize_worker(
     // the targeted re-index afterwards.
     let mut rewritten_paths: Vec<PathBuf> = Vec::new();
     let mut rewritten_sops: std::collections::HashSet<String> = Default::default();
-    // The first written instance's header per (new) study, in the order the
-    // studies first appear: each gets a report instance (plan-64 §4).
-    let mut study_headers: Vec<(String, InMemDicomObject)> = Vec::new();
+    // Per (new) study, in the order the studies first appear, what its report
+    // instance is built from (plan-64 §4).
+    let mut studies: Vec<StudySources> = Vec::new();
 
     for (idx, item) in request.items.iter().enumerate() {
         match anonymize_one(&engine, item, out_root.as_deref(), originals.as_ref()) {
@@ -148,7 +148,7 @@ pub(super) fn run_anonymize_worker(
                     rewritten_sops.insert(outcome.report.new_sop_uid.clone());
                 }
                 run.add(&outcome.report);
-                keep_study_header(&mut study_headers, outcome.study_header);
+                add_study_source(&mut studies, outcome.written);
                 if let (Some(root), Some(rel)) = (out_root.as_ref(), outcome.relative.as_ref()) {
                     zip_entries.push(ZipEntry {
                         archive_path: rel.clone(),
@@ -199,8 +199,7 @@ pub(super) fn run_anonymize_worker(
         let entries = zip_dest.is_some().then_some(&mut zip_entries);
         place_strict_report(&mut run, &report.name, &report.pdf, root, entries);
         let entries = zip_dest.is_some().then_some(&mut zip_entries);
-        report_view =
-            place_report_instances(&mut run, &engine, report, &study_headers, root, entries);
+        report_view = place_report_instances(&mut run, &engine, report, &studies, root, entries);
     }
 
     // ── Zip, if that is the destination ───────────────────────────────────
@@ -305,16 +304,70 @@ fn strict_report(run: &mut RunReport) -> StrictReport {
     }
 }
 
-/// Keep `header` if it is the first of its study.
-fn keep_study_header(
-    headers: &mut Vec<(String, InMemDicomObject)>,
-    header: Option<(String, InMemDicomObject)>,
-) {
-    if let Some((study, header)) = header
-        && !headers.iter().any(|(s, _)| *s == study)
+/// A written Strict instance, as its study's report instance needs it.
+struct WrittenInstance {
+    /// Its (new) StudyInstanceUID.
+    study_uid: String,
+    /// Its de-identified Patient/Study/identity attributes, taken after
+    /// `engine.apply`.
+    header: InMemDicomObject,
+    /// `(SOP Class UID, SOP Instance UID)` as written.
+    sop: (String, String),
+    /// An image instance, by [`is_image`].
+    image: bool,
+}
+
+/// What one study's report instance is built from.
+struct StudySources {
+    study_uid: String,
+    /// The header of the study's first written instance.
+    header: InMemDicomObject,
+    /// The study's written image instances, for Referenced Image Sequence.
+    images: Vec<(String, String)>,
+    /// Its other written instances, for Referenced Instance Sequence.
+    instances: Vec<(String, String)>,
+}
+
+/// File `written` under its study: the first instance of a study gives the
+/// header, every one adds its reference.
+fn add_study_source(studies: &mut Vec<StudySources>, written: Option<WrittenInstance>) {
+    let Some(written) = written else {
+        return;
+    };
+    let idx = match studies
+        .iter()
+        .position(|s| s.study_uid == written.study_uid)
     {
-        headers.push((study, header));
+        Some(idx) => idx,
+        None => {
+            studies.push(StudySources {
+                study_uid: written.study_uid,
+                header: written.header,
+                images: Vec::new(),
+                instances: Vec::new(),
+            });
+            studies.len() - 1
+        }
+    };
+    let study = &mut studies[idx];
+    if written.image {
+        study.images.push(written.sop);
+    } else {
+        study.instances.push(written.sop);
     }
+}
+
+/// An instance of an image IOD: one that carries pixel data (the Image Pixel
+/// module, or its float variants). Decided on the object, not by SOP class,
+/// so no class list can go stale and a non-image never lands among images.
+fn is_image(obj: &InMemDicomObject) -> bool {
+    [
+        dicom_core::Tag(0x7FE0, 0x0010),
+        dicom_core::Tag(0x7FE0, 0x0008),
+        dicom_core::Tag(0x7FE0, 0x0009),
+    ]
+    .into_iter()
+    .any(|tag| obj.element_opt(tag).ok().flatten().is_some())
 }
 
 /// Write one report instance per study into the output, in the study's folder
@@ -326,21 +379,23 @@ fn place_report_instances(
     run: &mut RunReport,
     engine: &Deidentifier,
     report: &StrictReport,
-    study_headers: &[(String, InMemDicomObject)],
+    studies: &[StudySources],
     out_root: &Path,
     mut zip_entries: Option<&mut Vec<ZipEntry>>,
 ) -> Option<ReportInstanceView> {
-    if study_headers.is_empty() {
+    if studies.is_empty() {
         return None;
     }
     let mut first = None;
     let mut stored = 0;
     let mut errors = Vec::new();
-    for (study, header) in study_headers {
+    for study in studies {
         let written = report_dicom::build_report_instance(&ReportInstance {
             pdf: &report.embedded,
-            header,
+            header: &study.header,
             finished: report.finished,
+            referenced_images: &study.images,
+            referenced_instances: &study.instances,
         })
         .and_then(|obj| {
             let sop = text_of(&obj, 0x0008, 0x0018);
@@ -372,12 +427,15 @@ fn place_report_instances(
                 }
             }
             Err(e) => {
-                log::warn!("de-identification report instance for study {study}: {e}");
+                log::warn!(
+                    "de-identification report instance for study {}: {e}",
+                    study.study_uid
+                );
                 errors.push(e);
             }
         }
     }
-    let studies = |n: usize| {
+    let n_studies = |n: usize| {
         if n == 1 {
             "1 study".to_owned()
         } else {
@@ -385,12 +443,12 @@ fn place_report_instances(
         }
     };
     run.saved_dicom = Some(if errors.is_empty() {
-        Ok(format!("in {}", studies(stored)))
+        Ok(format!("in {}", n_studies(stored)))
     } else {
         Err(format!(
             "{} of {}: {}",
-            studies(errors.len()),
-            study_headers.len(),
+            n_studies(errors.len()),
+            studies.len(),
             errors.join("; ")
         ))
     });
@@ -610,10 +668,9 @@ struct Outcome {
     relative: Option<String>,
     /// `(original, written)` when the file replaced an original.
     replaced: Option<(PathBuf, PathBuf)>,
-    /// The de-identified Patient/Study/identity attributes of this instance,
-    /// keyed by its (new) StudyInstanceUID, for the study's report instance.
-    /// Taken after `engine.apply`, and only for a written Strict instance.
-    study_header: Option<(String, InMemDicomObject)>,
+    /// What the study's report instance needs from this instance; only for a
+    /// written Strict instance.
+    written: Option<WrittenInstance>,
 }
 
 fn anonymize_one(
@@ -665,7 +722,7 @@ fn anonymize_one(
                 report,
                 relative: None,
                 replaced: Some((original.clone(), final_path)),
-                study_header: None,
+                written: None,
             })
         }
         (Some(root), _) => {
@@ -676,19 +733,19 @@ fn anonymize_one(
                     .map_err(|e| format!("creating {}: {e}", parent.display()))?;
             }
             write_atomic(&obj, &dest)?;
-            let study_header = engine
-                .config()
-                .is_strict()
-                .then(|| {
-                    let study = text_of(&obj, 0x0020, 0x000D);
-                    (!study.is_empty()).then(|| (study, report_dicom::study_header(&obj)))
-                })
-                .flatten();
+            let study_uid = text_of(&obj, 0x0020, 0x000D);
+            let written =
+                (engine.config().is_strict() && !study_uid.is_empty()).then(|| WrittenInstance {
+                    study_uid,
+                    header: report_dicom::study_header(&obj),
+                    sop: (text_of(&obj, 0x0008, 0x0016), text_of(&obj, 0x0008, 0x0018)),
+                    image: is_image(&obj),
+                });
             Ok(Outcome {
                 report,
                 relative: Some(relative),
                 replaced: None,
-                study_header,
+                written,
             })
         }
         (None, None) => Err("no destination".to_owned()),
@@ -850,7 +907,7 @@ fn staging_dir(zip_path: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dicom_core::{DataElement, Tag, VR};
+    use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
     use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
 
     /// Into a folder, the report is a file in it; into a zip, it is also an
@@ -878,6 +935,8 @@ mod tests {
 
     const MARKER: &str = "ZQXMARKER";
     const CT: &str = "1.2.840.10008.5.1.4.1.1.2";
+    const RTSTRUCT: &str = "1.2.840.10008.5.1.4.1.1.481.3";
+    const FRAME: &str = "1.2.826.0.9.99";
 
     fn engine_for(strict: bool) -> Deidentifier {
         use crate::dicomhelper::deident::{DeidConfig, Preset, ReplaceMode};
@@ -887,19 +946,66 @@ mod tests {
             DeidConfig::default()
         };
         config.patient_id = ReplaceMode::Fixed("SUBJ-001".to_owned());
-        let deface = strict.then(DefaceJob::default);
+        // The fixtures' frame of reference has no face, as Body Part Examined
+        // `CHEST` says.
+        let deface = strict.then(|| {
+            let mut job = DefaceJob::default();
+            job.coverage.insert(
+                FRAME.to_owned(),
+                crate::model::deface::ForCoverage::NoFace { confirmed: false },
+            );
+            job
+        });
         build_engine(&config, Some("20240115"), "PAT1", deface).unwrap()
     }
 
     /// A retrieved CT instance of `study`, its patient named after [`MARKER`].
     fn ct_item(dir: &Path, study: &str, n: usize) -> AnonymizeItem {
-        let series = format!("{study}.1");
+        // A 2×2 axial image of a region without a face, so Strict writes it.
+        let pixels = [
+            DataElement::new(Tag(0x0018, 0x0015), VR::CS, "CHEST"),
+            DataElement::new(Tag(0x0020, 0x0032), VR::DS, format!("0\\0\\{n}").as_str()),
+            DataElement::new(Tag(0x0020, 0x0037), VR::DS, "1\\0\\0\\0\\1\\0"),
+            DataElement::new(Tag(0x0020, 0x0052), VR::UI, FRAME),
+            DataElement::new(Tag(0x0028, 0x0030), VR::DS, "1\\1"),
+            DataElement::new(Tag(0x0028, 0x0002), VR::US, PrimitiveValue::from(1_u16)),
+            DataElement::new(Tag(0x0028, 0x0004), VR::CS, "MONOCHROME2"),
+            DataElement::new(Tag(0x0028, 0x0010), VR::US, PrimitiveValue::from(2_u16)),
+            DataElement::new(Tag(0x0028, 0x0011), VR::US, PrimitiveValue::from(2_u16)),
+            DataElement::new(Tag(0x0028, 0x0100), VR::US, PrimitiveValue::from(16_u16)),
+            DataElement::new(Tag(0x0028, 0x0101), VR::US, PrimitiveValue::from(16_u16)),
+            DataElement::new(Tag(0x0028, 0x0102), VR::US, PrimitiveValue::from(15_u16)),
+            DataElement::new(Tag(0x0028, 0x0103), VR::US, PrimitiveValue::from(0_u16)),
+            DataElement::new(
+                Tag(0x7FE0, 0x0010),
+                VR::OW,
+                PrimitiveValue::U8(vec![0; 8].into()),
+            ),
+        ];
+        instance_item(dir, study, n, (CT, "CT", "1"), pixels)
+    }
+
+    /// An RT Structure Set: an instance that is not an image.
+    fn rs_item(dir: &Path, study: &str) -> AnonymizeItem {
+        instance_item(dir, study, 1, (RTSTRUCT, "RTSTRUCT", "2"), [])
+    }
+
+    /// A retrieved instance of `study` of the given `(SOP class, modality,
+    /// series suffix)`, its patient named after [`MARKER`].
+    fn instance_item(
+        dir: &Path,
+        study: &str,
+        n: usize,
+        (class, modality, series_suffix): (&str, &str, &str),
+        extra: impl IntoIterator<Item = DataElement<InMemDicomObject>>,
+    ) -> AnonymizeItem {
+        let series = format!("{study}.{series_suffix}");
         let sop = format!("{series}.{n}");
-        let obj = InMemDicomObject::from_element_iter(vec![
-            DataElement::new(Tag(0x0008, 0x0016), VR::UI, CT),
+        let mut obj = InMemDicomObject::from_element_iter(vec![
+            DataElement::new(Tag(0x0008, 0x0016), VR::UI, class),
             DataElement::new(Tag(0x0008, 0x0018), VR::UI, sop.as_str()),
             DataElement::new(Tag(0x0008, 0x0020), VR::DA, "20240115"),
-            DataElement::new(Tag(0x0008, 0x0060), VR::CS, "CT"),
+            DataElement::new(Tag(0x0008, 0x0060), VR::CS, modality),
             DataElement::new(
                 Tag(0x0010, 0x0010),
                 VR::PN,
@@ -909,9 +1015,12 @@ mod tests {
             DataElement::new(Tag(0x0020, 0x000D), VR::UI, study),
             DataElement::new(Tag(0x0020, 0x000E), VR::UI, series.as_str()),
         ]);
+        for element in extra {
+            obj.put(element);
+        }
         let meta = FileMetaTableBuilder::new()
             .transfer_syntax("1.2.840.10008.1.2.1")
-            .media_storage_sop_class_uid(CT)
+            .media_storage_sop_class_uid(class)
             .media_storage_sop_instance_uid(sop.as_str())
             .build()
             .unwrap();
@@ -920,7 +1029,7 @@ mod tests {
         AnonymizeItem {
             study_uid: study.to_owned(),
             series_uid: series,
-            modality: "CT".to_owned(),
+            modality: modality.to_owned(),
             sop_uid: sop,
             path,
         }
@@ -936,12 +1045,12 @@ mod tests {
     ) -> (RunReport, Vec<ZipEntry>, Option<StrictReport>) {
         let mut run = RunReport::default();
         let mut entries = Vec::new();
-        let mut headers = Vec::new();
+        let mut studies = Vec::new();
         for item in items {
             match anonymize_one(engine, item, Some(out), None) {
                 Ok(outcome) => {
                     run.add(&outcome.report);
-                    keep_study_header(&mut headers, outcome.study_header);
+                    add_study_source(&mut studies, outcome.written);
                 }
                 Err(e) => run.add_failure(item.sop_uid.clone(), e),
             }
@@ -950,7 +1059,7 @@ mod tests {
         let report = engine.config().is_strict().then(|| strict_report(&mut run));
         if let Some(report) = &report {
             let e = zip.then_some(&mut entries);
-            if let Some(view) = place_report_instances(&mut run, engine, report, &headers, out, e) {
+            if let Some(view) = place_report_instances(&mut run, engine, report, &studies, out, e) {
                 // What the tab previews is the first instance written, PDF and all.
                 let pdf = crate::dicomhelper::encapsulated_doc::extract_pdf(&view.obj).unwrap();
                 assert_eq!(pdf.bytes.as_slice(), report.embedded.as_slice());
@@ -1010,12 +1119,17 @@ mod tests {
         assert!(!contains(&report.embedded, MARKER));
         let docs = doc_files(&out);
         assert_eq!(docs.len(), 1);
-        assert!(!contains(&std::fs::read(&docs[0]).unwrap(), MARKER));
+        let bytes = std::fs::read(&docs[0]).unwrap();
+        assert!(!contains(&bytes, MARKER));
+        // It references the written instance, never the original.
+        assert!(!contains(&bytes, "1.2.826.0.9"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Two studies: one report instance in each study's folder, with that
-    /// study's (new) UID; zipped, both are entries.
+    /// study's (new) UID, referencing that study's written images in
+    /// Referenced Image Sequence and its other instances in Referenced
+    /// Instance Sequence; zipped, both are entries.
     #[test]
     fn report_instances_go_with_each_study() {
         let (dir, _) = temp();
@@ -1024,37 +1138,71 @@ mod tests {
         let items = vec![
             ct_item(&src, "1.2.826.0.9.1", 1),
             ct_item(&src, "1.2.826.0.9.1", 2),
+            rs_item(&src, "1.2.826.0.9.1"),
             ct_item(&src, "1.2.826.0.9.2", 1),
         ];
         let engine = engine_for(true);
         let out = dir.join("folder");
         let (run, entries, _) = run_job(&engine, &items, &out, false);
         assert!(entries.is_empty());
-        assert_eq!(run.instances_written, 3, "report instances are not counted");
+        assert_eq!(run.instances_written, 4, "{:?}", run.failures);
         assert_eq!(run.saved_dicom, Some(Ok("in 2 studies".to_owned())));
 
+        let refs = |obj: &InMemDicomObject, tag: Tag| -> Vec<(String, String)> {
+            let mut refs: Vec<(String, String)> = obj
+                .element(tag)
+                .map(|e| {
+                    e.items()
+                        .unwrap()
+                        .iter()
+                        .map(|i| (text_of(i, 0x0008, 0x1150), text_of(i, 0x0008, 0x1155)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            refs.sort();
+            refs
+        };
         let docs = doc_files(&out);
         assert_eq!(docs.len(), 2);
+        let mut instance_refs = 0;
         for doc in &docs {
             let report = dicom_object::open_file(doc).unwrap();
             let study = text_of(&report, 0x0020, 0x000D);
             assert!(!study.starts_with("1.2.826.0.9."), "the remapped UID");
-            // A CT of the same study sits in the same study folder.
+            assert_eq!(text_of(&report, 0x0028, 0x0302), "NO");
+            // What was written into the same study folder, by kind.
+            let (mut images, mut others) = (Vec::new(), Vec::new());
             let study_dir = doc.parent().unwrap().parent().unwrap();
-            let ct_dir = std::fs::read_dir(study_dir)
-                .unwrap()
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| p != doc.parent().unwrap())
-                .expect("a CT series beside the report");
-            let ct = std::fs::read_dir(ct_dir).unwrap().flatten().next().unwrap();
-            let ct = dicom_object::open_file(ct.path()).unwrap();
-            assert_eq!(text_of(&ct, 0x0020, 0x000D), study);
-            assert_eq!(
-                text_of(&ct, 0x0010, 0x0020),
-                text_of(&report, 0x0010, 0x0020)
-            );
+            for series in std::fs::read_dir(study_dir).unwrap().flatten() {
+                if series.path() == doc.parent().unwrap() {
+                    continue;
+                }
+                for file in std::fs::read_dir(series.path()).unwrap().flatten() {
+                    let o = dicom_object::open_file(file.path()).unwrap();
+                    assert_eq!(text_of(&o, 0x0020, 0x000D), study);
+                    assert_eq!(
+                        text_of(&o, 0x0010, 0x0020),
+                        text_of(&report, 0x0010, 0x0020)
+                    );
+                    let r = (text_of(&o, 0x0008, 0x0016), text_of(&o, 0x0008, 0x0018));
+                    if text_of(&o, 0x0008, 0x0060) == "CT" {
+                        images.push(r);
+                    } else {
+                        others.push(r);
+                    }
+                }
+            }
+            images.sort();
+            others.sort();
+            assert!(!images.is_empty());
+            assert_eq!(refs(&report, Tag(0x0008, 0x1140)), images);
+            assert_eq!(refs(&report, Tag(0x0008, 0x114A)), others);
+            if others.is_empty() {
+                assert!(report.element(Tag(0x0008, 0x114A)).is_err());
+            }
+            instance_refs += others.len();
         }
+        assert_eq!(instance_refs, 1, "the RT Structure Set, once");
 
         let staged = dir.join("stage");
         let (_, entries, _) = run_job(&engine, &items, &staged, true);

@@ -55,6 +55,11 @@ const TAG_STUDY_ID: Tag = Tag(0x0020, 0x0010);
 const TAG_SERIES_NUMBER: Tag = Tag(0x0020, 0x0011);
 const TAG_INSTANCE_NUMBER: Tag = Tag(0x0020, 0x0013);
 const TAG_BURNED_IN_ANNOTATION: Tag = Tag(0x0028, 0x0301);
+const TAG_RECOGNIZABLE_VISUAL_FEATURES: Tag = Tag(0x0028, 0x0302);
+const TAG_REFERENCED_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
+const TAG_REFERENCED_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
+const TAG_REFERENCED_IMAGE_SEQUENCE: Tag = Tag(0x0008, 0x1140);
+const TAG_REFERENCED_INSTANCE_SEQUENCE: Tag = Tag(0x0008, 0x114A);
 const TAG_CONCEPT_NAME_CODE_SEQUENCE: Tag = Tag(0x0040, 0xA043);
 const TAG_DOCUMENT_TITLE: Tag = Tag(0x0042, 0x0010);
 const TAG_ENCAPSULATED_DOCUMENT: Tag = Tag(0x0042, 0x0011);
@@ -138,6 +143,13 @@ pub struct ReportInstance<'a> {
     pub header: &'a InMemDicomObject,
     /// When the run finished: the content date and time.
     pub finished: chrono::DateTime<chrono::Local>,
+    /// `(SOP Class UID, SOP Instance UID)` of the image instances of the
+    /// study the run wrote, as written — the de-identified UIDs, never the
+    /// originals.
+    pub referenced_images: &'a [(String, String)],
+    /// The same for its non-image instances (RT Structure Set, RT Plan, SR,
+    /// …).
+    pub referenced_instances: &'a [(String, String)],
 }
 
 /// The Encapsulated PDF instance (PS3.3 A.45.1), with its file meta.
@@ -244,6 +256,8 @@ pub fn build_report_instance(r: &ReportInstance) -> Result<DefaultDicomObject, S
     // True only because the embedded report names no patient; the test
     // `embedded_report_names_no_patient` keeps it true.
     put(&mut obj, TAG_BURNED_IN_ANNOTATION, VR::CS, "NO");
+    // A text document: no face, nothing else to recognise anyone by.
+    put(&mut obj, TAG_RECOGNIZABLE_VISUAL_FEATURES, VR::CS, "NO");
     put(&mut obj, TAG_DOCUMENT_TITLE, VR::ST, REPORT_DOCUMENT_TITLE);
     // Type 2, and no standard code fits: empty rather than made up.
     obj.put(DataElement::new(
@@ -257,6 +271,21 @@ pub fn build_report_instance(r: &ReportInstance) -> Result<DefaultDicomObject, S
         VR::LO,
         "application/pdf",
     );
+    // The instances the report is about: images in Referenced Image
+    // Sequence, everything else in Referenced Instance Sequence — never one
+    // instance in both.
+    for (tag, referenced) in [
+        (TAG_REFERENCED_IMAGE_SEQUENCE, r.referenced_images),
+        (TAG_REFERENCED_INSTANCE_SEQUENCE, r.referenced_instances),
+    ] {
+        if !referenced.is_empty() {
+            obj.put(DataElement::new(
+                tag,
+                VR::SQ,
+                DicomValue::Sequence(DataSetSequence::from(reference_items(referenced))),
+            ));
+        }
+    }
     let mut bytes = r.pdf.to_vec();
     if bytes.len() % 2 == 1 {
         bytes.push(0);
@@ -279,6 +308,27 @@ pub fn build_report_instance(r: &ReportInstance) -> Result<DefaultDicomObject, S
         .build()
         .map_err(|e| format!("file meta: {e}"))?;
     Ok(obj.with_exact_meta(meta))
+}
+
+/// One SOP Instance Reference Macro item per referenced instance.
+fn reference_items(referenced: &[(String, String)]) -> Vec<InMemDicomObject> {
+    referenced
+        .iter()
+        .map(|(class, sop)| {
+            InMemDicomObject::from_element_iter([
+                DataElement::new(
+                    TAG_REFERENCED_SOP_CLASS_UID,
+                    VR::UI,
+                    PrimitiveValue::from(class.as_str()),
+                ),
+                DataElement::new(
+                    TAG_REFERENCED_SOP_INSTANCE_UID,
+                    VR::UI,
+                    PrimitiveValue::from(sop.as_str()),
+                ),
+            ])
+        })
+        .collect()
 }
 
 fn put(obj: &mut InMemDicomObject, tag: Tag, vr: VR, value: &str) {
@@ -341,6 +391,8 @@ mod tests {
             pdf: &pdf,
             header: &header,
             finished: finished(),
+            referenced_images: &[],
+            referenced_instances: &[],
         })
         .unwrap();
 
@@ -358,6 +410,12 @@ mod tests {
             "application/pdf"
         );
         assert_eq!(text(&back, TAG_BURNED_IN_ANNOTATION), "NO");
+        assert_eq!(text(&back, TAG_RECOGNIZABLE_VISUAL_FEATURES), "NO");
+        assert!(
+            back.element(TAG_REFERENCED_IMAGE_SEQUENCE).is_err()
+                && back.element(TAG_REFERENCED_INSTANCE_SEQUENCE).is_err(),
+            "nothing referenced, no sequence"
+        );
         let length = back
             .element(TAG_ENCAPSULATED_DOCUMENT_LENGTH)
             .unwrap()
@@ -396,6 +454,8 @@ mod tests {
             pdf: b"%PDF",
             header: &header,
             finished: finished(),
+            referenced_images: &[],
+            referenced_instances: &[],
         })
         .unwrap();
         assert_eq!(text(&obj, TAG_PATIENT_NAME), "SUBJ-001");
@@ -422,6 +482,8 @@ mod tests {
             pdf: b"%PDF",
             header: &header,
             finished: finished(),
+            referenced_images: &[],
+            referenced_instances: &[],
         })
         .unwrap_err();
         assert!(err.contains("StudyInstanceUID"), "{err}");
@@ -460,5 +522,42 @@ mod tests {
             assert!(listed.contains(&element.tag()), "{}", element.tag());
         }
         assert_eq!(picked.iter().count(), header().iter().count());
+    }
+
+    /// Images and other instances each go into their own sequence.
+    #[test]
+    fn references_images_and_instances_apart() {
+        let header = header();
+        let ct = "1.2.840.10008.5.1.4.1.1.2";
+        let rs = "1.2.840.10008.5.1.4.1.1.481.3";
+        let images = vec![
+            (ct.to_owned(), "2.25.11".to_owned()),
+            (ct.to_owned(), "2.25.12".to_owned()),
+        ];
+        let instances = vec![(rs.to_owned(), "2.25.13".to_owned())];
+        let obj = build_report_instance(&ReportInstance {
+            pdf: b"%PDF",
+            header: &header,
+            finished: finished(),
+            referenced_images: &images,
+            referenced_instances: &instances,
+        })
+        .unwrap();
+        let refs = |tag: Tag| -> Vec<(String, String)> {
+            obj.element(tag)
+                .unwrap()
+                .items()
+                .unwrap()
+                .iter()
+                .map(|item| {
+                    (
+                        text(item, TAG_REFERENCED_SOP_CLASS_UID),
+                        text(item, TAG_REFERENCED_SOP_INSTANCE_UID),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(refs(TAG_REFERENCED_IMAGE_SEQUENCE), images);
+        assert_eq!(refs(TAG_REFERENCED_INSTANCE_SEQUENCE), instances);
     }
 }
