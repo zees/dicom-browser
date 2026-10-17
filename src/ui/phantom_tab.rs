@@ -774,6 +774,21 @@ impl PhantomTab {
                         .on_hover_text("One segment per ROI, in the CT's geometry");
                     ui.checkbox(&mut self.export.include_rtstruct, "RT Structure Set")
                         .on_hover_text("Contours for every ROI (profile below)");
+                    let has_targets = self.recipe.has_targets();
+                    ui.add_enabled(
+                        has_targets && self.export.include_rtstruct,
+                        egui::Checkbox::new(&mut self.export.include_rt_dose, "RT Plan + RT Dose"),
+                    )
+                    .on_hover_text(
+                        "A plan without beams that prescribes its dose to every target \
+                         (typed PTV), referencing the structure set, and an RT Dose on the \
+                         internal grid holding that dose inside each target, 0 elsewhere",
+                    )
+                    .on_disabled_hover_text(if has_targets {
+                        "Needs the RT Structure Set, which the plan references"
+                    } else {
+                        "No target: give a shape a dose, or add metastases"
+                    });
                 });
                 ui.end_row();
 

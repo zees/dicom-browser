@@ -454,7 +454,8 @@ impl GeometricPhantom {
                 Node::new(shape_key(i), s.name.clone(), Tissue::SoftTissue, sdf)
                     .roi(s.color)
                     .own_roi()
-                    .hu(s.hu),
+                    .hu(s.hu)
+                    .dose(s.dose_gy),
             );
         }
         keys.extend(built.iter().map(|(i, _)| shape_key(*i)));
@@ -972,5 +973,17 @@ mod tests {
         for k in ShapeKind::ALL {
             assert_eq!(ShapeKind::default_of(k.name()), Some(k));
         }
+    }
+
+    /// Plan-61 §7.5: every shape carries its dose; 0 is none, the body has
+    /// none.
+    #[test]
+    fn shapes_carry_their_dose() {
+        let mut g = Template::Overlaps.phantom();
+        g.shapes[1].dose_gy = 2.5;
+        g.shapes[2].dose_gy = 0.0;
+        let p = g.build();
+        let doses: Vec<_> = p.structures().iter().map(|s| s.dose_gy).collect();
+        assert_eq!(doses, [None, Some(1.0), Some(2.5), None, Some(1.0)]);
     }
 }

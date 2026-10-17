@@ -780,7 +780,7 @@ step, that part drops out.
 | X2 👁 | HDSS (`render_labels`) with `Own` ROIs; **BRTO and HDSS in one export** | HDSS round trip on the *Overlaps* template; both sets reference the same CT |
 | X3 👁 | P9's *Tilted* and *Sheared* for every kind | P9's tests per kind; virtual-ct's tilt cases |
 | X4 👁 | Pose / FoR rotation (§7.3), FoR UID takes the pose; REG to the unrotated frame | Pose and REG tests; aligned overlay in the viewer |
-| X5 👁 | RT Plan + RT Dose with per-shape dose and `PTV` typing (§7.5); check `rtplan_worker` with a beamless plan first (R3) | Dose round trip; dose and RTSS link in the bundle |
+| X5 ✅👁 | RT Plan + RT Dose with per-shape dose and `PTV` typing (§7.5); check `rtplan_worker` with a beamless plan first (R3) | Dose round trip; dose and RTSS link in the bundle |
 | X6 👁 | Geometric extras: HDSS *parallel to the images* and *object orientation* planes (§7.4), *Pixel edges* contours (§7.6), UID root | Object-orientation round trip; viewer shows a rotated cylinder's contours across its axis |
 | X7 | Opt-in reference comparison against virtual-ct (§9) | Runs green on a folder the user exports |
 
@@ -822,7 +822,9 @@ when export work is waiting on manual checks.
   Budget a `perf` pass (plan 58 §13.14) in A5. The geometric kind is
   trivial (a few analytic shapes).
 - **R3: a dummy RT Plan in the viewer.** `rtplan_worker` filters out
-  plans without beams. Check before X5 (§7.5).
+  plans without beams. Check before X5 (§7.5). *Checked in X5:* only the
+  MLC tab drops them (nothing to show); the MPR load and the bundle keep
+  them (§13.7).
 - **R4: sheared stacks in the series loader** (plan 58 §7.4 risk), now also
   needed by virtual-ct's tilt cases. Check first in X3; if it fails, the
   viewer fix is its own plan.
@@ -1122,3 +1124,85 @@ Manual check:
    the custom spacing, and the SEG/RTSTRUCT overlay it.
 5. *Kind: Cranial*: the tooltip says 250 mm; *Custom* works there too, its
    first slice on the internal grid's first plane.
+
+### 13.7 X5 (RT Plan and RT Dose)
+
+Built ahead of X2 and X4, so an export has one structure set and no pose:
+one plan + dose pair, referencing the one RT Structure Set (BRTO or HDSS).
+With X2's two sets, the pair is to be written per set; with X4's pose, the
+dose grid has to cover the posed phantom.
+
+- **R3 resolved, no viewer change.** `parse_rtplan` keeps a plan without
+  beams (a debug log only); `load_rtplan_into_mpr` and the DVH pane's
+  prescriptions get it. Only the MLC tab filters beamless plans, correctly.
+  The RT bundle links plan → structure set and dose → plan by UID, beams
+  play no part; `num_tx_beams` is `None` without a fraction group, so the
+  overview shows no count.
+- **Doses.** `StructureInfo::dose_gy` (crate, `#[serde(default)]`), set by
+  `Node::dose` (≤ 0: none); the geometric build passes each shape's
+  `dose_gy`. `model::phantom::target_dose_gy` is the rule the exporters use:
+  an ROI's own dose, or 1 Gy for a plan-60 GTV, never the body, capped at
+  `MAX_DOSE_GY` 65. `interpreted_type`: `EXTERNAL`, `GTV` (metastases), `PTV`
+  (a dose), `ORGAN`; the preview ROIs follow it too.
+- **`PhantomRecipe::has_targets()`** decides the form's checkbox without
+  building (a visible valid shape with a dose; metastases mode with a
+  count or a list). `run_export` checks the built phantom again
+  (`rtplan::targets`), and writes the pair only with the RT Structure Set
+  as well, warning otherwise.
+- **`PhantomExportSettings::include_rt_dose`** (default off). Form: *Also
+  write → RT Plan + RT Dose*, disabled without a target or without the RT
+  Structure Set, with a tooltip saying which.
+- **`phantom_export/rtplan.rs`**: series 4, `RTPLAN.dcm`, label
+  `PHANTOM_PLAN`, name = the series description (`… RTPLAN 1 mm`),
+  Frame of Reference, geometry `PATIENT`, Referenced Structure Set, one Dose
+  Reference per target in structure order (`VOLUME`, `TARGET`, purpose
+  `QA`, interpretation `ACTUAL`, description = ROI name, Referenced ROI
+  Number = structure id, Target Prescription Dose to the mGy). No beams, no
+  fraction group, no Plan Intent (virtual-ct writes none).
+- **`phantom_export/rtdose.rs`**: series 5, `RTDOSE.dcm`, the **internal
+  grid** as is (always axial; frames on its planes, so on every CT slice
+  centre of an aligned export), u16, `DoseGridScaling 0.001`, `GY` /
+  `PHYSICAL` / `PLAN`, relative Grid Frame Offset Vector, Frame Increment
+  Pointer, Referenced RT Plan, Dose Comment = series description.
+  `dose_pixels` paints the targets' ROI masks on the internal labels in
+  structure order (a later target overwrites; a structure without a dose
+  paints nothing). `Own` shapes come whole from `roi_masks`, so the label
+  order decides only where targets overlap, as §7.5 asks. The internal
+  labels are rendered once for HDSS and dose together.
+- UIDs: `rtplan_series/sop`, `rtdose_series/sop` from the series key;
+  Dose Reference UIDs `other("dose-reference-<id>")`.
+- `dose_worker::decode_dose_object` is the decoder split from the retrieval,
+  so tests decode an object; `rtplan_worker::parse_rtplan` /
+  `parse_dose_reference_overview` and the bundle's `plan_info` /
+  `rtstruct_info` / `dose_info` are visible to tests in `app`.
+- Tests: `rt_plan_and_dose_round_trip` (*Overlaps* with 2 / 0.5 / 0 / 1 Gy:
+  ROI types; the plan parses without beams, references and doses; the dose
+  through the viewer's decoder on the internal grid, every voxel equal to
+  the last target's dose by `roi_contains`, spot checks where sphere and
+  cuboid overlap; frames on a 12 mm export's slice centres; one complete
+  RT bundle), `plan_and_dose_are_written_only_with_targets` (`run_export`
+  to a folder: geometric writes RTPLAN + RTDOSE, a head without
+  metastases neither), `the_last_target_wins_and_doseless_structures_paint_nothing`,
+  `shapes_carry_their_dose` (crate); `lesions_export_as_targets` checks the
+  GTVs' 1 Gy; G4's round trip now expects `PTV` for the inserts.
+
+Manual check (👁):
+
+1. *Kind: Geometric*, *Template: Overlaps → Use*. In the editor give the
+   sphere 2 Gy, the cuboid 0.5 Gy, the cylinder 0 Gy.
+2. *Export DICOM*: *RT Plan + RT Dose* is enabled; untick *RT Structure
+   Set* and it greys out (tooltip: needs the structure set). Tick both,
+   BRTO, export to the folder connection.
+3. The tree shows `… RTPLAN 1 mm` (series 4) and `… RTDOSE 1 mm` (series
+   5) next to CT and RTSS. The RT bundle overview lists one bundle with
+   plan `PHANTOM_PLAN`, the structure set and the dose, no beam count.
+4. Open the bundle: the CT with the RTSS and the dose wash. Sphere 2 Gy,
+   cuboid 0.5 Gy (also where it covers the sphere), cylinder no dose,
+   torus 1 Gy. The ROI list types the sphere, cuboid and torus as PTV, the
+   cylinder ORGAN.
+5. DVH pane: each PTV a step at its dose; the prescriptions (2 / 0.5 / 1
+   Gy) show for the targets. The plan's dose-reference viewer lists three
+   targets.
+6. *Kind: Cranial* without metastases: the checkbox is disabled (tooltip:
+   no target). With two defined metastases it is enabled; the export's
+   dose is 1 Gy in both GTVs, which stay typed GTV.

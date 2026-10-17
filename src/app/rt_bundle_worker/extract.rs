@@ -447,7 +447,7 @@ fn dose_extent_mm(obj: &InMemDicomObject) -> Option<([f32; 3], [f32; 3])> {
 // to `query_keys`.
 
 /// Bundle-level RTPLAN metadata.
-pub(super) fn plan_info(item: &RetrieveRef, obj: &InMemDicomObject) -> RtPlanInfo {
+pub(in crate::app) fn plan_info(item: &RetrieveRef, obj: &InMemDicomObject) -> RtPlanInfo {
     RtPlanInfo {
         sop_uid: item.sop_uid.clone(),
         study_uid: item.study_uid.clone(),
@@ -463,7 +463,7 @@ pub(super) fn plan_info(item: &RetrieveRef, obj: &InMemDicomObject) -> RtPlanInf
 }
 
 /// Bundle-level RTSTRUCT metadata.
-pub(super) fn rtstruct_info(item: &RetrieveRef, obj: &InMemDicomObject) -> RtStructInfo {
+pub(in crate::app) fn rtstruct_info(item: &RetrieveRef, obj: &InMemDicomObject) -> RtStructInfo {
     RtStructInfo {
         sop_uid: item.sop_uid.clone(),
         study_uid: item.study_uid.clone(),
@@ -485,7 +485,7 @@ pub(super) fn rtstruct_info(item: &RetrieveRef, obj: &InMemDicomObject) -> RtStr
 }
 
 /// Bundle-level RTDOSE metadata.
-pub(super) fn dose_info(item: &RetrieveRef, obj: &InMemDicomObject) -> RtDoseInfo {
+pub(in crate::app) fn dose_info(item: &RetrieveRef, obj: &InMemDicomObject) -> RtDoseInfo {
     // Prefer the top-level Referenced Structure Set Sequence; fall back to a
     // structure-set reference nested in the Plan Overview Sequence (newer
     // composite doses carry the link there).

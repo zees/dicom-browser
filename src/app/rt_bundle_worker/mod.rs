@@ -72,6 +72,8 @@ use crate::model::{
 use crate::rt_bundle_cache::{CachedRtScope, PreviewBlob, RtBundleCache, RtKind};
 
 use self::diff::{RtInstanceLookup, ScopeDiff, diff_scope};
+#[cfg(test)]
+pub(in crate::app) use self::extract::{dose_info, plan_info, rtstruct_info};
 use self::extract::{
     TAG_STOP_RTDOSE, TAG_STOP_RTDOSE_HEADER, TAG_STOP_RTPLAN, TAG_STOP_RTSTRUCT,
     TAG_STOP_RTSTRUCT_HEADER,

@@ -280,7 +280,9 @@ pub(super) fn load_dose_ref_overview_from_path(
 /// Parse the Dose Reference Sequence (300A,0010) and compute, for every dose
 /// reference, the dose contributed by each beam. See the module-level docs on
 /// `crate::model::rt_dose_ref` and the standard sections C.8.8.10 / .13 / .14.
-fn parse_dose_reference_overview(obj: &DefaultDicomObject) -> Option<DoseReferenceOverview> {
+pub(super) fn parse_dose_reference_overview(
+    obj: &DefaultDicomObject,
+) -> Option<DoseReferenceOverview> {
     let plan_label = {
         let label = prim_str(obj, TAG_RT_PLAN_LABEL);
         let name = prim_str(obj, TAG_RT_PLAN_NAME);
@@ -514,7 +516,7 @@ fn push_contribution(
     });
 }
 
-fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
+pub(super) fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
     let plan_label = prim_str(obj, TAG_RT_PLAN_LABEL);
     let plan_name = prim_str(obj, TAG_RT_PLAN_NAME);
     let label = if !plan_label.is_empty() {

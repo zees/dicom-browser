@@ -635,7 +635,22 @@ fn decode_dose(
             held.as_secs_f64() * 1000.0
         );
     }
+    let t_pixels = std::time::Instant::now();
+    let decoded = decode_dose_object(&obj)?;
+    let (nframes, rows, cols) = decoded.0.volume.data.dim();
+    info!(
+        "[load-timing] RTDOSE {sop_uid}: retrieve+object parse {retrieve_ms:.0} ms, \
+         conversion {:.0} ms ({nframes}×{rows}×{cols})",
+        t_pixels.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(decoded)
+}
 
+/// Decode a retrieved RT Dose object into a `DecodedDose` grid. Returns
+/// `(decoded, dose_comment)`.
+pub(super) fn decode_dose_object(
+    obj: &dicom_object::DefaultDicomObject,
+) -> Result<(DecodedDose, String), String> {
     // ── Geometry tags ─────────────────────────────────────────────────────────
     let rows = obj
         .element_opt(TAG_ROWS)
@@ -741,7 +756,6 @@ fn decode_dose(
         .unwrap_or_default();
 
     // ── Pixel data ────────────────────────────────────────────────────────────
-    let t_pixels = std::time::Instant::now();
     // Borrowed when the value is held as bytes, as it normally is; this used to
     // copy the whole pixel payload (~100 MB for a plan dose) unconditionally.
     let signed = obj
@@ -771,12 +785,6 @@ fn decode_dose(
         dose_grid_from_pixels(&px_bytes, [nframes, rows, cols], bits, signed, scaling)?
     };
     let data = lattice.resample(data);
-
-    info!(
-        "[load-timing] RTDOSE {sop_uid}: retrieve+object parse {retrieve_ms:.0} ms, \
-         pixel conversion {:.0} ms ({nframes}×{rows}×{cols}, {bits}-bit)",
-        t_pixels.elapsed().as_secs_f64() * 1000.0
-    );
 
     let volume = ImageVolume {
         data,

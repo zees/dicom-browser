@@ -1,5 +1,6 @@
 //! Phantom → DICOM (plan-58 §7): a CT series, and the ROIs as a
-//! Segmentation and an RT Structure Set referencing it.
+//! Segmentation and an RT Structure Set referencing it; with targets, a
+//! prescription-only RT Plan and its RT Dose (plan-61 §7.5).
 //!
 //! The CT looks like what a scanner writes (`ORIGINAL\PRIMARY\AXIAL`,
 //! acquisition attributes, window presets) so software that expects acquired
@@ -8,6 +9,8 @@
 //! manufacturer is `IHERO`, never a brand.
 
 mod codes;
+mod rtdose;
+mod rtplan;
 mod rtstruct;
 mod seg;
 
@@ -35,6 +38,8 @@ use crate::ui::phantom_tab::{ExportDestination, ExportEvent, PhantomExportReques
 pub(super) const CT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
 const SEGMENTATION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.66.4";
 const RT_STRUCTURE_SET_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.3";
+const RT_PLAN_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.5";
+const RT_DOSE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.2";
 const EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
 
 /// Folder layout of a folder or zip export: the one the filesystem store and
@@ -54,6 +59,8 @@ const DERIVE_SHARE: f32 = 0.1;
 const CT_SERIES_NUMBER: u32 = 1;
 const SEG_SERIES_NUMBER: u32 = 2;
 const RTSTRUCT_SERIES_NUMBER: u32 = 3;
+const RTPLAN_SERIES_NUMBER: u32 = 4;
+const RTDOSE_SERIES_NUMBER: u32 = 5;
 
 const TAG_SPECIFIC_CHARACTER_SET: Tag = Tag(0x0008, 0x0005);
 const TAG_IMAGE_TYPE: Tag = Tag(0x0008, 0x0008);
@@ -154,6 +161,10 @@ pub(super) struct ExportUids {
     pub seg_sop: String,
     pub rtstruct_series: String,
     pub rtstruct_sop: String,
+    pub rtplan_series: String,
+    pub rtplan_sop: String,
+    pub rtdose_series: String,
+    pub rtdose_sop: String,
 }
 
 impl ExportUids {
@@ -185,6 +196,10 @@ impl ExportUids {
             seg_sop: derive_uid(&key, "seg", 0),
             rtstruct_series: derive_uid(&key, "rtstruct-series", 0),
             rtstruct_sop: derive_uid(&key, "rtstruct", 0),
+            rtplan_series: derive_uid(&key, "rtplan-series", 0),
+            rtplan_sop: derive_uid(&key, "rtplan", 0),
+            rtdose_series: derive_uid(&key, "rtdose-series", 0),
+            rtdose_sop: derive_uid(&key, "rtdose", 0),
             key,
         }
     }
@@ -715,7 +730,8 @@ impl<'a> CtSeries<'a> {
     }
 }
 
-/// One non-CT object of an export (the SEG or the RT Structure Set).
+/// One non-CT object of an export (the SEG, the RT Structure Set, the RT
+/// Plan or the RT Dose).
 pub(super) struct Extra {
     pub dirs: Vec<String>,
     pub file_name: String,
@@ -804,10 +820,37 @@ pub(super) fn run_export(
     let ct = CtSeries::new(&out.hu, &header, &recipe);
     let mut extras = Vec::new();
     let hdss = settings.include_rtstruct && settings.rtstruct_profile == StructureSetProfile::Hdss;
+    // The plan references the structure set, and prescribes to targets.
+    let rt_dose = settings.include_rt_dose
+        && settings.include_rtstruct
+        && !rtplan::targets(phantom.structures()).is_empty();
+    if settings.include_rt_dose && !rt_dose {
+        warn!("[PHANTOM] no RT Plan/Dose: no RT Structure Set or no target");
+    }
+    // HDSS contours and the dose follow the internal labels, rendered here
+    // without HU.
+    let internal_masks = if hdss || rt_dose {
+        let on_labels = |f: f32| {
+            if cancel.load(Ordering::Relaxed) {
+                return std::ops::ControlFlow::Break(());
+            }
+            progress("Internal labels", RENDER_SHARE + f * DERIVE_SHARE);
+            std::ops::ControlFlow::Continue(())
+        };
+        match render_labels(&phantom, &internal, Some(&on_labels)) {
+            Ok(labels) => phantom.roi_masks(&labels),
+            Err(RenderError::Cancelled) => return,
+            Err(e) => {
+                report(ExportEvent::Failed(format!("Internal labels failed: {e}")));
+                return;
+            }
+        }
+    } else {
+        Vec::new()
+    };
     if settings.include_seg || settings.include_rtstruct {
-        progress("Deriving structures", RENDER_SHARE);
-        // The SEG and BRTO contours follow the CT; HDSS contours the
-        // internal labels, rendered here without HU.
+        progress("Deriving structures", RENDER_SHARE + DERIVE_SHARE);
+        // The SEG and BRTO contours follow the CT.
         let export_masks = (settings.include_seg || !hdss).then(|| phantom.roi_masks(&out.labels));
         if settings.include_seg
             && let Some(masks) = &export_masks
@@ -816,28 +859,11 @@ pub(super) fn run_export(
         }
         if settings.include_rtstruct {
             let built = if hdss {
-                let on_labels = |f: f32| {
-                    if cancel.load(Ordering::Relaxed) {
-                        return std::ops::ControlFlow::Break(());
-                    }
-                    progress("Internal labels", RENDER_SHARE + f * DERIVE_SHARE);
-                    std::ops::ControlFlow::Continue(())
-                };
-                let labels = match render_labels(&phantom, &internal, Some(&on_labels)) {
-                    Ok(labels) => labels,
-                    Err(RenderError::Cancelled) => return,
-                    Err(e) => {
-                        report(ExportEvent::Failed(format!("Internal labels failed: {e}")));
-                        return;
-                    }
-                };
-                progress("Deriving structures", RENDER_SHARE + DERIVE_SHARE);
-                let masks = phantom.roi_masks(&labels);
                 rtstruct::build(
                     &header,
                     &ct,
                     &rtstruct::Planes::Internal(&internal),
-                    &masks,
+                    &internal_masks,
                     &phantom,
                 )
             } else {
@@ -852,6 +878,12 @@ pub(super) fn run_export(
                 }
             }
         }
+    }
+    if rt_dose {
+        let name = grid_label(&internal);
+        extras.push(rtplan::build(&header, phantom.structures(), &name));
+        let pixels = rtdose::dose_pixels(phantom.structures(), &internal_masks, &internal);
+        extras.push(rtdose::build(&header, &internal, pixels, &name));
     }
     let set = ExportSet { ct, extras };
     let written_from = RENDER_SHARE + DERIVE_SHARE;
@@ -1606,12 +1638,15 @@ mod tests {
             if info.target {
                 targets += 1;
                 assert_eq!(value(o, Tag(0x3006, 0x00A4)), "GTV");
+                // A plan prescribes 1 Gy to each (plan-61 §7.5).
+                assert_eq!(crate::model::phantom::target_dose_gy(info), Some(1.0));
                 assert_eq!(code_of(o, Tag(0x0062, 0x0003)), c("DCM", "130041"));
                 assert_eq!(code_of(o, Tag(0x3006, 0x0086)), c("SCT", "228791009"));
                 assert_eq!(code_of(o, Tag(0x3010, 0x0064)), c("DCM", "130041"));
                 assert_eq!(code_of(o, Tag(0x3010, 0x0065)), c("SCT", "228791009"));
             } else {
                 assert!(o.element(Tag(0x3010, 0x0064)).is_err(), "{}", info.key);
+                assert_eq!(crate::model::phantom::target_dose_gy(info), None);
                 if info.key == "edema" {
                     assert_eq!(value(o, Tag(0x3006, 0x00A4)), "ORGAN");
                     assert_eq!(code_of(o, Tag(0x0062, 0x0003)), c("SCT", "49755003"));
@@ -2147,7 +2182,7 @@ mod tests {
             assert_eq!(sm.occupancy.iter().filter(|v| **v).count(), m.voxel_count());
         }
 
-        // BRTO: per voxel, body EXTERNAL, inserts ORGAN.
+        // BRTO: per voxel, body EXTERNAL, inserts with their 1 Gy PTV.
         let rts = reread(
             &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &phantom)
                 .unwrap()
@@ -2162,7 +2197,7 @@ mod tests {
         assert_eq!(structures.len(), 5);
         for (s, m) in structures.iter().zip(&masks) {
             assert_contours_match(s, m, &out.hu.grid);
-            let want = if m.id == 1 { "EXTERNAL" } else { "ORGAN" };
+            let want = if m.id == 1 { "EXTERNAL" } else { "PTV" };
             assert_eq!(s.interpreted_type, want, "{}", s.name);
         }
         assert_eq!(structures[0].name, "External");
@@ -2181,6 +2216,281 @@ mod tests {
         assert!(slice.element(TAG_QUALITY_CONTROL_SUBJECT).is_err());
         assert_eq!(text(&slice, TAG_BODY_PART_EXAMINED), "HEAD");
         assert_eq!(text(&slice, TAG_WINDOW_CENTER), "40\\400");
+    }
+
+    /// Plan-61 X5 (§7.5; virtual-ct's `test_rtdose_export`): the *Overlaps*
+    /// template with a dose per shape. Shapes with a dose are PTVs and the
+    /// plan prescribes each its dose; the plan has no beams and still
+    /// parses; the dose holds, at every voxel centre, the dose of the last
+    /// target there (0 for a shape without dose); its frames lie on the CT
+    /// slice centres; plan, structure set and dose form one RT bundle.
+    #[test]
+    fn rt_plan_and_dose_round_trip() {
+        use crate::backend::RetrieveRef;
+        use crate::model::phantom::{ExportGrid, GridPreset};
+        use phantom::glam::Vec3;
+
+        let mut g = phantom::Template::Overlaps.phantom();
+        g.shapes[0].dose_gy = 2.0; // sphere
+        g.shapes[1].dose_gy = 0.5; // the cuboid, half over the sphere
+        g.shapes[2].dose_gy = 0.0; // the cylinder: no target
+        let recipe = PhantomRecipe {
+            grid: GridPreset::Custom {
+                xy_mm: 4.0,
+                z_mm: 4.0,
+            },
+            ..PhantomRecipe::geometric(g)
+        };
+        let phantom = recipe.build();
+        let internal = recipe.internal_grid(&phantom.bounds());
+        let out = CtRenderer::new(recipe.ct.clone())
+            .render(&phantom, &internal, None)
+            .unwrap();
+        let settings = PhantomExportSettings {
+            deterministic_uids: true,
+            include_rt_dose: true,
+            ..PhantomExportSettings::for_recipe(&recipe)
+        };
+        let header = Header::new(
+            &recipe,
+            &settings,
+            ExportUids::for_export(&recipe, &settings),
+            now(),
+        );
+        let ct = CtSeries::new(&out.hu, &header, &recipe);
+        let masks = phantom.roi_masks(&out.labels);
+        let structures = phantom.structures();
+        let rts = reread(
+            &rtstruct::build(&header, &ct, &rtstruct::Planes::Ct, &masks, &phantom)
+                .unwrap()
+                .object,
+        );
+        let plan = reread(&rtplan::build(&header, structures, "4 mm").object);
+        let pixels = rtdose::dose_pixels(structures, &masks, &internal);
+        let dose = reread(&rtdose::build(&header, &internal, pixels, "4 mm").object);
+
+        // ROI types: body EXTERNAL, shapes with a dose PTV, the rest ORGAN.
+        let rois = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        let types: Vec<(&str, &str)> = rois
+            .iter()
+            .map(|s| (s.name.as_str(), s.interpreted_type.as_str()))
+            .collect();
+        assert_eq!(
+            types,
+            [
+                ("External", "EXTERNAL"),
+                ("Sphere", "PTV"),
+                ("Cuboid", "PTV"),
+                ("Cylinder", "ORGAN"),
+                ("Torus", "PTV"),
+            ]
+        );
+
+        // The plan: no beams, one Dose Reference per PTV with its dose.
+        let parsed = super::super::rtplan_worker::parse_rtplan(&plan).expect("a plan");
+        assert!(parsed.beams.is_empty());
+        let overview =
+            super::super::rtplan_worker::parse_dose_reference_overview(&plan).expect("references");
+        assert_eq!(overview.plan_label, rtplan::PLAN_LABEL);
+        let refs: Vec<(i32, Option<i32>, Option<f32>)> = overview
+            .references
+            .iter()
+            .map(|r| {
+                assert_eq!(r.structure_type, "VOLUME");
+                assert_eq!(r.ref_type, "TARGET");
+                assert_eq!(r.dose_value_purpose, "QA");
+                assert_eq!(r.dose_value_interpretation, "ACTUAL");
+                (
+                    r.number,
+                    r.referenced_roi_number,
+                    r.target_prescription_dose,
+                )
+            })
+            .collect();
+        assert_eq!(
+            refs,
+            [
+                (1, Some(2), Some(2.0)),
+                (2, Some(3), Some(0.5)),
+                (3, Some(5), Some(1.0))
+            ]
+        );
+        for r in &overview.references {
+            let roi = rois
+                .iter()
+                .find(|s| s.roi_number == r.referenced_roi_number)
+                .unwrap();
+            assert_eq!(roi.interpreted_type, "PTV");
+            assert_eq!(roi.name, r.description);
+        }
+
+        // The dose through the viewer's decoder: the internal grid, and at
+        // every voxel centre the last target's dose there.
+        let (decoded, comment) = super::super::dose_worker::decode_dose_object(&dose).unwrap();
+        assert!(comment.ends_with("RTDOSE 4 mm"), "{comment}");
+        let v = &decoded.volume;
+        assert_eq!(v.data.dim(), (internal.nz(), internal.ny(), internal.nx()));
+        assert_same_geometry(v, &internal);
+        assert!((decoded.max_gy - 2.0).abs() < 1e-6);
+        let targets = [(2u16, 2.0f32), (3, 0.5), (5, 1.0)];
+        let contains: Vec<_> = targets
+            .iter()
+            .map(|(id, gy)| (phantom.roi_contains(*id).unwrap(), *gy))
+            .collect();
+        for k in 0..internal.nz() {
+            for j in 0..internal.ny() {
+                for i in 0..internal.nx() {
+                    let p = internal.center_f32(i as f32, j as f32, k as f32);
+                    let want = contains
+                        .iter()
+                        .rev()
+                        .find(|(inside, _)| inside(p))
+                        .map_or(0.0, |(_, gy)| *gy);
+                    let got = v.data[[k, j, i]];
+                    assert!(
+                        (got - want).abs() < 1e-4,
+                        "voxel {i},{j},{k}: {got} vs {want}"
+                    );
+                }
+            }
+        }
+        let at = |x: f32| {
+            let p = internal
+                .world_to_voxel(Vec3::new(x, 0.0, 0.0).as_dvec3())
+                .round();
+            v.data[[p.z as usize, p.y as usize, p.x as usize]]
+        };
+        assert_eq!(at(-50.0), 2.0, "the sphere alone");
+        assert_eq!(at(-30.0), 0.5, "sphere and cuboid: the later one");
+        assert_eq!(at(-10.0), 0.5, "the cuboid alone");
+        assert_eq!(at(45.0), 0.0, "the cylinder has no dose");
+        assert_eq!(at(65.0), 1.0, "the torus");
+        assert_eq!(at(90.0), 0.0, "the body has none");
+
+        // Frames on the CT slice centres: a 12 mm export of the 4 mm grid.
+        let ct_grid = recipe
+            .grids(
+                &PhantomExportSettings {
+                    export_grid: ExportGrid::Custom {
+                        pixel_mm: 1.0,
+                        slice_mm: 12.0,
+                        length_mm: 150.0,
+                    },
+                    ..settings.clone()
+                },
+                &phantom.bounds(),
+            )
+            .1;
+        let (dz, z0) = (v.spacing.0 as f64, v.origin[2] as f64);
+        for k in 0..ct_grid.nz() {
+            let z = ct_grid.voxel_to_world(DVec3::new(0.0, 0.0, k as f64)).z;
+            let frame = (z - z0) / dz;
+            assert!((frame - frame.round()).abs() < 1e-3, "CT slice {k} at {z}");
+            assert!((0.0..internal.nz() as f64).contains(&frame.round()));
+        }
+
+        // One RT bundle: plan → structure set, dose → plan.
+        let uids = &header.uids;
+        let at_ref = |series: &str, sop: &str, class: &str| {
+            RetrieveRef::new(&uids.study, series, sop, class)
+        };
+        let plan_info = super::super::rt_bundle_worker::plan_info(
+            &at_ref(&uids.rtplan_series, &uids.rtplan_sop, RT_PLAN_STORAGE),
+            &plan,
+        );
+        assert_eq!(plan_info.num_tx_beams, None);
+        let rts_info = super::super::rt_bundle_worker::rtstruct_info(
+            &at_ref(
+                &uids.rtstruct_series,
+                &uids.rtstruct_sop,
+                RT_STRUCTURE_SET_STORAGE,
+            ),
+            &rts,
+        );
+        let dose_info = super::super::rt_bundle_worker::dose_info(
+            &at_ref(&uids.rtdose_series, &uids.rtdose_sop, RT_DOSE_STORAGE),
+            &dose,
+        );
+        assert_eq!(dose_info.frame_of_reference_uid, uids.frame_of_reference);
+        assert!(dose_info.is_plan_family());
+        let bundles = crate::model::rt_bundle::assemble_bundles(
+            &[plan_info],
+            &[(uids.rtstruct_sop.clone(), rts_info)]
+                .into_iter()
+                .collect(),
+            &[dose_info],
+            std::slice::from_ref(&uids.rtstruct_sop),
+        );
+        assert_eq!(bundles.len(), 1);
+        let b = &bundles[0];
+        assert!(b.is_complete());
+        assert_eq!(b.structure_set.as_ref().unwrap().sop_uid, uids.rtstruct_sop);
+        assert_eq!(b.doses[0].sop_uid, uids.rtdose_sop);
+    }
+
+    /// `run_export` writes the plan and the dose when asked and there is a
+    /// target, and leaves them out for a head without metastases.
+    #[test]
+    fn plan_and_dose_are_written_only_with_targets() {
+        use crate::model::phantom::GridPreset;
+
+        let modalities = |recipe: PhantomRecipe| {
+            let settings = PhantomExportSettings {
+                deterministic_uids: true,
+                include_rt_dose: true,
+                ..PhantomExportSettings::for_recipe(&recipe)
+            };
+            let dir = std::env::temp_dir().join(format!("dcmb-phantom-{}", uuid::Uuid::new_v4()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            run_export(
+                PhantomExportRequest {
+                    recipe,
+                    settings,
+                    destination: ExportDestination::Folder(dir.clone()),
+                    reply: tx,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                },
+                None,
+                egui::Context::default(),
+            );
+            if let Some(ExportEvent::Failed(e)) = rx.try_iter().last() {
+                panic!("{e}");
+            }
+            let mut found: Vec<String> = walk(&dir)
+                .iter()
+                .map(|f| {
+                    let obj = dicom_object::open_file(f).unwrap();
+                    obj.element(TAG_MODALITY)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .trim()
+                        .to_owned()
+                })
+                .filter(|m| m != "CT")
+                .collect();
+            found.sort();
+            let _ = std::fs::remove_dir_all(&dir);
+            found
+        };
+        let geometric = PhantomRecipe {
+            grid: GridPreset::Custom {
+                xy_mm: 4.0,
+                z_mm: 4.0,
+            },
+            ..PhantomRecipe::geometric(phantom::Template::Overlaps.phantom())
+        };
+        assert!(geometric.has_targets());
+        assert_eq!(modalities(geometric), ["RTDOSE", "RTPLAN", "RTSTRUCT"]);
+        let head = PhantomRecipe {
+            grid: GridPreset::Custom {
+                xy_mm: 6.0,
+                z_mm: 6.0,
+            },
+            ..PhantomRecipe::from_seed(3)
+        };
+        assert!(!head.has_targets());
+        assert_eq!(modalities(head), ["RTSTRUCT"]);
     }
 
     #[test]
@@ -2256,6 +2566,10 @@ mod tests {
                 (&b.seg_sop, &a.seg_sop),
                 (&b.rtstruct_series, &a.rtstruct_series),
                 (&b.rtstruct_sop, &a.rtstruct_sop),
+                (&b.rtplan_series, &a.rtplan_series),
+                (&b.rtplan_sop, &a.rtplan_sop),
+                (&b.rtdose_series, &a.rtdose_series),
+                (&b.rtdose_sop, &a.rtdose_sop),
             ] {
                 assert_ne!(x, y);
             }

@@ -59,6 +59,10 @@ pub struct StructureInfo {
     /// entry and adds no texture (plan-61 §4.4). Geometric shapes have one.
     #[serde(default)]
     pub hu: Option<f32>,
+    /// The dose prescribed to it, Gy, for an RT Plan and RT Dose export
+    /// (plan-61 §7.5); `None` when it gets none. Geometric shapes have one.
+    #[serde(default)]
+    pub dose_gy: Option<f32>,
 }
 
 /// Which voxels an ROI holds.
@@ -131,6 +135,7 @@ pub struct Node {
     part_of: Option<Cow<'static, str>>,
     roi_rule: RoiRule,
     hu: Option<f32>,
+    dose_gy: Option<f32>,
     shape: Shape,
     children: Vec<Node>,
 }
@@ -154,6 +159,7 @@ impl Node {
             part_of: None,
             roi_rule: RoiRule::Subtree,
             hu: None,
+            dose_gy: None,
             shape: Shape::Own(sdf),
             children: Vec::new(),
         }
@@ -221,6 +227,12 @@ impl Node {
     /// Give it a fixed CT value, without texture.
     pub fn hu(mut self, hu: f32) -> Self {
         self.hu = Some(hu);
+        self
+    }
+
+    /// Prescribe `gy` to it; 0 or less: none.
+    pub fn dose(mut self, gy: f32) -> Self {
+        self.dose_gy = (gy > 0.0).then_some(gy);
         self
     }
 
@@ -355,6 +367,7 @@ impl StructureTree {
             part_of: None,
             roi_rule: n.roi_rule,
             hu: n.hu,
+            dose_gy: n.dose_gy,
         });
         let (bbox, inv_lipschitz) = match (&n.shape, parent) {
             (Shape::Own(sdf), _) => (

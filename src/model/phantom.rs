@@ -4,6 +4,7 @@
 //! The renderer itself lives in the `phantom` crate; nothing here samples
 //! anatomy.
 
+use ::phantom::anatomy::MetastasisMode;
 use ::phantom::geometric::GEOMETRY_VERSION;
 use ::phantom::glam::{DMat3, DVec3};
 use ::phantom::{
@@ -722,6 +723,26 @@ impl PhantomRecipe {
         }
     }
 
+    /// Whether the phantom has a target to prescribe a dose to (plan-61
+    /// §7.5), without building it: a geometric shape with a dose, or a
+    /// head's metastases. A random placement that fits no lesion still
+    /// counts; the export checks the built phantom.
+    pub fn has_targets(&self) -> bool {
+        match &self.kind {
+            PhantomKind::Cranial(p) => {
+                let m = &p.metastases;
+                match m.mode {
+                    MetastasisMode::None => false,
+                    MetastasisMode::Random => m.random.count > 0,
+                    MetastasisMode::Defined => !m.defined.is_empty(),
+                }
+            }
+            PhantomKind::Geometric(g) => g
+                .visible()
+                .any(|(_, s)| s.kind.is_valid() && s.dose_gy > 0.0),
+        }
+    }
+
     /// The seed the phantom is drawn from; 0 for a kind with nothing random.
     pub fn seed(&self) -> u64 {
         match &self.kind {
@@ -943,6 +964,10 @@ pub struct PhantomExportSettings {
     pub include_seg: bool,
     /// Also write the ROIs as an RT Structure Set (contours per slice).
     pub include_rtstruct: bool,
+    /// Also write an RT Plan that prescribes a dose to every target and an
+    /// RT Dose that holds it (plan-61 §7.5). Needs the RT Structure Set,
+    /// which the plan references.
+    pub include_rt_dose: bool,
     /// Where the RT Structure Set's contours lie.
     pub rtstruct_profile: StructureSetProfile,
     /// Type the contours of an ROI with holes `CLOSEDPLANAR_XOR`. Off: every
@@ -1032,6 +1057,7 @@ impl PhantomExportSettings {
             deterministic_uids: false,
             include_seg: false,
             include_rtstruct: true,
+            include_rt_dose: false,
             rtstruct_profile: StructureSetProfile::Brto,
             flag_xor_holes: false,
         }
@@ -1080,16 +1106,35 @@ pub fn to_image_volume(hu: &Volume<i16>) -> ImageVolume {
 }
 
 /// RT ROI Interpreted Type of a phantom ROI: the body outline, a metastasis
-/// (a target, plan 60) or an organ.
+/// (a target, plan 60), a structure with a dose prescribed to it (plan-61
+/// §7.5) or an organ.
 pub fn interpreted_type(info: &StructureInfo) -> &'static str {
     if info.key == "external" {
         "EXTERNAL"
     } else if info.target {
         "GTV"
+    } else if info.dose_gy.is_some_and(|d| d > 0.0) {
+        "PTV"
     } else {
         "ORGAN"
     }
 }
+
+/// The dose an RT Plan export prescribes to a structure, Gy (plan-61 §7.5):
+/// its own, or 1 Gy for a metastasis (no per-lesion value yet); `None` for a
+/// structure that is no target. At most [`MAX_DOSE_GY`], the RT Dose's range.
+pub fn target_dose_gy(info: &StructureInfo) -> Option<f32> {
+    if !info.roi || info.key == "external" {
+        return None;
+    }
+    info.dose_gy
+        .or(info.target.then_some(1.0))
+        .filter(|d| *d > 0.0)
+        .map(|d| d.min(MAX_DOSE_GY))
+}
+
+/// The largest dose an RT Dose export holds: 65 535 steps of 1 mGy.
+pub const MAX_DOSE_GY: f32 = 65.0;
 
 /// ROI masks as viewer structures, in MPR-local mm (patient mm minus the
 /// volume origin, which is the grid's voxel 0). This is the one place the
