@@ -1,0 +1,25 @@
+[package]
+name = "dicom-trace"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Passive DICOM connection debugger core (plan-65): packet sources, TCP reassembly, DIMSE dissection, trace store. No GUI."
+license = "AGPL"
+
+[lib]
+name = "dicom_trace"
+
+[dependencies]
+dicom-core = "0.10"
+dicom-dictionary-std = { version = "0.10", features = ["sop-class"] }
+dicom-encoding = "0.10"
+dicom-object = "0.10"
+dicom-transfer-syntax-registry = { version = "0.10", features = ["deflate"] }
+dicom-ul = "0.10"
+etherparse = "0.20"
+log = "0.4"
+pcap-file = "2"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

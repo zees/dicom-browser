@@ -2,7 +2,7 @@
 
 Desktop DICOM query/retrieve browser and RT viewer. Rust 2024, egui/eframe 0.36
 (immediate-mode GUI, wgpu), dicom-rs 0.10 for DICOM. A cargo workspace: the app
-(root package, one binary) plus `crates/phantom`.
+(root package, one binary) plus `crates/phantom` and `crates/dicom-trace`.
 
 ## Architecture
 
@@ -33,6 +33,11 @@ the UI thread on network/disk.
   library: **no egui, no dicom-rs** (keep it that way; DICOM export and viewer
   conversion live in the app: `model/phantom.rs`, `app/phantom_worker.rs`).
   Built with `opt-level = 3` even in dev, so its tests are fast.
+- `crates/dicom-trace/` — passive DICOM connection debugger core (plan-65):
+  pcap/pcapng source, TCP reassembly, DIMSE dissection, `TraceStore`. **No
+  egui** (dicom-rs is allowed: PDU and dataset decoding are its job). Tests run
+  on synthetic captures (`tests/common/`); `examples/trace_dump.rs` prints a
+  capture's decoded traffic.
 
 ## Invariants (bugs live here)
 
@@ -98,9 +103,9 @@ the UI thread on network/disk.
 ## Workflow
 
 - Verify with `cargo build`, `cargo clippy --workspace --all-targets`,
-  `cargo test --workspace` (plain `cargo test` skips `crates/phantom`). The suite is
+  `cargo test --workspace` (plain `cargo test` skips the `crates/*` members). The suite is
   machine-independent; tests that need real clinical files are opt-in via env var
-  (`KO_TEST_FILE`, `SEG_TEST_FILE`) and no-op when unset. Keep it that way — never
+  (`KO_TEST_FILE`, `SEG_TEST_FILE`, `TRACE_TEST_PCAP`) and no-op when unset. Keep it that way — never
   hardcode a fixture path. Two DIMSE tests are `#[ignore]`d without dcmtk `storescp`.
 - GUI changes are verified **manually by the user** — give a test checklist, don't
   automate the GUI. See `.claude/skills/`: `verify` (protocol), `run` (launching),

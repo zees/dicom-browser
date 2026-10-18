@@ -9,7 +9,7 @@ license = "AGPL"
 repository = "https://git.christofschadt.de/IHE-RO-Tooling/dicom-browser/"
 
 [workspace]
-members = [".", "crates/phantom"]
+members = [".", "crates/phantom", "crates/dicom-trace"]
 
 [dependencies]
 phantom = { path = "crates/phantom" }

@@ -1,6 +1,6 @@
 # Plan 65 — DICOM Trace: passive DICOM connection debugger
 
-Status: **proposed**. Brings the core of the stand-alone `dicom-trace` sniffer
+Status: **P0 implemented** (`crates/dicom-trace`, see §12); P1–P4 open. Brings the core of the stand-alone `dicom-trace` sniffer
 (`/mnt/data/dev/forgejo/dicom-trace`, same author, AGPL) into this repository as a
 tool for debugging DICOM connections *between any two systems* (modality → PACS,
 TPS → archive, …), not only the browser's own. `dicom-trace` is archived once this
@@ -712,3 +712,43 @@ delivers them with zero platform risk. Live capture is then "another source".
 | R4 | Captures contain PHI (patient data in datasets, user identity in RQ) | Nothing leaves the machine; spill files in the session temp dir, deleted on tab close; user-identity values hidden by default; exports are explicit user actions |
 | R5 | Very long live captures | Budgets (§4.5) stop capture visibly; raw packets spill to disk |
 | R6 | High-rate capture on busy links drops packets | BPF filter in kernel; drops are counted and shown, and gaps are marked, so the user knows the trace is incomplete |
+
+---
+
+## 12. P0 implementation notes
+
+P0 is in `crates/dicom-trace` (no egui; `log`, `dicom-*` 0.10, `etherparse`,
+`pcap-file` 2, `thiserror`). Modules: `source` (pcap/pcapng), `reassembly`,
+`pipeline` (detection, connection mapping, `TraceSession`), `dimse`
+(dissector), `spill`, `store`, `describe`, `model`. 32 tests: unit tests per
+module plus `tests/synthetic.rs` with the §9 scenarios on in-memory captures
+(Ethernet, BSD NULL, raw IP, SLL2; pcap and pcapng in µs and ns).
+`examples/trace_dump.rs` prints a capture's decoded traffic:
+`cargo run -p dicom-trace --example trace_dump -- capture.pcapng [port…]`.
+
+Checked against real traffic: dcmtk 3.6.9 `echoscu`/`storescu` → `storescp`
+captured on `lo` (accepted and partially rejected contexts, C-STORE, A-ABORT)
+decodes completely, through `dicom-ul` without the fallback.
+
+Where the code differs from the text above, and why:
+
+| § | Plan | Implemented | Why |
+|---|---|---|---|
+| 4.1 | `PacketSource::datalink()` | The link type travels on each `RawPacket` | pcapng files mix interfaces with different link types |
+| 4.1 | — | `pcap-file` 2.0 reads every EPB timestamp as nanoseconds; `PcapFileSource` rescales by `if_tsresol` (default µs) and adds `if_tsoffset` | Wireshark/tcpdump write µs; timestamps would be off by 1000× |
+| 4.2 | Sequence numbers in a `BTreeMap<u32,…>` | Mapped to 64-bit stream offsets relative to the next expected byte | Keyed by raw `u32`, wraparound misorders the out-of-order buffer |
+| 4.2 | — | A closed stream lingers 60 s (packet time) as a tombstone that swallows late segments; only a SYN reopens the 4-tuple | Otherwise a retransmission after FIN starts a bogus mid-stream association |
+| 4.3 | All PDUs through `read_pdu` | `read_pdu` for A-ASSOCIATE-RQ/AC; P-DATA PDVs, RJ, release and abort decoded by hand | The PDV walk was kept as the inventory (§2.3) says; RJ/abort keep their raw codes even when `dicom-ul` has no enum value for them |
+| 4.3 / R1 | Verify leniency | **`read_pdu` rejects a whole A-ASSOCIATE-RQ/AC that contains any unknown variable item.** The lenient item walk is implemented as fallback and sets `lenient_note` instead of losing the contexts | Real-world peers do send private items |
+| 4.3 | Desync after a gap only | Also `EventKind::ProtocolError` when a synced direction meets an invalid header (or a malformed PDV); framing then rescans. `Desync` carries `bytes_discarded` as well | A peer bug must be visible, not silently skipped |
+| 4.3 | Resync on "a plausible header" | Resync looks into the body too: P-DATA needs a sane first PDV (length, odd PC ID, control ≤ 3), RQ/AC protocol version bit 0, RJ/release/abort exact length and field ranges | A header check alone locks onto stray bytes |
+| 4.4 | Direction `Unknown` | No `Unknown`: client = SYN sender, else A-ASSOCIATE-RQ sender, else the endpoint *not* on a DICOM port, else arbitrary with `ConnectionMeta::roles_guessed` | Request/response pairing needs two distinct directions on every connection |
+| 4.5 | Spill in `TraceStore` | `DimseDissector` spills on the pipeline thread to `TraceConfig::spill_dir`, as a Part-10 file (preamble, file meta, dataset bytes as captured, written via `.part` + rename); the store counts spilled bytes for the budget | The store lives on the UI thread, which must not write files |
+| 4.5 | Store creates the association from the first event | Batches carry a `ConnectionMeta` snapshot for every new/changed connection, ahead of its events; the store creates the connection from it (and from a bare event if a caller sends none) | Endpoints, mid-stream flag, gaps and close reason are transport facts the events don't carry |
+| 5 | `TraceEvent::association: AssociationId` | `TraceEvent::connection: ConnectionId` (one association per TCP connection); `EventId` is the index into `TraceStore::events()` | Same identity, P4-ready name |
+| 5 | `DatasetRef = InMemory \| Spilled` | `DatasetRef { storage, transfer_syntax, len, summary, parse_error }` | Summary tags for tables/filters; the bytes survive a failed parse |
+| 3.2 | — | `is_capture_file(path)` / `is_capture_magic` exported for the app's file-open routing (P1) | — |
+
+Left for later phases as planned: C-MOVE ↔ sub-association linking (P3; the
+C-STORE sub-operation's Move Originator fields are already decoded), live
+capture and the BPF filter builder (P2), exports (P3).
