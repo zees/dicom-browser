@@ -103,14 +103,26 @@ impl TraceViewer {
                 }
                 action = act;
             });
-        let clicked = table::show(
-            ui,
-            &self.store,
-            &self.index,
-            self.selected_event,
-            self.selected_connection.is_none(),
-            std::mem::take(&mut self.scroll_to_selected),
-        );
+        // The table gets exactly the area the panels leave; scrolled
+        // horizontally rather than widening the viewer when it is narrow.
+        let clicked = egui::CentralPanel::no_frame()
+            .show(ui, |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("trace_events_hscroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        table::show(
+                            ui,
+                            &self.store,
+                            &self.index,
+                            self.selected_event,
+                            self.selected_connection.is_none(),
+                            std::mem::take(&mut self.scroll_to_selected),
+                        )
+                    })
+                    .inner
+            })
+            .inner;
         if let Some(id) = clicked {
             self.selected_event = Some(id);
         }
@@ -203,7 +215,7 @@ impl TraceViewer {
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
                     .hint_text("Filter: AE title, IP, SOP class or instance UID, command")
-                    .desired_width(360.0),
+                    .desired_width((ui.available_width() - 140.0).clamp(120.0, 360.0)),
             );
             if !self.filter.is_empty() && ui.small_button("✕").clicked() {
                 self.filter.clear();

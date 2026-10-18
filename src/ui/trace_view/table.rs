@@ -39,6 +39,8 @@ pub(super) fn show(
     }
     let origin = store.events().first().map(|e| e.ts);
     let error = ui.visuals().error_fg_color;
+    // Fixed row height: cells truncate, never wrap.
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
     let mut clicked = None;
     let mut table = TableBuilder::new(ui)
         .id_salt("trace_events")
@@ -46,20 +48,20 @@ pub(super) fn show(
         .resizable(true)
         .sense(egui::Sense::click())
         .auto_shrink([false, false])
-        .column(Column::initial(48.0).at_least(36.0)) // #
-        .column(Column::initial(84.0).at_least(60.0)) // time
-        .column(Column::initial(64.0).at_least(40.0)) // Δt
-        .column(Column::initial(22.0).at_least(18.0)); // direction
+        .column(Column::initial(48.0).at_least(36.0).clip(true)) // #
+        .column(Column::initial(84.0).at_least(60.0).clip(true)) // time
+        .column(Column::initial(64.0).at_least(40.0).clip(true)) // Δt
+        .column(Column::initial(22.0).at_least(18.0).clip(true)); // direction
     if show_association {
-        table = table.column(Column::initial(150.0).at_least(60.0));
+        table = table.column(Column::initial(150.0).at_least(60.0).clip(true));
     }
     table = table
-        .column(Column::initial(150.0).at_least(80.0)) // operation
-        .column(Column::initial(54.0).at_least(40.0)) // message ID
-        .column(Column::initial(190.0).at_least(60.0)) // status
-        .column(Column::initial(200.0).at_least(60.0)) // SOP class
-        .column(Column::remainder().at_least(120.0)) // instance / info
-        .column(Column::initial(70.0).at_least(50.0)); // RTT
+        .column(Column::initial(150.0).at_least(80.0).clip(true)) // operation
+        .column(Column::initial(54.0).at_least(40.0).clip(true)) // message ID
+        .column(Column::initial(190.0).at_least(60.0).clip(true)) // status
+        .column(Column::initial(200.0).at_least(60.0).clip(true)) // SOP class
+        .column(Column::remainder().at_least(120.0).clip(true)) // instance / info
+        .column(Column::initial(70.0).at_least(50.0).clip(true)); // RTT
     if scroll_to_selected
         && let Some(row) = selected.and_then(|s| index.iter().position(|i| *i == s))
     {
@@ -194,7 +196,8 @@ pub(super) fn show(
                     }
                 });
                 row.col(|ui| {
-                    ui.label(details(&ev.kind));
+                    let text = details(&ev.kind);
+                    ui.label(&text).on_hover_text(text);
                 });
                 row.col(|ui| {
                     let tx = store

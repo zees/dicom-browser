@@ -91,7 +91,7 @@ impl DetailState {
                 }
             }
             _ => {
-                egui::ScrollArea::vertical()
+                egui::ScrollArea::both()
                     .id_salt("trace_detail_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| match &ev.kind {

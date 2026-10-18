@@ -34,6 +34,9 @@ pub(super) fn show(
                 let (title, color, note) = describe(ui, conn);
                 let a = conn.association();
                 let mut text = egui::text::LayoutJob::default();
+                // Wrap to the panel instead of widening it.
+                text.wrap.max_width = ui.available_width();
+                text.wrap.break_anywhere = true;
                 text.append(
                     &title,
                     0.0,
