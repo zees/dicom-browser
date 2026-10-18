@@ -1,36 +1,88 @@
-//! Prints the decoded DIMSE traffic of a capture file.
+//! Prints the decoded DIMSE traffic of a capture file, or of a live capture.
 //!
 //! `cargo run -p dicom-trace --example trace_dump -- capture.pcapng [port...]`
+//! `cargo run -p dicom-trace --example trace_dump -- --live <interface> <seconds> [bpf filter]`
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use dicom_trace::describe::{
     describe_abort, describe_reject, describe_status, pc_result_name, uid_name,
 };
 use dicom_trace::{
-    Budget, Direction, EventKind, PcapFileSource, TraceConfig, TraceStore, decode_all,
+    Budget, Direction, EventKind, LiveConfig, LiveSource, PcapFileSource, TraceConfig,
+    TraceSession, TraceStore, decode_all,
 };
 
-fn main() {
-    let mut args = std::env::args().skip(1);
-    let Some(path) = args.next() else {
-        eprintln!("usage: trace_dump <capture.pcap[ng]> [extra DICOM port...]");
-        std::process::exit(2);
-    };
-    let mut cfg = TraceConfig::default();
-    cfg.dicom_ports
-        .extend(args.filter_map(|p| p.parse::<u16>().ok()));
-    let mut src = PcapFileSource::open(Path::new(&path)).unwrap_or_else(|e| {
-        eprintln!("{path}: {e}");
-        std::process::exit(1);
-    });
-    let batch = decode_all(&mut src, cfg).unwrap_or_else(|e| {
-        eprintln!("{path}: {e}");
-        std::process::exit(1);
-    });
-    let mut store = TraceStore::new(Budget::default());
-    store.ingest(batch);
+fn fail(msg: impl std::fmt::Display) -> ! {
+    eprintln!("{msg}");
+    std::process::exit(1);
+}
 
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let store = match args.first().map(String::as_str) {
+        None => {
+            eprintln!(
+                "usage: trace_dump <capture.pcap[ng]> [extra DICOM port...]\n       \
+                 trace_dump --live <interface> <seconds> [bpf filter]"
+            );
+            std::process::exit(2);
+        }
+        Some("--live") => live(&args[1..]),
+        Some(path) => {
+            let mut cfg = TraceConfig::default();
+            cfg.dicom_ports
+                .extend(args[1..].iter().filter_map(|p| p.parse::<u16>().ok()));
+            let mut src = PcapFileSource::open(Path::new(path)).unwrap_or_else(|e| fail(e));
+            let batch = decode_all(&mut src, cfg).unwrap_or_else(|e| fail(e));
+            let mut store = TraceStore::new(Budget::default());
+            store.ingest(batch);
+            store
+        }
+    };
+    print(&store);
+}
+
+fn live(args: &[String]) -> TraceStore {
+    let (Some(interface), Some(secs)) = (args.first(), args.get(1).and_then(|s| s.parse().ok()))
+    else {
+        fail("--live needs <interface> <seconds>");
+    };
+    let cfg = LiveConfig {
+        interface: interface.clone(),
+        filter: args.get(2).cloned().unwrap_or_default(),
+    };
+    let (source, warnings) = LiveSource::open(&cfg).unwrap_or_else(|e| fail(e));
+    for w in warnings {
+        eprintln!("warning: {w}");
+    }
+    eprintln!("capturing on {interface} for {secs} s…");
+    let (mut handle, rx) =
+        TraceSession::start(Box::new(source), TraceConfig::default()).unwrap_or_else(|e| fail(e));
+    let mut store = TraceStore::new(Budget::default());
+    let until = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if Instant::now() >= until {
+            handle.request_stop();
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(batch) => {
+                let done = batch.finished;
+                store.ingest(batch);
+                if done {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    handle.stop();
+    store
+}
+
+fn print(store: &TraceStore) {
     println!("{:?}", store.pipeline_stats());
     for conn in store.connections() {
         let a = conn.association();

@@ -1,7 +1,7 @@
-//! Packet sources: where raw link-layer frames come from.
-//!
-//! P0 has capture files only ([`PcapFileSource`]); live capture (plan-65 §6)
-//! is another implementation of [`PacketSource`].
+//! Packet sources: where raw link-layer frames come from — capture files
+//! ([`PcapFileSource`]) and live interfaces ([`live::LiveSource`]).
+
+pub mod live;
 
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
@@ -54,11 +54,25 @@ pub enum SourceError {
     NotACapture,
     #[error("malformed capture file: {0}")]
     Format(String),
+    #[error("live capture failed: {0}")]
+    Live(String),
+}
+
+pub enum Next {
+    Packet(RawPacket),
+    /// Nothing arrived within the source's poll interval (live capture).
+    Idle,
+    /// End of file, or the capture stopped.
+    End,
 }
 
 pub trait PacketSource: Send {
-    /// `Ok(None)` = end of file / stopped.
-    fn next_packet(&mut self) -> Result<Option<RawPacket>, SourceError>;
+    fn next(&mut self) -> Result<Next, SourceError>;
+
+    /// Packets lost before they reached the pipeline (live capture).
+    fn dropped(&self) -> u64 {
+        0
+    }
 }
 
 /// pcap (micro- and nanosecond, both byte orders) and pcapng magic numbers.
@@ -168,7 +182,17 @@ fn scale_ts(raw: u64, tsresol: u8) -> Duration {
 }
 
 impl PacketSource for PcapFileSource {
-    fn next_packet(&mut self) -> Result<Option<RawPacket>, SourceError> {
+    fn next(&mut self) -> Result<Next, SourceError> {
+        Ok(match self.next_packet()? {
+            Some(p) => Next::Packet(p),
+            None => Next::End,
+        })
+    }
+}
+
+impl PcapFileSource {
+    /// `Ok(None)` at the end of the file.
+    pub fn next_packet(&mut self) -> Result<Option<RawPacket>, SourceError> {
         match &mut self.reader {
             Reader::Pcap(r) => {
                 let linktype = Linktype(r.header().datalink.into());

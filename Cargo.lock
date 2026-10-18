@@ -1205,10 +1205,13 @@ dependencies = [
  "dicom-transfer-syntax-registry",
  "dicom-ul",
  "etherparse",
+ "libc",
+ "libloading",
  "log",
  "pcap-file",
  "tempfile",
  "thiserror 2.0.20",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

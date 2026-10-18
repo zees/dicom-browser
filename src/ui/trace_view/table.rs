@@ -17,6 +17,8 @@ pub(super) fn show(
     selected: Option<EventId>,
     show_association: bool,
     scroll_to_selected: bool,
+    // Keep the newest rows in view (a running live capture).
+    follow: bool,
 ) -> Option<EventId> {
     if index.is_empty() {
         ui.centered_and_justified(|ui| {
@@ -47,6 +49,7 @@ pub(super) fn show(
         .striped(true)
         .resizable(true)
         .sense(egui::Sense::click())
+        .stick_to_bottom(follow)
         .auto_shrink([false, false])
         .column(Column::initial(48.0).at_least(36.0).clip(true)) // #
         .column(Column::initial(84.0).at_least(60.0).clip(true)) // time

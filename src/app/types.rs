@@ -76,6 +76,18 @@ pub(super) enum TaskResult {
         tab_id: TabId,
         batch: Box<dicom_trace::EventBatch>,
     },
+    /// Whether live capture can work (startup probe, *Check again*).
+    TraceLiveProbed(dicom_trace::LiveAvailability),
+    /// A live capture is running; libpcap's warnings.
+    TraceLiveStarted {
+        tab_id: TabId,
+        warnings: Vec<String>,
+    },
+    /// A live capture could not start; actionable message.
+    TraceLiveFailed {
+        tab_id: TabId,
+        message: String,
+    },
     ExternalOpenPaths {
         paths: Vec<std::path::PathBuf>,
         focus: bool,

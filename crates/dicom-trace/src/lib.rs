@@ -10,6 +10,8 @@
 //! forwards [`EventBatch`]es. Ported from the archived stand-alone
 //! `dicom-trace` with the plan-65 §2.2 defects fixed.
 
+#![deny(unsafe_code)]
+
 pub mod describe;
 mod dimse;
 pub mod model;
@@ -23,7 +25,10 @@ pub use model::*;
 pub use pipeline::{
     DEFAULT_DICOM_PORTS, Pipeline, TraceConfig, TraceHandle, TraceSession, decode_all,
 };
-pub use source::{Linktype, PacketSource, PcapFileSource, RawPacket, SourceError, is_capture_file};
+pub use source::live::{self, LiveAvailability, LiveConfig, LiveSource};
+pub use source::{
+    Linktype, Next, PacketSource, PcapFileSource, RawPacket, SourceError, is_capture_file,
+};
 pub use store::{
     Association, AssociationState, Budget, Connection, ConnectionBody, TraceStore, Transaction,
     TxId,

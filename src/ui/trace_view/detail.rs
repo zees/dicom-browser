@@ -13,7 +13,7 @@ use dicom_trace::{
     AssociateAc, AssociateRq, DatasetStorage, DimseMessage, DimseOp, Direction, EventId, EventKind,
     NegotiatedContext, TraceEvent, TraceStore, UserInfo,
 };
-use egui::{Color32, RichText};
+use egui::RichText;
 
 use super::{TraceAction, clock, status_color, uid_label};
 use crate::ui::attribute_editor::AttributeEditorDialog;
@@ -69,6 +69,8 @@ impl DetailState {
                 ui.add_enabled_ui(m.dataset.is_some(), |ui| {
                     ui.selectable_value(&mut self.view, View::Dataset, "Dataset");
                 });
+                ui.separator();
+                instance_buttons(ui, m, &mut action);
             });
         }
         ui.separator();
@@ -99,7 +101,7 @@ impl DetailState {
                             self.negotiation(ui, store, ev);
                         }
                         EventKind::Dimse(m) => {
-                            dimse_summary(ui, store, ev, m, &mut select, &mut action);
+                            dimse_summary(ui, store, ev, m, &mut select);
                         }
                         other => simple_summary(ui, other),
                     });
@@ -111,22 +113,35 @@ impl DetailState {
     fn load(&mut self, id: EventId, m: &DimseMessage, view: View) {
         self.loaded = Some((id, view));
         self.load_error = None;
-        let result = match view {
-            View::Dataset => m.dataset.as_ref().map(|ds| {
-                ds.load().map(|obj| {
-                    let ts = uid_name(&ds.transfer_syntax).unwrap_or(&ds.transfer_syntax);
-                    (format!("Dataset of #{} {} — {ts}", id.0, m.op.name()), obj)
-                })
+        let outcome = match (view, &m.dataset) {
+            (View::Dataset, None) => {
+                self.load_error = Some("This message has no dataset.".to_owned());
+                return;
+            }
+            (View::Dataset, Some(ds)) => {
+                let ts = uid_name(&ds.transfer_syntax).unwrap_or(&ds.transfer_syntax);
+                let title = format!("Dataset of #{} {} — {ts}", id.0, m.op.name());
+                // With a file meta behind the tree, Pixel Data renders; a
+                // dataset without SOP UIDs (a query) falls back to the tree.
+                let c = &m.command;
+                match ds.load_file(
+                    c.affected_sop_class.as_deref(),
+                    c.affected_sop_instance.as_deref(),
+                ) {
+                    Ok(file) => {
+                        self.editor.view_file_object(title, file);
+                        Ok(())
+                    }
+                    Err(_) => ds.load().map(|obj| self.editor.view_dataset(title, &obj)),
+                }
+            }
+            _ => m.command_object().map(|obj| {
+                let title = format!("Command set of #{} {}", id.0, m.op.name());
+                self.editor.view_dataset(title, &obj)
             }),
-            _ => Some(
-                m.command_object()
-                    .map(|obj| (format!("Command set of #{} {}", id.0, m.op.name()), obj)),
-            ),
         };
-        match result {
-            Some(Ok((title, obj))) => self.editor.view_dataset(title, &obj),
-            Some(Err(e)) => self.load_error = Some(format!("Could not parse: {e}")),
-            None => self.load_error = Some("This message has no dataset.".to_owned()),
+        if let Err(e) = outcome {
+            self.load_error = Some(format!("Could not parse: {e}"));
         }
     }
 
@@ -463,7 +478,6 @@ fn dimse_summary(
     ev: &TraceEvent,
     m: &DimseMessage,
     select: &mut Option<EventId>,
-    action: &mut Option<TraceAction>,
 ) {
     let assoc = store.connection(ev.connection).map(|c| c.association());
     let error = ui.visuals().error_fg_color;
@@ -654,41 +668,47 @@ fn dimse_summary(
         }
         None => {}
     }
+}
 
-    if m.op == DimseOp::CStoreRq
-        && let Some(ds) = &m.dataset
-    {
-        ui.add_space(6.0);
-        match &ds.storage {
-            DatasetStorage::Spilled(path) => {
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("Open in browser")
-                        .on_hover_text("Open the captured instance like any other DICOM file")
-                        .clicked()
-                    {
-                        *action = Some(TraceAction::OpenInstance(path.clone()));
-                    }
-                    if ui.button("Save as…").clicked() {
-                        let name = m
-                            .command
-                            .affected_sop_instance
-                            .as_deref()
-                            .unwrap_or("instance");
-                        *action = Some(TraceAction::SaveInstance {
-                            path: path.clone(),
-                            suggested_name: format!("{name}.dcm"),
-                        });
-                    }
+/// *Open in browser* / *Save as…* for a captured C-STORE instance, or why
+/// there is none. Shown in the sub-tab row, so every view has it.
+fn instance_buttons(ui: &mut egui::Ui, m: &DimseMessage, action: &mut Option<TraceAction>) {
+    if m.op != DimseOp::CStoreRq {
+        return;
+    }
+    let note = |ui: &mut egui::Ui, text: &str| {
+        ui.label(
+            RichText::new(text)
+                .italics()
+                .color(ui.visuals().weak_text_color()),
+        );
+    };
+    match m.dataset.as_ref().map(|d| &d.storage) {
+        Some(DatasetStorage::Spilled(path)) => {
+            if ui
+                .button("Open in browser")
+                .on_hover_text("Open the captured instance like any other DICOM file")
+                .clicked()
+            {
+                *action = Some(TraceAction::OpenInstance(path.clone()));
+            }
+            if ui.button("Save as…").clicked() {
+                let name = m
+                    .command
+                    .affected_sop_instance
+                    .as_deref()
+                    .unwrap_or("instance");
+                *action = Some(TraceAction::SaveInstance {
+                    path: path.clone(),
+                    suggested_name: format!("{name}.dcm"),
                 });
             }
-            DatasetStorage::InMemory(_) => {
-                ui.label(
-                    RichText::new("The instance could not be written to the temporary directory; see the log.")
-                        .color(Color32::GRAY),
-                );
-            }
         }
+        Some(DatasetStorage::InMemory(_)) => note(
+            ui,
+            "Instance not written to the temporary folder (see the log); only the Dataset view is available",
+        ),
+        None => note(ui, "The instance's dataset is not in the capture"),
     }
 }
 

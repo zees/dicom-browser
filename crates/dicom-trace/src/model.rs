@@ -7,7 +7,8 @@ use std::time::SystemTime;
 
 use dicom_core::Tag;
 use dicom_encoding::TransferSyntaxIndex as _;
-use dicom_object::InMemDicomObject;
+use dicom_object::meta::FileMetaTableBuilder;
+use dicom_object::{FileDicomObject, InMemDicomObject};
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 
 /// One TCP connection, numbered by the pipeline in the order it was first seen.
@@ -292,6 +293,29 @@ impl DatasetRef {
                 .map(|f| f.into_inner())
                 .map_err(|e| e.to_string()),
         }
+    }
+
+    /// Parses the dataset as a file object, for consumers that need a file
+    /// meta group (pixel decoding needs the transfer syntax). The spill file
+    /// is read as is; otherwise the meta is built from the transfer syntax
+    /// and the SOP UIDs (the dataset's own, else the command's `sop_class` /
+    /// `sop_instance`).
+    pub fn load_file(
+        &self,
+        sop_class: Option<&str>,
+        sop_instance: Option<&str>,
+    ) -> Result<FileDicomObject<InMemDicomObject>, String> {
+        if let DatasetStorage::Spilled(path) = &self.storage {
+            return dicom_object::open_file(path).map_err(|e| e.to_string());
+        }
+        let mut meta = FileMetaTableBuilder::new().transfer_syntax(self.transfer_syntax.as_str());
+        if let Some(c) = sop_class {
+            meta = meta.media_storage_sop_class_uid(c);
+        }
+        if let Some(i) = sop_instance {
+            meta = meta.media_storage_sop_instance_uid(i);
+        }
+        self.load()?.with_meta(meta).map_err(|e| e.to_string())
     }
 }
 

@@ -22,6 +22,9 @@ pub struct AttributeEditorDialog {
     pub file: Option<DicomFileState>,
     view_tree: Option<Vec<AttrNode>>,
     view_title: Option<String>,
+    /// The object behind `view_tree`, when there is one: pixel decoding
+    /// needs its file meta (transfer syntax).
+    view_file: Option<DefaultDicomObject>,
     read_only: bool,
     selected_tag: Option<dicom_core::Tag>,
     status_msg: Option<(String, bool)>,
@@ -108,6 +111,13 @@ impl AttributeEditorDialog {
         self.view_title = Some(title);
         self.read_only = true;
         self.open = true;
+    }
+
+    /// Like [`Self::view_dataset`], for a dataset that has a file meta group
+    /// (shown without it): *Pixel Data* can then be rendered.
+    pub fn view_file_object(&mut self, title: String, obj: DefaultDicomObject) {
+        self.view_dataset(title, &obj);
+        self.view_file = Some(obj);
     }
 
     pub fn has_content(&self) -> bool {

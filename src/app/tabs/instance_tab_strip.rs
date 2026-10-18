@@ -44,8 +44,12 @@ pub(in crate::app) enum TabAction {
     PhantomPreview(Box<crate::model::phantom::PhantomRecipe>),
     /// Render a phantom and export it as DICOM (plan-58 §7).
     PhantomExport(Box<crate::ui::phantom_tab::PhantomExportRequest>),
-    /// A trace tab's *Open in browser* / *Save as…* (plan-65).
-    Trace(crate::ui::trace_view::TraceAction),
+    /// A trace tab's request: *Open in browser*, *Save as…*, start/stop a
+    /// live capture (plan-65).
+    Trace {
+        tab_idx: usize,
+        action: crate::ui::trace_view::TraceAction,
+    },
     StartDelete {
         tab_idx: usize,
         request: crate::ui::delete_tab::ConfirmedDelete,
@@ -722,7 +726,7 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         TabContent::ExtractData { .. } => false,
         TabContent::CreateZip { .. } => false,
         TabContent::Phantom { .. } => false,
-        TabContent::Trace { viewer, .. } => !viewer.store.finished(),
+        TabContent::Trace { viewer, .. } => viewer.busy(),
         TabContent::Anonymize { .. } => false,
         TabContent::Delete { .. } => false,
         TabContent::DoseReference { loading, .. } => *loading,
@@ -775,7 +779,7 @@ fn tab_hover_base(tab: &ViewerTab) -> String {
         TabContent::ExtractData { viewer } => viewer.context_label.clone(),
         TabContent::CreateZip { viewer } => viewer.context_label.clone(),
         TabContent::Phantom { viewer } => viewer.context_label(),
-        TabContent::Trace { viewer, .. } => viewer.source().display().to_string(),
+        TabContent::Trace { viewer, .. } => viewer.title(),
         TabContent::Anonymize { viewer, .. } => viewer.context_label.clone(),
         TabContent::Delete { viewer, .. } => viewer.context_label.clone(),
         TabContent::DoseReference { sop_uid, .. } => sop_uid.clone(),

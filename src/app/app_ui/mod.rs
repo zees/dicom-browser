@@ -134,6 +134,7 @@ impl eframe::App for DicomBrowserApp {
                     });
                     self.show_actions_menu(ui, &mut menu_tree_actions);
                     ui.menu_button("Tools", |ui| {
+                        self.reprobe_trace_if_stale();
                         if ui.button("Lookup Attribute...").clicked() {
                             self.attribute_lookup_dialog.open();
                             ui.close();
@@ -160,6 +161,7 @@ impl eframe::App for DicomBrowserApp {
                                 }
                                 ui.close();
                             }
+                            self.live_capture_menu_item(ui);
                         });
                     });
                     ui.menu_button("FHIR", |ui| {

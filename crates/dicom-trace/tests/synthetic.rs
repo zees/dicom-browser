@@ -286,6 +286,18 @@ fn store_split_across_pdvs_and_pdus_is_spilled() {
             .to_owned()
     };
     assert_eq!(sop(&ds.load().unwrap()), "1.2.3.100");
+    // With a file meta built from the negotiation, for pixel decoding.
+    let file = ds.load_file(Some(CT_STORAGE), Some("1.2.3.100")).unwrap();
+    assert_eq!(
+        file.meta().transfer_syntax().trim_end_matches('\0'),
+        EXPLICIT
+    );
+    assert_eq!(
+        file.meta()
+            .media_storage_sop_instance_uid()
+            .trim_end_matches('\0'),
+        "1.2.3.100"
+    );
     let cmd = m.command_object().unwrap();
     assert_eq!(
         cmd.element(Tag(0, 0x0100))

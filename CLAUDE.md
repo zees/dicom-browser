@@ -37,7 +37,9 @@ the UI thread on network/disk.
   pcap/pcapng source, TCP reassembly, DIMSE dissection, `TraceStore`. **No
   egui** (dicom-rs is allowed: PDU and dataset decoding are its job). Tests run
   on synthetic captures (`tests/common/`); `examples/trace_dump.rs` prints a
-  capture's decoded traffic.
+  capture's decoded traffic. libpcap/Npcap is loaded at runtime (never linked):
+  `source/live/ffi.rs` is the crate's only `unsafe` code (`#![deny(unsafe_code)]`
+  elsewhere) — keep it that way.
 
 ## Invariants (bugs live here)
 

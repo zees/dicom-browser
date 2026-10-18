@@ -114,6 +114,13 @@ pub struct DicomBrowserApp {
     /// For workers started where no frame's context is at hand (a capture
     /// file opened by drag & drop), so they can still wake the UI.
     egui_ctx: egui::Context,
+    /// DICOM Trace live capture (plan-65 §6.3): `None` until the startup
+    /// probe answers.
+    trace_live: Option<dicom_trace::LiveAvailability>,
+    /// A probe is running, and when the last one started (retries are
+    /// throttled).
+    trace_probe: Option<std::time::Instant>,
+    trace_probe_running: bool,
 
     // Per-tab state kept across frames: buffered streamed frames, pending
     // `SeriesViewerDone`s, workspace MPR settings waiting for their data.
@@ -388,6 +395,9 @@ impl DicomBrowserApp {
             task_rx,
             task_tx,
             egui_ctx: cc.egui_ctx.clone(),
+            trace_live: None,
+            trace_probe: None,
+            trace_probe_running: false,
             tab_pending: tab_ids::PendingTabState::default(),
             query_checkin_secs: app_settings.query_checkin_secs,
             download_store_layout: app_settings.download_store_layout,
@@ -468,9 +478,15 @@ impl DicomBrowserApp {
         };
 
         if let Some(path) = preload_file {
-            app.open_local_instance_file(std::path::PathBuf::from(path));
-            app.status = "File opened for viewing.".to_owned();
+            let path = std::path::PathBuf::from(path);
+            if trace_worker::is_capture_file(&path) {
+                app.open_trace_file(path);
+            } else {
+                app.open_local_instance_file(path);
+                app.status = "File opened for viewing.".to_owned();
+            }
         }
+        app.start_trace_probe();
 
         if show_browser {
             // Reconnect every restored tab; only the active one records a

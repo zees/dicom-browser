@@ -99,6 +99,13 @@ impl DicomBrowserApp {
             };
             match result {
                 TaskResult::TraceBatch { tab_id, batch } => self.on_trace_batch(tab_id, *batch),
+                TaskResult::TraceLiveProbed(a) => self.on_trace_live_probed(a),
+                TaskResult::TraceLiveStarted { tab_id, warnings } => {
+                    self.on_trace_live_started(tab_id, warnings)
+                }
+                TaskResult::TraceLiveFailed { tab_id, message } => {
+                    self.on_trace_live_failed(tab_id, message)
+                }
                 TaskResult::ExternalOpenPaths { paths, focus } => {
                     self.on_external_open_paths(paths, focus, ui)
                 }

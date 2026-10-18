@@ -1,6 +1,6 @@
 # Plan 65 — DICOM Trace: passive DICOM connection debugger
 
-Status: **P0 and P1 implemented** (see §12, §13); P2–P4 open. Brings the core of the stand-alone `dicom-trace` sniffer
+Status: **P0–P2 implemented** (see §12–§14); P3–P4 open. Brings the core of the stand-alone `dicom-trace` sniffer
 (`/mnt/data/dev/forgejo/dicom-trace`, same author, AGPL) into this repository as a
 tool for debugging DICOM connections *between any two systems* (modality → PACS,
 TPS → archive, …), not only the browser's own. `dicom-trace` is archived once this
@@ -785,3 +785,45 @@ Decisions:
   statuses, rejections, aborts, gaps, decoding problems, rejected contexts);
   the detail pane links each response to its request.
 - C-MOVE sub-association nesting and connection-name tags remain P3.
+
+---
+
+## 14. P2 implementation notes
+
+Crate (`crates/dicom-trace/src/source/`):
+
+| Path | Role |
+|---|---|
+| `live/ffi.rs` | The only `unsafe` module (the crate is `#![deny(unsafe_code)]`). `PcapLib` (load, symbols, `pcap_init` UTF-8, `interfaces`, `check_filter` on a dead handle, `open`), `PcapHandle` (`Send`, not `Sync`; poll-based read on unix, read timeout on Windows; `stats`; close on drop). Layout and `sockaddr` tests per target; a load/list/compile test that is a no-op without libpcap |
+| `live/mod.rs` | `library()` (success cached in a `OnceLock`, failures retried after 5 s), `probe()` → `LiveAvailability`, `rights_hint`/`setcap_command`, `build_filter`, `parse_ports`, `check_filter`, activation error mapping, and `LiveSource` (opens the interface **on its capture thread**, bounded channel of 8192 packets, counts our drops and `pcap_stats` kernel/interface drops) |
+| `mod.rs` | `PacketSource::next() -> Next { Packet, Idle, End }` and `dropped()`: a quiet interface yields `Idle` every 100 ms, so *Stop* and batching stay responsive |
+
+App: *Tools ▸ DICOM Trace ▸ Live Capture…* (gated by the startup probe,
+re-probed when the Tools menu opens, at most every 5 s), a live trace tab with
+the setup bar (`ui/trace_view/live.rs`): interface picker, hosts, ports, the
+generated filter with *Edit* and inline validation, Start/Stop, the
+`NeedsRights` guidance with *Copy command* and *Check again*. The fields
+persist as `AppSettings::trace_live`. Opening the interface happens on the
+forwarder thread; failures come back as `TaskResult::TraceLiveFailed` with
+the actionable message. *Stop* drops the worker's `CancelOnDrop`; the
+forwarder then asks the pipeline to stop (`TraceHandle::request_stop`) and
+keeps relaying until the final batch, so streams are flushed. A running
+capture keeps the table scrolled to the newest row. *Start new capture* in a
+stopped tab clears it and uses a fresh spill directory. A capture file given
+on the command line now opens as a trace tab too.
+
+Verified on Linux without root: in a user+network namespace (`unshare -rn`,
+which grants `CAP_NET_RAW` on a private loopback) `trace_dump --live lo` and
+the `#[ignore]`d `tests/live_e2e.rs` capture and decode dcmtk echo/store
+sessions. The Windows code paths (`GetSystemDirectoryW`, `load_with_flags`,
+the 32-bit `timeval`, the long `pcap_stat`) compile and pass clippy for
+`x86_64-pc-windows-gnu`; running them needs a Windows machine with Npcap.
+
+Differences from §6:
+
+- The plan's `LiveSource` holds a separate raw-packet spill for pcapng export;
+  that comes with the exports (P3).
+- Opening rights on Windows can't be probed; an admin-only Npcap surfaces at
+  *Start* with the §6.1.3 message.
+- Budget: reaching it stops the capture (the store refuses further events and
+  the app drops the worker), as for files.

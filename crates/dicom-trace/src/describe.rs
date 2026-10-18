@@ -76,7 +76,9 @@ pub fn describe_status(op: DimseOp, code: u16) -> StatusInfo {
         ),
         0xA700..=0xA7FF => (Failure, "Refused: out of resources"),
         0xA801 => (Failure, "Refused: move destination unknown"),
-        0xA900 if req != DimseOp::CStoreRq => (Failure, "Error: identifier does not match SOP class"),
+        0xA900 if req != DimseOp::CStoreRq => {
+            (Failure, "Error: identifier does not match SOP class")
+        }
         0xA900..=0xA9FF => (Failure, "Error: data set does not match SOP class"),
         0xC000..=0xCFFF => (Failure, "Error: cannot understand / unable to process"),
         _ => (Failure, "Failure (unknown status code)"),

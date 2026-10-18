@@ -17,7 +17,7 @@ use crate::model::{
     PipelineStats, TraceEvent,
 };
 use crate::reassembly::{ReassemblyConfig, StreamEvent, StreamId, TcpReassembler, slice_tcp};
-use crate::source::{PacketSource, RawPacket};
+use crate::source::{Next, PacketSource, RawPacket};
 use crate::spill::Spill;
 
 /// Ports on which a stream joined mid-stream is assumed to carry DIMSE.
@@ -416,9 +416,14 @@ pub fn decode_all(
     cfg: TraceConfig,
 ) -> Result<EventBatch, crate::SourceError> {
     let mut p = Pipeline::new(cfg);
-    while let Some(packet) = source.next_packet()? {
-        p.push(&packet);
+    loop {
+        match source.next()? {
+            Next::Packet(packet) => p.push(&packet),
+            Next::Idle => {}
+            Next::End => break,
+        }
     }
+    p.set_dropped_packets(source.dropped());
     p.finish();
     let mut batch = p.take_batch();
     batch.finished = true;
@@ -437,6 +442,12 @@ pub struct TraceHandle {
 }
 
 impl TraceHandle {
+    /// Asks the pipeline to stop without waiting: it flushes and sends a
+    /// final batch, which the receiver should keep draining for.
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
     /// Stops the pipeline and joins the thread. A final batch is sent if the
     /// channel has room for it.
     pub fn stop(&mut self) {
@@ -482,14 +493,16 @@ impl TraceSession {
                     if stop_thread.load(Ordering::Relaxed) {
                         break;
                     }
-                    match source.next_packet() {
-                        Ok(Some(packet)) => p.push(&packet),
-                        Ok(None) => break,
+                    match source.next() {
+                        Ok(Next::Packet(packet)) => p.push(&packet),
+                        Ok(Next::Idle) => {}
+                        Ok(Next::End) => break,
                         Err(e) => {
                             error = Some(e.to_string());
                             break;
                         }
                     }
+                    p.set_dropped_packets(source.dropped());
                     let due =
                         last_send.elapsed() >= BATCH_INTERVAL || p.events.len() >= BATCH_MAX_EVENTS;
                     if due && p.has_output() {

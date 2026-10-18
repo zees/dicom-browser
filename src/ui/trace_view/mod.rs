@@ -3,6 +3,7 @@
 //! `app::trace_worker`, and datasets are parsed through `dicom_trace`.
 
 mod detail;
+mod live;
 mod sidebar;
 mod table;
 
@@ -10,10 +11,15 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use dicom_trace::describe::{StatusCategory, describe_status};
-use dicom_trace::{Budget, ConnectionId, EventBatch, EventId, EventKind, TraceEvent, TraceStore};
+use dicom_trace::{
+    Budget, ConnectionId, EventBatch, EventId, EventKind, LiveAvailability, LiveConfig, TraceEvent,
+    TraceStore,
+};
 use egui::{Color32, RichText};
 
 use self::detail::DetailState;
+use self::live::{LiveState, Phase};
+use crate::config::TraceLiveSettings;
 
 /// What the tab asks the app to do.
 pub enum TraceAction {
@@ -24,6 +30,20 @@ pub enum TraceAction {
         path: PathBuf,
         suggested_name: String,
     },
+    /// Start a live capture into this tab, replacing what it shows.
+    StartLive {
+        config: LiveConfig,
+        /// The toolbar fields, to persist.
+        remember: TraceLiveSettings,
+    },
+    StopLive,
+    /// Check again whether libpcap/Npcap and capture rights are there.
+    Reprobe,
+}
+
+enum Source {
+    File(PathBuf),
+    Live(Box<LiveState>),
 }
 
 /// What the cached filtered index was built from.
@@ -36,7 +56,7 @@ struct IndexKey {
 
 pub struct TraceViewer {
     pub store: TraceStore,
-    source: PathBuf,
+    source: Source,
     selected_connection: Option<ConnectionId>,
     selected_event: Option<EventId>,
     filter: String,
@@ -52,6 +72,24 @@ pub struct TraceViewer {
 
 impl TraceViewer {
     pub fn new(source: PathBuf) -> Self {
+        Self::with_source(Source::File(source))
+    }
+
+    /// A live-capture tab, starting at its setup bar. `availability` is
+    /// `None` while the startup probe is still running.
+    pub fn new_live(
+        availability: Option<LiveAvailability>,
+        saved: &TraceLiveSettings,
+        default_ports: String,
+    ) -> Self {
+        Self::with_source(Source::Live(Box::new(LiveState::new(
+            availability,
+            saved,
+            default_ports,
+        ))))
+    }
+
+    fn with_source(source: Source) -> Self {
         Self {
             store: TraceStore::new(Budget::default()),
             source,
@@ -67,17 +105,83 @@ impl TraceViewer {
         }
     }
 
-    pub fn source(&self) -> &Path {
-        &self.source
+    /// The capture file, `None` for a live capture.
+    pub fn source(&self) -> Option<&Path> {
+        match &self.source {
+            Source::File(p) => Some(p),
+            Source::Live(_) => None,
+        }
+    }
+
+    pub fn is_live(&self) -> bool {
+        matches!(self.source, Source::Live(_))
+    }
+
+    /// File path, or the interface of a live capture.
+    pub fn title(&self) -> String {
+        match &self.source {
+            Source::File(p) => p.display().to_string(),
+            Source::Live(l) => match &l.running_on {
+                Some((dev, _)) => format!("live capture on {dev}"),
+                None => "live capture".to_owned(),
+            },
+        }
+    }
+
+    /// Decoding a file, or capturing.
+    pub fn busy(&self) -> bool {
+        match &self.source {
+            Source::File(_) => !self.store.finished(),
+            Source::Live(l) => l.busy(),
+        }
+    }
+
+    pub fn set_live_availability(&mut self, a: LiveAvailability) {
+        if let Source::Live(l) = &mut self.source {
+            l.set_availability(a);
+        }
+    }
+
+    /// The capture is running; replaces what the tab showed before.
+    pub fn live_started(&mut self, warnings: Vec<String>) {
+        if let Source::Live(l) = &mut self.source {
+            l.started(warnings);
+        }
+    }
+
+    pub fn live_failed(&mut self, message: String) {
+        if let Source::Live(l) = &mut self.source {
+            l.failed(message);
+        }
+    }
+
+    /// Clears the trace for a new capture.
+    pub fn reset(&mut self) {
+        self.store = TraceStore::new(Budget::default());
+        self.selected_connection = None;
+        self.selected_event = None;
+        self.index.clear();
+        self.index_key = None;
+        self.indexed_upto = 0;
+        self.detail = DetailState::default();
     }
 
     /// Applies a pipeline batch. `false` once the event budget is spent.
     pub fn ingest(&mut self, batch: EventBatch) -> bool {
-        self.store.ingest(batch)
+        let finished = batch.finished;
+        let ok = self.store.ingest(batch);
+        if finished && let Source::Live(l) = &mut self.source {
+            l.phase = Phase::Stopped;
+        }
+        ok
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<TraceAction> {
         let mut action = None;
+        if let Source::Live(l) = &mut self.source {
+            action = l.show(ui);
+            ui.separator();
+        }
         self.show_toolbar(ui);
         ui.separator();
         self.refresh_index();
@@ -101,8 +205,11 @@ impl TraceViewer {
                 if let Some(id) = select {
                     self.select_event(id);
                 }
-                action = act;
+                if act.is_some() {
+                    action = act;
+                }
             });
+        let follow = matches!(&self.source, Source::Live(l) if l.phase == Phase::Running);
         // The table gets exactly the area the panels leave; scrolled
         // horizontally rather than widening the viewer when it is narrow.
         let clicked = egui::CentralPanel::no_frame()
@@ -118,6 +225,7 @@ impl TraceViewer {
                             self.selected_event,
                             self.selected_connection.is_none(),
                             std::mem::take(&mut self.scroll_to_selected),
+                            follow,
                         )
                     })
                     .inner
@@ -152,17 +260,21 @@ impl TraceViewer {
         let s = store.stats();
         let warn = ui.visuals().warn_fg_color;
         let error = ui.visuals().error_fg_color;
+        let busy = self.busy();
+        let live = self.is_live();
         ui.horizontal_wrapped(|ui| {
-            let name = self
-                .source
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let name = match self.source() {
+                Some(p) => p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                None => "Live capture".to_owned(),
+            };
             ui.label(RichText::new(name).strong())
-                .on_hover_text(self.source.display().to_string());
-            if !store.finished() {
+                .on_hover_text(self.title());
+            if busy {
                 ui.add(egui::Spinner::new());
-                ui.label("decoding…");
+                ui.label(if live { "capturing…" } else { "decoding…" });
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(100));
             }
@@ -199,7 +311,7 @@ impl TraceViewer {
                 ));
             }
             if let Some(e) = store.error() {
-                ui.label(RichText::new(format!("Capture file error: {e}")).color(error));
+                ui.label(RichText::new(format!("Capture error: {e}")).color(error));
             }
             if store.budget_exceeded() {
                 ui.label(
