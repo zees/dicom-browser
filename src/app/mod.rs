@@ -45,6 +45,7 @@ mod tabs;
 mod task_handler;
 pub(crate) mod temp_dir;
 mod tls_prompt;
+mod trace_worker;
 mod trans_move;
 mod trans_move_worker;
 mod tree_actions;
@@ -110,6 +111,9 @@ pub struct DicomBrowserApp {
     // Channel for receiving background task results
     task_rx: Receiver<TaskResult>,
     task_tx: mpsc::Sender<TaskResult>,
+    /// For workers started where no frame's context is at hand (a capture
+    /// file opened by drag & drop), so they can still wake the UI.
+    egui_ctx: egui::Context,
 
     // Per-tab state kept across frames: buffered streamed frames, pending
     // `SeriesViewerDone`s, workspace MPR settings waiting for their data.
@@ -383,6 +387,7 @@ impl DicomBrowserApp {
             tab_bar_position: AppSettings::load_or_default().tab_bar_position,
             task_rx,
             task_tx,
+            egui_ctx: cc.egui_ctx.clone(),
             tab_pending: tab_ids::PendingTabState::default(),
             query_checkin_secs: app_settings.query_checkin_secs,
             download_store_layout: app_settings.download_store_layout,

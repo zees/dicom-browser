@@ -6,6 +6,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use dicom_core::Tag;
+use dicom_encoding::TransferSyntaxIndex as _;
+use dicom_object::InMemDicomObject;
+use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 
 /// One TCP connection, numbered by the pipeline in the order it was first seen.
 /// A DICOM association lives on exactly one TCP connection, so this is also
@@ -273,6 +276,34 @@ pub enum DatasetStorage {
     InMemory(Arc<[u8]>),
     /// A DICOM Part-10 file (preamble, file meta, the dataset as captured).
     Spilled(PathBuf),
+}
+
+impl DatasetRef {
+    /// Parses the dataset (reads the spill file for C-STORE instances).
+    pub fn load(&self) -> Result<InMemDicomObject, String> {
+        match &self.storage {
+            DatasetStorage::InMemory(bytes) => {
+                let ts = TransferSyntaxRegistry
+                    .get(&self.transfer_syntax)
+                    .ok_or_else(|| format!("unknown transfer syntax {}", self.transfer_syntax))?;
+                InMemDicomObject::read_dataset_with_ts(&bytes[..], ts).map_err(|e| e.to_string())
+            }
+            DatasetStorage::Spilled(path) => dicom_object::open_file(path)
+                .map(|f| f.into_inner())
+                .map_err(|e| e.to_string()),
+        }
+    }
+}
+
+impl DimseMessage {
+    /// Parses the command set (always Implicit VR Little Endian).
+    pub fn command_object(&self) -> Result<InMemDicomObject, String> {
+        let ts = TransferSyntaxRegistry
+            .get("1.2.840.10008.1.2")
+            .expect("implicit VR LE is always registered");
+        InMemDicomObject::read_dataset_with_ts(&self.command_bytes[..], ts)
+            .map_err(|e| e.to_string())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

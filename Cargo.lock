@@ -1261,6 +1261,7 @@ dependencies = [
  "dicom-object",
  "dicom-parser",
  "dicom-pixeldata",
+ "dicom-trace",
  "dicom-transfer-syntax-registry",
  "dicom-ul",
  "eframe",

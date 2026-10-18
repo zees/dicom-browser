@@ -13,6 +13,7 @@ members = [".", "crates/phantom", "crates/dicom-trace"]
 
 [dependencies]
 phantom = { path = "crates/phantom" }
+dicom-trace = { path = "crates/dicom-trace" }
 eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "persistence", "wgpu"] }
 egui = "0.36"
 egui_extras = { version = "0.36" }

@@ -1,6 +1,6 @@
 # Plan 65 — DICOM Trace: passive DICOM connection debugger
 
-Status: **P0 implemented** (`crates/dicom-trace`, see §12); P1–P4 open. Brings the core of the stand-alone `dicom-trace` sniffer
+Status: **P0 and P1 implemented** (see §12, §13); P2–P4 open. Brings the core of the stand-alone `dicom-trace` sniffer
 (`/mnt/data/dev/forgejo/dicom-trace`, same author, AGPL) into this repository as a
 tool for debugging DICOM connections *between any two systems* (modality → PACS,
 TPS → archive, …), not only the browser's own. `dicom-trace` is archived once this
@@ -752,3 +752,36 @@ Where the code differs from the text above, and why:
 Left for later phases as planned: C-MOVE ↔ sub-association linking (P3; the
 C-STORE sub-operation's Move Originator fields are already decoded), live
 capture and the BPF filter builder (P2), exports (P3).
+
+---
+
+## 13. P1 implementation notes
+
+| Path | Role |
+|---|---|
+| `src/app/trace_worker.rs` | `open_trace_file`: private spill dir (`dicom-browser-trace-<uuid>`, 0700), `TraceSession`, a forwarder thread relaying `TaskResult::TraceBatch { tab_id, batch }`; `on_trace_batch`; `handle_trace_action` (*Open in browser*, *Save as…*); DIMSE ports from `connections.toml` (address port and move port) |
+| `src/ui/trace_view/` | `mod.rs` toolbar, filter, incremental filtered index; `sidebar.rs` association list; `table.rs` virtualised event table; `detail.rs` negotiation table, association parameters, DIMSE summary with request/response links, command set / dataset in the attribute viewer |
+| `AttributeEditorDialog::view_dataset` | Read-only tree of a bare dataset (no file meta), used for command sets and captured datasets |
+| `local_files.rs` | Capture files (by magic number) open as a trace tab from *File ▸ Open*, drag & drop, the command line and Recent; `open_captured_instance` opens a spilled instance without adding it to Recent |
+| *Tools ▸ DICOM Trace ▸ Open Capture File…* | File dialog with pcap/pcapng filter; *Live Capture…* comes with P2 |
+
+Decisions:
+
+- The trace tab is filed under "Misc." (a capture spans patients) and
+  deduplicated by file path.
+- The spill directory is an `Arc<TempDirGuard>` held by the tab
+  (`TabContent::Trace::_spill`) **and** by the forwarder until the pipeline has
+  stopped, so it is never removed under a spill write. Closing the tab drops the
+  worker's `CancelOnDrop`, which stops the pipeline. An attribute tab opened
+  from a captured instance keeps its parsed object, but its file goes with the
+  trace tab.
+- Datasets are parsed through `dicom_trace` (`DatasetRef::load`,
+  `DimseMessage::command_object`) when the user switches the detail pane to
+  *Command set* / *Dataset*; `ui/` stays free of file parsing.
+- The app keeps a clone of the `egui::Context` (`DicomBrowserApp::egui_ctx`)
+  so a worker started without a frame at hand (drag & drop) can still request
+  repaints.
+- *Failures only* shows the failing events themselves (failure/warning
+  statuses, rejections, aborts, gaps, decoding problems, rejected contexts);
+  the detail pane links each response to its request.
+- C-MOVE sub-association nesting and connection-name tags remain P3.

@@ -17,21 +17,29 @@ impl DicomBrowserApp {
     /// Open a loose DICOM file in the viewer that suits it: an Encapsulated
     /// PDF in its preview (plan-63 §6), anything else in the attribute tree.
     pub(super) fn open_local_instance_file(&mut self, path: std::path::PathBuf) {
-        self.open_local_file(path, true);
+        self.open_local_file(path, true, true);
     }
 
     /// Open a loose DICOM file in the attribute tree, whatever it holds.
     pub(super) fn open_local_instance_attributes(&mut self, path: std::path::PathBuf) {
-        self.open_local_file(path, false);
+        self.open_local_file(path, false, true);
     }
 
-    fn open_local_file(&mut self, path: std::path::PathBuf, preview_pdf: bool) {
+    /// Open an instance a DICOM trace captured (plan-65). Its file lives in
+    /// the trace tab's temporary directory, so it stays out of Recent items.
+    pub(super) fn open_captured_instance(&mut self, path: std::path::PathBuf) {
+        self.open_local_file(path, true, false);
+    }
+
+    fn open_local_file(&mut self, path: std::path::PathBuf, preview_pdf: bool, recent: bool) {
         let obj = open_lenient(&path).ok();
-        let recent_metadata = obj
-            .as_ref()
-            .map(|obj| RecentItemMetadata::from_dicom_object(&path, obj))
-            .unwrap_or_else(|| RecentItemMetadata::for_local_path(&path));
-        self.record_recent_local_file(&path, Some(&recent_metadata));
+        if recent {
+            let recent_metadata = obj
+                .as_ref()
+                .map(|obj| RecentItemMetadata::from_dicom_object(&path, obj))
+                .unwrap_or_else(|| RecentItemMetadata::for_local_path(&path));
+            self.record_recent_local_file(&path, Some(&recent_metadata));
+        }
         if preview_pdf
             && let Some(obj) = obj
                 .as_ref()
@@ -319,6 +327,10 @@ impl DicomBrowserApp {
                 .unwrap_or(false)
             {
                 self.start_zip_extraction(path);
+                return;
+            }
+            if super::trace_worker::is_capture_file(&path) {
+                self.open_trace_file(path);
                 return;
             }
             self.open_local_instance_file(path.clone());

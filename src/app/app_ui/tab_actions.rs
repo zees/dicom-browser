@@ -554,6 +554,7 @@ impl DicomBrowserApp {
                 TabAction::PhantomExport(request) => {
                     self.start_phantom_export(*request, ui.ctx());
                 }
+                TabAction::Trace(action) => self.handle_trace_action(action),
                 TabAction::StartExtraction { tab_idx, request } => {
                     use crate::app::extract_data_worker::{
                         ScopeRequest, parse_tag_string, run_extraction,

@@ -277,6 +277,23 @@ fn store_split_across_pdvs_and_pdus_is_spilled() {
     assert!(
         matches!(&ds.storage, DatasetStorage::InMemory(b) if b.as_ref() == instance.as_slice())
     );
+    let sop = |obj: &dicom_object::InMemDicomObject| {
+        obj.element(Tag(0x0008, 0x0018))
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim_end_matches('\0')
+            .to_owned()
+    };
+    assert_eq!(sop(&ds.load().unwrap()), "1.2.3.100");
+    let cmd = m.command_object().unwrap();
+    assert_eq!(
+        cmd.element(Tag(0, 0x0100))
+            .unwrap()
+            .to_int::<u16>()
+            .unwrap(),
+        0x0001
+    );
 
     // Spilled as a readable Part-10 file with one.
     let dir = tempfile::tempdir().unwrap();
@@ -306,6 +323,10 @@ fn store_split_across_pdvs_and_pdus_is_spilled() {
         .to_bytes()
         .unwrap();
     assert_eq!(pixels.len(), 100_000);
+    assert_eq!(
+        sop(&m.dataset.as_ref().unwrap().load().unwrap()),
+        "1.2.3.100"
+    );
     assert_eq!(store.stats().spilled_bytes, instance.len() as u64);
 }
 

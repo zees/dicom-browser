@@ -98,6 +98,7 @@ impl DicomBrowserApp {
                 | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             };
             match result {
+                TaskResult::TraceBatch { tab_id, batch } => self.on_trace_batch(tab_id, *batch),
                 TaskResult::ExternalOpenPaths { paths, focus } => {
                     self.on_external_open_paths(paths, focus, ui)
                 }
