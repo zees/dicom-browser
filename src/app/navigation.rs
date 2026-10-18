@@ -1852,6 +1852,7 @@ mod tests {
         BrowseHint::Cached {
             fetched_at: SystemTime::now(),
             complete: true,
+            failure: None,
         }
     }
 

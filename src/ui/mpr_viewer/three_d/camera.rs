@@ -1,5 +1,11 @@
 // ── Camera math ──────────────────────────────────────────────────────────────
 
+/// Initial orbit angles: the camera sits anterior-left of the patient and
+/// above, so anterior points to the lower left of the screen, patient left to
+/// the lower right and superior up.
+pub(in crate::ui::mpr_viewer) const DEFAULT_AZIMUTH_DEG: f32 = 135.0;
+pub(in crate::ui::mpr_viewer) const DEFAULT_ELEVATION_DEG: f32 = 25.0;
+
 /// Build a column-major view-projection matrix from orbit angles.
 pub(in crate::ui::mpr_viewer) fn build_view_proj(
     target: [f32; 3],

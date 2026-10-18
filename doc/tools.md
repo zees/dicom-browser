@@ -1,6 +1,6 @@
 # Tools
 
-This page covers the utility features for looking up DICOM definitions, subscribing to FHIR resources, extracting attribute values, packaging archives, and viewing embedded XML.
+This page covers the utility features for looking up DICOM definitions, subscribing to FHIR resources, extracting attribute values, packaging archives, generating synthetic phantoms, and viewing embedded XML.
 
 ---
 
@@ -82,7 +82,7 @@ This is a tool for testing and correcting data. It writes what you configure and
 - **Modify** (default) — no confidentiality profile, nothing stamped into the data. Only the settings below and the change list change anything. Preset: *Modify only* (everything kept).
 - **De-identify (PS3.15)** — the Basic Application Level Confidentiality Profile with the options you choose, stamped into every object (PatientIdentityRemoved, DeidentificationMethod…). Presets: *Full de-identification*, *Strict (locked)*, *Research*, *Pseudonymize only*.
 
-**Strict (locked)** is Full de-identification that cannot be changed. Only the replacement Patient ID can be edited (default `ANON-` plus 8 random hex digits), and it must not contain the original Patient ID. No PS3.15 retain option is used, so sex, age and all other patient characteristics are removed; names, free text and URLs the PS3.15 table does not list are removed as well. Defacing is always on: every head or neck CT, MR or PET series must be defaced or left out, while series of other body regions are written without defacing. A CT, MR or PET series with no Body Part Examined must be defaced or left out, unless you open it with **Define in viewer** and, after checking the views and the 3-D surface, click **Confirm: no face** in the viewer's defacing section. The run report records that confirmation; **Undo** in the coverage table withdraws it. Objects that may carry burned-in text (Burned In Annotation `YES`, or missing on ultrasound, secondary captures, photographs and radiographs) are not written. Output goes to a folder or zip only. At the end of the run the report is saved automatically as a PDF inside the output folder or zip, with the logged-in user, the workstation name and the start and end time; the tab shows where it went. Its last section maps the run onto the HIPAA Safe Harbor identifiers and the relevant GDPR articles, with this run's counts and what remains for review. It is informative and does not certify compliance.
+**Strict (locked)** is Full de-identification that cannot be changed. Only the replacement Patient ID can be edited (default `ANON-` plus 8 random hex digits), and it must not contain the original Patient ID. No PS3.15 retain option is used, so sex, age and all other patient characteristics are removed; names, free text and URLs the PS3.15 table does not list are removed as well. Defacing is always on: every head or neck CT, MR or PET series must be defaced or left out, while series of other body regions are written without defacing. A CT, MR or PET series with no Body Part Examined must be defaced or left out, unless you open it with **Define in viewer** and, after checking the views and the 3-D surface, click **Confirm: no face** in the viewer's defacing section. The run report records that confirmation; **Undo** in the coverage table withdraws it. Objects that may carry burned-in text (Burned In Annotation `YES`, or missing on ultrasound, secondary captures, photographs and radiographs) are not written. Nor are encapsulated documents (PDF, CDA, STL…): their content is not examined, so they are left out and counted in the report. Output goes to a folder or zip only. At the end of the run the report is saved automatically as a PDF inside the output folder or zip, with the logged-in user, the workstation name and the start and end time; the tab shows where it went. Its last section maps the run onto the HIPAA Safe Harbor identifiers and the relevant GDPR articles, with this run's counts and what remains for review. It is informative and does not certify compliance. The same report is also stored as DICOM: one Encapsulated PDF instance (Modality `DOC`, series 9901 *De-identification report*) in every study the run wrote, in that study's folder, so it travels with the data on a C-STORE or import. It carries the de-identified patient and study of its study and leaves out the destination name, which may name the patient. A study none of whose instances was written gets none. The tab says how many studies got one and opens the report instance in a PDF preview tab as soon as the run is done; **View report** opens it again. If storing it fails, the PDF file still holds the report. Running Strict again on its own output leaves the old report instance out (it is an encapsulated document) and writes a new one.
 
 Switching the mode loads that mode's default preset and keeps the change list and the rule text.
 
@@ -141,9 +141,32 @@ Not covered by defacing: ears and other features, deformable registrations (such
 - **Another folder…** / **Download to folder…** — writes `Patient/Study/Series/<SOP UID>.dcm`, with folder names from the written values.
 - **Zip archive…**
 
-**Run report** — *Save run report…* after a run. In Modify mode it lists, per attribute, the action, how many instances it affected and up to five *before → after* values. In De-identify mode it records no values, only tags, actions and counts, plus the PS3.15 option codes the objects claim.
+**Run report** — *Save run report…* after a run. In Modify mode it lists, per attribute, the action, how many instances it affected and up to five *before → after* values. In De-identify mode it records no removed values, only tags, actions and counts, plus the PS3.15 option codes the objects claim and a tree of the written instances as the output identifies them (Patient's Name → Study Instance UID → Series Instance UID → SOP Instance UIDs), each instance with its Modality and SOP Class.
 
 Not covered: burned-in text is never removed (only defacing changes pixel data), and the de-identification is not certified — review the output before releasing it.
+
+---
+
+## Generate Phantom
+
+Opened from **Tools → Generate Phantom...**. Builds a synthetic head CT from a seed (clearly marked as synthetic, never patient data), previews it in an MPR tab and exports it as a DICOM CT series, optionally with a Segmentation and an RT Structure Set of its ROIs. *Save recipe…* / *Load recipe…* store everything that reproduces a phantom as JSON.
+
+**Name** (optional, up to 48 characters) labels the phantom: it becomes the viewer tab's title, the default file name for *Save recipe…* and zip exports, and the Study Description of an export, whose CT, SEG and RT Structure Set series are described as *name*, *name segments* and *name structures*. Without a name these read *Phantom seed N* (Study Description *Phantom head CT*). The name is saved with the recipe but does not change the phantom: renaming keeps the same image and, with *Same UIDs on every export*, the same UIDs. The patient name is set separately in *Export DICOM*.
+
+### Brain metastases
+
+The collapsible **Brain metastases** section puts lesions into the brain, as test data for radiosurgery planning, multi-lesion DVHs and contour import/export.
+
+- **None** (default) — no lesions. Recipes saved before this feature load with no lesions.
+- **Random** — *Count* lesions (up to 100) with diameters between the two *Diameter* values (1–60 mm; default 3–40 mm). Small lesions are more frequent than large ones. About 80 % land in the cerebrum (mostly near the grey–white junction), 15 % in the cerebellum and 5 % in the brainstem, clear of the ventricles, deep grey nuclei and each other. **🎲 Reroll** draws new positions without changing the anatomy; raising the count keeps the lesions already placed. When not all fit, the section says how many were placed.
+- **Defined** — a table of lesions, each with a centre (x, y, z in mm), a diameter (1–80 mm), a *Haem.* (haemorrhagic) flag and an oedema margin (*auto* draws one). **Convert to defined** (in Random mode) copies the placed lesions into this table so they can be adjusted; **➕ Add lesion** adds a 10 mm lesion in the left frontal white matter. A lesion reaching outside the brain or overlapping another is kept but reported.
+- **Oedema** — scales every lesion's oedema margin; 0 switches oedema off.
+
+Coordinates are patient coordinates (LPS: +x patient left, +y posterior, +z superior; origin between the anterior and posterior commissures). They are written unchanged into the exported CT, so the value readout at the cursor in the viewer shows the same numbers that were typed in.
+
+On the image (non-contrast CT) a lesion is roughly as dense as grey matter, a haemorrhagic one denser; lesions from 20 mm have a darker necrotic core. The oedema is darker than white matter and follows it into the gyri, sparing the cortex.
+
+Each lesion is its own ROI, **GTV1**, **GTV2**, … (in Random mode GTV1 is the largest), plus one **Edema** ROI. The *Brain* ROI contains them. In the RT Structure Set the lesions have the RT ROI Interpreted Type *GTV* and are coded as RT targets (GTV); in the Segmentation they are coded as secondary neoplasms.
 
 ---
 

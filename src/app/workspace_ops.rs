@@ -236,6 +236,14 @@ impl DicomBrowserApp {
     fn tab_to_recipe_kind(&self, tab: &ViewerTab) -> Option<TabRecipe> {
         let origin = tab.origin_address.clone();
         match &tab.content {
+            // A phantom lives only in memory; restoring it from its recipe is
+            // plan-58 P8.
+            TabContent::Mpr { series_uid, .. }
+                if series_uid.starts_with(super::phantom_worker::PHANTOM_TAB_PREFIX) =>
+            {
+                log::debug!("[WORKSPACE] skipping phantom tab '{}'", tab.label);
+                None
+            }
             TabContent::Mpr {
                 series_uid,
                 viewer,
@@ -280,6 +288,7 @@ impl DicomBrowserApp {
                     mpr: None,
                     diff: None,
                     patient: None,
+                    pdf_preview: false,
                 })
             }
 
@@ -289,6 +298,15 @@ impl DicomBrowserApp {
 
             TabContent::StructuredReport { diff_source, .. } => {
                 remote_recipe(origin, TabKind::Sr, diff_source, &tab.label)
+            }
+
+            TabContent::EncapsulatedPdf { diff_source, .. } => {
+                remote_recipe(origin, TabKind::Attribute, diff_source, &tab.label).map(|r| {
+                    TabRecipe {
+                        pdf_preview: true,
+                        ..r
+                    }
+                })
             }
 
             TabContent::FhirResource { study_uid, .. } => Some(TabRecipe {
@@ -303,6 +321,7 @@ impl DicomBrowserApp {
                 mpr: None,
                 diff: None,
                 patient: None,
+                pdf_preview: false,
             }),
 
             TabContent::Diff { left, right, .. } => {
@@ -331,6 +350,7 @@ impl DicomBrowserApp {
                     mpr: None,
                     diff: Some(DiffRecipe { left, right }),
                     patient: None,
+                    pdf_preview: false,
                 })
             }
 
@@ -452,6 +472,7 @@ impl DicomBrowserApp {
             mpr: Some(viewer.capture_state()),
             diff: None,
             patient: None,
+            pdf_preview: false,
         })
     }
 }
@@ -478,6 +499,7 @@ fn remote_recipe(
             mpr: None,
             diff: None,
             patient: None,
+            pdf_preview: false,
         }),
         DiffSource::Local { .. } => None,
     }
@@ -563,6 +585,7 @@ mod tests {
                 birth_date: "19850312".to_owned(),
                 sex: "F".to_owned(),
             }),
+            pdf_preview: false,
         });
         let recipe_src = dir.join(BUNDLE_RECIPE);
         crate::workspace::save_to_path(&ws, &recipe_src).unwrap();

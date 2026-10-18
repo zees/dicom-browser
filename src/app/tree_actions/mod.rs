@@ -61,6 +61,12 @@ impl DicomBrowserApp {
                 TreeAction::InstanceActivated(pi, si, ri, ii) => {
                     self.open_remote_instance_view(pi, si, ri, ii, ui.ctx());
                 }
+                TreeAction::PreviewPdf(pi, si, ri, ii) => {
+                    self.open_remote_pdf_view(pi, si, ri, ii, ui.ctx());
+                }
+                TreeAction::OpenPdfExternally(pi, si, ri, ii) => {
+                    self.open_remote_pdf_externally(pi, si, ri, ii, ui.ctx());
+                }
                 TreeAction::SelectDiffBase(pi, si, ri, ii) => {
                     let base = self.make_diff_source(pi, si, ri, ii);
                     self.status = format!("Diff file A selected: {}", base.label());
@@ -141,8 +147,27 @@ impl DicomBrowserApp {
                             continue;
                         }
                         None => {
-                            self.status =
-                                format!("{series_modality} series cannot be viewed as an image");
+                            // A document series previews its first PDF; the
+                            // others stay in the tree (plan-63 §6 item 5).
+                            let first_pdf = self.browser_tabs[self.active_browser].patients[pi]
+                                .studies[si]
+                                .series[ri]
+                                .instances
+                                .iter()
+                                .position(|inst| {
+                                    crate::dicomhelper::encapsulated_doc::is_encapsulated_pdf(
+                                        &inst.sop_class_uid,
+                                        None,
+                                    )
+                                });
+                            match first_pdf {
+                                Some(ii) => self.open_remote_pdf_view(pi, si, ri, ii, ui.ctx()),
+                                None => {
+                                    self.status = format!(
+                                        "{series_modality} series cannot be viewed as an image"
+                                    );
+                                }
+                            }
                             continue;
                         }
                     }

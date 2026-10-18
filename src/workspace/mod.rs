@@ -183,6 +183,12 @@ pub struct TabRecipe {
     /// stream back in. `None` for tabs that belong to no single patient.
     #[serde(default)]
     pub patient: Option<PatientRecipe>,
+    /// An `Attribute` tab that was shown as the PDF preview (plan-63). Saved
+    /// this way rather than as a kind of its own: a build that predates the
+    /// preview rejects an unknown kind — and with it the whole workspace —
+    /// but ignores an unknown field, and opens the attribute tab instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pdf_preview: bool,
 }
 
 /// Saved patient demographics of a viewer tab (see `TabRecipe::patient`).
@@ -547,6 +553,7 @@ mod tests {
                 birth_date: "19850312".to_owned(),
                 sex: "F".to_owned(),
             }),
+            pdf_preview: false,
         });
 
         ws.tabs.push(TabRecipe {
@@ -576,6 +583,7 @@ mod tests {
             }),
             // A cross-patient diff belongs to no single patient.
             patient: None,
+            pdf_preview: false,
         });
 
         let json = serde_json::to_string_pretty(&ws).expect("serialize");
@@ -626,6 +634,38 @@ mod tests {
         let recipe: TabRecipe = serde_json::from_str(json).expect("deserialize");
         assert!(recipe.patient.is_none());
         assert_eq!(recipe.label, "CT");
+        assert!(!recipe.pdf_preview);
+    }
+
+    /// A PDF preview tab is saved as an attribute tab plus a flag, so a build
+    /// that predates the preview still loads the workspace (plan-63 §6); the
+    /// flag is left out of every other tab.
+    #[test]
+    fn pdf_preview_is_an_attribute_tab_with_a_flag() {
+        let json = r#"{
+            "connection_address": "dimse://AET@host:104",
+            "kind": "attribute",
+            "sop_uid": "1.2.3",
+            "pdf_preview": true
+        }"#;
+        let recipe: TabRecipe = serde_json::from_str(json).expect("deserialize");
+        assert_eq!(recipe.kind, TabKind::Attribute);
+        assert!(recipe.pdf_preview);
+        assert!(
+            serde_json::to_string(&recipe)
+                .unwrap()
+                .contains("pdf_preview")
+        );
+
+        let plain = TabRecipe {
+            pdf_preview: false,
+            ..recipe
+        };
+        assert!(
+            !serde_json::to_string(&plain)
+                .unwrap()
+                .contains("pdf_preview")
+        );
     }
 
     #[test]

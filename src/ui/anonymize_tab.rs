@@ -83,6 +83,16 @@ pub enum TabRequest {
     DefineInViewer(DefineRequest),
     /// Bring the viewer that authored a frame's geometry to the front.
     ShowViewer(TabId),
+    /// Preview a Strict run's report instance (plan-64) in a PDF tab.
+    ViewReport(Box<ReportInstanceView>),
+}
+
+/// A report instance a Strict run wrote, for the PDF preview: the object, and
+/// a file holding it for *View DICOM attributes*.
+#[derive(Clone)]
+pub struct ReportInstanceView {
+    pub path: PathBuf,
+    pub obj: dicom_object::DefaultDicomObject,
 }
 
 /// Classify every retrieved instance for the defacing coverage table.
@@ -258,6 +268,8 @@ pub enum AnonMsg {
     /// The whole job finished; the report is what the job did, aggregated.
     Done {
         report: Box<RunReport>,
+        /// A Strict run's first report instance, which the tab opens.
+        report_instance: Option<Box<ReportInstanceView>>,
     },
     Error(String),
 }
@@ -395,6 +407,11 @@ pub struct AnonymizeTab {
     run_report: Option<Box<RunReport>>,
     /// Outcome of the last report save, shown beside the button.
     report_status: Option<String>,
+    /// The finished Strict run's report instance, for *View report*.
+    report_instance: Option<Box<ReportInstanceView>>,
+    /// Open [`Self::report_instance`] this frame: once when the run is done,
+    /// and on *View report*.
+    view_report: bool,
     /// Instances that failed, as the run reports them.
     errors: Vec<FailedInstance>,
     /// [`Self::errors`] grouped by series, once the run is done.
@@ -463,6 +480,8 @@ impl AnonymizeTab {
             notes: Vec::new(),
             attrs_changed: 0,
             run_report: None,
+            report_instance: None,
+            view_report: false,
             report_status: None,
             errors: Vec::new(),
             not_included: Vec::new(),
@@ -652,6 +671,7 @@ impl AnonymizeTab {
         self.attrs_changed = 0;
         self.run_report = None;
         self.report_status = None;
+        self.report_instance = None;
     }
 
     // ── Message handling ──────────────────────────────────────────────────
@@ -698,7 +718,13 @@ impl AnonymizeTab {
                             error,
                         });
                     }
-                    Ok(AnonMsg::Done { report }) => {
+                    Ok(AnonMsg::Done {
+                        report,
+                        report_instance,
+                    }) => {
+                        // Show the report as soon as the run is done.
+                        self.view_report = report_instance.is_some();
+                        self.report_instance = report_instance;
                         self.not_included = self.group_not_included();
                         self.notes = report
                             .note_rows()
@@ -991,6 +1017,11 @@ impl AnonymizeTab {
                 self.tree.show(ui);
             });
 
+        if std::mem::take(&mut self.view_report)
+            && let Some(view) = &self.report_instance
+        {
+            request = Some(TabRequest::ViewReport(view.clone()));
+        }
         request
     }
 
@@ -2543,8 +2574,9 @@ impl AnonymizeTab {
 
     /// Offer the finished job's report for saving.
     ///
-    /// It records tags, actions and counts — never values — so it is evidence
-    /// of what was done rather than a copy of what was removed.
+    /// It records tags, actions and counts and lists the written instances by
+    /// their output identity — never a removed value — so it is evidence of
+    /// what was done rather than a copy of what was removed.
     fn show_report_row(&mut self, ui: &mut Ui) {
         let Some(report) = &self.run_report else {
             return;
@@ -2592,6 +2624,34 @@ impl AnonymizeTab {
                     RichText::new(format!(
                         "⚠ The PDF report could not be saved ({e}). Save it with the \
                          button above."
+                    ))
+                    .color(Color32::RED),
+                );
+            }
+            None => {}
+        }
+        // And as an Encapsulated PDF instance in each study (plan-64).
+        match &report.saved_dicom {
+            Some(Ok(where_)) => {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Report stored as DICOM {where_}")).color(OK_COLOR),
+                    );
+                    if self.report_instance.is_some()
+                        && ui
+                            .button("📄 View report")
+                            .on_hover_text("Preview the report instance in a PDF tab")
+                            .clicked()
+                    {
+                        self.view_report = true;
+                    }
+                });
+            }
+            Some(Err(e)) => {
+                ui.label(
+                    RichText::new(format!(
+                        "⚠ The report could not be stored as DICOM in {e}. The PDF \
+                         file above still holds it."
                     ))
                     .color(Color32::RED),
                 );

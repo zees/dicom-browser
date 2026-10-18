@@ -800,8 +800,16 @@ fn report_has_no_values() {
 
     // The whole report, rendered — no attribute value may appear in it. The
     // two SOP Instance UIDs are the documented exception (the worker needs
-    // them to correlate), so they are not in this list.
-    let dump = format!("{report:?}");
+    // them to correlate), so they are not in this list; so is the identity
+    // the object was written with, which the run report lists.
+    assert_eq!(report.new_patient_name, "ANONYMOUS");
+    let dump = format!(
+        "{:?}",
+        DeidReport {
+            new_patient_name: String::new(),
+            ..report.clone()
+        }
+    );
     for phi in [
         PHI_NAME,
         PHI_ID,
@@ -908,6 +916,190 @@ fn uid_consistency() {
     let series_a = text_at(&image, Tag(0x0020, 0x000E)).unwrap();
     let series_b = text_at(&referencing, Tag(0x0020, 0x000E)).unwrap();
     assert_ne!(series_a, series_b);
+}
+
+const SOP_KOS: &str = "1.2.840.10008.5.1.4.1.1.88.59";
+
+/// A Key Object Selection referencing [`phi_object`]'s image twice — from the
+/// evidence sequence and from an IMAGE content item — with a TEXT item that
+/// names the patient and a nested PNAME item.
+fn kos_object() -> DefaultDicomObject {
+    let sop_ref = || {
+        InMemDicomObject::from_element_iter(vec![
+            str_el(Tag(0x0008, 0x1150), VR::UI, SOP_CT),
+            str_el(Tag(0x0008, 0x1155), VR::UI, ORIGINAL_SOP),
+        ])
+    };
+    let concept = |value: &str| {
+        seq_el(
+            Tag(0x0040, 0xA043),
+            vec![InMemDicomObject::from_element_iter(vec![
+                str_el(TAG_CODE_VALUE, VR::SH, value),
+                str_el(TAG_CODING_SCHEME_DESIGNATOR, VR::SH, "DCM"),
+            ])],
+        )
+    };
+    let pname_item = InMemDicomObject::from_element_iter(vec![
+        str_el(Tag(0x0040, 0xA010), VR::CS, "HAS OBS CONTEXT"),
+        str_el(Tag(0x0040, 0xA040), VR::CS, "PNAME"),
+        concept("121008"),
+        str_el(Tag(0x0040, 0xA123), VR::PN, PHI_PHYSICIAN),
+    ]);
+    let text_item = InMemDicomObject::from_element_iter(vec![
+        str_el(Tag(0x0040, 0xA010), VR::CS, "CONTAINS"),
+        str_el(Tag(0x0040, 0xA040), VR::CS, "TEXT"),
+        concept("113012"),
+        str_el(Tag(0x0040, 0xA160), VR::UT, PHI_STUDY_DESC),
+        seq_el(Tag(0x0040, 0xA730), vec![pname_item]),
+    ]);
+    let image_item = InMemDicomObject::from_element_iter(vec![
+        str_el(Tag(0x0040, 0xA010), VR::CS, "CONTAINS"),
+        str_el(Tag(0x0040, 0xA040), VR::CS, "IMAGE"),
+        seq_el(Tag(0x0008, 0x1199), vec![sop_ref()]),
+    ]);
+    let evidence_series = InMemDicomObject::from_element_iter(vec![
+        str_el(Tag(0x0020, 0x000E), VR::UI, ORIGINAL_SERIES),
+        seq_el(Tag(0x0008, 0x1199), vec![sop_ref()]),
+    ]);
+    let evidence_study = InMemDicomObject::from_element_iter(vec![
+        str_el(Tag(0x0020, 0x000D), VR::UI, ORIGINAL_STUDY),
+        seq_el(Tag(0x0008, 0x1115), vec![evidence_series]),
+    ]);
+    as_file(InMemDicomObject::from_element_iter(vec![
+        str_el(Tag(0x0008, 0x0016), VR::UI, SOP_KOS),
+        str_el(Tag(0x0008, 0x0018), VR::UI, "1.2.3.4.5.700"),
+        str_el(Tag(0x0020, 0x000D), VR::UI, ORIGINAL_STUDY),
+        str_el(Tag(0x0020, 0x000E), VR::UI, "1.2.3.4.5.502"),
+        seq_el(Tag(0x0040, 0xA375), vec![evidence_study]),
+        seq_el(Tag(0x0040, 0xA730), vec![text_item, image_item]),
+    ]))
+}
+
+/// The items of the sequence at `tag` in `ds`.
+fn items_at(ds: &InMemDicomObject, tag: Tag) -> Vec<InMemDicomObject> {
+    ds.element_opt(tag)
+        .ok()
+        .flatten()
+        .and_then(|e| e.value().items().map(|i| i.to_vec()))
+        .unwrap_or_else(|| panic!("sequence {tag} missing"))
+}
+
+fn item_text(ds: &InMemDicomObject, tag: Tag) -> Option<String> {
+    ds.element_opt(tag)
+        .ok()
+        .flatten()
+        .and_then(|e| e.value().to_str().ok())
+        .map(|s| s.trim().to_owned())
+}
+
+/// Content Sequence is `D` in Table E.1-1. It must keep its content tree, with
+/// the table applied inside, rather than be emptied: a KOS without its IMAGE
+/// items references nothing.
+#[test]
+fn kos_content_tree_survives_with_mapped_references() {
+    for strict in [false, true] {
+        let mapper = Arc::new(UidMapper::new("job-seed"));
+        let (config, deface) = if strict {
+            let mut config = DeidConfig::preset(Preset::Strict);
+            config.patient_id = ReplaceMode::Fixed("SUBJ-001".to_owned());
+            (config, Some(DefaceJob::default()))
+        } else {
+            (DeidConfig::default(), None)
+        };
+        let mk = || {
+            engine_with_mapper(config.clone(), Arc::clone(&mapper))
+                .with_deface(deface.clone())
+                .expect("engine")
+        };
+
+        let mut image = phi_object();
+        mk().apply(&mut image);
+        let mut kos = kos_object();
+        let report = mk().apply(&mut kos);
+        assert!(
+            report.refused.is_none(),
+            "strict={strict}: {:?}",
+            report.refused
+        );
+        let new_sop = text_at(&image, Tag(0x0008, 0x0018)).expect("SOPInstanceUID");
+
+        let content = items_at(&kos, Tag(0x0040, 0xA730));
+        assert_eq!(
+            content.len(),
+            2,
+            "strict={strict}: content items were dropped"
+        );
+
+        // The IMAGE item's reference lands on the image's new UID.
+        let image_ref = &items_at(&content[1], Tag(0x0008, 0x1199))[0];
+        assert_eq!(
+            item_text(image_ref, Tag(0x0008, 0x1155)).as_deref(),
+            Some(new_sop.as_str()),
+            "strict={strict}"
+        );
+        assert_eq!(
+            item_text(image_ref, Tag(0x0008, 0x1150)).as_deref(),
+            Some(SOP_CT)
+        );
+
+        // …and so does the evidence sequence's.
+        let study = &items_at(&kos, Tag(0x0040, 0xA375))[0];
+        let series = &items_at(study, Tag(0x0008, 0x1115))[0];
+        let evidence_ref = &items_at(series, Tag(0x0008, 0x1199))[0];
+        assert_eq!(
+            item_text(evidence_ref, Tag(0x0008, 0x1155)).as_deref(),
+            Some(new_sop.as_str())
+        );
+
+        // TextValue is replaced, not removed: it is Type 1 in a TEXT item.
+        assert_eq!(
+            item_text(&content[0], Tag(0x0040, 0xA160)).as_deref(),
+            Some("ANONYMIZED"),
+            "strict={strict}"
+        );
+        // The nested PNAME item keeps its place; the name does not survive.
+        let pname = &items_at(&content[0], Tag(0x0040, 0xA730))[0];
+        assert_eq!(
+            item_text(pname, Tag(0x0040, 0xA123)).as_deref(),
+            Some("ANONYMOUS")
+        );
+
+        let mut values = Vec::new();
+        all_values(&kos, &mut values);
+        for phi in [PHI_STUDY_DESC, PHI_PHYSICIAN, ORIGINAL_SOP, ORIGINAL_STUDY] {
+            assert!(
+                !values.iter().any(|v| v.contains(phi)),
+                "strict={strict}: {phi} survived: {values:?}"
+            );
+        }
+    }
+}
+
+/// Strict spares only a content item's own TextValue: one in another sequence
+/// nested inside the item is not a content item's and is still removed.
+#[test]
+fn strict_keeps_text_value_only_in_content_items() {
+    let text_value = Tag(0x0040, 0xA160);
+    let mut obj = phi_object();
+    obj.put(seq_el(
+        Tag(0x0040, 0xA730),
+        vec![InMemDicomObject::from_element_iter(vec![
+            str_el(text_value, VR::UT, PHI_NAME),
+            seq_el(
+                Tag(0x0008, 0x1199),
+                vec![InMemDicomObject::from_element_iter(vec![str_el(
+                    text_value,
+                    VR::UT,
+                    PHI_NAME,
+                )])],
+            ),
+        ])],
+    ));
+    strict_engine("SUBJ-001").apply(&mut obj);
+    let item = &items_at(&obj, Tag(0x0040, 0xA730))[0];
+    assert_eq!(item_text(item, text_value).as_deref(), Some("ANONYMIZED"));
+    let nested = &items_at(item, Tag(0x0008, 0x1199))[0];
+    assert!(nested.element_opt(text_value).ok().flatten().is_none());
 }
 
 /// Test 7, at the engine level: the sweep must not touch the SOP Class UID or
@@ -2005,4 +2197,37 @@ fn nesting_past_the_limit_is_refused() {
             .refused
             .is_none()
     );
+}
+
+/// An encapsulated document is refused: nothing reads the PDF, and the
+/// profile would blank (0042,0011) and write a hollow object claiming to be
+/// one — with BurnedInAnnotation and the original length still in place.
+#[test]
+fn strict_refuses_encapsulated_documents() {
+    let pdf = b"%PDF-1.4\n(DOE^JOHN treatment summary)\n%%EOF\n".to_vec();
+    let inner = InMemDicomObject::from_element_iter(vec![
+        str_el(Tag(0x0008, 0x0016), VR::UI, "1.2.840.10008.5.1.4.1.1.104.1"),
+        str_el(Tag(0x0008, 0x0018), VR::UI, ORIGINAL_SOP),
+        str_el(Tag(0x0008, 0x0060), VR::CS, "DOC"),
+        str_el(Tag(0x0010, 0x0010), VR::PN, PHI_NAME),
+        str_el(Tag(0x0010, 0x0020), VR::LO, PHI_ID),
+        str_el(Tag(0x0028, 0x0301), VR::CS, "NO"),
+        str_el(Tag(0x0042, 0x0012), VR::LO, "application/pdf"),
+        DataElement::new(
+            Tag(0x0042, 0x0015),
+            VR::UL,
+            PrimitiveValue::from(pdf.len() as u32),
+        ),
+        DataElement::new(Tag(0x0042, 0x0011), VR::OB, PrimitiveValue::from(pdf)),
+    ]);
+    let mut obj = as_file(inner);
+    let why = strict_engine("SUBJ-001")
+        .apply(&mut obj)
+        .refused
+        .expect("refused");
+    assert!(why.contains("encapsulated document"), "{why}");
+
+    // An ordinary image is not caught by it.
+    let mut ct = phi_object();
+    assert!(strict_engine("SUBJ-001").apply(&mut ct).refused.is_none());
 }

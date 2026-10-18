@@ -233,6 +233,16 @@ pub(super) fn show_active_tab_content(
             TabContent::StructuredReport { viewer, .. } => {
                 viewer.show(ui);
             }
+            TabContent::EncapsulatedPdf { loading: true, .. } => {
+                show_loading_spinner(ui, "Fetching PDF instance...");
+            }
+            TabContent::EncapsulatedPdf { viewer, .. } => {
+                if let Some(crate::ui::pdf_viewer::PdfViewerAction::OpenExternally) =
+                    viewer.show(ui)
+                {
+                    actions.push(TabAction::OpenPdfExternally(active));
+                }
+            }
             TabContent::Diff {
                 loading,
                 viewer,
@@ -272,6 +282,18 @@ pub(super) fn show_active_tab_content(
             }
             TabContent::CreateZip { viewer } => {
                 viewer.show_inline(ui);
+            }
+            TabContent::Phantom { viewer } => {
+                use crate::ui::phantom_tab::PhantomRequest;
+                match viewer.show_inline(ui) {
+                    Some(PhantomRequest::Preview(recipe)) => {
+                        actions.push(TabAction::PhantomPreview(Box::new(recipe)));
+                    }
+                    Some(PhantomRequest::Export(request)) => {
+                        actions.push(TabAction::PhantomExport(Box::new(request)));
+                    }
+                    None => {}
+                }
             }
             TabContent::Anonymize { viewer, .. } => {
                 use crate::ui::anonymize_tab::TabRequest;

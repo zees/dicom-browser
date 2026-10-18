@@ -48,6 +48,7 @@ impl DicomBrowserApp {
         tab.browse_hint = BrowseHint::Cached {
             fetched_at,
             complete,
+            failure: None,
         };
         if patients.is_empty() {
             return;

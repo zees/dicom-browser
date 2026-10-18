@@ -1,0 +1,17 @@
+[package]
+name = "phantom"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Procedural head phantom and CT renderer (plan-58). No GUI, no DICOM."
+license = "AGPL"
+
+[dependencies]
+glam = { version = "0.30", features = ["serde"] }
+rayon = "1.12"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+serde_json = "1"
+image = { version = "0.25.10", default-features = false, features = ["png"] }

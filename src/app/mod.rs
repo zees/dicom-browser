@@ -24,6 +24,10 @@ mod kos_worker;
 mod local_files;
 mod navigation;
 mod object_download;
+mod pdf_external;
+mod pdf_open;
+mod phantom_export;
+mod phantom_worker;
 mod recent_dialog;
 mod recent_items;
 mod reg_worker;
@@ -147,6 +151,9 @@ pub struct DicomBrowserApp {
 
     // Base instance chosen as File A for DICOM diffing.
     diff_base: Option<DiffSource>,
+    /// Where *Open in PDF viewer* writes its files (plan-63 §5.1); removed
+    /// when the app exits.
+    pdf_session: std::sync::Arc<pdf_external::PdfSessionDir>,
 
     // About window visibility.
     show_about_dialog: bool,
@@ -282,6 +289,8 @@ impl DicomBrowserApp {
                 );
                 crate::archive_tree_cache::ArchiveTreeCache::open_default()
                     .prune(tree_cap, crate::archive_tree_cache::DEFAULT_MAX_AGE_DAYS);
+                // PDFs a crashed session left for the system viewer (plan-63).
+                pdf_external::sweep_stale(&std::env::temp_dir(), pdf_external::STALE_AFTER);
             });
         }
         // The instance cache (plan-50): switch the process-wide store on or
@@ -391,6 +400,7 @@ impl DicomBrowserApp {
             },
             tls_cert_prompt: None,
             diff_base: None,
+            pdf_session: std::sync::Arc::new(pdf_external::PdfSessionDir::new()),
             show_about_dialog: false,
             show_workspace_save: false,
             workspace_save_name: String::new(),

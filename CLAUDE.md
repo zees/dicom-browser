@@ -1,7 +1,8 @@
 # dicom-browser
 
-Desktop DICOM query/retrieve browser and RT viewer. Rust 2024, egui/eframe 0.35
-(immediate-mode GUI, wgpu), dicom-rs 0.10 for DICOM. Single crate, one binary.
+Desktop DICOM query/retrieve browser and RT viewer. Rust 2024, egui/eframe 0.36
+(immediate-mode GUI, wgpu), dicom-rs 0.10 for DICOM. A cargo workspace: the app
+(root package, one binary) plus `crates/phantom`.
 
 ## Architecture
 
@@ -28,6 +29,10 @@ the UI thread on network/disk.
   `~/.config/dicom_browser` (Linux). Holds `connections.toml`, `logs/`,
   `filesystem_cache.db`.
 - `src/doc/` — implementation plans (`plan-NN-*.md`); `doc/` — user documentation.
+- `crates/phantom/` — procedural head phantom + CT renderer (plan-58). Pure
+  library: **no egui, no dicom-rs** (keep it that way; DICOM export and viewer
+  conversion live in the app: `model/phantom.rs`, `app/phantom_worker.rs`).
+  Built with `opt-level = 3` even in dev, so its tests are fast.
 
 ## Invariants (bugs live here)
 
@@ -92,7 +97,8 @@ the UI thread on network/disk.
 
 ## Workflow
 
-- Verify with `cargo build`, `cargo clippy --all-targets`, `cargo test`. The suite is
+- Verify with `cargo build`, `cargo clippy --workspace --all-targets`,
+  `cargo test --workspace` (plain `cargo test` skips `crates/phantom`). The suite is
   machine-independent; tests that need real clinical files are opt-in via env var
   (`KO_TEST_FILE`, `SEG_TEST_FILE`) and no-op when unset. Keep it that way — never
   hardcode a fixture path. Two DIMSE tests are `#[ignore]`d without dcmtk `storescp`.

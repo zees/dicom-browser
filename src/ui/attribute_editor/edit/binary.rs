@@ -12,6 +12,7 @@ use super::tag_label;
 use crate::dicomhelper::dicom_edit::{
     AttrPath, EditOp, dataset_at, dictionary_keyword, element_at,
 };
+use crate::dicomhelper::encapsulated_doc::extension_for_mime;
 
 const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
 const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
@@ -246,17 +247,4 @@ fn expected_pixel_bytes(obj: &InMemDicomObject) -> Option<usize> {
             * int(TAG_BITS_ALLOCATED)?
             / 8,
     )
-}
-
-fn extension_for_mime(mime: &str) -> &'static str {
-    match mime.to_ascii_lowercase().as_str() {
-        "application/pdf" => "pdf",
-        "text/xml" | "application/xml" => "xml",
-        "model/stl" | "application/sla" => "stl",
-        "model/obj" => "obj",
-        "model/mtl" => "mtl",
-        "text/plain" => "txt",
-        "application/json" => "json",
-        _ => "bin",
-    }
 }

@@ -138,6 +138,10 @@ impl eframe::App for DicomBrowserApp {
                             self.attribute_lookup_dialog.open();
                             ui.close();
                         }
+                        if ui.button("Generate Phantom...").clicked() {
+                            self.open_phantom_tab();
+                            ui.close();
+                        }
                     });
                     ui.menu_button("FHIR", |ui| {
                         if ui.button("FHIR Subscriptions...").clicked() {

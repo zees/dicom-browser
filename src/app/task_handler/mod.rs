@@ -101,6 +101,12 @@ impl DicomBrowserApp {
                 TaskResult::ExternalOpenPaths { paths, focus } => {
                     self.on_external_open_paths(paths, focus, ui)
                 }
+                TaskResult::PdfExternalOpened { result } => {
+                    self.status = match result {
+                        Ok(msg) => msg,
+                        Err(e) => format!("Open in PDF viewer: {e}"),
+                    };
+                }
                 TaskResult::PatientsLoadProgress {
                     browser_id,
                     query_gen,

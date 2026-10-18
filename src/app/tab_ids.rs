@@ -7,6 +7,8 @@
 //! has been closed resolves to `None` and its results are dropped.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::DicomBrowserApp;
 use super::types::{TabId, ViewerTab, ViewerTabInit};
@@ -30,6 +32,19 @@ pub(super) struct PendingTabState {
     /// MPR viewer settings from a workspace restore, applied once the tab's
     /// volume (and structures, for RT tabs) have loaded.
     pub workspace_mpr: HashMap<TabId, PendingMpr>,
+    /// Cancellable workers filling a tab. Dropping an entry, which every
+    /// path below does once its tab is gone, cancels the worker.
+    pub workers: HashMap<TabId, CancelOnDrop>,
+}
+
+/// Sets its flag when dropped: a worker checks the flag and stops once the
+/// tab it fills has closed.
+pub(super) struct CancelOnDrop(pub Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 impl PendingTabState {
@@ -38,6 +53,7 @@ impl PendingTabState {
         self.frame_inbox.retain(|f| f.0 != id);
         self.done.remove(&id);
         self.workspace_mpr.remove(&id);
+        self.workers.remove(&id);
     }
 
     /// Drop everything held for tabs that are no longer in `tabs`.
@@ -46,6 +62,7 @@ impl PendingTabState {
         self.frame_inbox.retain(|f| live(&f.0));
         self.done.retain(live);
         self.workspace_mpr.retain(|id, _| live(id));
+        self.workers.retain(|id, _| live(id));
     }
 
     pub fn clear(&mut self) {

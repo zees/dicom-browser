@@ -544,18 +544,31 @@ impl DicomBrowserApp {
         if let crate::app::types::BrowseHint::Cached {
             fetched_at,
             complete,
-        } = self.browser_tabs[self.active_browser].browse_hint
+            failure,
+        } = &self.browser_tabs[self.active_browser].browse_hint
         {
             let updating = self.browser_tabs[self.active_browser].loading_patients;
-            ui.label(
-                RichText::new(cached_view_line(fetched_at, complete, updating))
-                    .color(Color32::from_rgb(0x80, 0x80, 0x90)),
-            )
-            .on_hover_text(
-                "This list was stored on this computer the last time the archive was \
-                 queried. Series and images are never stored — opening anything here \
-                 fetches it from the archive as usual.",
-            );
+            let line = cached_view_line(*fetched_at, *complete, updating, failure.is_some());
+            if let Some(err) = failure {
+                ui.label(
+                    RichText::new(format!("⚠ {line}"))
+                        .color(Color32::from_rgb(0xb0, 0x60, 0x00))
+                        .strong(),
+                )
+                .on_hover_text(
+                    "The list below was stored on this computer the last time the archive \
+                     answered. It could not be brought up to date, and opening anything \
+                     in it needs the archive too.",
+                );
+                ui.label(RichText::new(err).weak());
+            } else {
+                ui.label(RichText::new(line).color(Color32::from_rgb(0x80, 0x80, 0x90)))
+                    .on_hover_text(
+                        "This list was stored on this computer the last time the archive was \
+                         queried. Series and images are never stored — opening anything here \
+                         fetches it from the archive as usual.",
+                    );
+            }
         }
 
         // A stopped query keeps the patients it had found (plan-45), so say
@@ -783,7 +796,12 @@ impl DicomBrowserApp {
 /// thing the user would have to compute anyway to decide whether to press ⟳.
 /// `updating` is what separates the two states this hint covers: a refresh
 /// running behind the tree, and *Show last known view*, where nothing is.
-fn cached_view_line(fetched_at: std::time::SystemTime, complete: bool, updating: bool) -> String {
+fn cached_view_line(
+    fetched_at: std::time::SystemTime,
+    complete: bool,
+    updating: bool,
+    failed: bool,
+) -> String {
     let when: chrono::DateTime<chrono::Local> = fetched_at.into();
     let when = when.format("%H:%M").to_string();
     let what = if complete {
@@ -793,7 +811,9 @@ fn cached_view_line(fetched_at: std::time::SystemTime, complete: bool, updating:
         // itself may be short — saying only "cached" would overstate it.
         format!("Partial cached view from {when}")
     };
-    if updating {
+    if failed {
+        format!("{what} — the archive could not be reached; press ⟳ to retry")
+    } else if updating {
         format!("{what} — updating…")
     } else {
         format!("{what} — press ⟳ to update")
@@ -810,6 +830,7 @@ mod tests {
             SystemTime::now() - Duration::from_secs(3600),
             complete,
             updating,
+            false,
         )
     }
 
@@ -834,6 +855,15 @@ mod tests {
     fn an_incomplete_snapshot_says_partial() {
         assert!(line(false, true).starts_with("Partial cached view from "));
         assert!(!line(true, true).starts_with("Partial"));
+    }
+
+    /// A refresh that failed must not leave the header looking like an ordinary
+    /// cached view the user merely has not refreshed yet.
+    #[test]
+    fn a_failed_refresh_says_the_archive_could_not_be_reached() {
+        let text = cached_view_line(SystemTime::now(), true, false, true);
+        assert!(text.starts_with("Cached view from "), "{text}");
+        assert!(text.contains("could not be reached"), "{text}");
     }
 
     #[test]

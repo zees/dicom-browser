@@ -27,6 +27,7 @@ const TAG_INSTANCE_NUMBER: Tag = Tag(0x0020, 0x0013);
 const TAG_CONTENT_LABEL: Tag = Tag(0x0070, 0x0080);
 const TAG_CONTENT_DESCRIPTION: Tag = Tag(0x0070, 0x0081);
 const TAG_CONCEPT_NAME_CODE_SEQ: Tag = Tag(0x0040, 0xA043);
+const TAG_DOCUMENT_TITLE: Tag = Tag(0x0042, 0x0010);
 const TAG_SEGMENT_SEQ: Tag = Tag(0x0062, 0x0002);
 const TAG_SEGMENT_LABEL: Tag = Tag(0x0062, 0x0005);
 const TAG_STRUCTURE_SET_LABEL: Tag = Tag(0x3006, 0x0002);
@@ -82,6 +83,13 @@ pub(super) fn instance_title(obj: &DefaultDicomObject) -> InstanceTitle {
     let fallback = || fallback_label(shown_modality, &prim_str(obj, TAG_SOP_INSTANCE_UID));
 
     let title = match kind {
+        // By SOP Class: an Encapsulated PDF's modality is not reliable.
+        _ if crate::dicomhelper::encapsulated_doc::is_encapsulated_pdf(&sop_class_uid, None) => {
+            InstanceTitle::new(
+                first_non_empty(obj, &[TAG_DOCUMENT_TITLE, TAG_SERIES_DESCRIPTION]),
+                content_datetime(obj),
+            )
+        }
         "RTSTRUCT" => InstanceTitle::new(
             first_non_empty(obj, &[TAG_STRUCTURE_SET_LABEL, TAG_STRUCTURE_SET_NAME]),
             format_dicom_datetime(

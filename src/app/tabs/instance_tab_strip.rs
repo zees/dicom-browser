@@ -16,7 +16,12 @@ use super::tab_content_view::show_active_tab_content;
 pub(in crate::app) enum TabAction {
     ViewRegistration(usize),
     ViewStructuredReport(usize),
-    /// Open the raw attribute tree of an SR Viewer tab's instance.
+    /// Open the PDF preview of an attribute tab's Encapsulated PDF (plan-63).
+    ViewPdf(usize),
+    /// Hand the tab's Encapsulated PDF to the system PDF viewer (plan-63 §5.1).
+    OpenPdfExternally(usize),
+    /// Open the raw attribute tree of an SR Viewer or PDF preview tab's
+    /// instance.
     ViewInstanceAttributes(usize),
     SetDiffBase(usize),
     CompareWithDiffBase(usize),
@@ -35,6 +40,10 @@ pub(in crate::app) enum TabAction {
         tab_idx: usize,
         request: ExtractionRequest,
     },
+    /// Render a phantom into a new MPR tab (plan-58 §6.2).
+    PhantomPreview(Box<crate::model::phantom::PhantomRecipe>),
+    /// Render a phantom and export it as DICOM (plan-58 §7).
+    PhantomExport(Box<crate::ui::phantom_tab::PhantomExportRequest>),
     StartDelete {
         tab_idx: usize,
         request: crate::ui::delete_tab::ConfirmedDelete,
@@ -596,6 +605,16 @@ fn tab_menu_body(
                             ui.close();
                         }
                     }
+                    SpecializedViewAction::EncapsulatedPdf => {
+                        if ui.button("Preview PDF").clicked() {
+                            actions.push(TabAction::ViewPdf(i));
+                            ui.close();
+                        }
+                        if ui.button("Open in PDF viewer").clicked() {
+                            actions.push(TabAction::OpenPdfExternally(i));
+                            ui.close();
+                        }
+                    }
                     SpecializedViewAction::RtPlan => {
                         if ui.button("View MLC Leaves").clicked() {
                             actions.push(TabAction::ViewMlcLeaves {
@@ -612,7 +631,10 @@ fn tab_menu_body(
                 }
                 ui.separator();
             }
-            if matches!(tab.content, TabContent::StructuredReport { .. }) {
+            if matches!(
+                tab.content,
+                TabContent::StructuredReport { .. } | TabContent::EncapsulatedPdf { .. }
+            ) {
                 if ui.button("View DICOM attributes").clicked() {
                     actions.push(TabAction::ViewInstanceAttributes(i));
                     ui.close();
@@ -693,9 +715,11 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         // Radial tabs are only created once every frame is decoded.
         TabContent::Radial { .. } => false,
         TabContent::Diff { loading, .. } => *loading,
-        TabContent::StructuredReport { loading, .. } => *loading,
+        TabContent::StructuredReport { loading, .. }
+        | TabContent::EncapsulatedPdf { loading, .. } => *loading,
         TabContent::ExtractData { .. } => false,
         TabContent::CreateZip { .. } => false,
+        TabContent::Phantom { .. } => false,
         TabContent::Anonymize { .. } => false,
         TabContent::Delete { .. } => false,
         TabContent::DoseReference { loading, .. } => *loading,
@@ -743,9 +767,11 @@ fn tab_hover_base(tab: &ViewerTab) -> String {
             right_sop_uid,
             ..
         } => format!("{} vs {}", left_sop_uid, right_sop_uid),
-        TabContent::StructuredReport { sop_uid, .. } => sop_uid.clone(),
+        TabContent::StructuredReport { sop_uid, .. }
+        | TabContent::EncapsulatedPdf { sop_uid, .. } => sop_uid.clone(),
         TabContent::ExtractData { viewer } => viewer.context_label.clone(),
         TabContent::CreateZip { viewer } => viewer.context_label.clone(),
+        TabContent::Phantom { viewer } => viewer.context_label(),
         TabContent::Anonymize { viewer, .. } => viewer.context_label.clone(),
         TabContent::Delete { viewer, .. } => viewer.context_label.clone(),
         TabContent::DoseReference { sop_uid, .. } => sop_uid.clone(),
@@ -759,7 +785,9 @@ fn tab_hover_base(tab: &ViewerTab) -> String {
 fn tab_has_instance_menu(tab: &ViewerTab) -> bool {
     matches!(
         tab.content,
-        TabContent::Attribute { .. } | TabContent::StructuredReport { .. }
+        TabContent::Attribute { .. }
+            | TabContent::StructuredReport { .. }
+            | TabContent::EncapsulatedPdf { .. }
     )
 }
 
@@ -770,6 +798,9 @@ fn tab_is_local_file(tab: &ViewerTab) -> bool {
             diff_source: DiffSource::Local { .. },
             ..
         } | TabContent::StructuredReport {
+            diff_source: DiffSource::Local { .. },
+            ..
+        } | TabContent::EncapsulatedPdf {
             diff_source: DiffSource::Local { .. },
             ..
         }
@@ -809,6 +840,9 @@ fn collect_diff_targets(tabs: &[ViewerTab]) -> Vec<(usize, String)> {
                 Some((idx, label))
             }
             TabContent::StructuredReport {
+                loading, sop_uid, ..
+            }
+            | TabContent::EncapsulatedPdf {
                 loading, sop_uid, ..
             } if !*loading => Some((idx, format!("{}: {}", tab.label, sop_uid))),
             _ => None,

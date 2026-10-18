@@ -619,54 +619,66 @@ pub(super) fn load_source_volume(
     seg_study_uid: &str,
     source_series: &[SourceRef],
 ) -> Option<SourceVolume> {
-    for candidate in source_series {
+    source_series.iter().find_map(|candidate| {
         let study_uid = if candidate.study_uid.is_empty() {
             seg_study_uid
         } else {
             candidate.study_uid.as_str()
         };
-        let mut frames: Vec<RawFrame> = Vec::new();
-        let mut spacing_mm = None;
-        let mut iop = None;
-        let mut modality = None;
-        let mut window = None;
-        let mut mr = None;
-
-        let res = backend.get_series_objects(study_uid, &candidate.series_uid, &mut |obj| {
-            if let Ok(decoded) = decode_instance(obj) {
-                spacing_mm = spacing_mm.or(decoded.spacing_mm);
-                iop = iop.or(decoded.iop);
-                modality = modality.clone().or(decoded.modality.clone());
-                window = window.or(decoded.window);
-                mr = mr.or(decoded.mr);
-                frames.extend(decoded.frames);
-            }
-        });
-        if res.is_err() || frames.is_empty() {
+        let volume = load_series_volume(backend, study_uid, &candidate.series_uid);
+        if volume.is_none() {
             debug!(
                 "SEG: source series {} (study {}) unresolved or empty",
                 candidate.series_uid, study_uid
             );
-            continue;
         }
+        volume
+    })
+}
 
-        let normal = iop.map(slice_normal).unwrap_or([0.0, 0.0, 1.0]);
-        frames.sort_by(|a, b| {
-            let ta = gray_ipp(a).map(|p| dot(p, normal));
-            let tb = gray_ipp(b).map(|p| dot(p, normal));
-            ta.partial_cmp(&tb).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let origin = gray_ipp(frames.first()?).unwrap_or([0.0, 0.0, 0.0]);
+/// Read one image series into a volume the way a viewer would: decode every
+/// instance, sort by position along the slice normal, build. Returns the
+/// volume's origin (patient mm) and the series' window, if it has one.
+pub(super) fn load_series_volume(
+    backend: &Arc<dyn DicomBackend>,
+    study_uid: &str,
+    series_uid: &str,
+) -> Option<SourceVolume> {
+    let mut frames: Vec<RawFrame> = Vec::new();
+    let mut spacing_mm = None;
+    let mut iop = None;
+    let mut modality = None;
+    let mut window = None;
+    let mut mr = None;
 
-        let mut volume =
-            ImageVolume::build(&frames, spacing_mm, Some(origin), iop, modality, |_| {})?;
-        volume.mr = mr;
-        if crate::config::AppSettings::load_or_default().fill_single_slice_gaps {
-            volume.fill_single_slice_gaps();
+    let res = backend.get_series_objects(study_uid, series_uid, &mut |obj| {
+        if let Ok(decoded) = decode_instance(obj) {
+            spacing_mm = spacing_mm.or(decoded.spacing_mm);
+            iop = iop.or(decoded.iop);
+            modality = modality.clone().or(decoded.modality.clone());
+            window = window.or(decoded.window);
+            mr = mr.or(decoded.mr);
+            frames.extend(decoded.frames);
         }
-        return Some((origin, volume, window));
+    });
+    if res.is_err() || frames.is_empty() {
+        return None;
     }
-    None
+
+    let normal = iop.map(slice_normal).unwrap_or([0.0, 0.0, 1.0]);
+    frames.sort_by(|a, b| {
+        let ta = gray_ipp(a).map(|p| dot(p, normal));
+        let tb = gray_ipp(b).map(|p| dot(p, normal));
+        ta.partial_cmp(&tb).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let origin = gray_ipp(frames.first()?).unwrap_or([0.0, 0.0, 0.0]);
+
+    let mut volume = ImageVolume::build(&frames, spacing_mm, Some(origin), iop, modality, |_| {})?;
+    volume.mr = mr;
+    if crate::config::AppSettings::load_or_default().fill_single_slice_gaps {
+        volume.fill_single_slice_gaps();
+    }
+    Some((origin, volume, window))
 }
 
 /// Build an empty (all-zero) volume that spans the union of all segment

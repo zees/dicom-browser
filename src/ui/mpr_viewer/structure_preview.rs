@@ -17,8 +17,8 @@ use super::info_pane::three_d_pane::draw_three_d_orientation_labels;
 use super::structure_cache::resolve_contour_sampling;
 use super::structure_mesh::{build_structure_mesh, build_structure_mesh_from_mask};
 use super::three_d::{
-    MeshUpload, SurfaceMesh, ThreeDPaintCallback, build_view_proj, fresh_generation,
-    structure_to_surface_with_offset,
+    DEFAULT_AZIMUTH_DEG, DEFAULT_ELEVATION_DEG, MeshUpload, SurfaceMesh, ThreeDPaintCallback,
+    build_view_proj, fresh_generation, structure_to_surface_with_offset,
 };
 
 /// Default SDF grid spacing (dz, dy, dx) for the standalone mesh build. There is
@@ -77,8 +77,8 @@ impl StructurePreview {
             name: structure.name.clone(),
             color: structure.color,
             generation: fresh_generation(),
-            azimuth_deg: 30.0,
-            elevation_deg: 15.0,
+            azimuth_deg: DEFAULT_AZIMUTH_DEG,
+            elevation_deg: DEFAULT_ELEVATION_DEG,
             radius: 300.0,
             base_radius: 300.0,
             target: [0.0, 0.0, 0.0],

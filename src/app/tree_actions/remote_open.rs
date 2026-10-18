@@ -96,12 +96,19 @@ impl DicomBrowserApp {
                 &t.content,
                 TabContent::Attribute { sop_uid: u, .. }
                     | TabContent::StructuredReport { sop_uid: u, .. }
+                    | TabContent::EncapsulatedPdf { sop_uid: u, .. }
                     if *u == sop_uid
             )
         });
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;
+            return;
+        }
+        // By SOP Class: an Encapsulated PDF's modality is not reliable
+        // (plan-63 §2).
+        if crate::dicomhelper::encapsulated_doc::is_encapsulated_pdf(&sop_class_uid, None) {
+            self.open_remote_pdf_view(pi, si, ri, ii, ctx);
             return;
         }
 
