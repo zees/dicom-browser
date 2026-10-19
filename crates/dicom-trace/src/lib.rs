@@ -1,0 +1,35 @@
+//! Passive DICOM connection debugger core (plan-65).
+//!
+//! Captured packets ([`source`]) are reassembled into TCP streams
+//! ([`reassembly`]), recognised as DIMSE, TLS or other traffic, and decoded
+//! per association into [`TraceEvent`]s ([`pipeline`]); the [`TraceStore`]
+//! turns them into connections, association state and request/response
+//! transactions. [`describe`] renders codes as text.
+//!
+//! No GUI here (keep it that way); the app owns the UI and the worker that
+//! forwards [`EventBatch`]es. Ported from the archived stand-alone
+//! `dicom-trace` with the plan-65 §2.2 defects fixed.
+
+#![deny(unsafe_code)]
+
+pub mod describe;
+mod dimse;
+pub mod model;
+pub mod pipeline;
+pub mod reassembly;
+pub mod source;
+mod spill;
+pub mod store;
+
+pub use model::*;
+pub use pipeline::{
+    DEFAULT_DICOM_PORTS, Pipeline, TraceConfig, TraceHandle, TraceSession, decode_all,
+};
+pub use source::live::{self, LiveAvailability, LiveConfig, LiveSource};
+pub use source::{
+    Linktype, Next, PacketSource, PcapFileSource, RawPacket, SourceError, is_capture_file,
+};
+pub use store::{
+    Association, AssociationState, Budget, Connection, ConnectionBody, TraceStore, Transaction,
+    TxId,
+};

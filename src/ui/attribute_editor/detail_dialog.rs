@@ -39,8 +39,9 @@ impl AttributeEditorDialog {
 
         if pixel_needs_decode {
             let frame = self.detail_dialog.as_ref().unwrap().pixel_frame;
-            let result = if let Some(file) = &self.file {
-                decode_pixel_frame_from_obj(&file.obj, frame, ctx)
+            let obj = self.file.as_ref().map(|f| &f.obj).or(self.view_file.as_ref());
+            let result = if let Some(obj) = obj {
+                decode_pixel_frame_from_obj(obj, frame, ctx)
             } else {
                 Err("Pixel data rendering requires a loaded file.".to_owned())
             };

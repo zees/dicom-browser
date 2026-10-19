@@ -33,6 +33,7 @@ pub mod tab_strip;
 pub mod table_selection;
 pub mod text_colors;
 pub mod tls_cert_dialog;
+pub mod trace_view;
 pub mod trans_move_dialog;
 pub mod tree_view;
 pub mod zoom;

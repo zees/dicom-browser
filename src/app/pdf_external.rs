@@ -153,7 +153,7 @@ pub(crate) fn sweep_stale(root: &Path, max_age: Duration) -> usize {
 
 /// Create `path`, readable by its owner only on Unix. On Windows the temp
 /// directory is already per-user.
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
+pub(super) fn create_private_dir(path: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]

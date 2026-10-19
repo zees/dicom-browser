@@ -22,6 +22,9 @@ pub struct AttributeEditorDialog {
     pub file: Option<DicomFileState>,
     view_tree: Option<Vec<AttrNode>>,
     view_title: Option<String>,
+    /// The object behind `view_tree`, when there is one: pixel decoding
+    /// needs its file meta (transfer syntax).
+    view_file: Option<DefaultDicomObject>,
     read_only: bool,
     selected_tag: Option<dicom_core::Tag>,
     status_msg: Option<(String, bool)>,
@@ -97,6 +100,26 @@ impl AttributeEditorDialog {
         self.read_only = true;
     }
 
+    /// Shows a bare dataset (no file meta) read-only, e.g. a captured DIMSE
+    /// command set (plan-65). `title` replaces the file name line.
+    pub fn view_dataset(&mut self, title: String, obj: &dicom_object::InMemDicomObject) {
+        *self = Self {
+            renderer_registry: std::mem::take(&mut self.renderer_registry),
+            ..Default::default()
+        };
+        self.view_tree = Some(crate::dicomhelper::dicom_file::build_tree(obj));
+        self.view_title = Some(title);
+        self.read_only = true;
+        self.open = true;
+    }
+
+    /// Like [`Self::view_dataset`], for a dataset that has a file meta group
+    /// (shown without it): *Pixel Data* can then be rendered.
+    pub fn view_file_object(&mut self, title: String, obj: DefaultDicomObject) {
+        self.view_dataset(title, &obj);
+        self.view_file = Some(obj);
+    }
+
     pub fn has_content(&self) -> bool {
         self.file.is_some() || self.view_tree.is_some()
     }
@@ -152,6 +175,9 @@ impl AttributeEditorDialog {
                 .color(Color32::from_gray(160)),
             )
             .on_hover_text(f.path.display().to_string());
+            ui.separator();
+        } else if let Some(title) = &self.view_title {
+            ui.label(RichText::new(title).small().color(Color32::from_gray(160)));
             ui.separator();
         }
 

@@ -33,6 +33,8 @@ The main motivations for this project are:
       - DICOMWeb
       - file system
   - **Multiple Associations** – handle multiple parallel associations (default: 10)
+- **DICOM Sniffer** - Trace DICOM communication
+- **Anonymizer** - Full anonymization with de-facing option
 - **Attribute Viewer** – View DICOM attributes
   - **ROI Overview** – show ROI details for RT Structure Sets
   - **Beam Overview** – show Beam summary for RT Plans
@@ -46,6 +48,9 @@ The main motivations for this project are:
 - **Structured Report Viewer** - View content of SR documents as textual reports
 - **Registration Viewer** - View registration between two Frame of References in a fused view
   - View contours from RT Structure Sets (including "HDSS" contours)
+- **Synthetic Data Generator** - Generate synthetic image data for
+  - Geometric shapes
+  - artificial head anatomy
 - **Trans-Move** – Move data from any backend (DIMSE / DICOMWeb / file system) to any other backend
 - **Resolve References** - For File System-based queries, resolve references to other instances
 - **Zip files**:
@@ -55,16 +60,6 @@ The main motivations for this project are:
 
 ### Screenshots
 
-#### Main Window
-
-![Main Window](img/dicom_browser_main.png)
-
-#### RT Viewer
-
-![RT Viewer](img/view_rt_data.png)
-
-## Build
-
-```bash
-cargo run
-```
+  | <img src="img/patient_overview_1.png" width="200"/> | <img src="img/patient_overview_2.png" width="200"/> | <img src="img/mpr_rt.png" width="200"/> |
+  | --- | --- | --- |
+  | <img src="img/diff_viewer.png" width="200"/> | <img src="img/anonymization_with_defacing.png" width="200"/> | <img src="img/dicom_trace.png" width="200"/> |

@@ -179,6 +179,28 @@ pub struct AppSettings {
     /// exposed in the settings UI; purely the picker's starting point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_dir: Option<std::path::PathBuf>,
+    /// Last-used DICOM Trace live-capture settings (plan-65 §6.4). Not in
+    /// the settings UI; the capture toolbar remembers them.
+    #[serde(default)]
+    pub trace_live: TraceLiveSettings,
+}
+
+/// The fields of the DICOM Trace live-capture toolbar.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TraceLiveSettings {
+    /// libpcap device name.
+    #[serde(default)]
+    pub interface: String,
+    #[serde(default)]
+    pub host_a: String,
+    #[serde(default)]
+    pub host_b: String,
+    /// `None`: the default DICOM ports plus the configured connections'.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<String>,
+    /// A hand-edited BPF expression replacing the generated one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_filter: Option<String>,
 }
 
 /// One entry in the File → Recent Workspaces list.
@@ -373,6 +395,7 @@ impl Default for AppSettings {
             instance_cache_dir: None,
             download_store_layout: StoreLayout::default(),
             download_dir: None,
+            trace_live: TraceLiveSettings::default(),
         }
     }
 }
@@ -401,6 +424,19 @@ impl AppSettings {
         s.download_dir = Some(dir.to_path_buf());
         if let Err(e) = s.save() {
             log::warn!("could not remember download folder: {e}");
+        }
+    }
+
+    /// Persist the live-capture toolbar fields, leaving everything else as
+    /// it is on disk.
+    pub fn remember_trace_live(live: &TraceLiveSettings) {
+        let mut s = Self::load_or_default();
+        if s.trace_live == *live {
+            return;
+        }
+        s.trace_live = live.clone();
+        if let Err(e) = s.save() {
+            log::warn!("could not remember the live-capture settings: {e}");
         }
     }
 

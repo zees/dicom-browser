@@ -71,6 +71,23 @@ pub(super) struct FolderUpdate {
 // enum so the alignment survives.
 #[rustfmt::skip]
 pub(super) enum TaskResult {
+    /// Decoded traffic for a trace tab (plan-65).
+    TraceBatch {
+        tab_id: TabId,
+        batch: Box<dicom_trace::EventBatch>,
+    },
+    /// Whether live capture can work (startup probe, *Check again*).
+    TraceLiveProbed(dicom_trace::LiveAvailability),
+    /// A live capture is running; libpcap's warnings.
+    TraceLiveStarted {
+        tab_id: TabId,
+        warnings: Vec<String>,
+    },
+    /// A live capture could not start; actionable message.
+    TraceLiveFailed {
+        tab_id: TabId,
+        message: String,
+    },
     ExternalOpenPaths {
         paths: Vec<std::path::PathBuf>,
         focus: bool,
@@ -943,6 +960,12 @@ pub(super) enum TabContent {
     /// *Tools → Generate Phantom…*: the synthetic-phantom form (plan-58).
     Phantom {
         viewer: Box<crate::ui::phantom_tab::PhantomTab>,
+    },
+    /// A decoded capture file (plan-65). `spill` holds the captured C-STORE
+    /// instances; it is deleted once the tab and its pipeline are both gone.
+    Trace {
+        viewer: Box<crate::ui::trace_view::TraceViewer>,
+        _spill: Option<std::sync::Arc<super::temp_dir::TempDirGuard>>,
     },
     CreateZip {
         viewer: Box<CreateZipTab>,

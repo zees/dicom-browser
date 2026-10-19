@@ -134,6 +134,7 @@ impl eframe::App for DicomBrowserApp {
                     });
                     self.show_actions_menu(ui, &mut menu_tree_actions);
                     ui.menu_button("Tools", |ui| {
+                        self.reprobe_trace_if_stale();
                         if ui.button("Lookup Attribute...").clicked() {
                             self.attribute_lookup_dialog.open();
                             ui.close();
@@ -142,6 +143,26 @@ impl eframe::App for DicomBrowserApp {
                             self.open_phantom_tab();
                             ui.close();
                         }
+                        ui.menu_button("DICOM Trace", |ui| {
+                            if ui
+                                .button("Open Capture File...")
+                                .on_hover_text(
+                                    "Decode the DICOM traffic in a pcap/pcapng capture \
+                                     (tcpdump, Wireshark)",
+                                )
+                                .clicked()
+                            {
+                                if let Some(path) = FileDialog::new()
+                                    .add_filter("Packet capture", &["pcapng", "pcap", "cap"])
+                                    .add_filter("All files", &["*"])
+                                    .pick_file()
+                                {
+                                    self.open_trace_file(path);
+                                }
+                                ui.close();
+                            }
+                            self.live_capture_menu_item(ui);
+                        });
                     });
                     ui.menu_button("FHIR", |ui| {
                         if ui.button("FHIR Subscriptions...").clicked() {
