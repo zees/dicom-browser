@@ -88,6 +88,11 @@ pub(super) enum TaskResult {
         tab_id: TabId,
         message: String,
     },
+    /// *Grant rights…* finished (`pkexec setcap`).
+    TraceRightsGranted {
+        tab_id: TabId,
+        result: Result<(), String>,
+    },
     /// A trace export or *Send to* finished; the status-bar text.
     TraceStatus(String),
     ExternalOpenPaths {

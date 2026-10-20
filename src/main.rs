@@ -20,6 +20,11 @@ mod workspace;
 
 use egui::{FontData, FontDefinitions, FontFamily};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set before closing the window to start the browser again once it has
+/// shut down (e.g. so freshly granted capture rights take effect).
+pub(crate) static RESTART_ON_EXIT: AtomicBool = AtomicBool::new(false);
 
 fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -209,7 +214,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "DICOM Browser",
         native_options,
         Box::new(move |cc| {
@@ -250,5 +255,21 @@ fn main() -> eframe::Result<()> {
                 Ok(Box::new(app::DicomBrowserApp::new(cc, ipc_rx)))
             }
         }),
-    )
+    );
+    if RESTART_ON_EXIT.load(Ordering::Relaxed) {
+        restart();
+    }
+    result
+}
+
+/// Starts this binary again with the same arguments.
+fn restart() {
+    let spawned = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .spawn()
+    });
+    if let Err(e) = spawned {
+        log::error!("[APP] could not restart: {e}");
+    }
 }

@@ -17,6 +17,17 @@ pub(super) enum Phase {
     Stopped,
 }
 
+/// *Grant rights…* on the missing-rights guidance (Linux, `pkexec`).
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Grant {
+    Idle,
+    /// The authorization dialog is open.
+    Asking,
+    /// Set on the binary; they apply from the next start.
+    Granted,
+    Failed(String),
+}
+
 pub(super) struct LiveState {
     /// `None` while the startup probe hasn't answered.
     availability: Option<LiveAvailability>,
@@ -39,6 +50,7 @@ pub(super) struct LiveState {
     pub(super) running_on: Option<(String, String)>,
     error: Option<String>,
     warnings: Vec<String>,
+    grant: Grant,
 }
 
 impl LiveState {
@@ -63,6 +75,7 @@ impl LiveState {
             running_on: None,
             error: None,
             warnings: Vec::new(),
+            grant: Grant::Idle,
         }
     }
 
@@ -81,6 +94,13 @@ impl LiveState {
     pub(super) fn failed(&mut self, message: String) {
         self.phase = Phase::Setup;
         self.error = Some(message);
+    }
+
+    pub(super) fn rights_granted(&mut self, result: Result<(), String>) {
+        self.grant = match result {
+            Ok(()) => Grant::Granted,
+            Err(e) => Grant::Failed(e),
+        };
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -140,6 +160,34 @@ impl LiveState {
             }
             Some(LiveAvailability::NeedsRights { version, hint }) => {
                 ui.label(RichText::new(hint).color(warn));
+                ui.horizontal(|ui| match &self.grant {
+                    Grant::Idle | Grant::Failed(_) => {
+                        if ui
+                            .button("Grant rights…")
+                            .on_hover_text(
+                                "Run the command with your password (pkexec), then restart \
+                                 the browser",
+                            )
+                            .clicked()
+                        {
+                            self.grant = Grant::Asking;
+                            action = Some(TraceAction::GrantRights);
+                        }
+                    }
+                    Grant::Asking => {
+                        ui.add(egui::Spinner::new());
+                        ui.label("Waiting for authorization…");
+                    }
+                    Grant::Granted => {
+                        ui.label("Rights granted; they apply from the next start.");
+                        if ui.button("Restart now").clicked() {
+                            action = Some(TraceAction::Restart);
+                        }
+                    }
+                });
+                if let Grant::Failed(e) = &self.grant {
+                    ui.label(RichText::new(e).color(error));
+                }
                 ui.horizontal(|ui| {
                     if ui.button("Copy command").clicked() {
                         ui.ctx().copy_text(live::setcap_command());
