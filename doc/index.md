@@ -13,7 +13,8 @@ DICOM Browser is a desktop application for navigating, inspecting, and visualisi
 | [Main Window](main_window.md) | Layout, panels, address bar, tabs, dialogs, status bar |
 | [Menus](menus.md) | File, View, Tools, and Help menu entries |
 | [Context Menus](context_menus.md) | Right-click actions at every tree level |
-| [Tools](tools.md) | Attribute lookup, FHIR subscriptions, data extraction, ZIP archives, XML data |
+| [Tools](tools.md) | Attribute lookup, FHIR subscriptions, data extraction, ZIP archives, modify / anonymize, phantoms, XML data |
+| [DICOM Trace](dicom_trace.md) | Decoding DIMSE and DICOMweb traffic from capture files or live capture; setup on Linux, Windows and macOS |
 | [Viewers](viewers.md) | Structured Report, Dose Reference, and MLC viewers |
 | [MPR Viewer](mpr_viewer.md) | Multi-planar reconstruction viewer in full detail |
 
@@ -44,3 +45,4 @@ DICOM Browser is a desktop application for navigating, inspecting, and visualisi
 - **View RT specifics** — Structure Sets, Dose References, and MLC leaf positions — and read Structured Reports (exportable as Markdown).
 - **Package & share** — create ZIP archives from any tree level, drop a ZIP onto the window to browse it, extract selected attributes to CSV, and generate `dicom://` / `file://` locators.
 - **Subscribe** to Patient / ImagingStudy resources on a FHIR server and retrieve updates.
+- **Debug connections** — decode DIMSE associations and plain-HTTP DICOMweb traffic between any two systems from a pcap/pcapng file or a live capture, with negotiation, statuses and the transferred instances ([DICOM Trace](dicom_trace.md)).

@@ -58,6 +58,8 @@ Hiding a panel gives more horizontal space to the remaining ones. Hiding the Bro
 |---|---|
 | **Lookup Attribute…** | Opens the [Attribute Lookup dialog](tools.md#attribute-lookup) to search the registered DICOM attribute dictionary by name or tag fragment. Works offline; no connection required. |
 | **Generate Phantom...** | Opens the [phantom form](tools.md#generate-phantom): a synthetic head CT, optionally with [brain metastases](tools.md#brain-metastases), previewed in an MPR tab and exported as DICOM. |
+| **DICOM Trace → Open Capture File…** | Opens a `.pcap` / `.pcapng` capture in a [trace tab](dicom_trace.md#opening-a-capture-file) that decodes its DIMSE and DICOMweb traffic. Always available. |
+| **DICOM Trace → Live Capture…** | Opens a [live trace tab](dicom_trace.md#live-capture) that captures on a network interface. Needs libpcap (Linux) or Npcap (Windows); disabled with an explanation when neither is installed — see [requirements](dicom_trace.md#requirements-for-live-capture). |
 
 ---
 

@@ -224,6 +224,7 @@ Viewer tabs are grouped by patient: the strip above the viewer tabs has one tab 
 | **Extract Data** | *Extract Data…* on a study or series ([details](tools.md#data-extraction)) |
 | **Create ZIP** | *Create Zip file…* on any tree node ([details](tools.md#zip-archives)) |
 | **MLC Viewer** | *View MLC Leaves* on an RT Plan ([details](viewers.md#mlc-viewer)) |
+| **DICOM Trace** | *Tools → DICOM Trace*, or opening a `.pcap` / `.pcapng` file; filed under **Misc.** ([details](dicom_trace.md)) |
 
 ### Tab Labels
 
