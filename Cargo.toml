@@ -70,6 +70,11 @@ winresource = "0.1"
 [dev-dependencies]
 rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs", "pem"] }
 
+# Full debug info made every test binary 700–800 MB and filled the disk within
+# days; line tables keep file:line in backtraces at a fraction of the size.
+[profile.dev]
+debug = "line-tables-only"
+
 # The phantom renderer voxelises tens of millions of samples; unoptimised it
 # takes minutes instead of seconds, in debug runs and in `cargo test` alike.
 [profile.dev.package.phantom]
