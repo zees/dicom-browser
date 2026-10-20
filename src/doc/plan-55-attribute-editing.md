@@ -145,7 +145,7 @@ instead of `view_object`.
 Call sites that create attribute tabs and must pass the capability through:
 `tree_actions/mod.rs` (`OpenInstanceAttributes`, `OpenInstanceAttributesByUid`),
 `navigation.rs` (deep link), `tree_actions/remote_open.rs`,
-`app_ui/tab_actions.rs`. A workspace-restored tab (`workspace_restore.rs`)
+`shell/tab_actions.rs`. A workspace-restored tab (`workspace_restore.rs`)
 becomes editable when its origin address resolves to an open folder
 connection, and stays read-only otherwise.
 
@@ -374,7 +374,7 @@ same delta twice is idempotent (`tree_update` invariant).
 
 The worker returns
 `TaskResult::AttributeSaved { tab_id, obj, delta, fresh, reloads, … }`, gathered
-like `gather_folder_update` (`app_ui/mod.rs`). The handler then:
+like `gather_folder_update` (`folder_watch.rs`). The handler then:
 
 1. **The edited tab:** `open_editable` with the returned object (reloaded from
    disk, so the tab shows what was actually written). `dirty` and the undo
@@ -539,7 +539,7 @@ undo stack is cleared, which frees it.
 | `src/app/types.rs` | `EditTarget`, `TabContent::Attribute.edit`, `TaskResult::AttributeSaved`, `InstanceFileReady.edit_path` |
 | `src/app/browser_tab.rs` | `edit_backend` |
 | `src/app/task_handler/…` | `on_attribute_saved`: trees, caches, stale tabs |
-| `src/app/tree_actions/mod.rs`, `navigation.rs`, `remote_open.rs`, `app_ui/tab_actions.rs`, `workspace_restore.rs` | pass the capability through |
+| `src/app/tree_actions/mod.rs`, `navigation.rs`, `remote_open.rs`, `shell/tab_actions.rs`, `workspace_restore.rs` | pass the capability through |
 | `src/app/tabs.rs` (close) and app exit | unsaved-changes prompt |
 | `doc/` | user documentation: editing, binary export/import |
 

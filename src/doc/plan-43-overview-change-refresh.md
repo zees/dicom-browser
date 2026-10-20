@@ -22,7 +22,7 @@ Overview / RT Bundles view — does not move at all:
   `start_patient_overview` (`app/tree_actions/patient_overview_open.rs:90`).
 - The RT half has a manual ↻ (`PatientOverviewAction::RescanRtBundles`); the
   Series half has no refresh affordance at all.
-- Nothing in `app/tabs/` or `app/app_ui/viewer_area.rs` reads the change marks.
+- Nothing in `app/tabs/` or `app/shell/viewer_area.rs` reads the change marks.
 
 The folder watcher (plan 35) never updated it either, so this is a standing gap
 rather than one plan 41 introduced. But the feed now names *which studies*

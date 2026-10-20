@@ -162,7 +162,7 @@ ASCII letters.
   already read for the log level): call `ui::text_colors::set(&s.text_colors)`
   before the first frame. Alternatively in `DicomBrowserApp::new`
   ([mod.rs](../app/mod.rs) ~line 241) next to the other settings reads.
-- [app_ui.rs](../app/app_ui.rs) apply block (line 630): after
+- [shell/mod.rs](../app/shell/mod.rs) apply block (line 630): after
   `s.text_colors = self.settings_dialog.applied_text_colors();` and `s.save()`,
   call `crate::ui::text_colors::set(&s.text_colors)`. No per-tab "changed" flag
   is needed — re-resolving is cheap and takes effect on the next frame.

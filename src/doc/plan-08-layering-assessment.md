@@ -46,9 +46,20 @@ stayed behind.
 app-owned state (`TabContent`, `RecentItem`, both `pub(super)`); the reusable UI was
 extracted and a thin app-side dispatcher left behind.
 
-**Left in `app/` deliberately:** `app_ui.rs` (it *is* the `eframe::App::ui` entry
-point). `recent_items.rs` (SQLite store) is still a data/store candidate for
-`backend` — not moved.
+**Left in `app/` deliberately:** `app/shell/` (it *is* the `eframe::App::ui` entry
+point — every function there is `impl DicomBrowserApp`; it was `app_ui.rs`, renamed
+so it no longer reads as a rival to `ui/`). `recent_items.rs` (SQLite store) is
+still a data/store candidate for `backend` — not moved.
+
+**Follow-up (done):** the folder-watch / change-feed pumps moved out of the shell
+into `app/folder_watch.rs` and `app/change_poll.rs`, next to the state they drive.
+The FHIR views (`ui/fhir_subscriptions_dialog.rs`, `ui/fhir_notifications_view.rs`)
+no longer take `&mut FhirState`: they render over borrowed views
+(`FhirSubscriptionsView`, `FhirInbox`) and return what the user asked for
+(`FhirSubscriptionOp`s, a `PatientRequest`), which the app applies — the
+`recent_dialog` pattern. The remaining `ui → app` names (`TabId`, `TempDirGuard`,
+`deface_coverage` types, `structures_from_rtstruct_standalone`) are `pub(crate)`
+handles/data, tolerated per the dependency-direction note above.
 
 ---
 

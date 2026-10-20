@@ -157,7 +157,7 @@ native capture dependency (§6) stays contained in one place.
 | `src/app/trace_worker.rs` | Owns a running pipeline (`TraceSession`), forwards event batches as `TaskResult::TraceBatch { tab_id, batch }` |
 | `src/app/types.rs` | `TabContent::Trace { viewer: Box<TraceViewer> }`; new `TaskResult` variants |
 | `src/app/task_handler/` | Drains batches into the tab's `TraceStore` (resolve by `TabId`; `None` → drop and stop the session) |
-| `src/app/app_ui/mod.rs` | *Tools ▸ DICOM Trace ▸ Open Capture File… / Live Capture…* next to *Generate Phantom…* / *FHIR Subscriptions…*; live item gated by the startup probe (§6.3) |
+| `src/app/shell/mod.rs` | *Tools ▸ DICOM Trace ▸ Open Capture File… / Live Capture…* next to *Generate Phantom…* / *FHIR Subscriptions…*; live item gated by the startup probe (§6.3) |
 | file-open path | pcap/pcapng recognised by magic number (File ▸ Open, drag & drop, command line) → trace tab |
 | `src/ui/trace_view/` | Toolbar, association tree, event table, detail pane, negotiation pane, statistics (§7) |
 

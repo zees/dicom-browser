@@ -169,7 +169,7 @@ Template to follow: `attach_connection` (`workspace_restore.rs`) already builds 
 - `src/app/workspace_restore.rs`: `RestoreSource`, `.dwz` extract-and-restore against a
   single bundle backend.
 - `src/app/tabs/patient_tab_strip.rs`: per-patient export menu entry.
-- `src/app/app_ui/` (Export menu item, Load detect, export progress dialog).
+- `src/app/shell/` (Export menu item, Load detect, export progress dialog).
 - Reuse (unchanged): `src/backend/zip_writer.rs`, `src/app/zip_extract.rs`,
   `src/app/temp_dir.rs`, `src/backend/mod.rs::build_backend`.
 

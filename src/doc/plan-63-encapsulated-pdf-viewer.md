@@ -216,7 +216,7 @@ It is shaped like `StructuredReport`, so dedup, diff, workspace and
 4. **Attribute tab context menu:** a new
    `SpecializedViewAction::EncapsulatedPdf` from `for_instance` (SOP class)
    gives *Preview PDF* and *Open in PDF viewer*, mirroring *View Structured
-   Report* (`tabs/instance_tab_strip.rs`, `app_ui/tab_actions.rs`). The
+   Report* (`tabs/instance_tab_strip.rs`, `shell/tab_actions.rs`). The
    preview tab gets *View DICOM attributes*.
 5. **Series level:** a `DOC` series with a single PDF instance previews it
    directly. With several, preview the first and leave the rest in the tree

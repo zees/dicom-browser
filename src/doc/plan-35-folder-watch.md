@@ -28,7 +28,7 @@ through the dependency in full.
 The index refreshes at exactly two moments: a query
 (`query_studies_cancellable` → `scan_and_sync`,
 [`backend_impl.rs:78`](../backend/filesystem/backend_impl.rs#L78)), and a manual
-press of the ⟳ button ([`browser_body.rs:471`](../app/app_ui/browser_body.rs#L471)).
+press of the ⟳ button ([`browser_body.rs:471`](../app/shell/browser_body.rs#L471)).
 Between those, a folder that gains or loses files on disk — another application
 writing into it, a colleague dropping a study on a share, a second instance of
 this app sending into it — shows a stale tree, and the DB keeps rows for files
@@ -214,7 +214,7 @@ external-event-source-to-UI pattern in this codebase:
 | `ensure_listener` binds the webhook port | `sync_watches` starts/stops watchers |
 | `Drop` → `stop_listener` ([`fhir_state.rs:109`](../app/fhir_state.rs#L109)) | `Drop` → drop all watchers |
 | `pump(ctx)` drains channels each frame ([`fhir_state.rs:154`](../app/fhir_state.rs#L154)) | `pump(ctx)` drains debounced events |
-| called at [`app_ui/mod.rs:55`](../app/app_ui/mod.rs#L55) | called on the next line |
+| called at [`shell/mod.rs:55`](../app/shell/mod.rs#L55) | called on the next line |
 
 ```rust
 pub struct FolderWatchState {
@@ -453,11 +453,11 @@ with the badge as the fallback if an update cannot be applied.
 | `src/backend/filesystem/scan.rs` | 1 | factor `apply_sync`; add `sync_paths`; impl `WatchableRoot` |
 | `src/app/folder_watch.rs` | 1 | **new** — `FolderWatchState`, `sync_watches`, `pump` |
 | `src/app/mod.rs` | 1 | own `FolderWatchState` |
-| `src/app/app_ui/mod.rs` | 1 | `pump` next to `fhir_state.pump` |
+| `src/app/shell/mod.rs` | 1 | `pump` next to `fhir_state.pump` |
 | `src/app/browser_tab.rs` | 1 | `watch_backend`, `folder_changed: bool` |
 | `src/app/types.rs` | 1 | `TaskResult::FolderChanged` |
 | `src/app/task_handler/browser.rs` | 1→2 | handler; then the merge branch in `on_patients_loaded` |
-| `src/app/app_ui/browser_body.rs` | 1 | changed badge by the ⟳ button |
+| `src/app/shell/browser_body.rs` | 1 | changed badge by the ⟳ button |
 | `src/config/connections.rs`, `enums.rs` | 1 | `WatchMode`, `FileSystemConfig.watch` |
 | `src/ui/connection_settings_dialog.rs` | 1 | watch combo (FS only) |
 | `src/app/navigation.rs` | 2 | `reload_tab_preserving_state`, anchor capture |

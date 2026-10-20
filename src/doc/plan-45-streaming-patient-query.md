@@ -44,7 +44,7 @@ the backend usually has plenty of data long before it finishes.
 
 The series level already streams (`query_series_stream` →
 `SeriesStreamItem`/`SeriesStreamDone`), and the tree already renders below the
-spinner (`app_ui/browser_body.rs:449-537`). **Any patient added to
+spinner (`shell/browser_body.rs:449-537`). **Any patient added to
 `tab.patients` while loading would show up without UI changes.** The work is in
 getting partial data out of the backends and merging it safely.
 

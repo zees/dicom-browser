@@ -19,7 +19,7 @@ out is to press ⟳ and compare by eye.
 Filesystem connections already solve this (plan 35): a `notify` watcher feeds
 `WatchableRoot::sync_paths`, the resulting `IndexDelta` is applied to the tree in
 place by `app::tree_update`, and when that cannot be done the tab shows an amber
-dot (`app/app_ui/browser_body.rs:407`, driven by `BrowserTab::folder_changed`,
+dot (`app/shell/browser_body.rs:407`, driven by `BrowserTab::folder_changed`,
 `app/browser_tab.rs:102`).
 
 Two things are missing for an archive connection:
@@ -203,14 +203,14 @@ pub struct ChangeReport {
 ```
 
 Reconciled from the tab list by the same signature-hash trick as the folder
-watcher (`app/app_ui/mod.rs:505-536`) so two tabs on one archive share a single
+watcher (`app/folder_watch.rs`, `pump_folder_watch`) so two tabs on one archive share a single
 poller and one cursor.
 
 **Threading.** The poll is a blocking HTTP call and must not run on the UI
 thread. Following the repo's rule, the poller owns one thread per feed which
 sleeps the interval, calls `poll_changes`, and sends a `TaskResult` on the
 existing `mpsc` channel plus `ctx.request_repaint()` — the same path
-`gather_folder_update` uses (`app/app_ui/mod.rs:556`). `pump()` exists to
+`gather_folder_update` uses (`app/folder_watch.rs`). `pump()` exists to
 reconcile which feeds should be running, not to do I/O.
 
 **Interval.** New field on `DicomWebConfig` (`src/config/connections.rs:33`):
@@ -262,7 +262,7 @@ if changed_patients.contains(&patient.patient_id) {
 ```
 
 `CHANGED_COLOR` is the amber already used for the tab badge
-(`Color32::from_rgb(0xE8, 0xA3, 0x3D)`, `app_ui/browser_body.rs:409`), so the two
+(`Color32::from_rgb(0xE8, 0xA3, 0x3D)`, `shell/browser_body.rs:409`), so the two
 signals read as the same idea at two scopes. A different **glyph** rather than a
 different colour keeps it distinct from `SEARCH_HIT_COLOR`'s `●`
 (`tree_view.rs:49`), which is a near-identical orange — two amber dots on one row
@@ -311,8 +311,8 @@ changes shape — the reason for choosing identity over position.
 | `src/app/types.rs` | `TaskResult::ChangesPolled { browser_ids, patients, truncated }` |
 | `src/app/task_handler/browser.rs` | Handle it per §6.1 |
 | `src/app/navigation.rs` | Clear marks alongside `folder_changed` |
-| `src/app/app_ui/mod.rs` | Reconcile pollers from the tab list |
-| `src/app/app_ui/browser_body.rs` | Widen the badge hover text |
+| `src/app/change_poll.rs` | Reconcile pollers from the tab list (`pump_change_poll`) |
+| `src/app/shell/browser_body.rs` | Widen the badge hover text |
 | `src/ui/tree_view.rs` | `CHANGED_COLOR`, new `show_tree` parameter, patient-row glyph |
 
 `show_tree` already carries `#[allow(clippy::too_many_arguments)]`

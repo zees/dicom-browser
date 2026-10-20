@@ -22,6 +22,9 @@ use crate::backend::DicomBackend;
 use crate::backend::watch::WatchableRoot;
 use crate::config::WatchMode;
 
+use super::DicomBrowserApp;
+use super::types::{FolderUpdate, TaskResult};
+
 /// Quiet period the debouncer coalesces over.
 ///
 /// A send into a watched folder writes hundreds of files; without this the app
@@ -169,6 +172,148 @@ impl Drop for FolderWatchState {
     fn drop(&mut self) {
         // Dropping each `Debouncer` releases its OS watch and joins its thread.
         self.watches.clear();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-frame driver
+// ---------------------------------------------------------------------------
+
+impl DicomBrowserApp {
+    /// Keep the watcher set in step with the open tabs, then dispatch whatever
+    /// the watchers reported to a worker thread.
+    ///
+    /// The reconciliation is `sync_paths` — incremental, scoped to the changed
+    /// paths — so it must not run on the UI thread but is far cheaper than the
+    /// full rescan a query performs.
+    pub(super) fn pump_folder_watch(&mut self, ctx: &egui::Context) {
+        // Rebuilding the watch set means allocating a root string per tab, and
+        // this runs every frame — so do it only when the tabs actually changed.
+        // Address and mode are in the signature because a tab can be
+        // reconnected to a different folder, or have its setting edited,
+        // without its id changing.
+        let signature = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for tab in &self.browser_tabs {
+                if tab.watch_backend.is_none() {
+                    continue;
+                }
+                tab.id.hash(&mut h);
+                tab.address.hash(&mut h);
+                if let Some(crate::config::Connection::FileSystem(cfg)) = &tab.connection {
+                    cfg.watch.hash(&mut h);
+                }
+            }
+            h.finish()
+        };
+        if self.folder_watch_signature != Some(signature) {
+            self.folder_watch_signature = Some(signature);
+            let wanted: Vec<WatchRequest> = self
+                .browser_tabs
+                .iter()
+                .filter_map(|tab| {
+                    let watch = tab.watch_backend.as_ref()?;
+                    let query = tab.backend.as_ref()?;
+                    // Only a filesystem connection carries a watch preference;
+                    // anything else that became watchable defaults to Native.
+                    let mode = match &tab.connection {
+                        Some(crate::config::Connection::FileSystem(cfg)) => cfg.watch,
+                        _ => WatchMode::default(),
+                    };
+                    Some(WatchRequest {
+                        browser_id: tab.id,
+                        mode,
+                        watch: Arc::clone(watch),
+                        query: Arc::clone(query),
+                    })
+                })
+                .collect();
+            self.folder_watch.sync_watches(&wanted);
+        }
+
+        for change in self.folder_watch.pump() {
+            let tx = self.task_tx.clone();
+            let ctx = ctx.clone();
+            // Which studies are expanded is UI state, so it is snapshotted here
+            // and handed to the worker; the worker never touches the tree.
+            let loaded: Vec<(String, String)> = self
+                .browser_tabs
+                .iter()
+                .filter(|t| change.browser_ids.contains(&t.id))
+                .flat_map(|t| {
+                    t.patients.iter().flat_map(|p| {
+                        p.studies
+                            .iter()
+                            .filter(|s| s.load_state == crate::backend::LoadState::Loaded)
+                            .map(|s| (p.patient_id.clone(), s.study_instance_uid.clone()))
+                    })
+                })
+                .collect();
+
+            std::thread::spawn(move || {
+                let update = gather_folder_update(&change, &loaded);
+                let _ = tx.send(TaskResult::FolderSynced {
+                    browser_ids: change.browser_ids,
+                    update: Box::new(update),
+                });
+                ctx.request_repaint();
+            });
+        }
+    }
+}
+
+/// Reconcile the index for the changed paths, then fetch what the tree update
+/// needs. Runs on a worker thread; every call here reads the index, none walks
+/// the filesystem.
+fn gather_folder_update(
+    change: &FolderChange,
+    loaded_studies: &[(String, String)],
+) -> FolderUpdate {
+    let failed = || FolderUpdate {
+        failed: true,
+        ..FolderUpdate::default()
+    };
+
+    let delta = match change.backend.sync_paths(&change.paths) {
+        Ok(d) => d,
+        Err(e) => {
+            log::warn!("folder watch: sync failed: {e}");
+            return failed();
+        }
+    };
+    if delta.is_empty() {
+        return FolderUpdate::default();
+    }
+
+    let touched_studies = delta.study_uids();
+    let fresh = match change.backend.refresh_studies(&touched_studies) {
+        Ok(p) => p,
+        Err(e) => {
+            // The index is correct; only the tree update could not be built, so
+            // fall back to the badge rather than leaving the tree wrong.
+            log::warn!("folder watch: refresh_studies failed: {e}");
+            return failed();
+        }
+    };
+
+    // Only studies the user has actually expanded need their series re-read.
+    let mut series = Vec::new();
+    for (patient_id, study_uid) in loaded_studies {
+        if !touched_studies.contains(study_uid) {
+            continue;
+        }
+        match change.query.query_series(study_uid) {
+            Ok(list) => series.push((patient_id.clone(), study_uid.clone(), list)),
+            Err(e) => log::warn!("folder watch: query_series({study_uid}) failed: {e}"),
+        }
+    }
+
+    FolderUpdate {
+        touched_studies,
+        fresh,
+        series,
+        failed: false,
     }
 }
 

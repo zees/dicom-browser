@@ -13,7 +13,9 @@ the UI thread on network/disk.
 
 - `src/app/` — application logic and the workers (`*_worker.rs`: series, rtstruct,
   seg, kos, dose, reg, rtplan, trans_move, …). `tree_actions.rs` maps tree context-menu
-  actions to workers; `tabs.rs` owns the tab system.
+  actions to workers; `tabs.rs` owns the tab system. `shell/` is the
+  `eframe::App` frame loop (menus, panels, dialogs wiring): UI code that needs
+  `&mut DicomBrowserApp` lives in `app`, pure views in `src/ui`.
 - `src/backend/` — `DicomBackend` trait (`mod.rs`) with DIMSE, DICOMweb, filesystem,
   and FHIR implementations. Workers only talk to `Arc<dyn DicomBackend>`.
   `references.rs`: `ReferenceQueryable` resolves SOP→study/series from the local index.

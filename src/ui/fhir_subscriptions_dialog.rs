@@ -6,13 +6,46 @@
 //! separately in the notifications tree tab (`ui::fhir_notifications_view`) — this
 //! dialog only manages the server-side records.
 //!
-//! All shared state (webhook listener, fetched list, notifications) lives in
-//! [`FhirState`]; this struct holds only the dialog's transient UI selections.
+//! Pure rendering: the shared state (webhook listener, fetched list,
+//! notifications) and every server call stay in `app::fhir_state`. This module
+//! renders over a borrowed [`FhirSubscriptionsView`] and reports what the user
+//! asked for as [`FhirSubscriptionOp`]s; this struct holds only the dialog's
+//! transient UI selections.
 
 use egui::{Button, ComboBox, Grid, RadioButton, ScrollArea, TextEdit, Ui};
 
-use crate::app::fhir_state::FhirState;
+use crate::backend::fhir::updates::SubscriptionInfo;
 use crate::config::{Connection, FhirConfig};
+
+/// What the dialog reads from the app's FHIR state.
+pub struct FhirSubscriptionsView<'a> {
+    /// Our per-install id, to tell our subscriptions from other clients'.
+    pub client_id: &'a str,
+    /// Local webhook listener port, shown as the default callback.
+    pub bind_port: u16,
+    /// Last fetched subscription list for the selected server.
+    pub subscriptions: &'a [SubscriptionInfo],
+    /// Last operation status/diagnostic.
+    pub status: &'a str,
+}
+
+/// A server operation the user asked for, carried out by the app after the
+/// dialog has rendered.
+pub enum FhirSubscriptionOp {
+    RefreshList(FhirConfig),
+    CheckCapability(FhirConfig),
+    Create { cfg: FhirConfig, criteria: String },
+    CheckStatus { cfg: FhirConfig, url: String },
+    Delete { cfg: FhirConfig, url: String },
+}
+
+/// What happened in the dialog this frame.
+#[derive(Default)]
+pub struct FhirSubscriptionsResponse {
+    pub ops: Vec<FhirSubscriptionOp>,
+    /// The user asked to open the notifications view.
+    pub open_notifications: bool,
+}
 
 // ---------------------------------------------------------------------------
 // Criteria selection
@@ -94,19 +127,19 @@ impl FhirSubscriptionsDialog {
         self.sync_to_active = true;
     }
 
-    /// Render the dialog. Returns `true` if the user asked to open the
-    /// notifications view. `active_address` is the FHIR base URL of the
+    /// Render the dialog. `active_address` is the FHIR base URL of the
     /// currently-connected server (if any), used to pre-select the right server
     /// when the dialog opens.
     pub fn show(
         &mut self,
         ctx: &egui::Context,
-        fhir: &mut FhirState,
+        fhir: &FhirSubscriptionsView<'_>,
         connections: &[Connection],
         active_address: Option<&str>,
-    ) -> bool {
+    ) -> FhirSubscriptionsResponse {
+        let mut response = FhirSubscriptionsResponse::default();
         if !self.open {
-            return false;
+            return response;
         }
 
         let fhir_connections: Vec<(String, FhirConfig)> = connections
@@ -144,39 +177,44 @@ impl FhirSubscriptionsDialog {
             .get(self.selected_fhir_idx)
             .map(|(_, c)| c.clone());
 
-        // One-shot auto-refresh when opened, before rendering the table.
+        // One-shot auto-refresh when opened or the server changed.
         if self.needs_refresh {
             self.needs_refresh = false;
             if let Some(cfg) = &selected_cfg {
-                fhir.refresh_list(cfg);
+                response
+                    .ops
+                    .push(FhirSubscriptionOp::RefreshList(cfg.clone()));
             }
         }
 
         let mut open = self.open;
-        let mut open_notifications = false;
         egui::Window::new("FHIR Subscriptions")
             .open(&mut open)
             .default_width(700.0)
             .min_height(360.0)
             .resizable(true)
             .show(ctx, |ui| {
-                open_notifications =
-                    self.show_contents(ui, fhir, &fhir_connections, selected_cfg.as_ref());
+                self.show_contents(
+                    ui,
+                    fhir,
+                    &fhir_connections,
+                    selected_cfg.as_ref(),
+                    &mut response,
+                );
             });
 
         self.open = open;
-        open_notifications
+        response
     }
 
     fn show_contents(
         &mut self,
         ui: &mut Ui,
-        fhir: &mut FhirState,
+        fhir: &FhirSubscriptionsView<'_>,
         fhir_connections: &[(String, FhirConfig)],
         selected_cfg: Option<&FhirConfig>,
-    ) -> bool {
-        let mut open_notifications = false;
-
+        response: &mut FhirSubscriptionsResponse,
+    ) {
         // -- Server selection ------------------------------------------------
         Grid::new("fhir_sub_config")
             .num_columns(2)
@@ -206,12 +244,16 @@ impl FhirSubscriptionsDialog {
                         if ui.button("Check").clicked()
                             && let Some(cfg) = selected_cfg
                         {
-                            fhir.check_capability(cfg);
+                            response
+                                .ops
+                                .push(FhirSubscriptionOp::CheckCapability(cfg.clone()));
                         }
                         if ui.button("Refresh").clicked()
                             && let Some(cfg) = selected_cfg
                         {
-                            fhir.refresh_list(cfg);
+                            response
+                                .ops
+                                .push(FhirSubscriptionOp::RefreshList(cfg.clone()));
                         }
                     });
                 }
@@ -287,7 +329,10 @@ impl FhirSubscriptionsDialog {
             && let Some(cfg) = selected_cfg
         {
             let criteria = self.criteria_kind.build_criteria(&self.patient_id);
-            fhir.create(cfg, &criteria);
+            response.ops.push(FhirSubscriptionOp::Create {
+                cfg: cfg.clone(),
+                criteria,
+            });
         }
 
         ui.add_space(6.0);
@@ -301,12 +346,12 @@ impl FhirSubscriptionsDialog {
             ui.checkbox(&mut self.show_all, "Show all (incl. other clients)");
             ui.add_space(8.0);
             if ui.button("Open notifications view").clicked() {
-                open_notifications = true;
+                response.open_notifications = true;
             }
         });
         ui.add_space(2.0);
 
-        let client_id = fhir.client_id.clone();
+        let client_id = fhir.client_id;
         let mut action: Option<RowAction> = None;
         ScrollArea::vertical()
             .id_salt("fhir_sub_list")
@@ -315,7 +360,7 @@ impl FhirSubscriptionsDialog {
                 let rows: Vec<_> = fhir
                     .subscriptions
                     .iter()
-                    .filter(|s| self.show_all || s.is_ours(&client_id))
+                    .filter(|s| self.show_all || s.is_ours(client_id))
                     .cloned()
                     .collect();
                 if rows.is_empty() {
@@ -344,7 +389,7 @@ impl FhirSubscriptionsDialog {
                                 None => sub.status.clone(),
                             };
                             ui.label(status);
-                            ui.label(if sub.is_ours(&client_id) { "✓" } else { "" });
+                            ui.label(if sub.is_ours(client_id) { "✓" } else { "" });
                             ui.label(&sub.endpoint);
                             ui.horizontal(|ui| {
                                 if ui.small_button("Check").clicked() {
@@ -360,19 +405,18 @@ impl FhirSubscriptionsDialog {
             });
 
         if let (Some(act), Some(cfg)) = (action, selected_cfg) {
-            match act {
-                RowAction::Check(url) => fhir.refresh_status(cfg, &url),
-                RowAction::Delete(url) => fhir.delete(cfg, &url),
-            }
+            let cfg = cfg.clone();
+            response.ops.push(match act {
+                RowAction::Check(url) => FhirSubscriptionOp::CheckStatus { cfg, url },
+                RowAction::Delete(url) => FhirSubscriptionOp::Delete { cfg, url },
+            });
         }
 
         if !fhir.status.is_empty() {
             ui.add_space(6.0);
             ui.separator();
             ui.add_space(4.0);
-            ui.label(&fhir.status);
+            ui.label(fhir.status);
         }
-
-        open_notifications
     }
 }
