@@ -1,6 +1,8 @@
 # Tools
 
-This page covers the utility features for looking up DICOM definitions, subscribing to FHIR resources, extracting attribute values, packaging archives, generating synthetic phantoms, and viewing embedded XML.
+This page covers the utility features for looking up DICOM definitions, subscribing to FHIR resources, extracting attribute values, packaging archives, modifying and anonymizing data, generating synthetic phantoms, and viewing embedded XML.
+
+Tracing DICOM network traffic (DIMSE and DICOMweb) has its own page: [DICOM Trace](dicom_trace.md).
 
 ---
 
