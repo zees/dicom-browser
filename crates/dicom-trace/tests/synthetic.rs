@@ -148,8 +148,7 @@ fn threaded_session_delivers_everything() {
     assert_echo(&store);
 }
 
-#[test]
-fn find_with_pending_responses() {
+fn find_capture() -> Capture {
     let mut cap = Capture::new();
     let mut c = Conn::new(50_001, 104);
     c.handshake(&mut cap);
@@ -193,8 +192,12 @@ fn find_with_pending_responses() {
         ),
     );
     release(&mut cap, &mut c);
+    cap
+}
 
-    let store = cap.decode();
+#[test]
+fn find_with_pending_responses() {
+    let store = find_capture().decode();
     assert_eq!(store.transactions().len(), 1);
     let tx = &store.transactions()[0];
     assert_eq!(tx.responses.len(), 4);
@@ -342,8 +345,9 @@ fn store_split_across_pdvs_and_pdus_is_spilled() {
     assert_eq!(store.stats().spilled_bytes, instance.len() as u64);
 }
 
-#[test]
-fn move_with_sub_association() {
+/// A C-MOVE whose SCP opens a store sub-association towards DEST; with
+/// `originator`, the C-STORE-RQ names the C-MOVE (0000,1030/1031).
+fn move_capture(originator: bool) -> Capture {
     let mut cap = Capture::new();
     let mut a = Conn::new(50_003, 104);
     a.handshake(&mut cap);
@@ -382,13 +386,14 @@ fn move_with_sub_association() {
         false,
         &assoc_ac("SCP", "DEST", &[(1, Acceptance, EXPLICIT)]),
     );
-    let sub = Cmd::new(0x0001)
+    let mut sub = Cmd::new(0x0001)
         .ui(AFFECTED_CLASS, CT_STORAGE)
         .ui(AFFECTED_INSTANCE, "1.2.3.1")
         .us(MSG_ID, 1)
-        .lo(0x1030, "SCU")
-        .us(0x1031, 9)
         .with_dataset();
+    if originator {
+        sub = sub.lo(0x1030, "SCU").us(0x1031, 9);
+    }
     b.send(
         &mut cap,
         true,
@@ -426,8 +431,12 @@ fn move_with_sub_association() {
         &pdata(1, &fin.bytes(), Some(&failed), 16_384),
     );
     release(&mut cap, &mut a);
+    cap
+}
 
-    let store = cap.decode();
+#[test]
+fn move_with_sub_association() {
+    let store = move_capture(true).decode();
     assert_eq!(store.connections().len(), 2);
     assert_eq!(
         store.connections()[1].association().called_ae.as_deref(),
@@ -453,6 +462,300 @@ fn move_with_sub_association() {
         .unwrap();
     assert_eq!((tx.responses.len(), tx.final_status), (2, Some(0xB000)));
     assert_eq!(store.stats().warnings, 1);
+
+    // The sub-association is linked to the C-MOVE, confirmed by the
+    // Move Originator fields.
+    let (a, b) = (
+        store.connections()[0].meta.id,
+        store.connections()[1].meta.id,
+    );
+    assert_eq!(tx.sub_associations, [b]);
+    let (parent, confirmed) = store.move_parent(b).unwrap();
+    assert_eq!((parent.id, confirmed), (tx.id, true));
+    assert!(store.move_parent(a).is_none());
+    assert_eq!(store.with_sub_associations(a), [a, b]);
+}
+
+#[test]
+fn move_sub_association_inferred_from_destination() {
+    let store = move_capture(false).decode();
+    let b = store.connections()[1].meta.id;
+    let (parent, confirmed) = store.move_parent(b).unwrap();
+    assert_eq!((parent.op, confirmed), (DimseOp::CMoveRq, false));
+}
+
+#[test]
+fn move_link_confirmed_against_the_right_c_move() {
+    // Two C-MOVEs to DEST pending on different associations; the store
+    // sub-association names message 9 from SCU2.
+    let mut cap = Capture::new();
+    let mut conns = Vec::new();
+    for (port, calling, id) in [(50_010, "SCU1", 9u16), (50_011, "SCU2", 9)] {
+        let mut c = Conn::new(port, 104);
+        c.handshake(&mut cap);
+        c.send(
+            &mut cap,
+            true,
+            &assoc_rq(calling, "SCP", &[(1, STUDY_ROOT_MOVE, &[IMPLICIT])]),
+        );
+        c.send(
+            &mut cap,
+            false,
+            &assoc_ac(calling, "SCP", &[(1, Acceptance, IMPLICIT)]),
+        );
+        let rq = Cmd::new(0x0021)
+            .ui(AFFECTED_CLASS, STUDY_ROOT_MOVE)
+            .us(MSG_ID, id)
+            .lo(0x0600, "DEST")
+            .with_dataset();
+        let ident = encode(
+            &dataset(&[(Tag(0x0008, 0x0052), VR::CS, "STUDY")]),
+            IMPLICIT,
+        );
+        c.send(&mut cap, true, &pdata(1, &rq.bytes(), Some(&ident), 16_384));
+        conns.push(c);
+    }
+    let mut b = Conn::new(50_100, 11_113);
+    b.client.0 = [10, 0, 0, 2];
+    b.server.0 = [10, 0, 0, 3];
+    b.handshake(&mut cap);
+    b.send(
+        &mut cap,
+        true,
+        &assoc_rq("SCP", "DEST", &[(1, CT_STORAGE, &[EXPLICIT])]),
+    );
+    b.send(
+        &mut cap,
+        false,
+        &assoc_ac("SCP", "DEST", &[(1, Acceptance, EXPLICIT)]),
+    );
+    let sub = Cmd::new(0x0001)
+        .ui(AFFECTED_CLASS, CT_STORAGE)
+        .ui(AFFECTED_INSTANCE, "1.2.3.1")
+        .us(MSG_ID, 1)
+        .lo(0x1030, "SCU2")
+        .us(0x1031, 9)
+        .with_dataset();
+    b.send(
+        &mut cap,
+        true,
+        &pdata(1, &sub.bytes(), Some(&ct_instance("1.2.3.1", 64)), 16_384),
+    );
+    let store = cap.decode();
+    let sub_conn = store
+        .connections()
+        .iter()
+        .find(|c| c.association().called_ae.as_deref() == Some("DEST"))
+        .unwrap()
+        .meta
+        .id;
+    let (parent, confirmed) = store.move_parent(sub_conn).unwrap();
+    assert!(confirmed);
+    let parent_conn = store.connection(parent.connection).unwrap();
+    assert_eq!(
+        parent_conn.association().calling_ae.as_deref(),
+        Some("SCU2")
+    );
+    // Only the confirmed parent lists it.
+    let listing: Vec<_> = store
+        .transactions()
+        .iter()
+        .filter(|t| t.sub_associations.contains(&sub_conn))
+        .collect();
+    assert_eq!(listing.len(), 1);
+}
+
+#[test]
+fn pcapng_export_of_selected_associations() {
+    use dicom_trace::export::{PacketSelector, export_pcapng};
+    let cap = move_capture(true);
+    let store = cap.decode();
+    let (a, b) = (
+        store.connections()[0].meta.id,
+        store.connections()[1].meta.id,
+    );
+    let reread = || PcapFileSource::from_reader(Cursor::new(cap.pcapng(false))).unwrap();
+
+    // Only the sub-association.
+    let mut out = Vec::new();
+    let n = export_pcapng(&mut reread(), &mut out, &PacketSelector::new(&store, &[b])).unwrap();
+    assert_eq!(n.read, cap.frames.len() as u64);
+    assert!(n.written > 0 && n.written < n.read);
+    let mut src = PcapFileSource::from_reader(Cursor::new(out)).unwrap();
+    let mut only_b = TraceStore::new(Budget::default());
+    only_b.ingest(decode_all(&mut src, TraceConfig::default()).unwrap());
+    assert_eq!(only_b.connections().len(), 1);
+    assert_eq!(
+        only_b.connections()[0].association().called_ae.as_deref(),
+        Some("DEST")
+    );
+    assert_eq!(labels(&only_b, 0), labels(&store, 1));
+
+    // Both: every frame of the capture belongs to one of them.
+    let mut out = Vec::new();
+    let n = export_pcapng(
+        &mut reread(),
+        &mut out,
+        &PacketSelector::new(&store, &[a, b]),
+    )
+    .unwrap();
+    assert_eq!(n.written, n.read);
+}
+
+#[test]
+fn pcapng_export_splits_port_reuse() {
+    use dicom_trace::export::{PacketSelector, export_pcapng};
+    let mut cap = Capture::new();
+    for _ in 0..2 {
+        let mut c = Conn::new(50_020, 104);
+        c.handshake(&mut cap);
+        associate(
+            &mut cap,
+            &mut c,
+            &[(1, VERIFICATION, &[IMPLICIT])],
+            IMPLICIT,
+        );
+        release(&mut cap, &mut c);
+        cap.advance(1_000);
+    }
+    let store = cap.decode();
+    assert_eq!(store.connections().len(), 2);
+    let second = store.connections()[1].meta.id;
+    let mut out = Vec::new();
+    let mut src = PcapFileSource::from_reader(Cursor::new(cap.pcapng(false))).unwrap();
+    let n = export_pcapng(&mut src, &mut out, &PacketSelector::new(&store, &[second])).unwrap();
+    assert_eq!(n.written * 2, n.read);
+}
+
+#[test]
+fn recording_source_records_what_it_passes_on() {
+    let cap = echo_capture(Link::Ethernet);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("raw.pcapng");
+    let inner = PcapFileSource::from_reader(Cursor::new(cap.pcapng(false))).unwrap();
+    let mut rec = dicom_trace::RecordingSource::new(Box::new(inner), &path);
+    let batch = decode_all(&mut rec, TraceConfig::default()).unwrap();
+    assert!(batch.stats.recorded_bytes > 0);
+    drop(rec);
+    let mut store = TraceStore::new(Budget::default());
+    store.ingest(batch);
+    assert_echo(&store);
+
+    let mut again = PcapFileSource::open(&path).unwrap();
+    let mut store = TraceStore::new(Budget::default());
+    store.ingest(decode_all(&mut again, TraceConfig::default()).unwrap());
+    assert_echo(&store);
+}
+
+#[test]
+fn csv_exports_and_report() {
+    use dicom_trace::export::{association_report, events_csv, find_results_csv};
+    let store = find_capture().decode();
+    let ids: Vec<_> = store.events().iter().map(|e| e.id).collect();
+    let csv = events_csv(&store, &ids);
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), ids.len() + 1);
+    assert!(lines[0].starts_with("event,time_utc,"));
+    assert!(csv.contains("C-FIND-RQ"));
+    assert!(csv.contains("Pending (FF00H)"));
+
+    let find = find_results_csv(&store, None);
+    let lines: Vec<&str> = find.lines().collect();
+    // Header and three matches; the final response has no dataset.
+    assert_eq!(lines.len(), 4, "{find}");
+    assert!(lines[0].contains("PatientID (0010,0020)"));
+    assert!(lines[1].ends_with(",PAT0"));
+    assert!(lines[3].ends_with(",PAT2"));
+
+    let conn = store.connections()[0].meta.id;
+    let report = association_report(&store, conn);
+    assert!(report.contains("DICOM association #1: SCU -> SCP"));
+    assert!(report.contains("Study Root Query/Retrieve Information Model - FIND"));
+    assert!(report.contains("result: accepted"));
+    assert!(report.contains("Outcome:  released"));
+    assert!(report.contains("C-FIND-RSP"));
+    assert!(report.contains("Summary: 1 requests, 0 failed"));
+}
+
+#[test]
+fn statistics_per_operation_and_status() {
+    let store = move_capture(true).decode();
+    let s = dicom_trace::stats::statistics(&store);
+    assert_eq!(s.associations.len(), 2);
+    assert!(s.associations.iter().all(|a| a.throughput.is_some()));
+    let mv = s.ops.iter().find(|o| o.op == DimseOp::CMoveRq).unwrap();
+    assert_eq!((mv.requests, mv.answered, mv.warnings), (1, 1, 1));
+    assert!(mv.rtt_min.is_some() && mv.rtt_min == mv.rtt_max);
+    let st = s.ops.iter().find(|o| o.op == DimseOp::CStoreRq).unwrap();
+    assert!(st.dataset_bytes > 64);
+    let codes: Vec<(DimseOp, u16, usize)> =
+        s.statuses.iter().map(|c| (c.op, c.code, c.count)).collect();
+    assert!(codes.contains(&(DimseOp::CMoveRq, 0xB000, 1)));
+    assert!(codes.contains(&(DimseOp::CStoreRq, 0x0000, 1)));
+}
+
+#[test]
+fn instances_saved_to_a_folder() {
+    use dicom_trace::export::{captured_instances, save_instances};
+    let cap = move_capture(true);
+    let out = tempfile::tempdir().unwrap();
+    // In memory (no spill directory) and spilled.
+    let spill = tempfile::tempdir().unwrap();
+    for cfg in [
+        TraceConfig::default(),
+        TraceConfig {
+            spill_dir: Some(spill.path().to_path_buf()),
+            ..Default::default()
+        },
+    ] {
+        let store = cap.decode_with(cfg);
+        let a = store.connections()[0].meta.id;
+        assert!(captured_instances(&store, Some(&[a])).is_empty());
+        let scope = store.with_sub_associations(a);
+        let instances = captured_instances(&store, Some(&scope));
+        assert_eq!(instances.len(), 1);
+        let report = save_instances(&instances, out.path());
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        let file = dicom_object::open_file(&report.saved[0]).unwrap();
+        assert_eq!(
+            file.meta()
+                .media_storage_sop_instance_uid()
+                .trim_end_matches('\0'),
+            "1.2.3.1"
+        );
+    }
+    // The second save did not overwrite the first.
+    let mut names: Vec<_> = std::fs::read_dir(out.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["1.2.3.1-2.dcm", "1.2.3.1.dcm"]);
+}
+
+#[test]
+fn known_peers_tag_acceptors() {
+    use dicom_trace::KnownPeer;
+    use dicom_trace::peers::peer_name;
+    let store = move_capture(true).decode();
+    let peer = |name: &str, ae: &str, host: &str, port: u16| KnownPeer {
+        name: name.into(),
+        ae_title: ae.into(),
+        host: host.into(),
+        port,
+    };
+    let peers = [
+        peer("wrong port", "SCP", "", 105),
+        peer("wrong host", "SCP", "10.9.9.9", 104),
+        peer("Archive", "SCP", "10.0.0.2", 104),
+        peer("Workstation", "DEST", "ws.example.org", 11_113),
+    ];
+    let names: Vec<_> = store
+        .connections()
+        .iter()
+        .map(|c| peer_name(&peers, c))
+        .collect();
+    assert_eq!(names, [Some("Archive"), Some("Workstation")]);
 }
 
 #[test]

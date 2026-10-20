@@ -1,6 +1,6 @@
 # Plan 65 — DICOM Trace: passive DICOM connection debugger
 
-Status: **P0–P2 implemented** (see §12–§14); P3–P4 open. Brings the core of the stand-alone `dicom-trace` sniffer
+Status: **P0–P3 implemented** (see §12–§15); P4 open. Brings the core of the stand-alone `dicom-trace` sniffer
 (`/mnt/data/dev/forgejo/dicom-trace`, same author, AGPL) into this repository as a
 tool for debugging DICOM connections *between any two systems* (modality → PACS,
 TPS → archive, …), not only the browser's own. `dicom-trace` is archived once this
@@ -827,3 +827,46 @@ Differences from §6:
   *Start* with the §6.1.3 message.
 - Budget: reaching it stops the capture (the store refuses further events and
   the app drops the worker), as for files.
+
+---
+
+## 15. P3 implementation notes
+
+Crate (`crates/dicom-trace`):
+
+| Path | Role |
+|---|---|
+| `store.rs` | C-MOVE ↔ sub-association linking: `Association::move_parent` (`MoveLink { tx, confirmed }`), `Transaction::{move_destination, sub_associations}`, `move_parent()`, `with_sub_associations()`; `negotiation()` (RQ/AC joined by PC-ID, shared by the detail pane and the report) |
+| `stats.rs` | `statistics(store)`: per association (duration, ops, bytes each way, throughput), per operation (requests, answered, failed, warnings, dataset bytes, RTT min/median/max), final-status histogram per operation |
+| `export.rs` | `events_csv`, `find_results_csv` (one row per match, one column per returned attribute), `association_report` (text), `PacketSelector` + `export_pcapng`, `captured_instances` + `save_instances` |
+| `pcapng.rs` | `PcapNgSink`: pcapng writer with one interface per link type, ns timestamps (`if_tsresol` 9) |
+| `peers.rs` | `KnownPeer` / `peer_name`: tags an association with the configured connection its acceptor matches |
+| `source/mod.rs` | `RecordingSource`: tees a live capture's packets into `capture.pcapng` in the spill directory; `PacketSource::recorded_bytes` → `PipelineStats::recorded_bytes` |
+| `pipeline.rs` | `EventKind::details()` (moved from the table, so the table, CSV and report agree) |
+
+App: *Export ▾* and an *Events / Statistics* switch in the trace toolbar
+(`ui/trace_view/mod.rs`, `stats.rs`); C-MOVE nesting and `[connection]` tags
+in the association list; *Sub-operation of C-MOVE #n* in the detail header and
+the sub-association links on C-MOVE requests/responses; *Send to* on a C-STORE
+instance and *Send n instances to* in the export menu. `trace_worker.rs` asks
+for the destination (rfd), builds text exports on the UI thread (the store
+lives there), and writes, copies, exports packets and sends on a worker
+thread that reports through `TaskResult::TraceStatus`; each job holds the
+spill directory until it is done.
+
+Decisions and differences from the text above:
+
+| § | Plan | Implemented | Why |
+|---|---|---|---|
+| 4.5 | Sub-association: *calling* AE = Move Destination | **Called** AE = Move Destination, opened while the C-MOVE is pending (another connection, request earlier). Among several candidates, the one whose association was called on the AE that now calls (the move SCP) wins, then the latest. A C-STORE-RQ with Move Originator Message ID (and AE) confirms or corrects the link | The move SCP opens the sub-association *towards* the destination, so the destination is the acceptor |
+| 7 | — | Export scope is the selected association **plus its C-MOVE sub-associations** (all associations without a selection) | The instances of a C-MOVE arrive on the sub-association |
+| 8 | pcapng of "the packets that made up" the associations | Packets are selected by address pair and time window: from a connection's opening until the next connection on the same pair opened (late ACKs after the close stay with it). File tabs re-read the input; live tabs read their recording | The reassembler's stream identity is not kept per packet; the window reproduces it |
+| 8 | .dcm via `FileMetaTableBuilder` + `write_atomic` | Spilled instances (already Part-10 with file meta) are copied; in-memory ones get `DatasetRef::load_file`'s meta. Both via `.part` + rename, named `<SOP Instance UID>.dcm`, numbered on collision | `write_atomic` is an app function; the crate keeps its own atomic write |
+| 8 | Text report | Never includes user identity values (only their type) | R4 |
+| 4.5 | Budget: 1 GiB spilled | The byte budget counts the raw packet recording too | Both are disk used by the session |
+| 7 | Connection-name tags for "AE/host pairs" | Port and called AE title must match; the host only when it is an IP literal or `localhost` (no DNS on the UI thread). Without a captured AE title the host must match. The browser's own move SCP (`move_aet`/`move_port`) is tagged `<name>: move SCP` | — |
+| P3 | *Send captured instance to connection* via `store_instance_object` | Via `store_shard`, one batch per SOP class and transfer syntax, proposing the captured transfer syntax | One association per batch instead of one per instance on DIMSE |
+
+The *Statistics* view is computed from the store on demand and cached until
+the event or packet count changes.
+

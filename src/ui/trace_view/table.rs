@@ -1,6 +1,6 @@
 //! The event table: one virtualised row per event of the filtered index.
 
-use dicom_trace::describe::{describe_abort, describe_reject, describe_status, uid_name};
+use dicom_trace::describe::{describe_status, uid_name};
 use dicom_trace::{Direction, EventId, EventKind, TraceStore};
 use egui::RichText;
 use egui_extras::{Column, TableBuilder};
@@ -199,7 +199,7 @@ pub(super) fn show(
                     }
                 });
                 row.col(|ui| {
-                    let text = details(&ev.kind);
+                    let text = ev.kind.details();
                     ui.label(&text).on_hover_text(text);
                 });
                 row.col(|ui| {
@@ -216,62 +216,4 @@ pub(super) fn show(
             });
         });
     clicked
-}
-
-/// The "instance / details" cell.
-fn details(kind: &EventKind) -> String {
-    match kind {
-        EventKind::AssociateRq(rq) => format!(
-            "{} → {}, {} presentation contexts",
-            rq.calling_ae,
-            rq.called_ae,
-            rq.contexts.len()
-        ),
-        EventKind::AssociateAc(ac) => {
-            let accepted = ac.contexts.iter().filter(|c| c.accepted()).count();
-            format!("{accepted} of {} contexts accepted", ac.contexts.len())
-        }
-        EventKind::AssociateRj {
-            result,
-            source,
-            reason,
-        } => describe_reject(*result, *source, *reason),
-        EventKind::Abort { source, reason } => describe_abort(*source, *reason),
-        EventKind::ReleaseRq | EventKind::ReleaseRp => String::new(),
-        EventKind::Desync { bytes_missing, .. } => {
-            format!("{bytes_missing} bytes missing from the capture")
-        }
-        EventKind::ProtocolError { message } => message.clone(),
-        EventKind::Dimse(m) => {
-            let mut parts = Vec::new();
-            if let Some(uid) = m.command.sop_instance() {
-                parts.push(uid.to_owned());
-            }
-            if let Some(dest) = &m.command.move_destination {
-                parts.push(format!("to {dest}"));
-            }
-            if let (Some(c), Some(f)) = (m.command.completed, m.command.failed) {
-                let r = m
-                    .command
-                    .remaining
-                    .map(|r| format!(", {r} remaining"))
-                    .unwrap_or_default();
-                parts.push(format!("{c} completed, {f} failed{r}"));
-            }
-            if let Some(comment) = &m.command.error_comment {
-                parts.push(format!("\"{comment}\""));
-            }
-            if let Some(ds) = &m.dataset {
-                let values: Vec<&str> =
-                    ds.summary.iter().map(|(_, v)| v.as_str()).take(3).collect();
-                if parts.is_empty() && !values.is_empty() {
-                    parts.push(values.join(" · "));
-                }
-            }
-            if m.parse_error.is_some() {
-                parts.push("⚠ decoding problem".to_owned());
-            }
-            parts.join("  ")
-        }
-    }
 }

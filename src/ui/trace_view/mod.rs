@@ -5,21 +5,23 @@
 mod detail;
 mod live;
 mod sidebar;
+mod stats;
 mod table;
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use dicom_trace::describe::{StatusCategory, describe_status};
+use dicom_trace::stats::TraceStatistics;
 use dicom_trace::{
-    Budget, ConnectionId, EventBatch, EventId, EventKind, LiveAvailability, LiveConfig, TraceEvent,
-    TraceStore,
+    Budget, ConnectionId, EventBatch, EventId, EventKind, KnownPeer, LiveAvailability, LiveConfig,
+    TraceEvent, TraceStore,
 };
 use egui::{Color32, RichText};
 
 use self::detail::DetailState;
 use self::live::{LiveState, Phase};
-use crate::config::TraceLiveSettings;
+use crate::config::{Connection, TraceLiveSettings};
 
 /// What the tab asks the app to do.
 pub enum TraceAction {
@@ -39,6 +41,66 @@ pub enum TraceAction {
     StopLive,
     /// Check again whether libpcap/Npcap and capture rights are there.
     Reprobe,
+    /// Export part of the trace (plan-65 §8). `scope` is the association
+    /// the user selected (`None` = all).
+    Export {
+        kind: ExportKind,
+        scope: Option<ConnectionId>,
+    },
+    /// Send captured instances to a configured connection.
+    SendInstances {
+        instances: Vec<CapturedFile>,
+        target: Box<SendTarget>,
+    },
+}
+
+/// A captured instance written to the spill directory.
+#[derive(Clone)]
+pub struct CapturedFile {
+    pub path: PathBuf,
+    /// From the C-STORE-RQ; may be empty.
+    pub sop_class: String,
+    pub transfer_syntax: String,
+}
+
+impl CapturedFile {
+    fn of(i: &dicom_trace::export::CapturedInstance) -> Option<Self> {
+        match &i.dataset.storage {
+            dicom_trace::DatasetStorage::Spilled(path) => Some(Self {
+                path: path.clone(),
+                sop_class: i.sop_class.clone().unwrap_or_default(),
+                transfer_syntax: i.dataset.transfer_syntax.clone(),
+            }),
+            dicom_trace::DatasetStorage::InMemory(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportKind {
+    /// The packets of the associations, as pcapng.
+    Packets,
+    /// The rows the event table shows, as CSV.
+    EventsCsv,
+    /// C-FIND matches, one row each, as CSV.
+    FindCsv,
+    /// The captured C-STORE instances, into a folder.
+    Instances,
+    /// The text report of the selected association.
+    Report,
+}
+
+/// A configured connection captured instances can be sent to.
+#[derive(Clone)]
+pub struct SendTarget {
+    pub label: String,
+    pub connection: Connection,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Central {
+    Events,
+    Statistics,
 }
 
 enum Source {
@@ -68,6 +130,12 @@ pub struct TraceViewer {
     indexed_upto: usize,
     scroll_to_selected: bool,
     detail: DetailState,
+    central: Central,
+    /// Statistics and the (event count, packet count) they were computed at.
+    stats: Option<((usize, u64), TraceStatistics)>,
+    /// Configured peers, for association tags.
+    peers: Vec<KnownPeer>,
+    send_targets: Vec<SendTarget>,
 }
 
 impl TraceViewer {
@@ -102,7 +170,23 @@ impl TraceViewer {
             indexed_upto: 0,
             scroll_to_selected: false,
             detail: DetailState::default(),
+            central: Central::Events,
+            stats: None,
+            peers: Vec::new(),
+            send_targets: Vec::new(),
         }
+    }
+
+    /// The configured connections: tags for the associations they took
+    /// part in, and targets for *Send to*.
+    pub fn set_connections(&mut self, peers: Vec<KnownPeer>, send_targets: Vec<SendTarget>) {
+        self.peers = peers;
+        self.send_targets = send_targets;
+    }
+
+    /// The events the table shows (filter and selection applied).
+    pub fn filtered_events(&self) -> &[EventId] {
+        &self.index
     }
 
     /// The capture file, `None` for a live capture.
@@ -164,6 +248,7 @@ impl TraceViewer {
         self.index_key = None;
         self.indexed_upto = 0;
         self.detail = DetailState::default();
+        self.stats = None;
     }
 
     /// Applies a pipeline batch. `false` once the event budget is spent.
@@ -182,7 +267,9 @@ impl TraceViewer {
             action = l.show(ui);
             ui.separator();
         }
-        self.show_toolbar(ui);
+        if let Some(a) = self.show_toolbar(ui) {
+            action = Some(a);
+        }
         ui.separator();
         self.refresh_index();
 
@@ -191,7 +278,9 @@ impl TraceViewer {
             .min_size(220.0)
             .default_size(340.0)
             .show(ui, |ui| {
-                if let Some(conn) = sidebar::show(ui, &self.store, self.selected_connection) {
+                if let Some(conn) =
+                    sidebar::show(ui, &self.store, &self.peers, self.selected_connection)
+                {
                     self.selected_connection = conn;
                     self.scroll_to_selected = true;
                 }
@@ -201,7 +290,9 @@ impl TraceViewer {
             .min_size(120.0)
             .default_size(ui.available_height() * 0.45)
             .show(ui, |ui| {
-                let (select, act) = self.detail.show(ui, &self.store, self.selected_event);
+                let (select, act) =
+                    self.detail
+                        .show(ui, &self.store, self.selected_event, &self.send_targets);
                 if let Some(id) = select {
                     self.select_event(id);
                 }
@@ -209,6 +300,26 @@ impl TraceViewer {
                     action = act;
                 }
             });
+        if self.central == Central::Statistics {
+            let key = (
+                self.store.events().len(),
+                self.store.pipeline_stats().packets,
+            );
+            if self.stats.as_ref().is_none_or(|(k, _)| *k != key) {
+                self.stats = Some((key, dicom_trace::stats::statistics(&self.store)));
+            }
+            let picked = egui::CentralPanel::no_frame()
+                .show(ui, |ui| {
+                    let (_, stats) = self.stats.as_ref().expect("computed above");
+                    stats::show(ui, &self.store, &self.peers, stats)
+                })
+                .inner;
+            if let Some(conn) = picked {
+                self.selected_connection = Some(conn);
+                self.central = Central::Events;
+            }
+            return action;
+        }
         let follow = matches!(&self.source, Source::Live(l) if l.phase == Phase::Running);
         // The table gets exactly the area the panels leave; scrolled
         // horizontally rather than widening the viewer when it is narrow.
@@ -254,7 +365,8 @@ impl TraceViewer {
         self.scroll_to_selected = true;
     }
 
-    fn show_toolbar(&mut self, ui: &mut egui::Ui) {
+    fn show_toolbar(&mut self, ui: &mut egui::Ui) -> Option<TraceAction> {
+        let mut action = None;
         let store = &self.store;
         let p = store.pipeline_stats();
         let s = store.stats();
@@ -305,10 +417,14 @@ impl TraceViewer {
                 ui.label(format!("{} TLS streams (not decoded)", p.tls_streams));
             }
             if s.spilled_bytes > 0 {
+                ui.label(format!("{} of instances", bytes_label(s.spilled_bytes)));
+            }
+            if p.recorded_bytes > 0 {
                 ui.label(format!(
-                    "{:.1} MB of instances",
-                    s.spilled_bytes as f64 / 1_048_576.0
-                ));
+                    "{} of packets recorded",
+                    bytes_label(p.recorded_bytes)
+                ))
+                .on_hover_text("Kept in the session's temporary folder for Export ▸ Packets");
             }
             if let Some(e) = store.error() {
                 ui.label(RichText::new(format!("Capture error: {e}")).color(error));
@@ -333,7 +449,107 @@ impl TraceViewer {
                 self.filter.clear();
             }
             ui.checkbox(&mut self.failures_only, "Failures only");
+            ui.separator();
+            ui.selectable_value(&mut self.central, Central::Events, "Events");
+            ui.selectable_value(&mut self.central, Central::Statistics, "Statistics");
+            ui.separator();
+            ui.add_enabled_ui(!self.store.connections().is_empty(), |ui| {
+                ui.menu_button("Export", |ui| {
+                    action = self.export_menu(ui);
+                });
+            });
         });
+        action
+    }
+
+    /// *Export ▾*: everything is scoped to the selected association (with
+    /// its C-MOVE sub-associations) or to all of them.
+    fn export_menu(&self, ui: &mut egui::Ui) -> Option<TraceAction> {
+        let scope = self.selected_connection;
+        let conns = scope.map(|c| self.store.with_sub_associations(c));
+        let scope_text = match (scope, conns.as_ref().map(Vec::len)) {
+            (Some(c), Some(n)) if n > 1 => {
+                format!("Association #{} and {} C-MOVE sub-associations", c.0, n - 1)
+            }
+            (Some(c), _) => format!("Association #{}", c.0),
+            (None, _) => "All associations".to_owned(),
+        };
+        ui.label(RichText::new(scope_text).weak());
+        let mut kind = None;
+        if ui
+            .button("Packets (pcapng)…")
+            .on_hover_text("The captured packets of these associations, for Wireshark or a ticket")
+            .clicked()
+        {
+            kind = Some(ExportKind::Packets);
+        }
+        if ui
+            .add_enabled(
+                !self.index.is_empty(),
+                egui::Button::new("Event table (CSV)…"),
+            )
+            .on_hover_text("The rows the table shows, with the filter applied")
+            .clicked()
+        {
+            kind = Some(ExportKind::EventsCsv);
+        }
+        if ui
+            .button("C-FIND matches (CSV)…")
+            .on_hover_text("One row per C-FIND match, one column per returned attribute")
+            .clicked()
+        {
+            kind = Some(ExportKind::FindCsv);
+        }
+        let instances = dicom_trace::export::captured_instances(&self.store, conns.as_deref());
+        if ui
+            .add_enabled(
+                !instances.is_empty(),
+                egui::Button::new(format!("{} captured instances to folder…", instances.len())),
+            )
+            .clicked()
+        {
+            kind = Some(ExportKind::Instances);
+        }
+        let spilled: Vec<CapturedFile> = instances.iter().filter_map(CapturedFile::of).collect();
+        let mut send = None;
+        ui.add_enabled_ui(!spilled.is_empty() && !self.send_targets.is_empty(), |ui| {
+            ui.menu_button(format!("Send {} instances to", spilled.len()), |ui| {
+                send = send_target_menu(ui, &self.send_targets);
+            });
+        });
+        if let Some(target) = send {
+            ui.close();
+            return Some(TraceAction::SendInstances {
+                instances: spilled,
+                target: Box::new(target),
+            });
+        }
+        ui.separator();
+        let no_selection = "Select an association in the list first";
+        if ui
+            .add_enabled(scope.is_some(), egui::Button::new("Association report…"))
+            .on_disabled_hover_text(no_selection)
+            .on_hover_text("Negotiation and every operation as text, for a ticket")
+            .clicked()
+        {
+            kind = Some(ExportKind::Report);
+        }
+        if ui
+            .add_enabled(
+                scope.is_some(),
+                egui::Button::new("Copy association report"),
+            )
+            .on_disabled_hover_text(no_selection)
+            .clicked()
+            && let Some(c) = scope
+        {
+            ui.ctx()
+                .copy_text(dicom_trace::export::association_report(&self.store, c));
+            ui.close();
+        }
+        let kind = kind?;
+        ui.close();
+        Some(TraceAction::Export { kind, scope })
     }
 
     /// Brings `index` up to date: rebuilt when the filter or selection
@@ -423,6 +639,28 @@ fn matches_filter(store: &TraceStore, ev: &TraceEvent, needle: &str) -> bool {
         }
     }
     false
+}
+
+/// The configured connections as menu entries; the one picked.
+fn send_target_menu(ui: &mut egui::Ui, targets: &[SendTarget]) -> Option<SendTarget> {
+    let mut picked = None;
+    for t in targets {
+        if ui.button(&t.label).clicked() {
+            picked = Some(t.clone());
+            ui.close();
+        }
+    }
+    picked
+}
+
+/// `12.3 MB`.
+fn bytes_label(n: u64) -> String {
+    match n {
+        n if n >= 1 << 30 => format!("{:.2} GB", n as f64 / (1u64 << 30) as f64),
+        n if n >= 1 << 20 => format!("{:.1} MB", n as f64 / (1u64 << 20) as f64),
+        n if n >= 1 << 10 => format!("{:.1} kB", n as f64 / 1024.0),
+        n => format!("{n} B"),
+    }
 }
 
 /// Colour of a DIMSE status.

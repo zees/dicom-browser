@@ -10,12 +10,14 @@ use dicom_trace::describe::{
     user_identity_kind_name,
 };
 use dicom_trace::{
-    AssociateAc, AssociateRq, DatasetStorage, DimseMessage, DimseOp, Direction, EventId, EventKind,
-    NegotiatedContext, TraceEvent, TraceStore, UserInfo,
+    ConnectionId, DatasetStorage, DimseMessage, DimseOp, Direction, EventId, EventKind, TraceEvent,
+    TraceStore, UserInfo,
 };
 use egui::RichText;
 
-use super::{TraceAction, clock, status_color, uid_label};
+use super::{
+    CapturedFile, SendTarget, TraceAction, clock, send_target_menu, status_color, uid_label,
+};
 use crate::ui::attribute_editor::AttributeEditorDialog;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -44,6 +46,7 @@ impl DetailState {
         ui: &mut egui::Ui,
         store: &TraceStore,
         selected: Option<EventId>,
+        send_targets: &[SendTarget],
     ) -> (Option<EventId>, Option<TraceAction>) {
         let mut select = None;
         let mut action = None;
@@ -57,7 +60,7 @@ impl DetailState {
             });
             return (None, None);
         };
-        header(ui, store, ev);
+        header(ui, store, ev, &mut select);
         let msg = match &ev.kind {
             EventKind::Dimse(m) => Some(m.as_ref()),
             _ => None,
@@ -70,7 +73,7 @@ impl DetailState {
                     ui.selectable_value(&mut self.view, View::Dataset, "Dataset");
                 });
                 ui.separator();
-                instance_buttons(ui, m, &mut action);
+                instance_buttons(ui, m, send_targets, &mut action);
             });
         }
         ui.separator();
@@ -147,52 +150,7 @@ impl DetailState {
 
     /// The presentation-context table and both sides' user information.
     fn negotiation(&mut self, ui: &mut egui::Ui, store: &TraceStore, ev: &TraceEvent) {
-        let assoc = store.connection(ev.connection).map(|c| c.association());
-        let find = |id: Option<EventId>| id.and_then(|id| store.event(id)).map(|e| &e.kind);
-        let rq: Option<&AssociateRq> = match &ev.kind {
-            EventKind::AssociateRq(rq) => Some(rq),
-            _ => match find(assoc.and_then(|a| a.rq)) {
-                Some(EventKind::AssociateRq(rq)) => Some(rq),
-                _ => None,
-            },
-        };
-        let ac: Option<&AssociateAc> = match &ev.kind {
-            EventKind::AssociateAc(ac) => Some(ac),
-            _ => match find(assoc.and_then(|a| a.ac)) {
-                Some(EventKind::AssociateAc(ac)) => Some(ac),
-                _ => None,
-            },
-        };
-        let rows: Vec<NegotiatedContext> = match (rq, ac) {
-            (_, Some(ac)) => {
-                let mut rows = ac.contexts.clone();
-                // Proposed contexts the AC left out (a protocol violation).
-                for p in rq.map(|r| r.contexts.as_slice()).unwrap_or_default() {
-                    if !rows.iter().any(|r| r.id == p.id) {
-                        rows.push(NegotiatedContext {
-                            id: p.id,
-                            abstract_syntax: p.abstract_syntax.clone(),
-                            proposed_ts: p.transfer_syntaxes.clone(),
-                            result: u8::MAX,
-                            accepted_ts: None,
-                        });
-                    }
-                }
-                rows
-            }
-            (Some(rq), None) => rq
-                .contexts
-                .iter()
-                .map(|p| NegotiatedContext {
-                    id: p.id,
-                    abstract_syntax: p.abstract_syntax.clone(),
-                    proposed_ts: p.transfer_syntaxes.clone(),
-                    result: u8::MAX,
-                    accepted_ts: None,
-                })
-                .collect(),
-            (None, None) => Vec::new(),
-        };
+        let dicom_trace::Negotiation { rq, ac, rows } = store.negotiation(ev.connection);
         let accepted = rows.iter().filter(|r| r.accepted()).count();
         ui.strong(format!(
             "Presentation contexts: {} proposed, {}",
@@ -395,8 +353,8 @@ impl DetailState {
     }
 }
 
-/// `#id  label  time  from → to`.
-fn header(ui: &mut egui::Ui, store: &TraceStore, ev: &TraceEvent) {
+/// `#id  label  time  from → to`, and the C-MOVE a sub-association serves.
+fn header(ui: &mut egui::Ui, store: &TraceStore, ev: &TraceEvent, select: &mut Option<EventId>) {
     let (from, to) = match store.connection(ev.connection) {
         Some(c) => match ev.direction {
             Direction::ClientToServer => (c.meta.client.to_string(), c.meta.server.to_string()),
@@ -409,7 +367,30 @@ fn header(ui: &mut egui::Ui, store: &TraceStore, ev: &TraceEvent) {
         ui.label(RichText::new(ev.kind.label()).strong().size(15.0));
         ui.label(clock(ev.ts));
         ui.label(RichText::new(format!("{from} → {to}")).weak());
+        if let Some((t, confirmed)) = store.move_parent(ev.connection) {
+            ui.separator();
+            ui.label("Sub-operation of");
+            if ui
+                .link(format!(
+                    "C-MOVE #{} on association #{}",
+                    t.request.0, t.connection.0
+                ))
+                .on_hover_text(if confirmed {
+                    "Confirmed by the C-STORE's Move Originator fields"
+                } else {
+                    "Inferred: this association's called AE is the C-MOVE's Move Destination"
+                })
+                .clicked()
+            {
+                *select = Some(t.request);
+            }
+        }
     });
+}
+
+/// The first event of an association, to jump to it.
+fn first_event(store: &TraceStore, conn: ConnectionId) -> Option<EventId> {
+    store.connection(conn)?.event_ids.first().copied()
 }
 
 fn simple_summary(ui: &mut egui::Ui, kind: &EventKind) {
@@ -642,6 +623,7 @@ fn dimse_summary(
                     *select = Some(cancel);
                 }
             });
+            sub_associations(ui, store, tx, select);
         }
         Some(tx) => {
             ui.horizontal(|ui| {
@@ -658,6 +640,7 @@ fn dimse_summary(
                     ui.label(format!("round trip {:.1} ms", rtt.as_secs_f64() * 1e3));
                 }
             });
+            sub_associations(ui, store, tx, select);
         }
         None if m.op.is_response() => {
             ui.label(
@@ -670,9 +653,60 @@ fn dimse_summary(
     }
 }
 
-/// *Open in browser* / *Save as…* for a captured C-STORE instance, or why
-/// there is none. Shown in the sub-tab row, so every view has it.
-fn instance_buttons(ui: &mut egui::Ui, m: &DimseMessage, action: &mut Option<TraceAction>) {
+/// A C-MOVE's store sub-associations, as links.
+fn sub_associations(
+    ui: &mut egui::Ui,
+    store: &TraceStore,
+    tx: &dicom_trace::Transaction,
+    select: &mut Option<EventId>,
+) {
+    if tx.op != DimseOp::CMoveRq {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if tx.sub_associations.is_empty() {
+            ui.label(
+                RichText::new(
+                    "No store sub-association found in the capture \
+                     (another host, not captured, or none needed).",
+                )
+                .italics()
+                .color(ui.visuals().weak_text_color()),
+            );
+            return;
+        }
+        ui.label("Store sub-associations:");
+        for &sub in &tx.sub_associations {
+            let Some(c) = store.connection(sub) else {
+                continue;
+            };
+            let a = c.association();
+            let confirmed = a.move_parent.is_some_and(|l| l.confirmed);
+            let text = format!(
+                "#{} {} → {}{}",
+                sub.0,
+                a.calling_ae.as_deref().unwrap_or("?"),
+                a.called_ae.as_deref().unwrap_or("?"),
+                if confirmed { "" } else { " (inferred)" }
+            );
+            if ui.link(text).clicked()
+                && let Some(first) = first_event(store, sub)
+            {
+                *select = Some(first);
+            }
+        }
+    });
+}
+
+/// *Open in browser* / *Save as…* / *Send to* for a captured C-STORE
+/// instance, or why there is none. Shown in the sub-tab row, so every view
+/// has it.
+fn instance_buttons(
+    ui: &mut egui::Ui,
+    m: &DimseMessage,
+    send_targets: &[SendTarget],
+    action: &mut Option<TraceAction>,
+) {
     if m.op != DimseOp::CStoreRq {
         return;
     }
@@ -703,6 +737,27 @@ fn instance_buttons(ui: &mut egui::Ui, m: &DimseMessage, action: &mut Option<Tra
                     suggested_name: format!("{name}.dcm"),
                 });
             }
+            ui.add_enabled_ui(!send_targets.is_empty(), |ui| {
+                ui.menu_button("Send to", |ui| {
+                    if let Some(target) = send_target_menu(ui, send_targets) {
+                        *action = Some(TraceAction::SendInstances {
+                            instances: vec![CapturedFile {
+                                path: path.clone(),
+                                sop_class: m.command.affected_sop_class.clone().unwrap_or_default(),
+                                transfer_syntax: m
+                                    .dataset
+                                    .as_ref()
+                                    .map(|d| d.transfer_syntax.clone())
+                                    .unwrap_or_default(),
+                            }],
+                            target: Box::new(target),
+                        });
+                    }
+                })
+                .response
+                .on_hover_text("Send the captured instance to a configured connection")
+                .on_disabled_hover_text("No connection to send to is configured");
+            });
         }
         Some(DatasetStorage::InMemory(_)) => note(
             ui,

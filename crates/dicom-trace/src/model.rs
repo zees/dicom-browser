@@ -491,6 +491,8 @@ pub struct PipelineStats {
     /// Packets lost before they reached the pipeline (live capture: our
     /// channel plus kernel/interface drops). Always 0 for files.
     pub dropped_packets: u64,
+    /// Raw packet bytes recorded to disk for a later export (live capture).
+    pub recorded_bytes: u64,
     pub tcp_streams: u64,
     pub dimse_streams: u64,
     pub tls_streams: u64,

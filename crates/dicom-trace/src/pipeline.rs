@@ -122,9 +122,11 @@ impl Pipeline {
         self.spill.as_ref().map_or(0, |s| s.bytes)
     }
 
-    /// Source-side losses (live capture); reported in the stats.
-    pub fn set_dropped_packets(&mut self, n: u64) {
-        self.stats.dropped_packets = n;
+    /// Source-side counters (live capture: losses, raw recording); reported
+    /// in the stats.
+    pub fn set_source_counters(&mut self, source: &dyn PacketSource) {
+        self.stats.dropped_packets = source.dropped();
+        self.stats.recorded_bytes = source.recorded_bytes();
     }
 
     pub fn push(&mut self, packet: &RawPacket) {
@@ -423,7 +425,7 @@ pub fn decode_all(
             Next::End => break,
         }
     }
-    p.set_dropped_packets(source.dropped());
+    p.set_source_counters(source);
     p.finish();
     let mut batch = p.take_batch();
     batch.finished = true;
@@ -502,7 +504,7 @@ impl TraceSession {
                             break;
                         }
                     }
-                    p.set_dropped_packets(source.dropped());
+                    p.set_source_counters(source.as_ref());
                     let due =
                         last_send.elapsed() >= BATCH_INTERVAL || p.events.len() >= BATCH_MAX_EVENTS;
                     if due && p.has_output() {
@@ -573,6 +575,66 @@ impl EventKind {
             EventKind::Dimse(m) => m.op.name(),
             EventKind::Desync { .. } => "capture gap".into(),
             EventKind::ProtocolError { .. } => "protocol error".into(),
+        }
+    }
+
+    /// One line of what the event carries, for the table's "instance /
+    /// details" column and the exports.
+    pub fn details(&self) -> String {
+        use crate::describe::{describe_abort, describe_reject};
+        match self {
+            EventKind::AssociateRq(rq) => format!(
+                "{} → {}, {} presentation contexts",
+                rq.calling_ae,
+                rq.called_ae,
+                rq.contexts.len()
+            ),
+            EventKind::AssociateAc(ac) => {
+                let accepted = ac.contexts.iter().filter(|c| c.accepted()).count();
+                format!("{accepted} of {} contexts accepted", ac.contexts.len())
+            }
+            EventKind::AssociateRj {
+                result,
+                source,
+                reason,
+            } => describe_reject(*result, *source, *reason),
+            EventKind::Abort { source, reason } => describe_abort(*source, *reason),
+            EventKind::ReleaseRq | EventKind::ReleaseRp => String::new(),
+            EventKind::Desync { bytes_missing, .. } => {
+                format!("{bytes_missing} bytes missing from the capture")
+            }
+            EventKind::ProtocolError { message } => message.clone(),
+            EventKind::Dimse(m) => {
+                let mut parts = Vec::new();
+                if let Some(uid) = m.command.sop_instance() {
+                    parts.push(uid.to_owned());
+                }
+                if let Some(dest) = &m.command.move_destination {
+                    parts.push(format!("to {dest}"));
+                }
+                if let (Some(c), Some(f)) = (m.command.completed, m.command.failed) {
+                    let r = m
+                        .command
+                        .remaining
+                        .map(|r| format!(", {r} remaining"))
+                        .unwrap_or_default();
+                    parts.push(format!("{c} completed, {f} failed{r}"));
+                }
+                if let Some(comment) = &m.command.error_comment {
+                    parts.push(format!("\"{comment}\""));
+                }
+                if let Some(ds) = &m.dataset {
+                    let values: Vec<&str> =
+                        ds.summary.iter().map(|(_, v)| v.as_str()).take(3).collect();
+                    if parts.is_empty() && !values.is_empty() {
+                        parts.push(values.join(" · "));
+                    }
+                }
+                if m.parse_error.is_some() {
+                    parts.push("⚠ decoding problem".to_owned());
+                }
+                parts.join("  ")
+            }
         }
     }
 }

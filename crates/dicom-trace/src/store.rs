@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use crate::describe::{StatusCategory, describe_status};
 use crate::model::{
-    ConnectionId, ConnectionMeta, DatasetStorage, DimseOp, Direction, EventBatch, EventId,
-    EventKind, NegotiatedContext, PipelineStats, TraceEvent,
+    AssociateAc, AssociateRq, ConnectionId, ConnectionMeta, DatasetStorage, DimseMessage, DimseOp,
+    Direction, EventBatch, EventId, EventKind, NegotiatedContext, PipelineStats, TraceEvent,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -53,6 +53,18 @@ pub struct Association {
     pub contexts: Vec<NegotiatedContext>,
     /// A capture gap hit this association.
     pub desynced: bool,
+    /// The C-MOVE whose sub-operations this association carries.
+    pub move_parent: Option<MoveLink>,
+}
+
+/// Link from a C-MOVE store sub-association to its C-MOVE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoveLink {
+    pub tx: TxId,
+    /// Confirmed by Move Originator AE / Message ID (0000,1030/1031) on a
+    /// C-STORE-RQ; otherwise inferred from the called AE (= Move
+    /// Destination) of an association opened while the C-MOVE was pending.
+    pub confirmed: bool,
 }
 
 /// Protocol-specific part of a connection. P4 adds `Http`.
@@ -104,6 +116,21 @@ pub struct Transaction {
     pub final_status: Option<u16>,
     /// Request → final response.
     pub rtt: Option<Duration>,
+    /// C-MOVE: the Move Destination AE.
+    pub move_destination: Option<String>,
+    /// C-MOVE: the store sub-associations it triggered, in capture order.
+    pub sub_associations: Vec<ConnectionId>,
+}
+
+/// The presentation contexts of an association, with the A-ASSOCIATE-RQ/AC
+/// they come from.
+pub struct Negotiation<'a> {
+    pub rq: Option<&'a AssociateRq>,
+    pub ac: Option<&'a AssociateAc>,
+    /// The AC's contexts joined with the RQ, plus proposed contexts the AC
+    /// left out; only the proposed ones without an AC. `result` is
+    /// `u8::MAX` where no answer was captured.
+    pub rows: Vec<NegotiatedContext>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -163,7 +190,8 @@ impl TraceStore {
         for mut ev in batch.events {
             if !self.budget_exceeded
                 && (self.events.len() >= self.budget.max_events
-                    || self.stats.spilled_bytes >= self.budget.max_spill_bytes)
+                    || self.stats.spilled_bytes + self.pipeline.recorded_bytes
+                        >= self.budget.max_spill_bytes)
             {
                 self.budget_exceeded = true;
                 log::warn!("trace: budget exhausted after {} events", self.events.len());
@@ -196,6 +224,7 @@ impl TraceStore {
                 ac: None,
                 contexts: Vec::new(),
                 desynced: false,
+                move_parent: None,
             }),
             event_ids: Vec::new(),
             stats: ConnectionStats::default(),
@@ -236,6 +265,7 @@ impl TraceStore {
                 assoc.called_ae = Some(rq.called_ae.clone());
                 assoc.state = AssociationState::Requested;
                 assoc.rq = Some(id);
+                self.infer_move_parent(ev, &rq.calling_ae, &rq.called_ae);
             }
             EventKind::AssociateAc(ac) => {
                 assoc
@@ -261,20 +291,19 @@ impl TraceStore {
                 {
                     self.stats.spilled_bytes += ds.len;
                 }
-                tx = self.pair(ev, m.op, m.message_id, m.responds_to, m.status);
+                if m.op == DimseOp::CStoreRq
+                    && let Some(mid) = m.command.move_originator_message_id
+                {
+                    self.confirm_move_parent(ev, mid, m.command.move_originator_ae.as_deref());
+                }
+                tx = self.pair(ev, m);
             }
         }
         self.event_tx.push(tx);
     }
 
-    fn pair(
-        &mut self,
-        ev: &TraceEvent,
-        op: DimseOp,
-        message_id: Option<u16>,
-        responds_to: Option<u16>,
-        status: Option<u16>,
-    ) -> Option<TxId> {
+    fn pair(&mut self, ev: &TraceEvent, m: &DimseMessage) -> Option<TxId> {
+        let (op, message_id, responds_to, status) = (m.op, m.message_id, m.responds_to, m.status);
         let conn_i = self.conn_index[&ev.connection];
         if op == DimseOp::CCancelRq {
             let tx = *self
@@ -296,6 +325,10 @@ impl TraceStore {
                 cancel: None,
                 final_status: None,
                 rtt: None,
+                move_destination: (op == DimseOp::CMoveRq)
+                    .then(|| m.command.move_destination.clone())
+                    .flatten(),
+                sub_associations: Vec::new(),
             });
             self.open_tx
                 .insert((ev.connection, ev.direction, message_id), tx);
@@ -337,6 +370,159 @@ impl TraceStore {
             self.open_tx.remove(&key);
         }
         Some(tx)
+    }
+
+    /// A new association whose called AE is the Move Destination of a
+    /// C-MOVE pending on another connection is taken for its store
+    /// sub-association. Among several candidates, one whose association
+    /// was called on the AE that now calls (the move SCP) wins, then the
+    /// most recent request.
+    fn infer_move_parent(&mut self, ev: &TraceEvent, calling: &str, called: &str) {
+        let called = called.trim();
+        let mut best: Option<(bool, TxId)> = None;
+        for &tx in self.open_tx.values() {
+            let t = &self.transactions[tx.0];
+            if t.op != DimseOp::CMoveRq
+                || t.connection == ev.connection
+                || t.move_destination.as_deref().map(str::trim) != Some(called)
+                || self.events[t.request.0 as usize].ts > ev.ts
+            {
+                continue;
+            }
+            let from_scp = self
+                .connection(t.connection)
+                .and_then(|c| c.association().called_ae.as_deref())
+                .is_some_and(|ae| ae.trim() == calling.trim());
+            if best.is_none_or(|b| (from_scp, tx) > b) {
+                best = Some((from_scp, tx));
+            }
+        }
+        if let Some((_, tx)) = best {
+            self.link_move(ev.connection, tx, false);
+        }
+    }
+
+    /// A C-STORE-RQ naming its C-MOVE (Move Originator Message ID, and AE
+    /// when present) settles which C-MOVE the association serves.
+    fn confirm_move_parent(&mut self, ev: &TraceEvent, message_id: u16, originator: Option<&str>) {
+        let current = self
+            .connection(ev.connection)
+            .and_then(|c| c.association().move_parent);
+        if current.is_some_and(|l| l.confirmed) {
+            return;
+        }
+        let matches = |s: &Self, tx: TxId| {
+            let t = &s.transactions[tx.0];
+            t.op == DimseOp::CMoveRq
+                && t.message_id == message_id
+                && t.connection != ev.connection
+                && s.events[t.request.0 as usize].ts <= ev.ts
+                && originator.is_none_or(|ae| {
+                    s.connection(t.connection)
+                        .and_then(|c| c.association().calling_ae.as_deref())
+                        .is_none_or(|calling| calling.trim() == ae.trim())
+                })
+        };
+        // The inferred parent, else a pending C-MOVE, else the latest one.
+        let found = current
+            .map(|l| l.tx)
+            .filter(|&tx| matches(self, tx))
+            .or_else(|| {
+                self.open_tx
+                    .values()
+                    .copied()
+                    .filter(|&tx| matches(self, tx))
+                    .max()
+            })
+            .or_else(|| {
+                (0..self.transactions.len())
+                    .rev()
+                    .map(TxId)
+                    .find(|&tx| matches(self, tx))
+            });
+        if let Some(tx) = found {
+            self.link_move(ev.connection, tx, true);
+        }
+    }
+
+    fn link_move(&mut self, conn: ConnectionId, tx: TxId, confirmed: bool) {
+        let i = self.conn_index[&conn];
+        let assoc = self.connections[i].association_mut();
+        let previous = assoc.move_parent.replace(MoveLink { tx, confirmed });
+        if let Some(prev) = previous.filter(|p| p.tx != tx) {
+            self.transactions[prev.tx.0]
+                .sub_associations
+                .retain(|c| *c != conn);
+        }
+        let subs = &mut self.transactions[tx.0].sub_associations;
+        if !subs.contains(&conn) {
+            subs.push(conn);
+        }
+    }
+
+    /// The C-MOVE transaction an association is a store sub-association of.
+    pub fn move_parent(&self, conn: ConnectionId) -> Option<(&Transaction, bool)> {
+        let link = self.connection(conn)?.association().move_parent?;
+        Some((self.transactions.get(link.tx.0)?, link.confirmed))
+    }
+
+    /// `conn` and, recursively, the store sub-associations of its C-MOVEs.
+    pub fn with_sub_associations(&self, conn: ConnectionId) -> Vec<ConnectionId> {
+        let mut out = vec![conn];
+        let mut i = 0;
+        while i < out.len() {
+            let c = out[i];
+            for t in self.transactions.iter().filter(|t| t.connection == c) {
+                for sub in &t.sub_associations {
+                    if !out.contains(sub) {
+                        out.push(*sub);
+                    }
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// The negotiation of an association: RQ, AC and the joined contexts.
+    pub fn negotiation(&self, conn: ConnectionId) -> Negotiation<'_> {
+        let assoc = self.connection(conn).map(|c| c.association());
+        let rq = match assoc.and_then(|a| a.rq).and_then(|id| self.event(id)) {
+            Some(TraceEvent {
+                kind: EventKind::AssociateRq(rq),
+                ..
+            }) => Some(rq),
+            _ => None,
+        };
+        let ac = match assoc.and_then(|a| a.ac).and_then(|id| self.event(id)) {
+            Some(TraceEvent {
+                kind: EventKind::AssociateAc(ac),
+                ..
+            }) => Some(ac),
+            _ => None,
+        };
+        let unanswered = |p: &crate::model::ProposedContext| NegotiatedContext {
+            id: p.id,
+            abstract_syntax: p.abstract_syntax.clone(),
+            proposed_ts: p.transfer_syntaxes.clone(),
+            result: u8::MAX,
+            accepted_ts: None,
+        };
+        let proposed = rq.map(|r| r.contexts.as_slice()).unwrap_or_default();
+        let rows = match ac {
+            Some(ac) => {
+                let mut rows = ac.contexts.clone();
+                // Proposed contexts the AC left out (a protocol violation).
+                for p in proposed {
+                    if !rows.iter().any(|r| r.id == p.id) {
+                        rows.push(unanswered(p));
+                    }
+                }
+                rows
+            }
+            None => proposed.iter().map(unanswered).collect(),
+        };
+        Negotiation { rq, ac, rows }
     }
 
     pub fn connections(&self) -> &[Connection] {

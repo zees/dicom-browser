@@ -7,28 +7,37 @@
 //! `CancelOnDrop` fires). A live capture's interface is opened on the
 //! forwarder thread, so a slow driver never blocks the UI.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use dicom_trace::{
-    EventBatch, LiveAvailability, LiveConfig, LiveSource, PcapFileSource, TraceConfig, TraceHandle,
-    TraceSession,
+use dicom_trace::export::{
+    PacketSelector, association_report, captured_instances, events_csv, export_pcapng,
+    find_results_csv, save_instances,
 };
+use dicom_trace::{
+    ConnectionId, EventBatch, KnownPeer, LiveAvailability, LiveConfig, LiveSource, PcapFileSource,
+    RecordingSource, TraceConfig, TraceHandle, TraceSession,
+};
+use rfd::FileDialog;
 
 use super::DicomBrowserApp;
 use super::tab_ids::CancelOnDrop;
 use super::temp_dir::TempDirGuard;
 use super::types::{TabContent, TabGroup, TabId, TaskResult, ViewerTabInit};
+use crate::backend::{StoreItem, StoreShardError};
 use crate::config::{AppSettings, Connection};
-use crate::ui::trace_view::{TraceAction, TraceViewer};
+use crate::ui::trace_view::{CapturedFile, ExportKind, SendTarget, TraceAction, TraceViewer};
 
 /// A failed probe is repeated at most this often (Tools menu opened).
 const REPROBE_AFTER: Duration = Duration::from_secs(5);
 /// How long a stopping pipeline may take to hand over its final batch.
 const STOP_DRAIN: Duration = Duration::from_secs(5);
+/// A live capture's raw packets, in its spill directory (plan-65 §8).
+const RECORDING: &str = "capture.pcapng";
 
 /// What the forwarder runs: an already started session (files), or one it
 /// starts itself (live capture: opening the interface may take a while).
@@ -75,11 +84,13 @@ impl DicomBrowserApp {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Trace".to_owned());
+        let mut viewer = TraceViewer::new(path.clone());
+        viewer.set_connections(self.trace_peers(), self.trace_send_targets());
         let (idx, tab_id) = self.push_tab(ViewerTabInit {
             label: format!("Trace {label}"),
             detail: Some(format!("DICOM trace of {}", path.display())),
             content: TabContent::Trace {
-                viewer: Box::new(TraceViewer::new(path.clone())),
+                viewer: Box::new(viewer),
                 _spill: spill.clone(),
             },
             origin_address: String::new(),
@@ -101,15 +112,13 @@ impl DicomBrowserApp {
             .map(u16::to_string)
             .collect::<Vec<_>>()
             .join(", ");
+        let mut viewer = TraceViewer::new_live(self.trace_live.clone(), &saved, ports);
+        viewer.set_connections(self.trace_peers(), self.trace_send_targets());
         let (idx, _) = self.push_tab(ViewerTabInit {
             label: "Live capture".to_owned(),
             detail: Some("DICOM trace, live capture".to_owned()),
             content: TabContent::Trace {
-                viewer: Box::new(TraceViewer::new_live(
-                    self.trace_live.clone(),
-                    &saved,
-                    ports,
-                )),
+                viewer: Box::new(viewer),
                 _spill: None,
             },
             origin_address: String::new(),
@@ -225,6 +234,52 @@ impl DicomBrowserApp {
         ports
     }
 
+    /// The configured DIMSE peers, for association tags: each connection's
+    /// archive and, when set, the browser's own move SCP for it.
+    fn trace_peers(&self) -> Vec<KnownPeer> {
+        let mut peers = Vec::new();
+        for conn in &self.address_bar.history {
+            let Connection::Dimse(cfg) = conn else {
+                continue;
+            };
+            let name = conn
+                .name()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or(&cfg.address)
+                .to_owned();
+            if let Some((ae_title, host, port)) = split_dimse_address(&cfg.address) {
+                peers.push(KnownPeer {
+                    name: name.clone(),
+                    ae_title,
+                    host,
+                    port,
+                });
+            }
+            if let (Some(ae), Some(port)) = (&cfg.move_aet, cfg.move_port) {
+                peers.push(KnownPeer {
+                    name: format!("{name}: move SCP"),
+                    ae_title: ae.clone(),
+                    host: String::new(),
+                    port,
+                });
+            }
+        }
+        peers
+    }
+
+    /// Connections a captured instance can be sent to (FHIR stores nothing).
+    fn trace_send_targets(&self) -> Vec<SendTarget> {
+        self.address_bar
+            .history
+            .iter()
+            .filter(|c| !matches!(c, Connection::Fhir(_)))
+            .map(|c| SendTarget {
+                label: c.display_label(),
+                connection: c.clone(),
+            })
+            .collect()
+    }
+
     fn trace_config(&self, spill: &Option<Arc<TempDirGuard>>) -> TraceConfig {
         TraceConfig {
             dicom_ports: self.trace_ports(),
@@ -301,6 +356,7 @@ impl DicomBrowserApp {
                 AppSettings::remember_trace_live(&remember);
                 let spill = new_spill_dir();
                 let cfg = self.trace_config(&spill);
+                let (peers, targets) = (self.trace_peers(), self.trace_send_targets());
                 let Some(tab) = super::tab_ids::tab_mut(&mut self.instance_tabs, tab_id) else {
                     return;
                 };
@@ -308,6 +364,7 @@ impl DicomBrowserApp {
                     return;
                 };
                 viewer.reset();
+                viewer.set_connections(peers, targets);
                 *_spill = spill.clone();
                 tab.label = format!("Live {}", config.interface);
                 self.status = format!("Starting capture on {}…", config.interface);
@@ -319,8 +376,231 @@ impl DicomBrowserApp {
                 self.tab_pending.workers.remove(&tab_id);
             }
             TraceAction::Reprobe => self.start_trace_probe(),
+            TraceAction::Export { kind, scope } => self.export_trace(tab_id, kind, scope),
+            TraceAction::SendInstances { instances, target } => {
+                self.send_captured(tab_id, instances, *target)
+            }
         }
     }
+
+    /// *Export ▾* (plan-65 §8): asks where to, builds the text exports
+    /// here (the store lives on this thread) and writes on a worker.
+    fn export_trace(&mut self, tab_id: TabId, kind: ExportKind, scope: Option<ConnectionId>) {
+        let Some(tab) = self.tab_by_id(tab_id) else {
+            return;
+        };
+        let TabContent::Trace { viewer, _spill } = &tab.content else {
+            return;
+        };
+        let store = &viewer.store;
+        let conns = scope.map(|c| store.with_sub_associations(c));
+        let stem = viewer
+            .source()
+            .and_then(Path::file_stem)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "live-capture".to_owned());
+        let stem = match scope {
+            Some(c) => format!("{stem}-association-{}", c.0),
+            None => stem,
+        };
+        // Spilled instances and a live recording live in the spill
+        // directory; the job keeps it until it is done.
+        let spill = _spill.clone();
+        let job = |name: String, ext: &str, text: String| {
+            let target = FileDialog::new()
+                .set_file_name(format!("{name}.{ext}"))
+                .add_filter(ext.to_uppercase(), &[ext])
+                .save_file()?;
+            Some(move || {
+                std::fs::write(&target, text)
+                    .map(|()| format!("Saved {}", target.display()))
+                    .map_err(|e| format!("Could not save {}: {e}", target.display()))
+            })
+        };
+        match kind {
+            ExportKind::Packets => {
+                let input = match (viewer.source(), &spill) {
+                    (Some(p), _) => p.to_path_buf(),
+                    (None, Some(dir)) => dir.path.join(RECORDING),
+                    (None, None) => {
+                        self.status = "This capture kept no packets to export".to_owned();
+                        return;
+                    }
+                };
+                let all: Vec<ConnectionId> =
+                    store.connections().iter().map(|c| c.meta.id).collect();
+                let selector = PacketSelector::new(store, conns.as_deref().unwrap_or(&all));
+                let Some(target) = FileDialog::new()
+                    .set_file_name(format!("{stem}.pcapng"))
+                    .add_filter("pcapng", &["pcapng"])
+                    .save_file()
+                else {
+                    return;
+                };
+                self.status = format!("Exporting packets to {}…", target.display());
+                self.spawn_trace_job(move || {
+                    let _spill = spill;
+                    let mut source = PcapFileSource::open(&input)
+                        .map_err(|e| format!("Could not read {}: {e}", input.display()))?;
+                    let out = std::fs::File::create(&target)
+                        .map(std::io::BufWriter::new)
+                        .map_err(|e| format!("Could not create {}: {e}", target.display()))?;
+                    let n = export_pcapng(&mut source, out, &selector)
+                        .map_err(|e| format!("Packet export failed: {e}"))?;
+                    Ok(format!(
+                        "Exported {} of {} packets to {}",
+                        n.written,
+                        n.read,
+                        target.display()
+                    ))
+                });
+            }
+            ExportKind::EventsCsv => {
+                let text = events_csv(store, viewer.filtered_events());
+                if let Some(write) = job(format!("{stem}-events"), "csv", text) {
+                    self.spawn_trace_job(write);
+                }
+            }
+            ExportKind::FindCsv => {
+                let text = find_results_csv(store, conns.as_deref());
+                if text.lines().count() <= 1 {
+                    self.status = "No C-FIND matches to export".to_owned();
+                    return;
+                }
+                if let Some(write) = job(format!("{stem}-find-results"), "csv", text) {
+                    self.spawn_trace_job(write);
+                }
+            }
+            ExportKind::Report => {
+                let Some(conn) = scope else {
+                    return;
+                };
+                let text = association_report(store, conn);
+                if let Some(write) = job(format!("{stem}-report"), "txt", text) {
+                    self.spawn_trace_job(write);
+                }
+            }
+            ExportKind::Instances => {
+                let instances = captured_instances(store, conns.as_deref());
+                let Some(dir) = FileDialog::new().pick_folder() else {
+                    return;
+                };
+                self.status = format!("Saving {} instances to {}…", instances.len(), dir.display());
+                self.spawn_trace_job(move || {
+                    let _spill = spill;
+                    let report = save_instances(&instances, &dir);
+                    for (uid, e) in &report.failed {
+                        log::warn!("trace: could not save instance {uid}: {e}");
+                    }
+                    match report.failed.first() {
+                        None => Ok(format!(
+                            "Saved {} instances to {}",
+                            report.saved.len(),
+                            dir.display()
+                        )),
+                        Some((uid, e)) => Err(format!(
+                            "Saved {} instances to {}; {} failed ({uid}: {e})",
+                            report.saved.len(),
+                            dir.display(),
+                            report.failed.len()
+                        )),
+                    }
+                });
+            }
+        }
+    }
+
+    /// *Send to*: stores captured instances on a configured connection, one
+    /// batched store per SOP class and transfer syntax.
+    fn send_captured(&mut self, tab_id: TabId, instances: Vec<CapturedFile>, target: SendTarget) {
+        let spill = match self.tab_by_id(tab_id).map(|t| &t.content) {
+            Some(TabContent::Trace { _spill, .. }) => _spill.clone(),
+            _ => return,
+        };
+        let total = instances.len();
+        let label = target.label.clone();
+        self.status = format!("Sending {total} instances to {label}…");
+        self.spawn_trace_job(move || {
+            let _spill = spill;
+            let backend = crate::backend::build_backend(target.connection).backend;
+            let mut shards: BTreeMap<(String, String), Vec<PathBuf>> = BTreeMap::new();
+            for i in instances {
+                shards
+                    .entry((i.sop_class, i.transfer_syntax))
+                    .or_default()
+                    .push(i.path);
+            }
+            let mut failures: Vec<String> = Vec::new();
+            for ((sop_class, ts), paths) in shards {
+                let mut reported = 0;
+                let mut items = paths.iter().map(|p| StoreItem {
+                    number: p
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    object: dicom_object::open_file(p).map_err(|e| e.to_string()),
+                });
+                let proposed: Vec<String> = [ts].into_iter().filter(|t| !t.is_empty()).collect();
+                let result = backend.store_shard(&sop_class, &proposed, &mut items, &mut |o| {
+                    reported += 1;
+                    if let Some(e) = o.error {
+                        failures.push(e);
+                    }
+                });
+                let lost = paths.len() - reported;
+                match result {
+                    Ok(()) => {}
+                    Err(StoreShardError::Retryable(e)) => {
+                        failures.extend(std::iter::repeat_n(e, lost));
+                    }
+                    Err(StoreShardError::Fatal(e)) => {
+                        failures.extend(std::iter::repeat_n(e.to_string(), lost));
+                    }
+                }
+            }
+            for e in &failures {
+                log::warn!("trace: send to {label}: {e}");
+            }
+            match failures.first() {
+                None => Ok(format!("Sent {total} instances to {label}")),
+                Some(e) => Err(format!(
+                    "Sent {} of {total} instances to {label}; {} failed: {e}",
+                    total - failures.len(),
+                    failures.len()
+                )),
+            }
+        });
+    }
+
+    /// Runs an export or send off the UI thread; its outcome goes to the
+    /// status bar.
+    fn spawn_trace_job(&self, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        let tx = self.task_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::Builder::new()
+            .name("dicom-trace-export".into())
+            .spawn(move || {
+                let text = job().unwrap_or_else(|e| {
+                    log::warn!("trace: {e}");
+                    e
+                });
+                let _ = tx.send(TaskResult::TraceStatus(text));
+                ctx.request_repaint();
+            })
+            .map_err(|e| log::error!("trace: could not spawn export: {e}"))
+            .ok();
+    }
+}
+
+/// `AET@host:port` → (AE title, host, port).
+fn split_dimse_address(address: &str) -> Option<(String, String, u16)> {
+    let (ae, rest) = address.split_once('@')?;
+    let (host, port) = rest.rsplit_once(':')?;
+    Some((
+        ae.trim().to_owned(),
+        host.trim().to_owned(),
+        port.trim().parse().ok()?,
+    ))
 }
 
 /// A private directory for captured instances, deleted with the tab
@@ -367,7 +647,14 @@ fn forward(
         Start::Ready(handle, rx) => (handle, rx),
         Start::Live(live, cfg) => {
             let started = LiveSource::open(&live).and_then(|(source, warnings)| {
-                TraceSession::start(Box::new(source), cfg)
+                // Raw packets are kept for the pcapng export.
+                let source: Box<dyn dicom_trace::PacketSource> = match &cfg.spill_dir {
+                    Some(dir) => {
+                        Box::new(RecordingSource::new(Box::new(source), &dir.join(RECORDING)))
+                    }
+                    None => Box::new(source),
+                };
+                TraceSession::start(source, cfg)
                     .map(|(h, rx)| (h, rx, warnings))
                     .map_err(|e| e.to_string())
             });
@@ -415,12 +702,25 @@ pub(super) fn is_capture_file(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::port_of;
+    use super::{port_of, split_dimse_address};
 
     #[test]
     fn ports_from_dimse_addresses() {
         assert_eq!(port_of("ORTHANC@localhost:4242"), Some(4242));
         assert_eq!(port_of("pacs.example.org:104"), Some(104));
         assert_eq!(port_of("AE@host"), None);
+    }
+
+    #[test]
+    fn peers_from_dimse_addresses() {
+        assert_eq!(
+            split_dimse_address("ORTHANC@localhost:4242"),
+            Some(("ORTHANC".into(), "localhost".into(), 4242))
+        );
+        assert_eq!(
+            split_dimse_address("PACS@[::1]:104"),
+            Some(("PACS".into(), "[::1]".into(), 104))
+        );
+        assert_eq!(split_dimse_address("pacs.example.org:104"), None);
     }
 }
