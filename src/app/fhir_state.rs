@@ -1,9 +1,10 @@
 //! Shared FHIR-subscription state owned by the app.
 //!
 //! Both the management dialog (`ui::fhir_subscriptions_dialog`) and the
-//! notifications tree tab (`ui::fhir_notifications_view`) read and mutate this
-//! single struct, so it lives on `DicomBrowserApp` rather than inside either UI
-//! component. It owns:
+//! notifications tree tab (`ui::fhir_notifications_view`) render this single
+//! struct — through the borrowed views built here — and the app applies what
+//! they report back, so it lives on `DicomBrowserApp` rather than inside either
+//! UI component. It owns:
 //!
 //! * the single webhook listener (one local TCP port shared by every
 //!   subscription — notifications are routed by the trailing path segment), and
@@ -33,6 +34,8 @@ use crate::backend::fhir::updates::{
     run_webhook_server,
 };
 use crate::config::FhirConfig;
+use crate::ui::fhir_notifications_view::{FhirInbox, PatientRequest};
+use crate::ui::fhir_subscriptions_dialog::{FhirSubscriptionOp, FhirSubscriptionsView};
 
 struct WebhookServer {
     port: u16,
@@ -207,9 +210,42 @@ impl FhirState {
         format!("{base}/webhook/fhir/{}/{}", self.client_id, local_id)
     }
 
-    /// Total received notifications across all subscriptions (for badges).
-    pub fn notification_count(&self) -> usize {
-        self.notifications.values().map(Vec::len).sum()
+    /// What the subscriptions dialog renders.
+    pub fn subscriptions_view(&self) -> FhirSubscriptionsView<'_> {
+        FhirSubscriptionsView {
+            client_id: &self.client_id,
+            bind_port: self.bind_port,
+            subscriptions: &self.subscriptions,
+            status: &self.status,
+        }
+    }
+
+    /// Carry out an operation the subscriptions dialog asked for.
+    pub fn run_op(&mut self, op: FhirSubscriptionOp) {
+        match op {
+            FhirSubscriptionOp::RefreshList(cfg) => self.refresh_list(&cfg),
+            FhirSubscriptionOp::CheckCapability(cfg) => self.check_capability(&cfg),
+            FhirSubscriptionOp::Create { cfg, criteria } => self.create(&cfg, &criteria),
+            FhirSubscriptionOp::CheckStatus { cfg, url } => self.refresh_status(&cfg, &url),
+            FhirSubscriptionOp::Delete { cfg, url } => self.delete(&cfg, &url),
+        }
+    }
+
+    /// What the notifications tree renders.
+    pub fn inbox(&self) -> FhirInbox<'_> {
+        FhirInbox {
+            subscriptions: self.monitored.iter().map(|m| &m.info).collect(),
+            notifications: &self.notifications,
+            patient_cache: &self.patient_cache,
+        }
+    }
+
+    /// Start fetching the patient the notifications view asked for, from the
+    /// server that owns the notification's subscription.
+    pub fn request_patient(&mut self, request: &PatientRequest) {
+        if let Some((base, auth)) = self.server_for_local_id(&request.local_id) {
+            self.ensure_patient(&base, &auth, &request.reference);
+        }
     }
 
     // -- Cross-server discovery (independent of the browsing backend) -------

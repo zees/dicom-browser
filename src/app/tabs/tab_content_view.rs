@@ -340,7 +340,12 @@ pub(super) fn show_active_tab_content(
                 viewer.show(ui);
             }
             TabContent::FhirNotifications { viewer } => {
-                viewer.show(ui, fhir);
+                // Viewing the tab clears the unread badge.
+                fhir.mark_read();
+                if let Some(request) = viewer.show(ui, &fhir.inbox()) {
+                    fhir.request_patient(&request);
+                    ui.ctx().request_repaint();
+                }
             }
             TabContent::FhirResource { loading: true, .. } => {
                 show_loading_spinner(ui, "Fetching ImagingStudy...");

@@ -34,7 +34,7 @@ impl DicomBrowserApp {
         // ── Top-level query check-in watchdog ─────────────────────────────────
         // A long-running query is never cancelled here: once its check-in comes
         // due the tab raises the "keep waiting?" prompt (rendered in
-        // `app_ui::browser_body`) while the worker keeps running untouched.
+        // `shell::browser_body`) while the worker keeps running untouched.
         // Clearing `due` pauses the schedule so the prompt fires only once; the
         // user's answer reschedules it or stops the query.
         let now = std::time::Instant::now();

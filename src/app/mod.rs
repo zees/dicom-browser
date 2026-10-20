@@ -4,7 +4,7 @@ use std::sync::mpsc::{self, Receiver};
 use eframe::CreationContext;
 
 mod anonymize_worker;
-mod app_ui;
+mod shell;
 mod attr_edit;
 mod browser_tab;
 mod bundle_image_sets;

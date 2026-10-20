@@ -1,20 +1,42 @@
 //! FHIR notifications tree view — a viewer-area tab.
 //!
 //! Renders received subscription notifications as a three-level tree:
-//! subscription → resource type → individual timestamped notifications, reading
-//! from the shared [`FhirState`]. A details panel under the tree shows the
-//! selected notification's resource (study series listing, patient demographics).
+//! subscription → resource type → individual timestamped notifications, over a
+//! borrowed [`FhirInbox`] of the app's FHIR state. A details panel under the tree
+//! shows the selected notification's resource (study series listing, patient
+//! demographics). Fetching a missing patient is the app's job: `show` only
+//! reports it as a [`PatientRequest`].
+
+use std::collections::HashMap;
 
 use egui::{Color32, Grid, RichText, ScrollArea, Ui};
 use serde_json::Value;
 
-use crate::app::fhir_state::FhirState;
 use crate::backend::fhir::updates::{
-    PatientFetchState, UpdateEntry, format_human_name, imaging_study_uid, series_modality,
+    PatientFetchState, SubscriptionInfo, UpdateEntry, format_human_name, imaging_study_uid,
+    series_modality,
 };
 
+/// What the notifications tree reads from the app's FHIR state.
+pub struct FhirInbox<'a> {
+    /// Our monitored subscriptions across all servers, in display order.
+    pub subscriptions: Vec<&'a SubscriptionInfo>,
+    /// Received notifications keyed by local subscription id.
+    pub notifications: &'a HashMap<String, Vec<UpdateEntry>>,
+    /// Patient resources fetched so far, keyed by reference.
+    pub patient_cache: &'a HashMap<String, PatientFetchState>,
+}
+
+/// The selected notification references a patient nobody has fetched yet.
+pub struct PatientRequest {
+    /// Local id of the subscription the notification arrived on, which names
+    /// the server to fetch from.
+    pub local_id: String,
+    pub reference: String,
+}
+
 /// Per-tab UI state for the notifications tree. The notification data itself
-/// lives in `FhirState`; this only tracks the current selection.
+/// lives in the app's FHIR state; this only tracks the current selection.
 #[derive(Default)]
 pub struct FhirNotificationsView {
     /// Selected notification as `(local_subscription_id, index)`.
@@ -22,28 +44,30 @@ pub struct FhirNotificationsView {
 }
 
 impl FhirNotificationsView {
-    pub fn show(&mut self, ui: &mut Ui, fhir: &mut FhirState) {
-        // Viewing the tab clears the unread badge.
-        fhir.mark_read();
-
+    /// Render the tree and the details panel. Returns the patient the selected
+    /// notification needs, if it isn't in the cache yet.
+    pub fn show(&mut self, ui: &mut Ui, fhir: &FhirInbox<'_>) -> Option<PatientRequest> {
         ui.horizontal(|ui| {
             ui.heading("FHIR Notifications");
             ui.add_space(8.0);
             ui.label(
-                RichText::new(format!("{} received", fhir.notification_count()))
-                    .color(Color32::GRAY),
+                RichText::new(format!(
+                    "{} received",
+                    fhir.notifications.values().map(Vec::len).sum::<usize>()
+                ))
+                .color(Color32::GRAY),
             );
         });
         ui.separator();
 
-        if fhir.monitored.is_empty() && fhir.notifications.is_empty() {
+        if fhir.subscriptions.is_empty() && fhir.notifications.is_empty() {
             ui.add_space(8.0);
             ui.label(
                 RichText::new("No subscriptions. Open Tools ▸ FHIR Subscriptions to create one.")
                     .italics()
                     .color(Color32::GRAY),
             );
-            return;
+            return None;
         }
 
         // Build the display order: each of our monitored subscriptions (across
@@ -51,16 +75,16 @@ impl FhirNotificationsView {
         // for a local id no current subscription maps to) so nothing is hidden.
         let mut known_ids: Vec<String> = Vec::new();
         let mut rows: Vec<Row> = Vec::new();
-        for sub in &fhir.monitored {
+        for sub in &fhir.subscriptions {
             let local_id = sub.local_id().unwrap_or_default();
             known_ids.push(local_id.clone());
             rows.push(Row {
                 local_id,
-                title: subscription_title(&sub.info.criteria, &sub.info.status),
-                resource_type: sub.info.resource_type().to_owned(),
+                title: subscription_title(&sub.criteria, &sub.status),
+                resource_type: sub.resource_type().to_owned(),
             });
         }
-        for (local_id, entries) in &fhir.notifications {
+        for (local_id, entries) in fhir.notifications {
             if local_id.is_empty() || known_ids.contains(local_id) || entries.is_empty() {
                 continue;
             }
@@ -128,29 +152,26 @@ impl FhirNotificationsView {
             self.selected = Some(sel);
         }
 
-        // Kick off any needed Patient fetch for the selection (scoped borrow to
-        // clone the reference, then the &mut call), before rendering details.
-        // The patient is fetched from the server that owns the subscription.
-        if let Some((lid, idx)) = self.selected.clone() {
-            let patient_ref = fhir
-                .notifications
-                .get(&lid)
-                .and_then(|v| v.get(idx))
-                .and_then(|e| e.patient_ref.clone());
-            if let Some(reference) = patient_ref
-                && let Some((base, auth)) = fhir.server_for_local_id(&lid)
-            {
-                fhir.ensure_patient(&base, &auth, &reference);
-            }
-        }
-
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(4.0);
         self.show_details(ui, fhir);
+
+        // The patient is fetched from the server that owns the subscription,
+        // which the app resolves from the local id.
+        let (lid, idx) = self.selected.as_ref()?;
+        let reference = fhir
+            .notifications
+            .get(lid)
+            .and_then(|v| v.get(*idx))
+            .and_then(|e| e.patient_ref.as_ref())?;
+        (!fhir.patient_cache.contains_key(reference)).then(|| PatientRequest {
+            local_id: lid.clone(),
+            reference: reference.clone(),
+        })
     }
 
-    fn show_details(&self, ui: &mut Ui, fhir: &FhirState) {
+    fn show_details(&self, ui: &mut Ui, fhir: &FhirInbox<'_>) {
         let Some((lid, idx)) = self.selected.as_ref() else {
             ui.label(
                 RichText::new("Select a notification to see details.")
@@ -223,7 +244,7 @@ fn notification_line(entry: &UpdateEntry) -> String {
     }
 }
 
-fn render_imaging_study_details(ui: &mut Ui, entry: &UpdateEntry, fhir: &FhirState) {
+fn render_imaging_study_details(ui: &mut Ui, entry: &UpdateEntry, fhir: &FhirInbox<'_>) {
     let Some(resource) = entry.resource.as_ref() else {
         ui.label("No resource body in notification.");
         return;

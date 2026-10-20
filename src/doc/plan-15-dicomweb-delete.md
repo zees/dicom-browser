@@ -93,7 +93,7 @@ extension (`dicom-gateway/doc/openapi.yaml`):
   concrete `Arc<DicomwebBackend>`, set
   `self.delete_backend = Some(clone as Arc<dyn DeleteCapable>)` like the
   filesystem arm.
-- [app_ui.rs:936](../app/app_ui.rs): new `has_delete_backend =
+- [shell/mod.rs:936](../app/shell/mod.rs): new `has_delete_backend =
   self.delete_backend.is_some()` passed into `show_tree`;
   [tree_view.rs](../ui/tree_view.rs): the four "Delete" buttons gate on
   `has_delete_backend`; "Delete tree" (instance level) keeps `has_ref_backend`.
@@ -107,7 +107,7 @@ extension (`dicom-gateway/doc/openapi.yaml`):
   `{ tab_idx, checked, all, max_cover }`; notice strings come from the
   constructor parameter.
 - [delete_worker.rs](../app/delete_worker.rs) /
-  [app_ui.rs:365](../app/app_ui.rs): pass the new parameters through.
+  [shell/mod.rs:365](../app/shell/mod.rs): pass the new parameters through.
 
 ## Out of scope
 

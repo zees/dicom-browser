@@ -37,13 +37,13 @@ multi-tab grouping with no singleton anywhere. That's the right home.
 
 ## Current architecture (for context)
 
-- **Structure View** (`src/app/app_ui/browser_body.rs`, `src/app/tabs/structure_tab_strip.rs`,
+- **Structure View** (`src/app/shell/browser_body.rs`, `src/app/tabs/structure_tab_strip.rs`,
   `src/ui/structure_view.rs`) is a fixed middle panel. Its "tabs" aren't a `Vec` the
   user grows — each of the 3 `StructureViewContent` variants exists only while its
   backing `Option` field on `BrowserTab` is `Some`; closing one (✕) discards that
   state outright.
 - **The Viewer** (`src/app/types.rs`, `src/app/tabs/patient_tab_strip.rs`,
-  `src/app/app_ui/viewer_area.rs`) is the opposite: `instance_tabs: Vec<ViewerTab>` is
+  `src/app/shell/viewer_area.rs`) is the opposite: `instance_tabs: Vec<ViewerTab>` is
   flat and grows freely. `derive_groups()` partitions it into `ViewerGroup`s by
   `TabGroup::Patient` identity (PatientID + PatientName), in order of first
   appearance, with "Misc." last. A patient tab strip sits on top; the instance tab
