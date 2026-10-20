@@ -162,6 +162,11 @@ impl LiveState {
         }
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).color(error));
+            // A permission-denied Start carries the rights hint (Linux).
+            let command = live::setcap_command();
+            if e.contains(&command) && ui.button("Copy command").clicked() {
+                ui.ctx().copy_text(command);
+            }
         }
         for w in &self.warnings {
             ui.label(RichText::new(w).color(warn));
