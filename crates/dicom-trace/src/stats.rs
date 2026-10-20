@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
-use crate::describe::{StatusCategory, StatusInfo, describe_status};
-use crate::model::{ConnectionId, DimseOp, EventKind};
+use crate::describe::{StatusCategory, StatusInfo, describe_http_response, describe_status};
+use crate::model::{ConnectionId, EventKind, Operation};
 use crate::store::TraceStore;
 
 #[derive(Debug, Clone)]
@@ -17,7 +17,7 @@ pub struct AssociationStats {
     pub failed: usize,
     pub warnings: usize,
     /// Requests per operation.
-    pub ops: Vec<(DimseOp, usize)>,
+    pub ops: Vec<(Operation, usize)>,
     /// Payload bytes, indexed by [`crate::Direction::index`].
     pub bytes: [u64; 2],
     /// Both directions, bytes per second; `None` for a zero duration.
@@ -27,14 +27,18 @@ pub struct AssociationStats {
 #[derive(Debug, Clone)]
 pub struct OpStats {
     /// The request operation.
-    pub op: DimseOp,
+    pub op: Operation,
     pub requests: usize,
     /// Requests with a captured final response.
     pub answered: usize,
     pub failed: usize,
     pub warnings: usize,
-    /// Dataset bytes of the requests (C-STORE: the instances).
-    pub dataset_bytes: u64,
+    /// Dataset bytes of the requests (C-STORE: the instances; HTTP: the
+    /// request bodies).
+    pub request_bytes: u64,
+    /// Dataset bytes of the responses (C-FIND matches; HTTP: the response
+    /// bodies).
+    pub response_bytes: u64,
     pub rtt_min: Option<Duration>,
     pub rtt_median: Option<Duration>,
     pub rtt_max: Option<Duration>,
@@ -43,7 +47,7 @@ pub struct OpStats {
 #[derive(Debug, Clone)]
 pub struct StatusCount {
     /// The request operation the status answered.
-    pub op: DimseOp,
+    pub op: Operation,
     pub code: u16,
     pub info: StatusInfo,
     pub count: usize,
@@ -76,7 +80,7 @@ pub fn statistics(store: &TraceStore) -> TraceStatistics {
             .max()
             .unwrap_or(c.meta.opened_at);
         let duration = end.duration_since(c.meta.opened_at).unwrap_or_default();
-        let mut ops: BTreeMap<String, (DimseOp, usize)> = BTreeMap::new();
+        let mut ops: BTreeMap<String, (Operation, usize)> = BTreeMap::new();
         for t in store
             .transactions()
             .iter()
@@ -98,12 +102,13 @@ pub fn statistics(store: &TraceStore) -> TraceStatistics {
     }
 
     struct Acc {
-        op: DimseOp,
+        op: Operation,
         requests: usize,
         answered: usize,
         failed: usize,
         warnings: usize,
-        dataset_bytes: u64,
+        request_bytes: u64,
+        response_bytes: u64,
         rtts: Vec<Duration>,
     }
     let mut per_op: BTreeMap<String, Acc> = BTreeMap::new();
@@ -114,20 +119,23 @@ pub fn statistics(store: &TraceStore) -> TraceStatistics {
             answered: 0,
             failed: 0,
             warnings: 0,
-            dataset_bytes: 0,
+            request_bytes: 0,
+            response_bytes: 0,
             rtts: Vec::new(),
         });
         acc.requests += 1;
-        if let Some(EventKind::Dimse(m)) = store.event(t.request).map(|e| &e.kind)
-            && let Some(ds) = &m.dataset
-        {
-            acc.dataset_bytes += ds.len;
-        }
-        if let Some(code) = t.final_status {
+        acc.request_bytes += store.event(t.request).map_or(0, |e| payload_bytes(&e.kind));
+        acc.response_bytes += t
+            .responses
+            .iter()
+            .filter_map(|id| store.event(*id))
+            .map(|e| payload_bytes(&e.kind))
+            .sum::<u64>();
+        if t.final_status.is_some() {
             acc.answered += 1;
-            match describe_status(t.op, code).category {
-                StatusCategory::Failure => acc.failed += 1,
-                StatusCategory::Warning => acc.warnings += 1,
+            match t.final_category {
+                Some(StatusCategory::Failure) => acc.failed += 1,
+                Some(StatusCategory::Warning) => acc.warnings += 1,
                 _ => {}
             }
         }
@@ -143,7 +151,8 @@ pub fn statistics(store: &TraceStore) -> TraceStatistics {
                 answered: a.answered,
                 failed: a.failed,
                 warnings: a.warnings,
-                dataset_bytes: a.dataset_bytes,
+                request_bytes: a.request_bytes,
+                response_bytes: a.response_bytes,
                 rtt_min: a.rtts.first().copied(),
                 rtt_median: median(&a.rtts),
                 rtt_max: a.rtts.last().copied(),
@@ -151,35 +160,53 @@ pub fn statistics(store: &TraceStore) -> TraceStatistics {
         })
         .collect();
 
-    let mut counts: BTreeMap<(u16, u16), usize> = BTreeMap::new();
+    let mut counts: BTreeMap<(String, u16), StatusCount> = BTreeMap::new();
     for ev in store.events() {
-        if let EventKind::Dimse(m) = &ev.kind
-            && m.op.is_response()
-            && let Some(code) = m.status.filter(|c| !matches!(c, 0xFF00 | 0xFF01))
-        {
-            *counts
-                .entry((m.op.request().command_field(), code))
-                .or_default() += 1;
-        }
-    }
-    let mut statuses: Vec<StatusCount> = counts
-        .into_iter()
-        .map(|((field, code), count)| {
-            let op = DimseOp::from_command_field(field);
-            StatusCount {
+        let (op, code, info) = match &ev.kind {
+            EventKind::Dimse(m) if m.op.is_response() => {
+                let Some(code) = m.status.filter(|c| !matches!(c, 0xFF00 | 0xFF01)) else {
+                    continue;
+                };
+                (
+                    Operation::Dimse(m.op.request()),
+                    code,
+                    describe_status(m.op, code),
+                )
+            }
+            EventKind::HttpResponse(r) if !r.is_interim() => (
+                Operation::Http(r.service),
+                r.status,
+                describe_http_response(r),
+            ),
+            _ => continue,
+        };
+        counts
+            .entry((op.name(), code))
+            .or_insert(StatusCount {
                 op,
                 code,
-                info: describe_status(op, code),
-                count,
-            }
-        })
-        .collect();
+                info,
+                count: 0,
+            })
+            .count += 1;
+    }
+    let mut statuses: Vec<StatusCount> = counts.into_values().collect();
     statuses.sort_by(|a, b| b.count.cmp(&a.count).then(a.code.cmp(&b.code)));
 
     TraceStatistics {
         associations,
         ops,
         statuses,
+    }
+}
+
+/// Dataset or body bytes an event carries.
+fn payload_bytes(kind: &EventKind) -> u64 {
+    match kind {
+        EventKind::Dimse(m) => m.dataset.as_ref().map_or(0, |d| d.len),
+        EventKind::HttpRequest(r) => r.body.len,
+        EventKind::HttpResponse(r) => r.body.len,
+        _ => 0,
     }
 }
 

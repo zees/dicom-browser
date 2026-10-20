@@ -15,12 +15,12 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use dicom_trace::export::{
-    PacketSelector, association_report, captured_instances, events_csv, export_pcapng,
-    find_results_csv, save_instances,
+    PacketSelector, captured_instances, connection_report, events_csv, export_pcapng,
+    query_results_csv, save_instances,
 };
 use dicom_trace::{
     ConnectionId, EventBatch, KnownPeer, LiveAvailability, LiveConfig, LiveSource, PcapFileSource,
-    RecordingSource, TraceConfig, TraceHandle, TraceSession,
+    Protocol, RecordingSource, TraceConfig, TraceHandle, TraceSession,
 };
 use rfd::FileDialog;
 
@@ -106,8 +106,11 @@ impl DicomBrowserApp {
     /// (or the guidance, when capture rights are missing).
     pub(super) fn open_live_trace_tab(&mut self) {
         let saved = AppSettings::load_or_default().trace_live;
-        let ports = self
-            .trace_ports()
+        let mut ports = self.trace_ports();
+        ports.extend(self.trace_http_ports());
+        ports.sort_unstable();
+        ports.dedup();
+        let ports = ports
             .iter()
             .map(u16::to_string)
             .collect::<Vec<_>>()
@@ -234,34 +237,64 @@ impl DicomBrowserApp {
         ports
     }
 
-    /// The configured DIMSE peers, for association tags: each connection's
-    /// archive and, when set, the browser's own move SCP for it.
+    /// Ports on which a stream joined mid-way is taken for HTTP: the
+    /// defaults plus every plain-HTTP DICOMweb connection's port.
+    fn trace_http_ports(&self) -> Vec<u16> {
+        let mut ports = dicom_trace::DEFAULT_HTTP_PORTS.to_vec();
+        for conn in &self.address_bar.history {
+            if let Connection::DicomWeb(cfg) = conn {
+                ports.extend(http_endpoint(&cfg.address).map(|(_, port)| port));
+            }
+        }
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    }
+
+    /// The configured peers, for connection tags: each DIMSE connection's
+    /// archive and, when set, the browser's own move SCP for it; each
+    /// plain-HTTP DICOMweb server.
     fn trace_peers(&self) -> Vec<KnownPeer> {
         let mut peers = Vec::new();
         for conn in &self.address_bar.history {
-            let Connection::Dimse(cfg) = conn else {
-                continue;
-            };
             let name = conn
                 .name()
                 .filter(|n| !n.trim().is_empty())
-                .unwrap_or(&cfg.address)
+                .unwrap_or(conn.address())
                 .to_owned();
-            if let Some((ae_title, host, port)) = split_dimse_address(&cfg.address) {
-                peers.push(KnownPeer {
-                    name: name.clone(),
-                    ae_title,
-                    host,
-                    port,
-                });
-            }
-            if let (Some(ae), Some(port)) = (&cfg.move_aet, cfg.move_port) {
-                peers.push(KnownPeer {
-                    name: format!("{name}: move SCP"),
-                    ae_title: ae.clone(),
-                    host: String::new(),
-                    port,
-                });
+            match conn {
+                Connection::Dimse(cfg) => {
+                    if let Some((ae_title, host, port)) = split_dimse_address(&cfg.address) {
+                        peers.push(KnownPeer {
+                            name: name.clone(),
+                            protocol: Protocol::Dimse,
+                            ae_title,
+                            host,
+                            port,
+                        });
+                    }
+                    if let (Some(ae), Some(port)) = (&cfg.move_aet, cfg.move_port) {
+                        peers.push(KnownPeer {
+                            name: format!("{name}: move SCP"),
+                            protocol: Protocol::Dimse,
+                            ae_title: ae.clone(),
+                            host: String::new(),
+                            port,
+                        });
+                    }
+                }
+                Connection::DicomWeb(cfg) => {
+                    if let Some((host, port)) = http_endpoint(&cfg.address) {
+                        peers.push(KnownPeer {
+                            name,
+                            protocol: Protocol::Http,
+                            ae_title: String::new(),
+                            host,
+                            port,
+                        });
+                    }
+                }
+                _ => {}
             }
         }
         peers
@@ -283,6 +316,7 @@ impl DicomBrowserApp {
     fn trace_config(&self, spill: &Option<Arc<TempDirGuard>>) -> TraceConfig {
         TraceConfig {
             dicom_ports: self.trace_ports(),
+            http_ports: self.trace_http_ports(),
             spill_dir: spill.as_ref().map(|g| g.path.clone()),
             ..Default::default()
         }
@@ -400,7 +434,7 @@ impl DicomBrowserApp {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "live-capture".to_owned());
         let stem = match scope {
-            Some(c) => format!("{stem}-association-{}", c.0),
+            Some(c) => format!("{stem}-connection-{}", c.0),
             None => stem,
         };
         // Spilled instances and a live recording live in the spill
@@ -461,13 +495,13 @@ impl DicomBrowserApp {
                     self.spawn_trace_job(write);
                 }
             }
-            ExportKind::FindCsv => {
-                let text = find_results_csv(store, conns.as_deref());
+            ExportKind::QueryCsv => {
+                let text = query_results_csv(store, conns.as_deref());
                 if text.lines().count() <= 1 {
-                    self.status = "No C-FIND matches to export".to_owned();
+                    self.status = "No C-FIND or QIDO-RS matches to export".to_owned();
                     return;
                 }
-                if let Some(write) = job(format!("{stem}-find-results"), "csv", text) {
+                if let Some(write) = job(format!("{stem}-query-results"), "csv", text) {
                     self.spawn_trace_job(write);
                 }
             }
@@ -475,7 +509,7 @@ impl DicomBrowserApp {
                 let Some(conn) = scope else {
                     return;
                 };
-                let text = association_report(store, conn);
+                let text = connection_report(store, conn);
                 if let Some(write) = job(format!("{stem}-report"), "txt", text) {
                     self.spawn_trace_job(write);
                 }
@@ -603,6 +637,24 @@ fn split_dimse_address(address: &str) -> Option<(String, String, u16)> {
     ))
 }
 
+/// `http://host:port/path` → (host, port); `None` for HTTPS, whose
+/// traffic the trace cannot decode.
+fn http_endpoint(address: &str) -> Option<(String, u16)> {
+    let rest = address
+        .trim()
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("http://"))
+        .map(|_| &address.trim()[7..])?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next()?;
+    let (host, port) = match authority.rsplit_once(':') {
+        // `[::1]` without a port has its colons inside the brackets.
+        Some((h, p)) if !p.contains(']') => (h, p.parse().ok()?),
+        _ => (authority, 80),
+    };
+    (!host.is_empty()).then(|| (host.to_owned(), port))
+}
+
 /// A private directory for captured instances, deleted with the tab
 /// (captures carry patient data, plan-65 R4).
 fn new_spill_dir() -> Option<Arc<TempDirGuard>> {
@@ -702,7 +754,7 @@ pub(super) fn is_capture_file(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{port_of, split_dimse_address};
+    use super::{http_endpoint, port_of, split_dimse_address};
 
     #[test]
     fn ports_from_dimse_addresses() {
@@ -722,5 +774,23 @@ mod tests {
             Some(("PACS".into(), "[::1]".into(), 104))
         );
         assert_eq!(split_dimse_address("pacs.example.org:104"), None);
+    }
+
+    #[test]
+    fn dicomweb_endpoints() {
+        assert_eq!(
+            http_endpoint("http://localhost:8042/dicom-web"),
+            Some(("localhost".into(), 8042))
+        );
+        assert_eq!(
+            http_endpoint("HTTP://user:pw@pacs.example.org/rs"),
+            Some(("pacs.example.org".into(), 80))
+        );
+        assert_eq!(
+            http_endpoint("http://[::1]:8080/"),
+            Some(("[::1]".into(), 8080))
+        );
+        assert_eq!(http_endpoint("http://[::1]/"), Some(("[::1]".into(), 80)));
+        assert_eq!(http_endpoint("https://pacs.example.org/rs"), None);
     }
 }

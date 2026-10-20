@@ -85,13 +85,13 @@ fn live(args: &[String]) -> TraceStore {
 fn print(store: &TraceStore) {
     println!("{:?}", store.pipeline_stats());
     for conn in store.connections() {
-        let a = conn.association();
+        let state = conn
+            .association()
+            .map(|a| format!("{:?}", a.state))
+            .unwrap_or_default();
         println!(
-            "\n#{} {} → {}  {:?}  {} → {}{}{}",
-            conn.meta.id.0,
-            a.calling_ae.as_deref().unwrap_or("?"),
-            a.called_ae.as_deref().unwrap_or("?"),
-            a.state,
+            "\n{}  {state}  {} → {}{}{}",
+            conn.label(),
             conn.meta.client,
             conn.meta.server,
             if conn.meta.joined_mid_stream {
@@ -104,7 +104,11 @@ fn print(store: &TraceStore) {
                 .map(|(_, r)| format!("  [{}]", r.describe()))
                 .unwrap_or_default(),
         );
-        for c in &a.contexts {
+        for c in conn
+            .association()
+            .map(|a| a.contexts.as_slice())
+            .unwrap_or_default()
+        {
             println!(
                 "    PC {:>3} {:<40} {}{}",
                 c.id,
@@ -185,6 +189,20 @@ fn print(store: &TraceStore) {
                     format!("{bytes_missing} bytes missing, {bytes_discarded} discarded")
                 }
                 EventKind::ProtocolError { message } => message.clone(),
+                EventKind::HttpRequest(_) | EventKind::HttpResponse(_) => {
+                    let mut s = e.kind.details();
+                    if let Some((_, info)) = e.kind.status() {
+                        s = format!("{}  {s}", info.text);
+                    }
+                    if let Some(rtt) = store
+                        .transaction_of(e.id)
+                        .filter(|t| t.responses.last() == Some(&e.id))
+                        .and_then(|t| t.rtt)
+                    {
+                        s += &format!(" rtt {:.1} ms", rtt.as_secs_f64() * 1e3);
+                    }
+                    s
+                }
                 _ => String::new(),
             };
             println!("  {:>5} {arrow} {:<20} {detail}", e.id.0, e.kind.label());

@@ -6,7 +6,7 @@ use dicom_dictionary_std::StandardSopClassDictionary;
 use dicom_encoding::TransferSyntaxIndex as _;
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 
-use crate::model::DimseOp;
+use crate::model::{DimseOp, HttpResponse, Operation, WebService, header};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StatusCategory {
@@ -86,6 +86,101 @@ pub fn describe_status(op: DimseOp, code: u16) -> StatusInfo {
     StatusInfo {
         category,
         text: format!("{text} ({code:04X}H)"),
+    }
+}
+
+/// An HTTP status with its DICOMweb meaning (PS3.18 §8.5 and the
+/// per-service status tables).
+pub fn describe_http_status(service: WebService, code: u16) -> StatusInfo {
+    use StatusCategory::*;
+    let stow = service == WebService::Stow;
+    let qido = service.is_qido();
+    let (category, text): (StatusCategory, &str) = match code {
+        100 => (Pending, "Continue"),
+        101 => (Success, "Switching protocols (no longer HTTP/1.1)"),
+        102 | 103 => (Pending, "Interim response"),
+        200 => (Success, "OK"),
+        201 => (Success, "Created"),
+        202 if stow => (
+            Warning,
+            "Accepted: some instances failed or stored with warnings",
+        ),
+        202 => (Success, "Accepted"),
+        204 if qido => (Success, "No content: no matches"),
+        204 => (Success, "No content"),
+        206 if qido => (Warning, "Partial content: more matches than returned"),
+        206 => (Success, "Partial content"),
+        c if (200..300).contains(&c) => (Success, "Success"),
+        301 | 302 | 303 | 307 | 308 => (Warning, "Redirect (see Location)"),
+        304 => (Success, "Not modified"),
+        c if (300..400).contains(&c) => (Warning, "Redirect"),
+        400 if qido => (Failure, "Bad request: invalid query parameters"),
+        400 => (Failure, "Bad request: invalid path, parameters or payload"),
+        401 => (Failure, "Unauthorized: credentials missing or not accepted"),
+        403 => (Failure, "Forbidden: not allowed for these credentials"),
+        404 => (
+            Failure,
+            "Not found: no such resource, or no DICOMweb service at this path",
+        ),
+        405 => (Failure, "Method not allowed on this resource"),
+        406 => (
+            Failure,
+            "Not acceptable: none of the Accept media types can be returned",
+        ),
+        409 if stow => (Failure, "Conflict: no instance was stored"),
+        409 => (Failure, "Conflict"),
+        410 => (Failure, "Gone: the resource was removed"),
+        413 if qido => (Failure, "Payload too large: the query matches too much"),
+        413 => (Failure, "Payload too large"),
+        414 => (Failure, "URI too long"),
+        415 => (Failure, "Unsupported media type (Content-Type)"),
+        429 => (Failure, "Too many requests"),
+        c if (400..500).contains(&c) => (Failure, "Client error"),
+        500 => (Failure, "Internal server error"),
+        501 => (Failure, "Not implemented: the server lacks this service"),
+        502 => (Failure, "Bad gateway"),
+        503 => (Failure, "Service unavailable: busy or down"),
+        504 => (Failure, "Gateway timeout"),
+        c if (500..600).contains(&c) => (Failure, "Server error"),
+        _ => (Failure, "Unknown status code"),
+    };
+    StatusInfo {
+        category,
+        text: format!("{code} {text}"),
+    }
+}
+
+/// An HTTP response's status, downgraded to a warning when a 2xx carries
+/// a `Warning` header (PS3.18 §8.4.3) or a STOW-RS failure.
+pub fn describe_http_response(r: &HttpResponse) -> StatusInfo {
+    let mut info = describe_http_status(r.service, r.status);
+    let warned = header(&r.headers, "warning").is_some()
+        || r.stow.as_ref().is_some_and(|s| !s.failed.is_empty());
+    if info.category == StatusCategory::Success && warned && (200..300).contains(&r.status) {
+        info.category = StatusCategory::Warning;
+        info.text += " (with warnings)";
+    }
+    info
+}
+
+/// Headers whose values are credentials: masked unless the user reveals
+/// them, never exported (plan-65 R4).
+pub fn is_credential_header(name: &str) -> bool {
+    [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+    ]
+    .iter()
+    .any(|h| name.eq_ignore_ascii_case(h))
+}
+
+/// The status of an operation's final response.
+pub fn describe_operation_status(op: Operation, code: u16) -> StatusInfo {
+    match op {
+        Operation::Dimse(op) => describe_status(op, code),
+        Operation::Http(service) => describe_http_status(service, code),
     }
 }
 
@@ -247,5 +342,34 @@ mod tests {
         );
         assert_eq!(uid_name("1.2.3.4"), None);
         assert_eq!(pc_result_name(3), "abstract syntax not supported");
+    }
+
+    #[test]
+    fn http_statuses() {
+        use crate::model::QueryLevel;
+        let qido = WebService::Qido(QueryLevel::Studies);
+        assert_eq!(
+            describe_http_status(qido, 204).text,
+            "204 No content: no matches"
+        );
+        assert_eq!(
+            describe_http_status(WebService::Stow, 202).category,
+            StatusCategory::Warning
+        );
+        assert_eq!(
+            describe_http_status(WebService::Stow, 409).category,
+            StatusCategory::Failure
+        );
+        assert_eq!(
+            describe_http_status(WebService::Other, 100).category,
+            StatusCategory::Pending
+        );
+        assert!(
+            describe_http_status(qido, 413)
+                .text
+                .contains("matches too much")
+        );
+        assert!(is_credential_header("Authorization"));
+        assert!(!is_credential_header("Accept"));
     }
 }

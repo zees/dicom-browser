@@ -52,7 +52,7 @@ const TAG_MOVE_ORIGINATOR_AE: Tag = Tag(0x0000, 0x1030);
 const TAG_MOVE_ORIGINATOR_MESSAGE_ID: Tag = Tag(0x0000, 0x1031);
 
 /// Dataset attributes copied into [`DatasetRef::summary`].
-const SUMMARY_TAGS: [Tag; 8] = [
+pub(crate) const SUMMARY_TAGS: [Tag; 8] = [
     Tag(0x0008, 0x0052), // Query/Retrieve Level
     Tag(0x0008, 0x0060), // Modality
     Tag(0x0010, 0x0010), // Patient's Name
@@ -478,7 +478,7 @@ fn trim_uid(s: &str) -> String {
     s.trim_matches(['\0', ' ']).to_string()
 }
 
-fn obj_str(obj: &InMemDicomObject, tag: Tag) -> Option<String> {
+pub(crate) fn obj_str(obj: &InMemDicomObject, tag: Tag) -> Option<String> {
     let s = obj.get(tag)?.to_str().ok()?;
     let s = s.trim_matches(['\0', ' ']);
     (!s.is_empty()).then(|| s.to_string())

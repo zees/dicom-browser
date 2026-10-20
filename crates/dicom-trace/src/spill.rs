@@ -56,4 +56,22 @@ impl Spill {
         self.bytes += dataset.len() as u64;
         Ok(path)
     }
+
+    /// Writes a Part-10 instance received whole (DICOMweb `application/
+    /// dicom`): a zero preamble, then `file` from its `DICM` prefix on, as
+    /// transferred. `dataset_len` is what counts against the budget.
+    pub fn write_part10(&mut self, file: &[u8], dataset_len: u64) -> std::io::Result<PathBuf> {
+        self.counter += 1;
+        let path = self.dir.join(format!("{:06}.dcm", self.counter));
+        let part = path.with_extension("dcm.part");
+        {
+            let mut w = BufWriter::new(File::create(&part)?);
+            w.write_all(&[0u8; 128])?;
+            w.write_all(file)?;
+            w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        }
+        std::fs::rename(&part, &path)?;
+        self.bytes += dataset_len;
+        Ok(path)
+    }
 }

@@ -1,16 +1,18 @@
 //! [`TraceStore`]: the decoded trace as the UI sees it — connections with
-//! their association state, numbered events, and request/response
-//! transactions. Ported from `dicom-trace`'s `EventStore`; the store now
-//! creates associations itself (D8) and pairs responses with requests.
+//! their association (or HTTP session) state, numbered events, and
+//! request/response transactions. Ported from `dicom-trace`'s `EventStore`;
+//! the store now creates associations itself (D8) and pairs responses with
+//! requests: DIMSE by message ID, HTTP by position on the connection.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use crate::describe::{StatusCategory, describe_status};
+use crate::describe::{StatusCategory, describe_http_response, describe_status};
 use crate::model::{
     AssociateAc, AssociateRq, ConnectionId, ConnectionMeta, DatasetStorage, DimseMessage, DimseOp,
-    Direction, EventBatch, EventId, EventKind, NegotiatedContext, PipelineStats, TraceEvent,
+    Direction, EventBatch, EventId, EventKind, HttpBody, HttpRequest, HttpResponse,
+    NegotiatedContext, Operation, PipelineStats, Protocol, TraceEvent, header,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -67,10 +69,24 @@ pub struct MoveLink {
     pub confirmed: bool,
 }
 
-/// Protocol-specific part of a connection. P4 adds `Http`.
+/// An HTTP connection: who talked, as far as the headers say.
+#[derive(Debug, Clone, Default)]
+pub struct HttpSession {
+    /// `Host` of the first request.
+    pub host: Option<String>,
+    /// `User-Agent` of the first request.
+    pub user_agent: Option<String>,
+    /// `Server` of the first response.
+    pub server_software: Option<String>,
+    /// A capture gap hit this connection.
+    pub desynced: bool,
+}
+
+/// Protocol-specific part of a connection.
 #[derive(Debug, Clone)]
 pub enum ConnectionBody {
     Dimse(Association),
+    Http(HttpSession),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -89,15 +105,50 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub fn association(&self) -> &Association {
+    /// The DICOM association; `None` for an HTTP connection.
+    pub fn association(&self) -> Option<&Association> {
         match &self.body {
-            ConnectionBody::Dimse(a) => a,
+            ConnectionBody::Dimse(a) => Some(a),
+            ConnectionBody::Http(_) => None,
         }
     }
 
-    fn association_mut(&mut self) -> &mut Association {
+    fn association_mut(&mut self) -> Option<&mut Association> {
         match &mut self.body {
-            ConnectionBody::Dimse(a) => a,
+            ConnectionBody::Dimse(a) => Some(a),
+            ConnectionBody::Http(_) => None,
+        }
+    }
+
+    /// The HTTP session; `None` for a DICOM association.
+    pub fn http(&self) -> Option<&HttpSession> {
+        match &self.body {
+            ConnectionBody::Http(h) => Some(h),
+            ConnectionBody::Dimse(_) => None,
+        }
+    }
+
+    /// `#3 CALLING → CALLED`, or `#4 HTTP host` — for lists and links.
+    pub fn label(&self) -> String {
+        let id = self.meta.id.0;
+        match &self.body {
+            ConnectionBody::Dimse(a) => format!(
+                "#{id} {} → {}",
+                a.calling_ae.as_deref().unwrap_or("?"),
+                a.called_ae.as_deref().unwrap_or("?")
+            ),
+            ConnectionBody::Http(h) => match &h.host {
+                Some(host) => format!("#{id} HTTP {host}"),
+                None => format!("#{id} HTTP {}", self.meta.server),
+            },
+        }
+    }
+
+    /// A capture gap hit the connection.
+    pub fn desynced(&self) -> bool {
+        match &self.body {
+            ConnectionBody::Dimse(a) => a.desynced,
+            ConnectionBody::Http(h) => h.desynced,
         }
     }
 }
@@ -108,13 +159,17 @@ pub struct Transaction {
     pub id: TxId,
     pub connection: ConnectionId,
     pub request: EventId,
-    pub op: DimseOp,
-    pub message_id: u16,
-    /// Pending responses and the final one, in order.
+    pub op: Operation,
+    /// DIMSE: the Message ID; HTTP: the request's position on the
+    /// connection.
+    pub message_id: u32,
+    /// Pending (or 1xx interim) responses and the final one, in order.
     pub responses: Vec<EventId>,
     pub cancel: Option<EventId>,
+    /// DIMSE status or HTTP status code.
     pub final_status: Option<u16>,
-    /// Request → final response.
+    pub final_category: Option<StatusCategory>,
+    /// Request → final response (HTTP: first byte to first byte).
     pub rtt: Option<Duration>,
     /// C-MOVE: the Move Destination AE.
     pub move_destination: Option<String>,
@@ -156,6 +211,11 @@ pub struct TraceStore {
     transactions: Vec<Transaction>,
     /// Open requests by (connection, request direction, message ID).
     open_tx: HashMap<(ConnectionId, Direction, u16), TxId>,
+    /// Open HTTP requests by (connection, position).
+    http_open: HashMap<(ConnectionId, u32), TxId>,
+    /// HTTP responses decoded before their request completed (a server
+    /// answering an upload early), by (connection, position).
+    http_early: HashMap<(ConnectionId, u32), Vec<EventId>>,
     pipeline: PipelineStats,
     stats: StoreStats,
     budget: Budget,
@@ -213,10 +273,8 @@ impl TraceStore {
         } else {
             AssociationState::Requested
         };
-        self.conn_index.insert(meta.id, self.connections.len());
-        self.connections.push(Connection {
-            meta,
-            body: ConnectionBody::Dimse(Association {
+        let body = match meta.protocol {
+            Protocol::Dimse => ConnectionBody::Dimse(Association {
                 calling_ae: None,
                 called_ae: None,
                 state,
@@ -226,6 +284,12 @@ impl TraceStore {
                 desynced: false,
                 move_parent: None,
             }),
+            Protocol::Http => ConnectionBody::Http(HttpSession::default()),
+        };
+        self.conn_index.insert(meta.id, self.connections.len());
+        self.connections.push(Connection {
+            meta,
+            body,
             event_ids: Vec::new(),
             stats: ConnectionStats::default(),
         });
@@ -236,8 +300,13 @@ impl TraceStore {
             // The pipeline always announces a connection before its events;
             // tolerate a caller that doesn't.
             let unspecified = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0);
+            let protocol = match ev.kind {
+                EventKind::HttpRequest(_) | EventKind::HttpResponse(_) => Protocol::Http,
+                _ => Protocol::Dimse,
+            };
             self.add_connection(ConnectionMeta {
                 id: ev.connection,
+                protocol,
                 client: unspecified,
                 server: unspecified,
                 roles_guessed: true,
@@ -257,34 +326,35 @@ impl TraceStore {
         let id = ev.id;
         let conn = self.conn_mut(ev);
         conn.event_ids.push(id);
-        let assoc = conn.association_mut();
         let mut tx = None;
         match &ev.kind {
-            EventKind::AssociateRq(rq) => {
-                assoc.calling_ae = Some(rq.calling_ae.clone());
-                assoc.called_ae = Some(rq.called_ae.clone());
-                assoc.state = AssociationState::Requested;
-                assoc.rq = Some(id);
-                self.infer_move_parent(ev, &rq.calling_ae, &rq.called_ae);
-            }
-            EventKind::AssociateAc(ac) => {
-                assoc
-                    .calling_ae
-                    .get_or_insert_with(|| ac.calling_ae.clone());
-                assoc.called_ae.get_or_insert_with(|| ac.called_ae.clone());
-                assoc.state = AssociationState::Accepted;
-                assoc.ac = Some(id);
-                assoc.contexts = ac.contexts.clone();
-            }
-            EventKind::AssociateRj { .. } => assoc.state = AssociationState::Rejected,
-            EventKind::ReleaseRq | EventKind::ReleaseRp => {
-                if assoc.state != AssociationState::Aborted {
-                    assoc.state = AssociationState::Released;
-                }
-            }
-            EventKind::Abort { .. } => assoc.state = AssociationState::Aborted,
-            EventKind::Desync { .. } => assoc.desynced = true,
+            EventKind::Desync { .. } => match &mut conn.body {
+                ConnectionBody::Dimse(a) => a.desynced = true,
+                ConnectionBody::Http(h) => h.desynced = true,
+            },
             EventKind::ProtocolError { .. } => {}
+            EventKind::HttpRequest(r) => {
+                if let ConnectionBody::Http(h) = &mut conn.body {
+                    let first = |v: &mut Option<String>, name: &str| {
+                        if v.is_none() {
+                            *v = header(&r.headers, name).map(str::to_owned);
+                        }
+                    };
+                    first(&mut h.host, "host");
+                    first(&mut h.user_agent, "user-agent");
+                }
+                self.count_spilled(&r.body);
+                tx = self.pair_http_request(ev, r);
+            }
+            EventKind::HttpResponse(r) => {
+                if let ConnectionBody::Http(h) = &mut conn.body
+                    && h.server_software.is_none()
+                {
+                    h.server_software = header(&r.headers, "server").map(str::to_owned);
+                }
+                self.count_spilled(&r.body);
+                tx = self.pair_http_response(ev, r);
+            }
             EventKind::Dimse(m) => {
                 if let Some(ds) = &m.dataset
                     && matches!(ds.storage, DatasetStorage::Spilled(_))
@@ -298,8 +368,143 @@ impl TraceStore {
                 }
                 tx = self.pair(ev, m);
             }
+            kind => {
+                if let Some(assoc) = conn.association_mut() {
+                    match kind {
+                        EventKind::AssociateRq(rq) => {
+                            assoc.calling_ae = Some(rq.calling_ae.clone());
+                            assoc.called_ae = Some(rq.called_ae.clone());
+                            assoc.state = AssociationState::Requested;
+                            assoc.rq = Some(id);
+                            self.infer_move_parent(ev, &rq.calling_ae, &rq.called_ae);
+                        }
+                        EventKind::AssociateAc(ac) => {
+                            assoc
+                                .calling_ae
+                                .get_or_insert_with(|| ac.calling_ae.clone());
+                            assoc.called_ae.get_or_insert_with(|| ac.called_ae.clone());
+                            assoc.state = AssociationState::Accepted;
+                            assoc.ac = Some(id);
+                            assoc.contexts = ac.contexts.clone();
+                        }
+                        EventKind::AssociateRj { .. } => assoc.state = AssociationState::Rejected,
+                        EventKind::ReleaseRq | EventKind::ReleaseRp => {
+                            if assoc.state != AssociationState::Aborted {
+                                assoc.state = AssociationState::Released;
+                            }
+                        }
+                        EventKind::Abort { .. } => assoc.state = AssociationState::Aborted,
+                        _ => {}
+                    }
+                }
+            }
         }
         self.event_tx.push(tx);
+    }
+
+    /// DICOMweb instances written to the spill directory count against the
+    /// byte budget like C-STORE instances.
+    fn count_spilled(&mut self, body: &HttpBody) {
+        for d in body.instances() {
+            if matches!(d.storage, DatasetStorage::Spilled(_)) {
+                self.stats.spilled_bytes += d.len;
+            }
+        }
+    }
+
+    fn pair_http_request(&mut self, ev: &TraceEvent, r: &HttpRequest) -> Option<TxId> {
+        let conn_i = self.conn_index[&ev.connection];
+        let tx = TxId(self.transactions.len());
+        self.transactions.push(Transaction {
+            id: tx,
+            connection: ev.connection,
+            request: ev.id,
+            op: Operation::Http(r.service),
+            message_id: r.seq,
+            responses: Vec::new(),
+            cancel: None,
+            final_status: None,
+            final_category: None,
+            rtt: None,
+            move_destination: None,
+            sub_associations: Vec::new(),
+        });
+        self.connections[conn_i].stats.requests += 1;
+        let key = (ev.connection, r.seq);
+        self.http_open.insert(key, tx);
+        for early in self.http_early.remove(&key).unwrap_or_default() {
+            self.stats.unmatched_responses -= 1;
+            let Some(EventKind::HttpResponse(resp)) =
+                self.events.get(early.0 as usize).map(|e| &e.kind)
+            else {
+                continue;
+            };
+            let (resp_ts, final_status) = (
+                self.events[early.0 as usize].ts,
+                (!resp.is_interim()).then(|| (resp.status, describe_http_response(resp).category)),
+            );
+            if final_status.is_some() {
+                self.http_open.remove(&key);
+            }
+            self.attach_response(tx, early, resp_ts, ev.ts, final_status);
+            self.event_tx[early.0 as usize] = Some(tx);
+        }
+        Some(tx)
+    }
+
+    fn pair_http_response(&mut self, ev: &TraceEvent, r: &HttpResponse) -> Option<TxId> {
+        let conn_i = self.conn_index[&ev.connection];
+        let final_status =
+            (!r.is_interim()).then(|| (r.status, describe_http_response(r).category));
+        if let Some((code, category)) = final_status {
+            *self.stats.status_histogram.entry(code).or_default() += 1;
+            let cstats = &mut self.connections[conn_i].stats;
+            match category {
+                StatusCategory::Failure => {
+                    self.stats.failures += 1;
+                    cstats.failed += 1;
+                }
+                StatusCategory::Warning => {
+                    self.stats.warnings += 1;
+                    cstats.warnings += 1;
+                }
+                _ => {}
+            }
+        }
+        let Some(seq) = r.seq else {
+            self.stats.unmatched_responses += 1;
+            return None;
+        };
+        let key = (ev.connection, seq);
+        let Some(&tx) = self.http_open.get(&key) else {
+            self.http_early.entry(key).or_default().push(ev.id);
+            self.stats.unmatched_responses += 1;
+            return None;
+        };
+        let request_ts = self.events[self.transactions[tx.0].request.0 as usize].ts;
+        if final_status.is_some() {
+            self.http_open.remove(&key);
+        }
+        self.attach_response(tx, ev.id, ev.ts, request_ts, final_status);
+        Some(tx)
+    }
+
+    /// Adds a response to a transaction; a final one closes it.
+    fn attach_response(
+        &mut self,
+        tx: TxId,
+        response: EventId,
+        response_ts: std::time::SystemTime,
+        request_ts: std::time::SystemTime,
+        final_status: Option<(u16, StatusCategory)>,
+    ) {
+        let t = &mut self.transactions[tx.0];
+        t.responses.push(response);
+        if let Some((code, category)) = final_status {
+            t.final_status = Some(code);
+            t.final_category = Some(category);
+            t.rtt = response_ts.duration_since(request_ts).ok();
+        }
     }
 
     fn pair(&mut self, ev: &TraceEvent, m: &DimseMessage) -> Option<TxId> {
@@ -319,11 +524,12 @@ impl TraceStore {
                 id: tx,
                 connection: ev.connection,
                 request: ev.id,
-                op,
-                message_id,
+                op: Operation::Dimse(op),
+                message_id: u32::from(message_id),
                 responses: Vec::new(),
                 cancel: None,
                 final_status: None,
+                final_category: None,
                 rtt: None,
                 move_destination: (op == DimseOp::CMoveRq)
                     .then(|| m.command.move_destination.clone())
@@ -362,13 +568,13 @@ impl TraceStore {
             return None;
         };
         let request_ts = self.events[self.transactions[tx.0].request.0 as usize].ts;
-        let t = &mut self.transactions[tx.0];
-        t.responses.push(ev.id);
+        let final_status = status
+            .filter(|_| !pending)
+            .map(|code| (code, describe_status(op, code).category));
         if !pending {
-            t.final_status = status;
-            t.rtt = ev.ts.duration_since(request_ts).ok();
             self.open_tx.remove(&key);
         }
+        self.attach_response(tx, ev.id, ev.ts, request_ts, final_status);
         Some(tx)
     }
 
@@ -382,7 +588,7 @@ impl TraceStore {
         let mut best: Option<(bool, TxId)> = None;
         for &tx in self.open_tx.values() {
             let t = &self.transactions[tx.0];
-            if t.op != DimseOp::CMoveRq
+            if t.op != Operation::Dimse(DimseOp::CMoveRq)
                 || t.connection == ev.connection
                 || t.move_destination.as_deref().map(str::trim) != Some(called)
                 || self.events[t.request.0 as usize].ts > ev.ts
@@ -391,7 +597,7 @@ impl TraceStore {
             }
             let from_scp = self
                 .connection(t.connection)
-                .and_then(|c| c.association().called_ae.as_deref())
+                .and_then(|c| c.association()?.called_ae.as_deref())
                 .is_some_and(|ae| ae.trim() == calling.trim());
             if best.is_none_or(|b| (from_scp, tx) > b) {
                 best = Some((from_scp, tx));
@@ -407,19 +613,19 @@ impl TraceStore {
     fn confirm_move_parent(&mut self, ev: &TraceEvent, message_id: u16, originator: Option<&str>) {
         let current = self
             .connection(ev.connection)
-            .and_then(|c| c.association().move_parent);
+            .and_then(|c| c.association()?.move_parent);
         if current.is_some_and(|l| l.confirmed) {
             return;
         }
         let matches = |s: &Self, tx: TxId| {
             let t = &s.transactions[tx.0];
-            t.op == DimseOp::CMoveRq
-                && t.message_id == message_id
+            t.op == Operation::Dimse(DimseOp::CMoveRq)
+                && t.message_id == u32::from(message_id)
                 && t.connection != ev.connection
                 && s.events[t.request.0 as usize].ts <= ev.ts
                 && originator.is_none_or(|ae| {
                     s.connection(t.connection)
-                        .and_then(|c| c.association().calling_ae.as_deref())
+                        .and_then(|c| c.association()?.calling_ae.as_deref())
                         .is_none_or(|calling| calling.trim() == ae.trim())
                 })
         };
@@ -447,7 +653,9 @@ impl TraceStore {
 
     fn link_move(&mut self, conn: ConnectionId, tx: TxId, confirmed: bool) {
         let i = self.conn_index[&conn];
-        let assoc = self.connections[i].association_mut();
+        let Some(assoc) = self.connections[i].association_mut() else {
+            return;
+        };
         let previous = assoc.move_parent.replace(MoveLink { tx, confirmed });
         if let Some(prev) = previous.filter(|p| p.tx != tx) {
             self.transactions[prev.tx.0]
@@ -462,7 +670,7 @@ impl TraceStore {
 
     /// The C-MOVE transaction an association is a store sub-association of.
     pub fn move_parent(&self, conn: ConnectionId) -> Option<(&Transaction, bool)> {
-        let link = self.connection(conn)?.association().move_parent?;
+        let link = self.connection(conn)?.association()?.move_parent?;
         Some((self.transactions.get(link.tx.0)?, link.confirmed))
     }
 
@@ -486,7 +694,7 @@ impl TraceStore {
 
     /// The negotiation of an association: RQ, AC and the joined contexts.
     pub fn negotiation(&self, conn: ConnectionId) -> Negotiation<'_> {
-        let assoc = self.connection(conn).map(|c| c.association());
+        let assoc = self.connection(conn).and_then(|c| c.association());
         let rq = match assoc.and_then(|a| a.rq).and_then(|id| self.event(id)) {
             Some(TraceEvent {
                 kind: EventKind::AssociateRq(rq),

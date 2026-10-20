@@ -1,17 +1,21 @@
 //! Detail pane for the selected event: the negotiation table for
 //! A-ASSOCIATE-RQ/AC, decoded statuses and request/response links for DIMSE
-//! messages, and the command set / dataset in the attribute viewer.
+//! messages and HTTP exchanges, the command set / dataset in the attribute
+//! viewer, and HTTP bodies (DICOM JSON datasets, multipart instances, text).
 
 use dicom_core::Tag;
 use dicom_core::dictionary::DataDictionary as _;
 use dicom_dictionary_std::StandardDataDictionary;
+use dicom_object::InMemDicomObject;
 use dicom_trace::describe::{
-    describe_abort, describe_reject, describe_status, pc_result_name, uid_name,
-    user_identity_kind_name,
+    describe_abort, describe_http_response, describe_reject, describe_status, is_credential_header,
+    pc_result_name, uid_name, user_identity_kind_name,
 };
+use dicom_trace::export::CapturedInstance;
 use dicom_trace::{
-    ConnectionId, DatasetStorage, DimseMessage, DimseOp, Direction, EventId, EventKind, TraceEvent,
-    TraceStore, UserInfo,
+    BodyContent, BodyPart, ConnectionId, DatasetRef, DatasetStorage, DimseMessage, DimseOp,
+    Direction, EventId, EventKind, HttpBody, Operation, StowOutcome, TraceEvent, TraceStore,
+    UserInfo, header as http_header,
 };
 use egui::RichText;
 
@@ -26,17 +30,54 @@ enum View {
     Summary,
     Command,
     Dataset,
+    /// An HTTP body: one of its datasets, instances or its text.
+    Body,
+}
+
+/// One thing in an HTTP body the Body view can show.
+enum Item<'a> {
+    Instance(&'a DatasetRef),
+    /// Dataset `n` of a DICOM JSON body.
+    Json(usize),
+    Text(&'a [u8], bool),
+    Other(&'a HttpBody),
+}
+
+fn items(body: &HttpBody) -> Vec<Item<'_>> {
+    match &body.content {
+        BodyContent::DicomJson { datasets, .. } => (0..*datasets).map(Item::Json).collect(),
+        BodyContent::Multipart(parts) => parts.iter().filter_map(|p| item(&p.body)).collect(),
+        _ => item(body).into_iter().collect(),
+    }
+}
+
+/// A non-JSON body, or a multipart part, as one item.
+fn item(b: &HttpBody) -> Option<Item<'_>> {
+    match &b.content {
+        BodyContent::Empty => None,
+        BodyContent::Dicom(d) => Some(Item::Instance(d)),
+        BodyContent::Text { bytes, truncated } => Some(Item::Text(bytes, *truncated)),
+        BodyContent::DicomJson { json, .. } => Some(Item::Text(json, false)),
+        BodyContent::Multipart(_) | BodyContent::Binary => Some(Item::Other(b)),
+    }
 }
 
 #[derive(Default)]
 pub(super) struct DetailState {
     view: View,
     editor: AttributeEditorDialog,
-    /// What `editor` currently shows.
-    loaded: Option<(EventId, View)>,
+    /// What `editor` currently shows: event, view, body item.
+    loaded: Option<(EventId, View, usize)>,
     load_error: Option<String>,
     /// Show user identity values instead of masking them.
     reveal_identity: bool,
+    /// Show credential header values instead of masking them.
+    reveal_credentials: bool,
+    /// The body item shown, and the event it belongs to.
+    item: usize,
+    item_event: Option<EventId>,
+    /// The parsed DICOM JSON of the event the Body view shows.
+    json: Option<(EventId, Result<Vec<InMemDicomObject>, String>)>,
 }
 
 impl DetailState {
@@ -61,10 +102,48 @@ impl DetailState {
             return (None, None);
         };
         header(ui, store, ev, &mut select);
+        if self.item_event != Some(ev.id) {
+            self.item_event = Some(ev.id);
+            self.item = 0;
+        }
         let msg = match &ev.kind {
             EventKind::Dimse(m) => Some(m.as_ref()),
             _ => None,
         };
+        let body = match &ev.kind {
+            EventKind::HttpRequest(r) => Some(&r.body),
+            EventKind::HttpResponse(r) => Some(&r.body),
+            _ => None,
+        };
+        let body_items = body.map(items).unwrap_or_default();
+        self.item = self.item.min(body_items.len().saturating_sub(1));
+        if body.is_some() {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.view, View::Summary, "Summary");
+                ui.add_enabled_ui(!body_items.is_empty(), |ui| {
+                    ui.selectable_value(&mut self.view, View::Body, "Body");
+                });
+                if body_items.len() > 1 {
+                    ui.separator();
+                    let n = body_items.len();
+                    if ui.small_button("◀").clicked() {
+                        self.item = self.item.saturating_sub(1);
+                    }
+                    let mut shown = self.item + 1;
+                    ui.add(egui::DragValue::new(&mut shown).range(1..=n));
+                    self.item = shown - 1;
+                    if ui.small_button("▶").clicked() {
+                        self.item = (self.item + 1).min(n - 1);
+                    }
+                    ui.label(format!("of {n}"));
+                }
+                if let Some(Item::Instance(ds)) = body_items.get(self.item) {
+                    ui.separator();
+                    let inst = CapturedInstance::of_part(ev.id, ds);
+                    dataset_buttons(ui, &inst, send_targets, &mut action);
+                }
+            });
+        }
         if let Some(m) = msg {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.view, View::Summary, "Summary");
@@ -77,14 +156,20 @@ impl DetailState {
             });
         }
         ui.separator();
-        let view = match msg {
-            Some(m) if self.view == View::Dataset && m.dataset.is_none() => View::Summary,
-            Some(_) => self.view,
-            None => View::Summary,
+        let view = match (msg, body) {
+            (Some(m), _) if self.view == View::Dataset && m.dataset.is_none() => View::Summary,
+            (Some(_), _) if self.view == View::Body => View::Summary,
+            (Some(_), _) => self.view,
+            (None, Some(_)) if self.view == View::Body && !body_items.is_empty() => View::Body,
+            _ => View::Summary,
         };
+        if let (View::Body, Some(b)) = (view, body) {
+            self.show_body(ui, ev, b, &body_items);
+            return (select, action);
+        }
         match (view, msg) {
             (View::Command | View::Dataset, Some(m)) => {
-                if self.loaded != Some((ev.id, view)) {
+                if self.loaded != Some((ev.id, view, 0)) {
                     self.load(ev.id, m, view);
                 }
                 if let Some(e) = &self.load_error {
@@ -106,6 +191,18 @@ impl DetailState {
                         EventKind::Dimse(m) => {
                             dimse_summary(ui, store, ev, m, &mut select);
                         }
+                        EventKind::HttpRequest(_) | EventKind::HttpResponse(_) => {
+                            if let Some(part) = http_summary(
+                                ui,
+                                store,
+                                ev,
+                                &mut select,
+                                &mut self.reveal_credentials,
+                            ) {
+                                self.item = part;
+                                self.view = View::Body;
+                            }
+                        }
                         other => simple_summary(ui, other),
                     });
             }
@@ -113,8 +210,100 @@ impl DetailState {
         (select, action)
     }
 
+    /// The Body view: a dataset in the attribute viewer, or text.
+    fn show_body(&mut self, ui: &mut egui::Ui, ev: &TraceEvent, body: &HttpBody, items: &[Item]) {
+        let weak = |ui: &mut egui::Ui, text: String| {
+            ui.label(
+                RichText::new(text)
+                    .italics()
+                    .color(ui.visuals().weak_text_color()),
+            );
+        };
+        let Some(item) = items.get(self.item) else {
+            return;
+        };
+        match item {
+            Item::Text(bytes, truncated) => {
+                if *truncated {
+                    weak(
+                        ui,
+                        "Only the first 4 MiB of this body were kept.".to_owned(),
+                    );
+                }
+                show_text(ui, bytes);
+            }
+            Item::Other(b) => weak(
+                ui,
+                format!(
+                    "{}, {} bytes: not kept (bulk data, images and multipart parts the trace does not decode).",
+                    b.content_type.as_deref().unwrap_or("no Content-Type"),
+                    b.len
+                ),
+            ),
+            Item::Instance(_) | Item::Json(_) => {
+                if self.loaded != Some((ev.id, View::Body, self.item)) {
+                    self.load_body_item(ev, body, item);
+                }
+                if let Some(e) = &self.load_error {
+                    ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
+                } else {
+                    ui.push_id("trace_attr_view", |ui| {
+                        self.editor.show_inline(ui);
+                    });
+                }
+            }
+        }
+    }
+
+    fn load_body_item(&mut self, ev: &TraceEvent, body: &HttpBody, item: &Item) {
+        self.loaded = Some((ev.id, View::Body, self.item));
+        self.load_error = None;
+        let label = ev.kind.label();
+        match item {
+            Item::Instance(ds) => {
+                let title = format!("Instance in #{} {label}", ev.id.0);
+                let outcome = match ds.load_file(None, None) {
+                    Ok(file) => {
+                        self.editor.view_file_object(title, file);
+                        Ok(())
+                    }
+                    Err(_) => ds.load().map(|obj| self.editor.view_dataset(title, &obj)),
+                };
+                if let Err(e) = outcome {
+                    self.load_error = Some(format!("Could not parse: {e}"));
+                }
+            }
+            Item::Json(i) => {
+                if self.json.as_ref().map(|(id, _)| *id) != Some(ev.id) {
+                    let parsed = body
+                        .content
+                        .dicom_json()
+                        .unwrap_or_else(|| Err("not DICOM JSON".to_owned()));
+                    self.json = Some((ev.id, parsed));
+                }
+                match self.json.as_ref().map(|(_, r)| r) {
+                    Some(Ok(objects)) => match objects.get(*i) {
+                        Some(obj) => {
+                            let title = format!(
+                                "Dataset {} of {} in #{} {label}",
+                                i + 1,
+                                objects.len(),
+                                ev.id.0
+                            );
+                            self.editor.view_dataset(title, obj);
+                        }
+                        None => self.load_error = Some("No such dataset.".to_owned()),
+                    },
+                    Some(Err(e)) => self.load_error = Some(format!("Could not parse: {e}")),
+                    None => {}
+                }
+            }
+            Item::Text(..) | Item::Other(_) => {}
+        }
+    }
+
     fn load(&mut self, id: EventId, m: &DimseMessage, view: View) {
-        self.loaded = Some((id, view));
+        self.loaded = Some((id, view, 0));
         self.load_error = None;
         let outcome = match (view, &m.dataset) {
             (View::Dataset, None) => {
@@ -460,7 +649,9 @@ fn dimse_summary(
     m: &DimseMessage,
     select: &mut Option<EventId>,
 ) {
-    let assoc = store.connection(ev.connection).map(|c| c.association());
+    let assoc = store
+        .connection(ev.connection)
+        .and_then(|c| c.association());
     let error = ui.visuals().error_fg_color;
     egui::Grid::new("trace_dimse")
         .num_columns(2)
@@ -587,6 +778,18 @@ fn dimse_summary(
         });
 
     ui.add_space(8.0);
+    transaction_links(ui, store, ev, m.op.is_response(), select);
+}
+
+/// The request's responses, or the response's request, with the round
+/// trip; C-MOVE sub-associations.
+fn transaction_links(
+    ui: &mut egui::Ui,
+    store: &TraceStore,
+    ev: &TraceEvent,
+    is_response: bool,
+    select: &mut Option<EventId>,
+) {
     match store.transaction_of(ev.id) {
         Some(tx) if tx.request == ev.id => {
             ui.horizontal_wrapped(|ui| {
@@ -642,7 +845,7 @@ fn dimse_summary(
             });
             sub_associations(ui, store, tx, select);
         }
-        None if m.op.is_response() => {
+        None if is_response => {
             ui.label(
                 RichText::new("The request for this response is not in the capture.")
                     .italics()
@@ -660,7 +863,7 @@ fn sub_associations(
     tx: &dicom_trace::Transaction,
     select: &mut Option<EventId>,
 ) {
-    if tx.op != DimseOp::CMoveRq {
+    if tx.op != Operation::Dimse(DimseOp::CMoveRq) {
         return;
     }
     ui.horizontal_wrapped(|ui| {
@@ -680,13 +883,13 @@ fn sub_associations(
             let Some(c) = store.connection(sub) else {
                 continue;
             };
-            let a = c.association();
-            let confirmed = a.move_parent.is_some_and(|l| l.confirmed);
+            let confirmed = c
+                .association()
+                .and_then(|a| a.move_parent)
+                .is_some_and(|l| l.confirmed);
             let text = format!(
-                "#{} {} → {}{}",
-                sub.0,
-                a.calling_ae.as_deref().unwrap_or("?"),
-                a.called_ae.as_deref().unwrap_or("?"),
+                "{}{}",
+                c.label(),
                 if confirmed { "" } else { " (inferred)" }
             );
             if ui.link(text).clicked()
@@ -710,61 +913,342 @@ fn instance_buttons(
     if m.op != DimseOp::CStoreRq {
         return;
     }
-    let note = |ui: &mut egui::Ui, text: &str| {
-        ui.label(
-            RichText::new(text)
-                .italics()
-                .color(ui.visuals().weak_text_color()),
-        );
+    match &m.dataset {
+        Some(dataset) => dataset_buttons(
+            ui,
+            &CapturedInstance {
+                event: EventId(0),
+                dataset: dataset.clone(),
+                sop_class: m.command.affected_sop_class.clone(),
+                sop_instance: m.command.affected_sop_instance.clone(),
+            },
+            send_targets,
+            action,
+        ),
+        None => weak_note(ui, "The instance's dataset is not in the capture"),
+    }
+}
+
+fn weak_note(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .italics()
+            .color(ui.visuals().weak_text_color()),
+    );
+}
+
+/// The buttons for one captured instance (C-STORE or DICOMweb).
+fn dataset_buttons(
+    ui: &mut egui::Ui,
+    inst: &CapturedInstance,
+    send_targets: &[SendTarget],
+    action: &mut Option<TraceAction>,
+) {
+    let path = match &inst.dataset.storage {
+        DatasetStorage::Spilled(path) => path,
+        DatasetStorage::InMemory(_) => {
+            return weak_note(
+                ui,
+                "Instance not written to the temporary folder (see the log); only the dataset view is available",
+            );
+        }
     };
-    match m.dataset.as_ref().map(|d| &d.storage) {
-        Some(DatasetStorage::Spilled(path)) => {
-            if ui
-                .button("Open in browser")
-                .on_hover_text("Open the captured instance like any other DICOM file")
-                .clicked()
-            {
-                *action = Some(TraceAction::OpenInstance(path.clone()));
-            }
-            if ui.button("Save as…").clicked() {
-                let name = m
-                    .command
-                    .affected_sop_instance
-                    .as_deref()
-                    .unwrap_or("instance");
-                *action = Some(TraceAction::SaveInstance {
-                    path: path.clone(),
-                    suggested_name: format!("{name}.dcm"),
+    if ui
+        .button("Open in browser")
+        .on_hover_text("Open the captured instance like any other DICOM file")
+        .clicked()
+    {
+        *action = Some(TraceAction::OpenInstance(path.clone()));
+    }
+    if ui.button("Save as…").clicked() {
+        let name = inst.sop_instance.as_deref().unwrap_or("instance");
+        *action = Some(TraceAction::SaveInstance {
+            path: path.clone(),
+            suggested_name: format!("{name}.dcm"),
+        });
+    }
+    ui.add_enabled_ui(!send_targets.is_empty(), |ui| {
+        ui.menu_button("Send to", |ui| {
+            if let Some(target) = send_target_menu(ui, send_targets) {
+                *action = Some(TraceAction::SendInstances {
+                    instances: vec![CapturedFile {
+                        path: path.clone(),
+                        sop_class: inst.sop_class.clone().unwrap_or_default(),
+                        transfer_syntax: inst.dataset.transfer_syntax.clone(),
+                    }],
+                    target: Box::new(target),
                 });
             }
-            ui.add_enabled_ui(!send_targets.is_empty(), |ui| {
-                ui.menu_button("Send to", |ui| {
-                    if let Some(target) = send_target_menu(ui, send_targets) {
-                        *action = Some(TraceAction::SendInstances {
-                            instances: vec![CapturedFile {
-                                path: path.clone(),
-                                sop_class: m.command.affected_sop_class.clone().unwrap_or_default(),
-                                transfer_syntax: m
-                                    .dataset
-                                    .as_ref()
-                                    .map(|d| d.transfer_syntax.clone())
-                                    .unwrap_or_default(),
-                            }],
-                            target: Box::new(target),
-                        });
+        })
+        .response
+        .on_hover_text("Send the captured instance to a configured connection")
+        .on_disabled_hover_text("No connection to send to is configured");
+    });
+}
+
+/// Request line or status, body, multipart parts, STOW-RS outcome, the
+/// request/response links and the headers (credentials masked). Returns a
+/// multipart part the user asked to see.
+fn http_summary(
+    ui: &mut egui::Ui,
+    store: &TraceStore,
+    ev: &TraceEvent,
+    select: &mut Option<EventId>,
+    reveal: &mut bool,
+) -> Option<usize> {
+    let error = ui.visuals().error_fg_color;
+    let (headers, body, stow, is_response) = match &ev.kind {
+        EventKind::HttpRequest(r) => (&r.headers, &r.body, None, false),
+        EventKind::HttpResponse(r) => (&r.headers, &r.body, r.stow.as_ref(), true),
+        _ => return None,
+    };
+    egui::Grid::new("trace_http")
+        .num_columns(2)
+        .spacing([12.0, 4.0])
+        .striped(true)
+        .show(ui, |ui| {
+            let row = |ui: &mut egui::Ui, name: &str, value: RichText| {
+                ui.label(name);
+                ui.label(value);
+                ui.end_row();
+            };
+            match &ev.kind {
+                EventKind::HttpRequest(r) => {
+                    row(
+                        ui,
+                        "Request",
+                        RichText::new(format!("{} {} {}", r.method, r.target, r.version))
+                            .monospace(),
+                    );
+                    row(ui, "Service", RichText::new(r.service.name()));
+                    for (name, uid) in [
+                        ("Study", &r.resource.study),
+                        ("Series", &r.resource.series),
+                        ("Instance", &r.resource.instance),
+                    ] {
+                        if let Some(uid) = uid {
+                            row(ui, name, RichText::new(uid));
+                        }
                     }
-                })
-                .response
-                .on_hover_text("Send the captured instance to a configured connection")
-                .on_disabled_hover_text("No connection to send to is configured");
-            });
-        }
-        Some(DatasetStorage::InMemory(_)) => note(
-            ui,
-            "Instance not written to the temporary folder (see the log); only the Dataset view is available",
-        ),
-        None => note(ui, "The instance's dataset is not in the capture"),
+                }
+                EventKind::HttpResponse(r) => {
+                    let info = describe_http_response(r);
+                    let color = status_color(ui, info.category);
+                    row(ui, "Status", RichText::new(info.text).color(color).strong());
+                    if !r.reason.is_empty() {
+                        row(ui, "Reason phrase", RichText::new(&r.reason));
+                    }
+                    let service = match r.seq {
+                        Some(_) => r.service.name().to_owned(),
+                        None => "unknown (request not in the capture)".to_owned(),
+                    };
+                    row(ui, "Service", RichText::new(service));
+                    if let Some(w) = http_header(&r.headers, "warning") {
+                        row(
+                            ui,
+                            "Warning",
+                            RichText::new(w).color(ui.visuals().warn_fg_color),
+                        );
+                    }
+                    if let Some(loc) = http_header(&r.headers, "location") {
+                        row(ui, "Location", RichText::new(loc));
+                    }
+                }
+                _ => {}
+            }
+            row(ui, "Body", RichText::new(body_line(body)));
+            if let Some(p) = &body.problem {
+                row(ui, "Body problem", RichText::new(p).color(error));
+            }
+        });
+    if let Some(s) = stow {
+        ui.add_space(8.0);
+        stow_outcome(ui, s);
     }
+    let mut show_part = None;
+    if let BodyContent::Multipart(parts) = &body.content {
+        ui.add_space(8.0);
+        show_part = parts_table(ui, parts);
+    }
+    ui.add_space(8.0);
+    transaction_links(ui, store, ev, is_response, select);
+    ui.add_space(8.0);
+    egui::CollapsingHeader::new(format!("Headers ({})", headers.len()))
+        .id_salt("trace_http_headers")
+        .default_open(true)
+        .show(ui, |ui| {
+            egui::Grid::new("trace_http_header_grid")
+                .num_columns(2)
+                .spacing([12.0, 2.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    for (name, value) in headers {
+                        ui.label(RichText::new(name).monospace());
+                        if is_credential_header(name) && !*reveal {
+                            ui.label(format!("•••• ({} bytes)", value.len()));
+                        } else {
+                            ui.label(RichText::new(value).monospace());
+                        }
+                        ui.end_row();
+                    }
+                });
+            if headers.iter().any(|(n, _)| is_credential_header(n)) {
+                ui.checkbox(reveal, "Reveal credential values (Authorization, Cookie)");
+            }
+        });
+    show_part
+}
+
+/// `1234 bytes (567 transferred, gzip) — 3 instances`.
+fn body_line(body: &HttpBody) -> String {
+    if body.wire_len == 0 && matches!(body.content, BodyContent::Empty) {
+        return "none".to_owned();
+    }
+    let mut s = format!("{} bytes", body.len);
+    if body.wire_len != body.len || body.content_encoding.is_some() {
+        s += &format!(
+            " ({} transferred{})",
+            body.wire_len,
+            body.content_encoding
+                .as_deref()
+                .map(|e| format!(", {e}"))
+                .unwrap_or_default()
+        );
+    }
+    if let Some(ct) = &body.content_type {
+        s += &format!(", {ct}");
+    }
+    let summary = body.summary();
+    if matches!(
+        body.content,
+        BodyContent::DicomJson { .. } | BodyContent::Dicom(_) | BodyContent::Multipart(_)
+    ) && !summary.is_empty()
+    {
+        s += &format!(" — {summary}");
+    }
+    s
+}
+
+/// One row per multipart part; returns the part whose *Show* was clicked.
+fn parts_table(ui: &mut egui::Ui, parts: &[BodyPart]) -> Option<usize> {
+    let mut picked = None;
+    let error = ui.visuals().error_fg_color;
+    ui.strong(format!("Multipart body: {} parts", parts.len()));
+    egui::Grid::new("trace_http_parts")
+        .num_columns(5)
+        .spacing([12.0, 2.0])
+        .striped(true)
+        .show(ui, |ui| {
+            for h in ["#", "Content type", "Size", "Contents", ""] {
+                ui.strong(h);
+            }
+            ui.end_row();
+            // Parts without content are not in the Body view's items.
+            let mut item = 0;
+            for (i, p) in parts.iter().enumerate() {
+                ui.label((i + 1).to_string());
+                ui.label(p.body.content_type.as_deref().unwrap_or("—"));
+                ui.label(format!("{} bytes", p.body.len));
+                let contents = match &p.body.content {
+                    BodyContent::Dicom(d) => {
+                        let inst = CapturedInstance::of_part(EventId(0), d);
+                        format!(
+                            "{} {}",
+                            inst.sop_class
+                                .as_deref()
+                                .map(|c| uid_name(c).unwrap_or(c))
+                                .unwrap_or("instance"),
+                            inst.sop_instance.as_deref().unwrap_or("")
+                        )
+                    }
+                    _ => p.body.summary(),
+                };
+                match &p.body.problem {
+                    Some(problem) => {
+                        ui.label(RichText::new(format!("{contents} ⚠ {problem}")).color(error))
+                    }
+                    None => ui.label(contents),
+                };
+                if matches!(p.body.content, BodyContent::Empty) {
+                    ui.label("");
+                } else {
+                    if ui.small_button("Show").clicked() {
+                        picked = Some(item);
+                    }
+                    item += 1;
+                }
+                ui.end_row();
+            }
+        });
+    picked
+}
+
+/// STOW-RS: stored and failed instances with their reasons.
+fn stow_outcome(ui: &mut egui::Ui, s: &StowOutcome) {
+    let error = ui.visuals().error_fg_color;
+    let warn = ui.visuals().warn_fg_color;
+    ui.strong(format!(
+        "STOW-RS outcome: {} stored, {} failed",
+        s.stored.len(),
+        s.failed.len()
+    ));
+    egui::Grid::new("trace_stow")
+        .num_columns(3)
+        .spacing([12.0, 2.0])
+        .striped(true)
+        .show(ui, |ui| {
+            for (failed, list) in [(true, &s.failed), (false, &s.stored)] {
+                for i in list {
+                    let outcome = if failed { "failed" } else { "stored" };
+                    ui.label(if failed {
+                        RichText::new(outcome).color(error)
+                    } else {
+                        RichText::new(outcome)
+                    });
+                    ui.label(i.sop_instance.as_deref().unwrap_or("?"))
+                        .on_hover_text(i.sop_class.as_deref().map(uid_label).unwrap_or_default());
+                    match i.reason {
+                        Some(code) => {
+                            let info = describe_status(DimseOp::CStoreRsp, code);
+                            ui.label(RichText::new(info.text).color(if failed {
+                                error
+                            } else {
+                                warn
+                            }))
+                        }
+                        None => ui.label(""),
+                    };
+                    ui.end_row();
+                }
+            }
+        });
+}
+
+/// A body's text; JSON is pretty-printed. Long texts are cut for display.
+fn show_text(ui: &mut egui::Ui, bytes: &[u8]) {
+    const SHOW_MAX: usize = 256 << 10;
+    let mut text = serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .filter(|_| bytes.len() <= SHOW_MAX)
+        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+        .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned());
+    if text.len() > SHOW_MAX {
+        let mut cut = SHOW_MAX;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text += "\n… (cut for display)";
+    }
+    egui::ScrollArea::both()
+        .id_salt("trace_body_text")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(text).monospace())
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
+        });
 }
 
 fn tag_name(tag: Tag) -> String {

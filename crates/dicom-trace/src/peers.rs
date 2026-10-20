@@ -1,15 +1,19 @@
-//! Known peers: the configured connections an association can be tagged
-//! with (plan-65 §7, "connection-name tags").
+//! Known peers: the configured connections an association or HTTP
+//! connection can be tagged with (plan-65 §7, "connection-name tags").
 
 use std::net::IpAddr;
 
+use crate::model::Protocol;
 use crate::store::Connection;
 
-/// A DICOM application entity the user has configured somewhere.
+/// A DICOM application entity or DICOMweb server the user has configured
+/// somewhere.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownPeer {
     /// Shown as the tag.
     pub name: String,
+    pub protocol: Protocol,
+    /// Empty for DICOMweb.
     pub ae_title: String,
     /// Host name or IP literal; empty matches any host.
     pub host: String,
@@ -24,7 +28,7 @@ impl KnownPeer {
     /// and port. Without a captured AE title the host must match exactly.
     pub fn matches(&self, conn: &Connection) -> bool {
         let server = conn.meta.server;
-        if server.port() != self.port {
+        if server.port() != self.port || conn.meta.protocol != self.protocol {
             return false;
         }
         let host = self
@@ -40,7 +44,7 @@ impl KnownPeer {
         } else {
             host.parse::<IpAddr>().ok().map(|h| canonical(h) == ip)
         };
-        match conn.association().called_ae.as_deref() {
+        match conn.association().and_then(|a| a.called_ae.as_deref()) {
             Some(called) => called.trim() == self.ae_title.trim() && host_match != Some(false),
             None => host_match == Some(true),
         }

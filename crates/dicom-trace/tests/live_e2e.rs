@@ -10,8 +10,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use dicom_trace::{
-    Budget, DimseOp, LiveAvailability, LiveConfig, LiveSource, TraceConfig, TraceSession,
-    TraceStore,
+    Budget, DimseOp, LiveAvailability, LiveConfig, LiveSource, Operation, TraceConfig,
+    TraceSession, TraceStore,
 };
 
 const PORT: u16 = 11_197;
@@ -87,7 +87,7 @@ fn live_capture_of_echo_on_loopback() {
     let tx = store
         .transactions()
         .iter()
-        .find(|t| t.op == DimseOp::CEchoRq)
+        .find(|t| t.op == Operation::Dimse(DimseOp::CEchoRq))
         .expect("C-ECHO captured");
     assert_eq!(tx.final_status, Some(0));
     assert_eq!(store.pipeline_stats().dropped_packets, 0);

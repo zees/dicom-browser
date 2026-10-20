@@ -1,5 +1,5 @@
 //! Statistics view (plan-65 §7): per operation type, final statuses, and
-//! per association.
+//! per connection.
 
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ pub(super) fn show(
         .show(ui, |ui| {
             ui.heading("Operations");
             if stats.ops.is_empty() {
-                ui.label(RichText::new("No DIMSE requests decoded.").italics().weak());
+                ui.label(RichText::new("No requests decoded.").italics().weak());
             } else {
                 operations(ui, stats);
             }
@@ -40,7 +40,7 @@ pub(super) fn show(
                 statuses(ui, stats);
             }
             ui.add_space(12.0);
-            ui.heading("Associations");
+            ui.heading("Connections");
             pick = associations(ui, store, peers, stats);
         });
     pick
@@ -56,7 +56,7 @@ fn operations(ui: &mut egui::Ui, stats: &TraceStatistics) {
     let warn = ui.visuals().warn_fg_color;
     egui::Grid::new("trace_stats_ops")
         .striped(true)
-        .num_columns(9)
+        .num_columns(10)
         .spacing([16.0, 4.0])
         .show(ui, |ui| {
             for h in [
@@ -65,7 +65,8 @@ fn operations(ui: &mut egui::Ui, stats: &TraceStatistics) {
                 "Answered",
                 "Failed",
                 "Warnings",
-                "Dataset bytes",
+                "Request data",
+                "Response data",
                 "RTT min",
                 "RTT median",
                 "RTT max",
@@ -84,11 +85,9 @@ fn operations(ui: &mut egui::Ui, stats: &TraceStatistics) {
                 };
                 ui.label(colored(o.failed, error));
                 ui.label(colored(o.warnings, warn));
-                ui.label(if o.dataset_bytes > 0 {
-                    bytes_label(o.dataset_bytes)
-                } else {
-                    String::new()
-                });
+                for n in [o.request_bytes, o.response_bytes] {
+                    ui.label(if n > 0 { bytes_label(n) } else { String::new() });
+                }
                 ui.label(ms(o.rtt_min));
                 ui.label(ms(o.rtt_median));
                 ui.label(ms(o.rtt_max));
@@ -130,7 +129,7 @@ fn associations(
         .spacing([16.0, 4.0])
         .show(ui, |ui| {
             for h in [
-                "Association",
+                "Connection",
                 "Duration",
                 "Requests",
                 "Failed",
@@ -146,19 +145,13 @@ fn associations(
                 let Some(conn) = store.connection(a.id) else {
                     continue;
                 };
-                let assoc = conn.association();
-                let mut name = format!(
-                    "#{} {} → {}",
-                    a.id.0,
-                    assoc.calling_ae.as_deref().unwrap_or("?"),
-                    assoc.called_ae.as_deref().unwrap_or("?")
-                );
+                let mut name = conn.label();
                 if let Some(tag) = peer_name(peers, conn) {
                     name += &format!("  [{tag}]");
                 }
                 if ui
                     .link(name)
-                    .on_hover_text("Show this association's events")
+                    .on_hover_text("Show this connection's events")
                     .clicked()
                 {
                     pick = Some(a.id);
@@ -178,9 +171,9 @@ fn associations(
                     .collect();
                 ui.label(ops.join(", "));
                 ui.label(bytes_label(a.bytes[0]))
-                    .on_hover_text("Requestor → acceptor");
+                    .on_hover_text("Requestor → acceptor (HTTP: client → server)");
                 ui.label(bytes_label(a.bytes[1]))
-                    .on_hover_text("Acceptor → requestor");
+                    .on_hover_text("Acceptor → requestor (HTTP: server → client)");
                 ui.label(
                     a.throughput
                         .map(|t| format!("{}/s", bytes_label(t as u64)))

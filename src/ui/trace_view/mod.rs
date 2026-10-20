@@ -1,5 +1,6 @@
-//! DICOM Trace tab (plan-65 §7): association list, event table and detail
-//! pane over a [`TraceStore`]. Rendering only — the store is filled by
+//! DICOM Trace tab (plan-65 §7): connection list (DICOM associations and
+//! DICOMweb/HTTP connections), event table and detail pane over a
+//! [`TraceStore`]. Rendering only — the store is filled by
 //! `app::trace_worker`, and datasets are parsed through `dicom_trace`.
 
 mod detail;
@@ -11,7 +12,7 @@ mod table;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use dicom_trace::describe::{StatusCategory, describe_status};
+use dicom_trace::describe::StatusCategory;
 use dicom_trace::stats::TraceStatistics;
 use dicom_trace::{
     Budget, ConnectionId, EventBatch, EventId, EventKind, KnownPeer, LiveAvailability, LiveConfig,
@@ -41,7 +42,7 @@ pub enum TraceAction {
     StopLive,
     /// Check again whether libpcap/Npcap and capture rights are there.
     Reprobe,
-    /// Export part of the trace (plan-65 §8). `scope` is the association
+    /// Export part of the trace (plan-65 §8). `scope` is the connection
     /// the user selected (`None` = all).
     Export {
         kind: ExportKind,
@@ -58,7 +59,7 @@ pub enum TraceAction {
 #[derive(Clone)]
 pub struct CapturedFile {
     pub path: PathBuf,
-    /// From the C-STORE-RQ; may be empty.
+    /// From the C-STORE-RQ or the file meta; may be empty.
     pub sop_class: String,
     pub transfer_syntax: String,
 }
@@ -78,15 +79,15 @@ impl CapturedFile {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportKind {
-    /// The packets of the associations, as pcapng.
+    /// The packets of the connections, as pcapng.
     Packets,
     /// The rows the event table shows, as CSV.
     EventsCsv,
-    /// C-FIND matches, one row each, as CSV.
-    FindCsv,
-    /// The captured C-STORE instances, into a folder.
+    /// C-FIND and QIDO-RS matches, one row each, as CSV.
+    QueryCsv,
+    /// The captured instances (C-STORE, DICOMweb), into a folder.
     Instances,
-    /// The text report of the selected association.
+    /// The text report of the selected connection.
     Report,
 }
 
@@ -392,7 +393,7 @@ impl TraceViewer {
             }
             ui.separator();
             ui.label(format!(
-                "{} packets · {} associations · {} events",
+                "{} packets · {} connections · {} events",
                 p.packets,
                 store.connections().len(),
                 store.events().len()
@@ -442,7 +443,7 @@ impl TraceViewer {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("Filter: AE title, IP, SOP class or instance UID, command")
+                    .hint_text("Filter: AE title, IP, SOP class or UID, command, URL, status")
                     .desired_width((ui.available_width() - 140.0).clamp(120.0, 360.0)),
             );
             if !self.filter.is_empty() && ui.small_button("✕").clicked() {
@@ -462,23 +463,29 @@ impl TraceViewer {
         action
     }
 
-    /// *Export ▾*: everything is scoped to the selected association (with
+    /// *Export ▾*: everything is scoped to the selected connection (with
     /// its C-MOVE sub-associations) or to all of them.
     fn export_menu(&self, ui: &mut egui::Ui) -> Option<TraceAction> {
         let scope = self.selected_connection;
         let conns = scope.map(|c| self.store.with_sub_associations(c));
+        let label = |c: ConnectionId| {
+            self.store
+                .connection(c)
+                .map(|c| c.label())
+                .unwrap_or_else(|| format!("#{}", c.0))
+        };
         let scope_text = match (scope, conns.as_ref().map(Vec::len)) {
             (Some(c), Some(n)) if n > 1 => {
-                format!("Association #{} and {} C-MOVE sub-associations", c.0, n - 1)
+                format!("{} and {} C-MOVE sub-associations", label(c), n - 1)
             }
-            (Some(c), _) => format!("Association #{}", c.0),
-            (None, _) => "All associations".to_owned(),
+            (Some(c), _) => label(c),
+            (None, _) => "All connections".to_owned(),
         };
         ui.label(RichText::new(scope_text).weak());
         let mut kind = None;
         if ui
             .button("Packets (pcapng)…")
-            .on_hover_text("The captured packets of these associations, for Wireshark or a ticket")
+            .on_hover_text("The captured packets of these connections, for Wireshark or a ticket")
             .clicked()
         {
             kind = Some(ExportKind::Packets);
@@ -494,11 +501,11 @@ impl TraceViewer {
             kind = Some(ExportKind::EventsCsv);
         }
         if ui
-            .button("C-FIND matches (CSV)…")
-            .on_hover_text("One row per C-FIND match, one column per returned attribute")
+            .button("Query matches (CSV)…")
+            .on_hover_text("One row per C-FIND or QIDO-RS match, one column per returned attribute")
             .clicked()
         {
-            kind = Some(ExportKind::FindCsv);
+            kind = Some(ExportKind::QueryCsv);
         }
         let instances = dicom_trace::export::captured_instances(&self.store, conns.as_deref());
         if ui
@@ -525,26 +532,25 @@ impl TraceViewer {
             });
         }
         ui.separator();
-        let no_selection = "Select an association in the list first";
+        let no_selection = "Select a connection in the list first";
         if ui
-            .add_enabled(scope.is_some(), egui::Button::new("Association report…"))
+            .add_enabled(scope.is_some(), egui::Button::new("Connection report…"))
             .on_disabled_hover_text(no_selection)
-            .on_hover_text("Negotiation and every operation as text, for a ticket")
+            .on_hover_text(
+                "Negotiation (DICOM) and every operation with its status as text, for a ticket",
+            )
             .clicked()
         {
             kind = Some(ExportKind::Report);
         }
         if ui
-            .add_enabled(
-                scope.is_some(),
-                egui::Button::new("Copy association report"),
-            )
+            .add_enabled(scope.is_some(), egui::Button::new("Copy connection report"))
             .on_disabled_hover_text(no_selection)
             .clicked()
             && let Some(c) = scope
         {
             ui.ctx()
-                .copy_text(dicom_trace::export::association_report(&self.store, c));
+                .copy_text(dicom_trace::export::connection_report(&self.store, c));
             ui.close();
         }
         let kind = kind?;
@@ -584,17 +590,20 @@ impl TraceViewer {
 
 /// Status, rejection, abort, capture gap or decoding problem.
 fn is_failure(ev: &TraceEvent) -> bool {
+    let bad_status = ev.kind.status().is_some_and(|(_, info)| {
+        matches!(
+            info.category,
+            StatusCategory::Failure | StatusCategory::Warning
+        )
+    });
     match &ev.kind {
         EventKind::Dimse(m) => {
-            m.parse_error.is_some()
+            bad_status
+                || m.parse_error.is_some()
                 || m.dataset.as_ref().is_some_and(|d| d.parse_error.is_some())
-                || m.status.is_some_and(|code| {
-                    matches!(
-                        describe_status(m.op, code).category,
-                        StatusCategory::Failure | StatusCategory::Warning
-                    )
-                })
         }
+        EventKind::HttpRequest(r) => r.body.problem.is_some(),
+        EventKind::HttpResponse(r) => bad_status || r.body.problem.is_some(),
         EventKind::AssociateRj { .. }
         | EventKind::Abort { .. }
         | EventKind::Desync { .. }
@@ -609,36 +618,49 @@ fn is_failure(ev: &TraceEvent) -> bool {
 
 fn matches_filter(store: &TraceStore, ev: &TraceEvent, needle: &str) -> bool {
     let has = |s: &str| s.to_lowercase().contains(needle);
-    if has(&ev.kind.label()) {
+    if has(&ev.kind.label()) || ev.kind.status().is_some_and(|(_, info)| has(&info.text)) {
         return true;
     }
     if let Some(conn) = store.connection(ev.connection) {
         let a = conn.association();
-        if a.calling_ae.as_deref().is_some_and(has)
-            || a.called_ae.as_deref().is_some_and(has)
+        let h = conn.http();
+        if a.and_then(|a| a.calling_ae.as_deref()).is_some_and(has)
+            || a.and_then(|a| a.called_ae.as_deref()).is_some_and(has)
+            || h.and_then(|h| h.host.as_deref()).is_some_and(has)
             || has(&conn.meta.client.to_string())
             || has(&conn.meta.server.to_string())
         {
             return true;
         }
     }
-    if let EventKind::Dimse(m) = &ev.kind {
-        let uid_hit = |uid: Option<&str>| {
-            uid.is_some_and(|u| has(u) || dicom_trace::describe::uid_name(u).is_some_and(has))
-        };
-        if uid_hit(m.command.sop_class())
-            || uid_hit(m.command.sop_instance())
-            || m.status
-                .is_some_and(|c| has(&describe_status(m.op, c).text))
-            || m.command.move_destination.as_deref().is_some_and(has)
-            || m.dataset
-                .as_ref()
-                .is_some_and(|d| d.summary.iter().any(|(_, v)| has(v)))
-        {
-            return true;
+    let uid_hit = |uid: Option<&str>| {
+        uid.is_some_and(|u| has(u) || dicom_trace::describe::uid_name(u).is_some_and(has))
+    };
+    let summary_hit = |d: &dicom_trace::DatasetRef| d.summary.iter().any(|(_, v)| has(v));
+    match &ev.kind {
+        EventKind::Dimse(m) => {
+            uid_hit(m.command.sop_class())
+                || uid_hit(m.command.sop_instance())
+                || m.command.move_destination.as_deref().is_some_and(has)
+                || m.dataset.as_ref().is_some_and(summary_hit)
         }
+        EventKind::HttpRequest(r) => {
+            has(&r.target)
+                || r.body.content_type.as_deref().is_some_and(has)
+                || r.body.instances().into_iter().any(summary_hit)
+        }
+        EventKind::HttpResponse(r) => {
+            r.body.content_type.as_deref().is_some_and(has)
+                || r.body.instances().into_iter().any(summary_hit)
+                || r.stow.as_ref().is_some_and(|s| {
+                    s.stored
+                        .iter()
+                        .chain(&s.failed)
+                        .any(|i| uid_hit(i.sop_instance.as_deref()))
+                })
+        }
+        _ => false,
     }
-    false
 }
 
 /// The configured connections as menu entries; the one picked.
@@ -663,7 +685,7 @@ fn bytes_label(n: u64) -> String {
     }
 }
 
-/// Colour of a DIMSE status.
+/// Colour of a DIMSE or HTTP status.
 fn status_color(ui: &egui::Ui, category: StatusCategory) -> Color32 {
     match category {
         StatusCategory::Success => Color32::from_rgb(90, 180, 90),

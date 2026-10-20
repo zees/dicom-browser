@@ -1,17 +1,19 @@
-//! Association list: one entry per association, coloured by outcome, C-MOVE
-//! store sub-associations nested under the association of their C-MOVE, and
-//! tagged with the configured connection they reached.
+//! Connection list: one entry per association or HTTP connection, coloured
+//! by outcome, C-MOVE store sub-associations nested under the association
+//! of their C-MOVE, and tagged with the configured connection they reached.
 
 use std::collections::HashMap;
 
 use dicom_trace::peers::peer_name;
-use dicom_trace::{AssociationState, CloseReason, Connection, ConnectionId, KnownPeer, TraceStore};
+use dicom_trace::{
+    AssociationState, CloseReason, Connection, ConnectionBody, ConnectionId, KnownPeer, TraceStore,
+};
 use egui::{Color32, RichText};
 
 use super::clock;
 
 /// Returns the new selection when the user picked an entry (`Some(None)` =
-/// all associations).
+/// all connections).
 pub(super) fn show(
     ui: &mut egui::Ui,
     store: &TraceStore,
@@ -23,14 +25,14 @@ pub(super) fn show(
         .id_salt("trace_assoc_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let all = format!("All associations ({} events)", store.events().len());
+            let all = format!("All connections ({} events)", store.events().len());
             if ui.selectable_label(selected.is_none(), all).clicked() {
                 pick = Some(None);
             }
             ui.separator();
             if store.connections().is_empty() && store.finished() {
                 ui.label(
-                    RichText::new("No DICOM associations in this capture.")
+                    RichText::new("No DICOM associations or HTTP traffic in this capture.")
                         .italics()
                         .color(ui.visuals().weak_text_color()),
                 );
@@ -99,7 +101,6 @@ fn entry(
 ) -> Option<ConnectionId> {
     let id = conn.meta.id;
     let (title, color, note) = describe(ui, conn);
-    let a = conn.association();
     let indent = 14.0 * depth as f32;
     let mut text = egui::text::LayoutJob::default();
     // Wrap to the panel instead of widening it.
@@ -154,17 +155,27 @@ fn entry(
             ..Default::default()
         },
     );
-    let mut hover = format!(
-        "{note}\nCalling AE: {}\nCalled AE: {}\n{}",
-        a.calling_ae.as_deref().unwrap_or("—"),
-        a.called_ae.as_deref().unwrap_or("—"),
-        conn.meta
-            .closed
-            .map(|(_, r)| r.describe())
-            .unwrap_or("connection still open"),
-    );
+    let closed = conn
+        .meta
+        .closed
+        .map(|(_, r)| r.describe())
+        .unwrap_or("connection still open");
+    let or_dash = |v: &Option<String>| v.clone().unwrap_or_else(|| "—".to_owned());
+    let mut hover = match &conn.body {
+        ConnectionBody::Dimse(a) => format!(
+            "{note}\nCalling AE: {}\nCalled AE: {}\n{closed}",
+            or_dash(&a.calling_ae),
+            or_dash(&a.called_ae),
+        ),
+        ConnectionBody::Http(h) => format!(
+            "{note}\nHost: {}\nUser agent: {}\nServer: {}\n{closed}",
+            or_dash(&h.host),
+            or_dash(&h.user_agent),
+            or_dash(&h.server_software),
+        ),
+    };
     if let Some(tag) = tag {
-        hover += &format!("\nAcceptor matches the configured connection \"{tag}\"");
+        hover += &format!("\nServer matches the configured connection \"{tag}\"");
     }
     if let Some((t, confirmed)) = store.move_parent(id) {
         hover += &format!(
@@ -188,48 +199,67 @@ fn entry(
     resp.clicked().then_some(id)
 }
 
-/// Title, colour and a one-line outcome for an association.
+/// Title, colour and a one-line outcome for a connection.
 fn describe(ui: &egui::Ui, conn: &Connection) -> (String, Color32, &'static str) {
-    let a = conn.association();
-    let title = format!(
-        "#{} {} → {}",
-        conn.meta.id.0,
-        a.calling_ae.as_deref().unwrap_or("?"),
-        a.called_ae.as_deref().unwrap_or("?")
-    );
+    let title = conn.label();
     let ok = Color32::from_rgb(90, 180, 90);
     let open = conn
         .meta
         .closed
         .is_none_or(|(_, r)| r == CloseReason::EndOfCapture);
-    let (color, note) = if a.desynced {
+    let (color, note) = if conn.desynced() {
         (
             ui.visuals().warn_fg_color,
             "Packets missing from the capture",
         )
     } else {
-        match a.state {
-            AssociationState::Rejected => (ui.visuals().error_fg_color, "Association rejected"),
-            AssociationState::Aborted => (ui.visuals().error_fg_color, "Association aborted"),
-            AssociationState::Released => (ok, "Released normally"),
-            AssociationState::Accepted if open => (ui.visuals().hyperlink_color, "Still open"),
-            AssociationState::Accepted => (
-                ui.visuals().warn_fg_color,
-                "Connection closed without release",
-            ),
-            AssociationState::Requested if open => (
-                ui.visuals().hyperlink_color,
-                "Waiting for the acceptor's answer",
-            ),
-            AssociationState::Requested => (
-                ui.visuals().error_fg_color,
-                "Connection closed before the association was answered",
-            ),
-            AssociationState::Unknown => (
-                ui.visuals().weak_text_color(),
-                "Capture started mid-association: no negotiation seen",
-            ),
+        match &conn.body {
+            ConnectionBody::Http(_) => http_outcome(ui, conn, open, ok),
+            ConnectionBody::Dimse(a) => association_outcome(ui, a.state, open, ok),
         }
     };
     (title, color, note)
+}
+
+fn http_outcome(
+    ui: &egui::Ui,
+    conn: &Connection,
+    open: bool,
+    ok: Color32,
+) -> (Color32, &'static str) {
+    match conn.meta.closed {
+        _ if open => (ui.visuals().hyperlink_color, "HTTP connection, still open"),
+        Some((_, CloseReason::Rst)) => (ui.visuals().warn_fg_color, "HTTP connection, reset"),
+        _ => (ok, "HTTP connection, closed"),
+    }
+}
+
+fn association_outcome(
+    ui: &egui::Ui,
+    state: AssociationState,
+    open: bool,
+    ok: Color32,
+) -> (Color32, &'static str) {
+    match state {
+        AssociationState::Rejected => (ui.visuals().error_fg_color, "Association rejected"),
+        AssociationState::Aborted => (ui.visuals().error_fg_color, "Association aborted"),
+        AssociationState::Released => (ok, "Released normally"),
+        AssociationState::Accepted if open => (ui.visuals().hyperlink_color, "Still open"),
+        AssociationState::Accepted => (
+            ui.visuals().warn_fg_color,
+            "Connection closed without release",
+        ),
+        AssociationState::Requested if open => (
+            ui.visuals().hyperlink_color,
+            "Waiting for the acceptor's answer",
+        ),
+        AssociationState::Requested => (
+            ui.visuals().error_fg_color,
+            "Connection closed before the association was answered",
+        ),
+        AssociationState::Unknown => (
+            ui.visuals().weak_text_color(),
+            "Capture started mid-association: no negotiation seen",
+        ),
+    }
 }

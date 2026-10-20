@@ -1,7 +1,7 @@
 //! Exports of a decoded trace (plan-65 §8): the packets of chosen
-//! associations as pcapng, the event table and C-FIND matches as CSV, the
-//! captured instances as Part-10 files, and a text report of one
-//! association.
+//! connections as pcapng, the event table and C-FIND / QIDO-RS matches as
+//! CSV, the captured instances (C-STORE and DICOMweb) as Part-10 files, and
+//! a text report of one association or HTTP connection.
 //!
 //! The text exports return a `String`; the caller decides where it goes.
 //! Writing packets and instances does file I/O and belongs on a worker
@@ -19,10 +19,12 @@ use dicom_core::dictionary::DataDictionary as _;
 use dicom_core::value::Value;
 use dicom_dictionary_std::StandardDataDictionary;
 
+use dicom_object::InMemDicomObject;
+
 use crate::describe::{describe_status, pc_result_name, uid_name, user_identity_kind_name};
 use crate::model::{
-    ConnectionId, DatasetRef, DatasetStorage, DimseOp, Direction, EventId, EventKind, TraceEvent,
-    UserInfo,
+    ConnectionId, DatasetRef, DatasetStorage, DimseOp, Direction, EventId, EventKind, Protocol,
+    TraceEvent, UserInfo,
 };
 use crate::pcapng::PcapNgSink;
 use crate::reassembly::slice_tcp;
@@ -103,14 +105,22 @@ pub fn events_csv(store: &TraceStore, ids: &[EventId]) -> String {
     let origin = store.events().first().map(|e| e.ts);
     for ev in ids.iter().filter_map(|id| store.event(*id)) {
         let conn = store.connection(ev.connection);
-        let assoc = conn.map(|c| c.association());
+        let assoc = conn.and_then(|c| c.association());
+        let http = conn.is_some_and(|c| c.meta.protocol == Protocol::Http);
         let (from, to) = endpoints(store, ev);
         let msg = match &ev.kind {
             EventKind::Dimse(m) => Some(m.as_ref()),
             _ => None,
         };
-        let opt = |v: Option<u16>| v.map(|v| v.to_string()).unwrap_or_default();
+        let number = ev.kind.message_number();
+        let opt = |v: Option<u32>| v.map(|v| v.to_string()).unwrap_or_default();
+        let status = ev.kind.status();
         let sop_class = msg.and_then(|m| m.command.sop_class()).unwrap_or_default();
+        let sop_instance = match &ev.kind {
+            EventKind::Dimse(m) => m.command.sop_instance(),
+            EventKind::HttpRequest(r) => r.resource.instance.as_deref(),
+            _ => None,
+        };
         let rtt = store
             .transaction_of(ev.id)
             .filter(|t| t.responses.last() == Some(&ev.id) && t.final_status.is_some())
@@ -128,25 +138,22 @@ pub fn events_csv(store: &TraceStore, ids: &[EventId]) -> String {
                 ev.connection.0.to_string(),
                 assoc.and_then(|a| a.calling_ae.clone()).unwrap_or_default(),
                 assoc.and_then(|a| a.called_ae.clone()).unwrap_or_default(),
-                match ev.direction {
-                    Direction::ClientToServer => "requestor->acceptor".to_owned(),
-                    Direction::ServerToClient => "acceptor->requestor".to_owned(),
+                match (ev.direction, http) {
+                    (Direction::ClientToServer, false) => "requestor->acceptor".to_owned(),
+                    (Direction::ServerToClient, false) => "acceptor->requestor".to_owned(),
+                    (Direction::ClientToServer, true) => "client->server".to_owned(),
+                    (Direction::ServerToClient, true) => "server->client".to_owned(),
                 },
                 from,
                 to,
                 ev.kind.label(),
-                opt(msg.and_then(|m| m.message_id)),
-                opt(msg.and_then(|m| m.responds_to)),
-                msg.and_then(|m| m.status)
-                    .map(|c| format!("{c:04X}"))
-                    .unwrap_or_default(),
-                msg.and_then(|m| Some(describe_status(m.op, m.status?).text))
-                    .unwrap_or_default(),
+                opt(number.filter(|(_, answers)| !answers).map(|(n, _)| n)),
+                opt(number.filter(|(_, answers)| *answers).map(|(n, _)| n)),
+                status.as_ref().map(|(c, _)| c.clone()).unwrap_or_default(),
+                status.map(|(_, i)| i.text).unwrap_or_default(),
                 sop_class.to_owned(),
                 uid_name(sop_class).unwrap_or_default().to_owned(),
-                msg.and_then(|m| m.command.sop_instance())
-                    .unwrap_or_default()
-                    .to_owned(),
+                sop_instance.unwrap_or_default().to_owned(),
                 ev.kind.details(),
                 rtt,
             ],
@@ -168,74 +175,112 @@ fn endpoints(store: &TraceStore, ev: &TraceEvent) -> (String, String) {
     }
 }
 
-/// C-FIND matches of the given associations (all when `None`), one row per
-/// pending response, one column per returned attribute. Sequences are
-/// shown by their item count.
-pub fn find_results_csv(store: &TraceStore, scope: Option<&[ConnectionId]>) -> String {
-    let mut rows: Vec<(&TraceEvent, Option<EventId>, BTreeMap<Tag, String>)> = Vec::new();
+/// Query matches of the given connections (all when `None`): C-FIND
+/// pending responses and QIDO-RS results, one row per match, one column per
+/// returned attribute. Sequences are shown by their item count.
+pub fn query_results_csv(store: &TraceStore, scope: Option<&[ConnectionId]>) -> String {
+    struct Row<'a> {
+        ev: &'a TraceEvent,
+        request: Option<EventId>,
+        number: Option<u32>,
+        status: String,
+        values: BTreeMap<Tag, String>,
+    }
+    let mut rows: Vec<Row> = Vec::new();
     let mut tags = BTreeSet::new();
     for ev in store.events() {
         if scope.is_some_and(|s| !s.contains(&ev.connection)) {
             continue;
         }
-        let EventKind::Dimse(m) = &ev.kind else {
-            continue;
-        };
-        if m.op != DimseOp::CFindRsp {
-            continue;
-        }
-        let Some(ds) = &m.dataset else {
-            continue;
-        };
-        let mut values = BTreeMap::new();
-        match ds.load() {
-            Ok(obj) => {
-                for e in obj.iter() {
-                    let text = match e.value() {
-                        Value::Sequence(seq) => format!("({} items)", seq.items().len()),
-                        Value::PixelSequence(_) => "(encapsulated data)".to_owned(),
-                        Value::Primitive(_) => e
-                            .to_str()
-                            .map(|s| s.trim_end_matches(['\0', ' ']).to_owned())
-                            .unwrap_or_default(),
-                    };
-                    tags.insert(e.header().tag);
-                    values.insert(e.header().tag, text);
+        let request = store.transaction_of(ev.id).map(|t| t.request);
+        match &ev.kind {
+            EventKind::Dimse(m) if m.op == DimseOp::CFindRsp => {
+                let Some(ds) = &m.dataset else {
+                    continue;
+                };
+                let values = match ds.load() {
+                    Ok(obj) => object_values(&obj),
+                    Err(err) => {
+                        log::debug!("trace: C-FIND match #{} not exported: {err}", ev.id.0);
+                        BTreeMap::new()
+                    }
+                };
+                tags.extend(values.keys().copied());
+                rows.push(Row {
+                    ev,
+                    request,
+                    number: m.responds_to.map(u32::from),
+                    status: m.status.map(|c| format!("{c:04X}")).unwrap_or_default(),
+                    values,
+                });
+            }
+            EventKind::HttpResponse(r) if r.service.is_qido() => {
+                let Some(parsed) = r.body.content.dicom_json() else {
+                    continue;
+                };
+                let objects = parsed.unwrap_or_else(|err| {
+                    log::debug!("trace: QIDO-RS matches #{} not exported: {err}", ev.id.0);
+                    Vec::new()
+                });
+                for obj in objects {
+                    let values = object_values(&obj);
+                    tags.extend(values.keys().copied());
+                    rows.push(Row {
+                        ev,
+                        request,
+                        number: r.seq,
+                        status: r.status.to_string(),
+                        values,
+                    });
                 }
             }
-            Err(err) => log::debug!("trace: C-FIND match #{} not exported: {err}", ev.id.0),
+            _ => {}
         }
-        let request = store.transaction_of(ev.id).map(|t| t.request);
-        rows.push((ev, request, values));
     }
     let mut out = String::new();
     let mut header = vec![
         "event".to_owned(),
-        "association".to_owned(),
+        "connection".to_owned(),
         "request_event".to_owned(),
+        "operation".to_owned(),
         "message_id".to_owned(),
         "status".to_owned(),
     ];
     header.extend(tags.iter().map(|t| tag_column(*t)));
     csv_row(&mut out, &header);
-    for (ev, request, values) in rows {
-        let EventKind::Dimse(m) = &ev.kind else {
-            continue;
-        };
+    for row in rows {
         let mut fields = vec![
-            ev.id.0.to_string(),
-            ev.connection.0.to_string(),
-            request.map(|r| r.0.to_string()).unwrap_or_default(),
-            m.responds_to.map(|v| v.to_string()).unwrap_or_default(),
-            m.status.map(|c| format!("{c:04X}")).unwrap_or_default(),
+            row.ev.id.0.to_string(),
+            row.ev.connection.0.to_string(),
+            row.request.map(|r| r.0.to_string()).unwrap_or_default(),
+            row.ev.kind.label(),
+            row.number.map(|v| v.to_string()).unwrap_or_default(),
+            row.status,
         ];
         fields.extend(
             tags.iter()
-                .map(|t| values.get(t).cloned().unwrap_or_default()),
+                .map(|t| row.values.get(t).cloned().unwrap_or_default()),
         );
         csv_row(&mut out, &fields);
     }
     out
+}
+
+/// A dataset's top-level attributes as text.
+fn object_values(obj: &InMemDicomObject) -> BTreeMap<Tag, String> {
+    obj.iter()
+        .map(|e| {
+            let text = match e.value() {
+                Value::Sequence(seq) => format!("({} items)", seq.items().len()),
+                Value::PixelSequence(_) => "(encapsulated data)".to_owned(),
+                Value::Primitive(_) => e
+                    .to_str()
+                    .map(|s| s.trim_end_matches(['\0', ' ']).to_owned())
+                    .unwrap_or_default(),
+            };
+            (e.header().tag, text)
+        })
+        .collect()
 }
 
 /// `PatientName (0010,0010)`.
@@ -250,14 +295,17 @@ fn tag_column(tag: Tag) -> String {
 // Text report
 // ---------------------------------------------------------------------------
 
-/// A plain-text report of one association — negotiation, parameters, every
-/// operation with its decoded status — for pasting into a ticket. User
-/// identity values are never included.
-pub fn association_report(store: &TraceStore, conn: ConnectionId) -> String {
+/// A plain-text report of one connection — for an association the
+/// negotiation and parameters, for HTTP the exchanges; every operation
+/// with its decoded status — for pasting into a ticket. User identity and
+/// credential header values are never included.
+pub fn connection_report(store: &TraceStore, conn: ConnectionId) -> String {
     let Some(c) = store.connection(conn) else {
         return String::new();
     };
-    let a = c.association();
+    let Some(a) = c.association() else {
+        return http_report(store, c);
+    };
     let mut r = String::new();
     let ae = |v: &Option<String>| v.clone().unwrap_or_else(|| "?".to_owned());
     let _ = writeln!(
@@ -418,42 +466,17 @@ pub fn association_report(store: &TraceStore, conn: ConnectionId) -> String {
     let _ = writeln!(r, "\nMessages");
     let origin = c.meta.opened_at;
     for ev in store.events_of(conn) {
-        let dir = match ev.direction {
-            Direction::ClientToServer => "->",
-            Direction::ServerToClient => "<-",
-        };
-        let mut line = format!(
-            "  {:>9.3}s {dir} #{:<6} {}",
-            secs_between(origin, ev.ts),
-            ev.id.0,
-            ev.kind.label()
-        );
-        if let EventKind::Dimse(m) = &ev.kind {
-            // A response is identified by the request it answers, even
-            // when it also carries a Message ID of its own.
-            match (m.op.is_response(), m.message_id, m.responds_to) {
-                (true, _, Some(id)) | (false, None, Some(id)) => line += &format!(" re={id}"),
-                (_, Some(id), _) => line += &format!(" id={id}"),
-                _ => {}
-            }
-            if let Some(code) = m.status {
-                line += &format!("  {}", describe_status(m.op, code).text);
-            }
-            if let Some(class) = m.command.sop_class() {
-                line += &format!("  {}", uid_name(class).unwrap_or(class));
-            }
+        let mut line = message_line(origin, ev);
+        if let EventKind::Dimse(m) = &ev.kind
+            && let Some(class) = m.command.sop_class()
+        {
+            line += &format!("  {}", uid_name(class).unwrap_or(class));
         }
         let details = ev.kind.details();
         if !details.is_empty() {
             line += &format!("  {details}");
         }
-        if let Some(t) = store
-            .transaction_of(ev.id)
-            .filter(|t| t.responses.last() == Some(&ev.id) && t.final_status.is_some())
-            && let Some(rtt) = t.rtt
-        {
-            line += &format!("  (rtt {:.1} ms)", rtt.as_secs_f64() * 1e3);
-        }
+        line += &rtt_note(store, ev.id);
         let _ = writeln!(r, "{}", line.trim_end());
     }
     let subs: Vec<String> = store
@@ -464,6 +487,146 @@ pub fn association_report(store: &TraceStore, conn: ConnectionId) -> String {
         .collect();
     if !subs.is_empty() {
         let _ = writeln!(r, "\nC-MOVE store sub-associations: {}", subs.join(", "));
+    }
+    let _ = writeln!(
+        r,
+        "\nSummary: {} requests, {} failed, {} with warnings",
+        c.stats.requests, c.stats.failed, c.stats.warnings
+    );
+    r
+}
+
+/// `  1.234s -> #12     C-FIND-RQ id=3  Success (0000H)`.
+fn message_line(origin: SystemTime, ev: &TraceEvent) -> String {
+    let dir = match ev.direction {
+        Direction::ClientToServer => "->",
+        Direction::ServerToClient => "<-",
+    };
+    let mut line = format!(
+        "  {:>9.3}s {dir} #{:<6} {}",
+        secs_between(origin, ev.ts),
+        ev.id.0,
+        ev.kind.label()
+    );
+    match ev.kind.message_number() {
+        Some((n, true)) => line += &format!(" re={n}"),
+        Some((n, false)) => line += &format!(" id={n}"),
+        None => {}
+    }
+    if let Some((_, info)) = ev.kind.status() {
+        line += &format!("  {}", info.text);
+    }
+    line
+}
+
+/// `  (rtt 12.3 ms)` on a final response.
+fn rtt_note(store: &TraceStore, id: EventId) -> String {
+    store
+        .transaction_of(id)
+        .filter(|t| t.responses.last() == Some(&id) && t.final_status.is_some())
+        .and_then(|t| t.rtt)
+        .map(|rtt| format!("  (rtt {:.1} ms)", rtt.as_secs_f64() * 1e3))
+        .unwrap_or_default()
+}
+
+/// The report of an HTTP connection: endpoints, then every request and
+/// response with its status, body and (for STOW-RS) per-instance outcome.
+fn http_report(store: &TraceStore, c: &crate::store::Connection) -> String {
+    let mut r = String::new();
+    let h = c.http().cloned().unwrap_or_default();
+    let _ = writeln!(r, "HTTP connection {}", c.label());
+    let _ = writeln!(
+        r,
+        "Client {}  ->  server {}{}",
+        c.meta.client,
+        c.meta.server,
+        if c.meta.roles_guessed {
+            "  (roles guessed)"
+        } else {
+            ""
+        }
+    );
+    for (name, value) in [
+        ("User agent", &h.user_agent),
+        ("Server", &h.server_software),
+    ] {
+        if let Some(v) = value {
+            let _ = writeln!(r, "{name}:{} {v}", " ".repeat(10 - name.len()));
+        }
+    }
+    let _ = writeln!(r, "Opened:     {}", utc_timestamp(c.meta.opened_at));
+    match c.meta.closed {
+        Some((t, reason)) => {
+            let _ = writeln!(
+                r,
+                "Closed:     {} ({}), after {:.3} s",
+                utc_timestamp(t),
+                reason.describe(),
+                secs_between(c.meta.opened_at, t)
+            );
+        }
+        None => {
+            let _ = writeln!(r, "Closed:     still open");
+        }
+    }
+    let _ = writeln!(
+        r,
+        "Bytes:      {} client->server, {} server->client",
+        c.meta.bytes[0], c.meta.bytes[1]
+    );
+    if c.meta.joined_mid_stream {
+        let _ = writeln!(
+            r,
+            "Note:       the capture started after the connection opened"
+        );
+    }
+    if c.meta.gaps > 0 || h.desynced {
+        let _ = writeln!(
+            r,
+            "WARNING:    {} capture gaps, {} bytes missing",
+            c.meta.gaps, c.meta.bytes_missing
+        );
+    }
+    let _ = writeln!(r, "\nExchanges (credential header values not included)");
+    let origin = c.meta.opened_at;
+    for ev in store.events_of(c.meta.id) {
+        let mut line = message_line(origin, ev);
+        match &ev.kind {
+            EventKind::HttpRequest(req) => line += &format!("  {} {}", req.method, req.target),
+            EventKind::HttpResponse(resp) if resp.seq.is_none() => {
+                line += "  (request not captured)"
+            }
+            _ => {}
+        }
+        let details = match &ev.kind {
+            EventKind::HttpRequest(req) => req.body.summary(),
+            _ => ev.kind.details(),
+        };
+        if !details.is_empty() {
+            line += &format!("  {details}");
+        }
+        line += &rtt_note(store, ev.id);
+        let _ = writeln!(r, "{}", line.trim_end());
+        let (body, stow) = match &ev.kind {
+            EventKind::HttpRequest(req) => (Some(&req.body), None),
+            EventKind::HttpResponse(resp) => (Some(&resp.body), resp.stow.as_ref()),
+            _ => (None, None),
+        };
+        if let Some(p) = body.and_then(|b| b.problem.as_deref()) {
+            let _ = writeln!(r, "             body problem: {p}");
+        }
+        if let Some(s) = stow {
+            for i in &s.failed {
+                let _ = writeln!(
+                    r,
+                    "             failed: {}  {}",
+                    i.sop_instance.as_deref().unwrap_or("?"),
+                    i.reason
+                        .map(|c| describe_status(DimseOp::CStoreRsp, c).text)
+                        .unwrap_or_default()
+                );
+            }
+        }
     }
     let _ = writeln!(
         r,
@@ -578,7 +741,8 @@ pub fn export_pcapng(
 // Instances
 // ---------------------------------------------------------------------------
 
-/// A C-STORE instance of the capture.
+/// A captured instance: a C-STORE dataset, or an `application/dicom` body
+/// or part of a DICOMweb request or response.
 #[derive(Debug, Clone)]
 pub struct CapturedInstance {
     pub event: EventId,
@@ -587,26 +751,57 @@ pub struct CapturedInstance {
     pub sop_instance: Option<String>,
 }
 
-/// Every captured C-STORE instance of the given associations (all when
-/// `None`).
+/// Every captured instance of the given connections (all when `None`).
 pub fn captured_instances(
     store: &TraceStore,
     scope: Option<&[ConnectionId]>,
 ) -> Vec<CapturedInstance> {
-    store
-        .events()
-        .iter()
-        .filter(|ev| scope.is_none_or(|s| s.contains(&ev.connection)))
-        .filter_map(|ev| match &ev.kind {
-            EventKind::Dimse(m) if m.op == DimseOp::CStoreRq => Some(CapturedInstance {
-                event: ev.id,
-                dataset: m.dataset.clone()?,
-                sop_class: m.command.affected_sop_class.clone(),
-                sop_instance: m.command.affected_sop_instance.clone(),
-            }),
-            _ => None,
-        })
-        .collect()
+    let mut out = Vec::new();
+    for ev in store.events() {
+        if scope.is_some_and(|s| !s.contains(&ev.connection)) {
+            continue;
+        }
+        let body = match &ev.kind {
+            EventKind::Dimse(m) if m.op == DimseOp::CStoreRq => {
+                out.extend(m.dataset.clone().map(|dataset| CapturedInstance {
+                    event: ev.id,
+                    dataset,
+                    sop_class: m.command.affected_sop_class.clone(),
+                    sop_instance: m.command.affected_sop_instance.clone(),
+                }));
+                continue;
+            }
+            EventKind::HttpRequest(r) => &r.body,
+            EventKind::HttpResponse(r) => &r.body,
+            _ => continue,
+        };
+        out.extend(
+            body.instances()
+                .into_iter()
+                .map(|d| CapturedInstance::of_part(ev.id, d)),
+        );
+    }
+    out
+}
+
+impl CapturedInstance {
+    /// A DICOMweb instance: its UIDs come from its own file meta, kept in
+    /// the summary.
+    pub fn of_part(event: EventId, dataset: &DatasetRef) -> Self {
+        let summary = |tag: Tag| {
+            dataset
+                .summary
+                .iter()
+                .find(|(t, _)| *t == tag)
+                .map(|(_, v)| v.clone())
+        };
+        Self {
+            event,
+            sop_class: summary(Tag(0x0008, 0x0016)),
+            sop_instance: summary(Tag(0x0008, 0x0018)),
+            dataset: dataset.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]

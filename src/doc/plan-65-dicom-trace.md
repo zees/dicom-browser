@@ -1,6 +1,6 @@
 # Plan 65 — DICOM Trace: passive DICOM connection debugger
 
-Status: **P0–P3 implemented** (see §12–§15); P4 open. Brings the core of the stand-alone `dicom-trace` sniffer
+Status: **P0–P4 implemented** (see §12–§16). Brings the core of the stand-alone `dicom-trace` sniffer
 (`/mnt/data/dev/forgejo/dicom-trace`, same author, AGPL) into this repository as a
 tool for debugging DICOM connections *between any two systems* (modality → PACS,
 TPS → archive, …), not only the browser's own. `dicom-trace` is archived once this
@@ -360,7 +360,7 @@ pub enum EventKind {
     Abort { source: u8, reason: u8 },
     Dimse(DimseMessage),
     Desync { bytes_missing: u64 },     // gap in the capture (§4.2)
-    // P4: Http(HttpExchange) — see §4.6
+    // P4: HttpRequest / HttpResponse — see §4.6, §16
 }
 
 pub struct DimseMessage {
@@ -870,4 +870,57 @@ Decisions and differences from the text above:
 
 The *Statistics* view is computed from the store on demand and cached until
 the event or packet count changes.
+
+---
+
+## 16. P4 implementation notes
+
+Crate (`crates/dicom-trace`, new dependencies `httparse`, `flate2`,
+`dicom-json`, `serde_json`):
+
+| Path | Role |
+|---|---|
+| `http/mod.rs` | `HttpDissector`: heads via `httparse`, bodies framed by `Content-Length`, `chunked` (extensions, trailers) or the close; 1xx interim responses, `HEAD`/204/304 without body, 101 / successful `CONNECT` end decoding; pairing in order; gap and resync handling; `request_line` / `status_line` for detection |
+| `http/body.rs` | Content coding (gzip, deflate; others are reported), `MediaType`, the streaming `multipart/related` splitter, Part-10 instances (meta read, dataset parsed for the summary, spilled as received via `Spill::write_part10`), DICOM JSON detection and parsing (`dicom-json`, arrays split by hand), STOW-RS outcome |
+| `http/classify.rs` | `WebService` (QIDO-RS per level, WADO-RS instances / metadata / rendered / thumbnail / frames / bulk data, STOW-RS, WADO-URI, other) and the path UIDs (`WebResource`); the resource path starts at the first `studies`/`series`/`instances` segment, so any base path works |
+| `model.rs` | `Protocol` on `ConnectionMeta`; `EventKind::HttpRequest` / `HttpResponse`; `HttpBody` / `BodyContent` / `BodyPart`; `StowOutcome`; `Operation { Dimse, Http }` |
+| `store.rs` | `ConnectionBody::Http(HttpSession)` (Host, User-Agent, Server, desynced); `Connection::association()` is now `Option`, `Connection::label()` / `desynced()`; HTTP transactions keyed by position; `Transaction::{op: Operation, message_id: u32, final_category}` |
+| `describe.rs` | `describe_http_status` (DICOMweb meaning per service), `describe_http_response` (2xx with a `Warning` header or STOW failures → warning), `is_credential_header` |
+| `export.rs` | `query_results_csv` (was `find_results_csv`; C-FIND and QIDO-RS rows, `operation` column), `connection_report` (was `association_report`; HTTP report without credential values), DICOMweb instances in `captured_instances` |
+| `tests/http.rs` | Synthetic HTTP: chunked DICOM JSON, gzip, multipart STOW with `100-continue` and a partial failure, pipelining, a chunked response cut by a gap, a length-framed body across a gap, a mid-stream join, plain HTTP on an arbitrary port |
+
+App: the trace tab lists HTTP connections next to associations
+(`#4 HTTP host`); the table shows HTTP status, request number and RTT; the
+detail pane shows request line / status with its DICOMweb meaning, the body,
+multipart parts, the STOW-RS outcome, request/response links and the
+headers (credentials masked, *Reveal* checkbox). A *Body* view shows DICOM
+JSON datasets and instances in the attribute viewer (item picker for several)
+and text bodies; DICOMweb instances get *Open in browser*, *Save as…* and
+*Send to*. Plain-HTTP DICOMweb connections from `connections.toml` tag the
+connections they reached, and add their ports to the mid-stream ports and
+to the live capture's default ports (with 80, 8080, 8042).
+
+Decisions and differences from the text above:
+
+| § | Plan | Implemented | Why |
+|---|---|---|---|
+| 5 | `EventKind::Http(HttpExchange)` | A request event and a response event, paired by the store like DIMSE | The table shows both directions with their own times; a hanging request is visible before it is answered |
+| 4.4 | HTTP request line after the DIMSE port fallback | Detection order: TLS, A-ASSOCIATE-RQ, HTTP request line **or status line**, then the DIMSE ports, then the HTTP ports (mid-stream join, resync on the next start line) | Content beats ports; a status line identifies a capture that missed the request side |
+| 4.6 | Pair in order | Pair in order, but a response never pairs with a request that started after it | Joined mid-stream, the first responses answer requests that are not in the capture |
+| 4.6 | — | A response decoded before its request completed (`Expect: 100-continue`, early error during an upload) is attached when the request arrives | The request event is emitted once complete |
+| 4.6 | Split multipart, spill `application/dicom` parts | Split **while the body streams**: only one part is in memory; bodies and parts above 256 MiB are counted, not decoded. Encoded (gzip) bodies are buffered, decoded, then split | A WADO-RS series retrieve is often larger than memory should hold |
+| 4.6 | Response cut by a gap | A `Content-Length` (or close-delimited) body stays in sync: it is marked incomplete and the next message decodes; complete multipart parts are kept. Other gaps end the message and resync on the next start line | Length framing still says where the next message starts |
+| 4.6 | DICOM XML as text | As planned; plain JSON, HTML error pages and other text too (first 4 MiB) | — |
+| 4.6 | Credentials masked | Masked in the UI, never in the report or CSV (which carry no headers) | R4 |
+
+Verified against the DICOM Gateway (archive mode,
+`http://localhost:5136/dicomweb`) with curl through a recording proxy
+(the session had no capture rights, so the TCP segmentation of that pcap is
+synthetic; the HTTP content is the gateway's): QIDO-RS at all three levels,
+WADO-RS metadata and three series retrieves (multipart, up to 19 MB) on one
+keep-alive connection plus a second one, and the gateway's 404 for root-level
+`/series` all decode, pair and parse (`TRACE_TEST_PCAP` now also checks HTTP
+bodies). Not exercised against a real server: STOW-RS (it would write to the
+archive) and gzip (the gateway does not compress); both are in the synthetic
+tests.
 

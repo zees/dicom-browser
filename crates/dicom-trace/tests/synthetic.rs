@@ -10,7 +10,7 @@ use dicom_core::{Tag, VR};
 use dicom_trace::describe::describe_reject;
 use dicom_trace::{
     AssociationState, Budget, CloseReason, DatasetStorage, DimseOp, Direction, EventKind,
-    PcapFileSource, TraceConfig, TraceSession, TraceStore, decode_all,
+    Operation, PcapFileSource, TraceConfig, TraceSession, TraceStore, decode_all,
 };
 use dicom_ul::pdu::PresentationContextResultReason::{
     AbstractSyntaxNotSupported, Acceptance, TransferSyntaxesNotSupported,
@@ -80,7 +80,7 @@ fn assert_echo(store: &TraceStore) {
         ]
     );
     let tx = &store.transactions()[0];
-    assert_eq!(tx.op, DimseOp::CEchoRq);
+    assert_eq!(tx.op, Operation::Dimse(DimseOp::CEchoRq));
     assert_eq!(tx.message_id, 7);
     assert_eq!(tx.final_status, Some(0));
     assert!(tx.rtt.unwrap() >= Duration::from_millis(20));
@@ -94,7 +94,7 @@ fn echo() {
     assert_eq!(conn.meta.client.port(), 50_000);
     assert!(!conn.meta.roles_guessed && !conn.meta.joined_mid_stream);
     assert_eq!(conn.meta.closed.map(|c| c.1), Some(CloseReason::Fin));
-    let a = conn.association();
+    let a = conn.association().unwrap();
     assert_eq!(a.state, AssociationState::Released);
     assert_eq!(a.calling_ae.as_deref(), Some("SCU"));
     assert_eq!(a.contexts[0].abstract_syntax, VERIFICATION);
@@ -439,7 +439,11 @@ fn move_with_sub_association() {
     let store = move_capture(true).decode();
     assert_eq!(store.connections().len(), 2);
     assert_eq!(
-        store.connections()[1].association().called_ae.as_deref(),
+        store.connections()[1]
+            .association()
+            .unwrap()
+            .called_ae
+            .as_deref(),
         Some("DEST")
     );
     let msgs = dimse(&store);
@@ -458,7 +462,7 @@ fn move_with_sub_association() {
     let tx = store
         .transactions()
         .iter()
-        .find(|t| t.op == DimseOp::CMoveRq)
+        .find(|t| t.op == Operation::Dimse(DimseOp::CMoveRq))
         .unwrap();
     assert_eq!((tx.responses.len(), tx.final_status), (2, Some(0xB000)));
     assert_eq!(store.stats().warnings, 1);
@@ -481,7 +485,10 @@ fn move_sub_association_inferred_from_destination() {
     let store = move_capture(false).decode();
     let b = store.connections()[1].meta.id;
     let (parent, confirmed) = store.move_parent(b).unwrap();
-    assert_eq!((parent.op, confirmed), (DimseOp::CMoveRq, false));
+    assert_eq!(
+        (parent.op, confirmed),
+        (Operation::Dimse(DimseOp::CMoveRq), false)
+    );
 }
 
 #[test]
@@ -545,7 +552,7 @@ fn move_link_confirmed_against_the_right_c_move() {
     let sub_conn = store
         .connections()
         .iter()
-        .find(|c| c.association().called_ae.as_deref() == Some("DEST"))
+        .find(|c| c.association().unwrap().called_ae.as_deref() == Some("DEST"))
         .unwrap()
         .meta
         .id;
@@ -553,7 +560,7 @@ fn move_link_confirmed_against_the_right_c_move() {
     assert!(confirmed);
     let parent_conn = store.connection(parent.connection).unwrap();
     assert_eq!(
-        parent_conn.association().calling_ae.as_deref(),
+        parent_conn.association().unwrap().calling_ae.as_deref(),
         Some("SCU2")
     );
     // Only the confirmed parent lists it.
@@ -586,7 +593,11 @@ fn pcapng_export_of_selected_associations() {
     only_b.ingest(decode_all(&mut src, TraceConfig::default()).unwrap());
     assert_eq!(only_b.connections().len(), 1);
     assert_eq!(
-        only_b.connections()[0].association().called_ae.as_deref(),
+        only_b.connections()[0]
+            .association()
+            .unwrap()
+            .called_ae
+            .as_deref(),
         Some("DEST")
     );
     assert_eq!(labels(&only_b, 0), labels(&store, 1));
@@ -649,7 +660,7 @@ fn recording_source_records_what_it_passes_on() {
 
 #[test]
 fn csv_exports_and_report() {
-    use dicom_trace::export::{association_report, events_csv, find_results_csv};
+    use dicom_trace::export::{connection_report, events_csv, query_results_csv};
     let store = find_capture().decode();
     let ids: Vec<_> = store.events().iter().map(|e| e.id).collect();
     let csv = events_csv(&store, &ids);
@@ -659,7 +670,7 @@ fn csv_exports_and_report() {
     assert!(csv.contains("C-FIND-RQ"));
     assert!(csv.contains("Pending (FF00H)"));
 
-    let find = find_results_csv(&store, None);
+    let find = query_results_csv(&store, None);
     let lines: Vec<&str> = find.lines().collect();
     // Header and three matches; the final response has no dataset.
     assert_eq!(lines.len(), 4, "{find}");
@@ -668,7 +679,7 @@ fn csv_exports_and_report() {
     assert!(lines[3].ends_with(",PAT2"));
 
     let conn = store.connections()[0].meta.id;
-    let report = association_report(&store, conn);
+    let report = connection_report(&store, conn);
     assert!(report.contains("DICOM association #1: SCU -> SCP"));
     assert!(report.contains("Study Root Query/Retrieve Information Model - FIND"));
     assert!(report.contains("result: accepted"));
@@ -683,15 +694,23 @@ fn statistics_per_operation_and_status() {
     let s = dicom_trace::stats::statistics(&store);
     assert_eq!(s.associations.len(), 2);
     assert!(s.associations.iter().all(|a| a.throughput.is_some()));
-    let mv = s.ops.iter().find(|o| o.op == DimseOp::CMoveRq).unwrap();
+    let mv = s
+        .ops
+        .iter()
+        .find(|o| o.op == Operation::Dimse(DimseOp::CMoveRq))
+        .unwrap();
     assert_eq!((mv.requests, mv.answered, mv.warnings), (1, 1, 1));
     assert!(mv.rtt_min.is_some() && mv.rtt_min == mv.rtt_max);
-    let st = s.ops.iter().find(|o| o.op == DimseOp::CStoreRq).unwrap();
-    assert!(st.dataset_bytes > 64);
-    let codes: Vec<(DimseOp, u16, usize)> =
+    let st = s
+        .ops
+        .iter()
+        .find(|o| o.op == Operation::Dimse(DimseOp::CStoreRq))
+        .unwrap();
+    assert!(st.request_bytes > 64);
+    let codes: Vec<(Operation, u16, usize)> =
         s.statuses.iter().map(|c| (c.op, c.code, c.count)).collect();
-    assert!(codes.contains(&(DimseOp::CMoveRq, 0xB000, 1)));
-    assert!(codes.contains(&(DimseOp::CStoreRq, 0x0000, 1)));
+    assert!(codes.contains(&(Operation::Dimse(DimseOp::CMoveRq), 0xB000, 1)));
+    assert!(codes.contains(&(Operation::Dimse(DimseOp::CStoreRq), 0x0000, 1)));
 }
 
 #[test]
@@ -740,6 +759,7 @@ fn known_peers_tag_acceptors() {
     let store = move_capture(true).decode();
     let peer = |name: &str, ae: &str, host: &str, port: u16| KnownPeer {
         name: name.into(),
+        protocol: dicom_trace::Protocol::Dimse,
         ae_title: ae.into(),
         host: host.into(),
         port,
@@ -822,11 +842,11 @@ fn storage_commitment_n_action_and_n_event_report() {
     assert_eq!(txs.len(), 2);
     assert_eq!(
         (txs[0].op, txs[0].final_status),
-        (DimseOp::NActionRq, Some(0))
+        (Operation::Dimse(DimseOp::NActionRq), Some(0))
     );
     assert_eq!(
         (txs[1].op, txs[1].final_status),
-        (DimseOp::NEventReportRq, Some(0))
+        (Operation::Dimse(DimseOp::NEventReportRq), Some(0))
     );
     let msgs = dimse(&store);
     assert_eq!(msgs[0].command.action_type_id, Some(1));
@@ -851,7 +871,7 @@ fn rejected_association() {
     c.fin(&mut cap);
     let store = cap.decode();
     assert_eq!(
-        store.connections()[0].association().state,
+        store.connections()[0].association().unwrap().state,
         AssociationState::Rejected
     );
     let EventKind::AssociateRj {
@@ -900,7 +920,7 @@ fn partially_rejected_presentation_contexts() {
     );
     release(&mut cap, &mut c);
     let store = cap.decode();
-    let ctx = &store.connections()[0].association().contexts;
+    let ctx = &store.connections()[0].association().unwrap().contexts;
     assert_eq!(ctx.len(), 3);
     assert_eq!(
         (
@@ -1002,19 +1022,19 @@ fn lost_segment_desyncs_then_next_operation_decodes() {
         _ => None,
     });
     assert_eq!(desync, Some(1460));
-    assert!(store.connections()[0].association().desynced);
+    assert!(store.connections()[0].association().unwrap().desynced);
     let msgs = dimse(&store);
     let st = msgs.iter().find(|m| m.op == DimseOp::CStoreRq).unwrap();
     assert!(st.dataset.is_none() && st.parse_error.as_deref().unwrap().contains("gap"));
     let echo = store
         .transactions()
         .iter()
-        .find(|t| t.op == DimseOp::CEchoRq)
+        .find(|t| t.op == Operation::Dimse(DimseOp::CEchoRq))
         .unwrap();
     assert_eq!(echo.final_status, Some(0));
     assert_eq!(store.pipeline_stats().gaps, 1);
     assert_eq!(
-        store.connections()[0].association().state,
+        store.connections()[0].association().unwrap().state,
         AssociationState::Released
     );
 }
@@ -1048,7 +1068,7 @@ fn mid_stream_join() {
     assert!(conn.meta.joined_mid_stream);
     assert!(!conn.meta.roles_guessed);
     assert_eq!(conn.meta.server.port(), 104);
-    assert_eq!(conn.association().state, AssociationState::Unknown);
+    assert_eq!(conn.association().unwrap().state, AssociationState::Unknown);
     assert_eq!(store.transactions().len(), 2);
     assert!(
         store
@@ -1082,7 +1102,10 @@ fn port_reuse_after_fin_is_a_new_association() {
     let store = cap.decode();
     assert_eq!(store.connections().len(), 2);
     for conn in store.connections() {
-        assert_eq!(conn.association().state, AssociationState::Released);
+        assert_eq!(
+            conn.association().unwrap().state,
+            AssociationState::Released
+        );
         assert_eq!(conn.stats.requests, 1);
     }
 }
@@ -1152,7 +1175,7 @@ fn stray_pdata_header_with_huge_length_does_not_stall() {
     );
     assert_eq!(store.transactions()[0].final_status, Some(0));
     assert_eq!(
-        store.connections()[0].association().state,
+        store.connections()[0].association().unwrap().state,
         AssociationState::Released
     );
 }
@@ -1216,7 +1239,7 @@ fn lenient_fallback_for_pdus_dicom_ul_refuses() {
         Some("1.2.3.4.5")
     );
     assert_eq!(
-        store.connections()[0].association().contexts[0].abstract_syntax,
+        store.connections()[0].association().unwrap().contexts[0].abstract_syntax,
         VERIFICATION
     );
     assert_eq!(store.transactions()[0].final_status, Some(0));
@@ -1237,8 +1260,9 @@ fn budget_stops_visibly() {
     assert_eq!(store.stats().events_over_budget, 3);
 }
 
-/// Opt-in: `TRACE_TEST_PCAP=<file>` decodes a real capture. No panics, and
-/// no parse errors on accepted associations.
+/// Opt-in: `TRACE_TEST_PCAP=<file>` decodes a real capture. No panics, no
+/// parse errors on accepted associations, and HTTP bodies without problems
+/// (complete, DICOM JSON and instances parse).
 #[test]
 fn real_capture_from_env() {
     let Ok(path) = std::env::var("TRACE_TEST_PCAP") else {
@@ -1254,15 +1278,44 @@ fn real_capture_from_env() {
         store.pipeline_stats()
     );
     for conn in store.connections() {
-        if conn.association().state == AssociationState::Unknown || conn.association().desynced {
+        if conn.desynced()
+            || conn
+                .association()
+                .is_some_and(|a| a.state == AssociationState::Unknown)
+        {
             continue;
         }
         for e in store.events_of(conn.meta.id) {
-            if let EventKind::Dimse(m) = &e.kind {
-                assert!(m.parse_error.is_none(), "{:?}: {:?}", m.op, m.parse_error);
-                if let Some(ds) = &m.dataset {
-                    assert!(ds.parse_error.is_none(), "{:?}: {:?}", m.op, ds.parse_error);
+            let body = match &e.kind {
+                EventKind::Dimse(m) => {
+                    assert!(m.parse_error.is_none(), "{:?}: {:?}", m.op, m.parse_error);
+                    if let Some(ds) = &m.dataset {
+                        assert!(ds.parse_error.is_none(), "{:?}: {:?}", m.op, ds.parse_error);
+                    }
+                    continue;
                 }
+                EventKind::HttpRequest(r) => &r.body,
+                EventKind::HttpResponse(r) => &r.body,
+                _ => continue,
+            };
+            let label = e.kind.label();
+            assert!(
+                body.problem.is_none(),
+                "#{} {label}: {:?}",
+                e.id.0,
+                body.problem
+            );
+            for ds in body.instances() {
+                assert!(
+                    ds.parse_error.is_none(),
+                    "#{} {label}: {:?}",
+                    e.id.0,
+                    ds.parse_error
+                );
+            }
+            if let Some(parsed) = body.content.dicom_json() {
+                let n = parsed.unwrap_or_else(|err| panic!("#{} {label}: {err}", e.id.0));
+                eprintln!("#{} {label}: {} DICOM JSON datasets", e.id.0, n.len());
             }
         }
     }
