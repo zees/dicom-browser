@@ -180,9 +180,13 @@ pub(super) fn show(
                 };
                 row.col(|ui| {
                     if let Some(m) = msg {
-                        match (m.message_id, m.responds_to) {
-                            (Some(id), _) => ui.label(id.to_string()),
-                            (None, Some(id)) => ui.label(format!("↩ {id}")),
+                        // A response is identified by the request it
+                        // answers, even when it carries its own Message ID.
+                        match (m.op.is_response(), m.message_id, m.responds_to) {
+                            (true, _, Some(id)) | (false, None, Some(id)) => {
+                                ui.label(format!("↩ {id}"))
+                            }
+                            (_, Some(id), _) => ui.label(id.to_string()),
                             _ => ui.label(""),
                         };
                     }

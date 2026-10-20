@@ -141,7 +141,15 @@ fn print(store: &TraceStore) {
                 } => describe_reject(*result, *source, *reason),
                 EventKind::Abort { source, reason } => describe_abort(*source, *reason),
                 EventKind::Dimse(m) => {
-                    let mut s = format!("pc {} id {:?}", m.pc_id, m.message_id.or(m.responds_to));
+                    let mut s = format!(
+                        "pc {} id {:?}",
+                        m.pc_id,
+                        if m.op.is_response() {
+                            m.responds_to.or(m.message_id)
+                        } else {
+                            m.message_id.or(m.responds_to)
+                        }
+                    );
                     if let Some(code) = m.status {
                         s += &format!(" {}", describe_status(m.op, code).text);
                     }

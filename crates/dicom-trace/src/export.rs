@@ -429,9 +429,11 @@ pub fn association_report(store: &TraceStore, conn: ConnectionId) -> String {
             ev.kind.label()
         );
         if let EventKind::Dimse(m) = &ev.kind {
-            match (m.message_id, m.responds_to) {
-                (Some(id), _) => line += &format!(" id={id}"),
-                (None, Some(id)) => line += &format!(" re={id}"),
+            // A response is identified by the request it answers, even
+            // when it also carries a Message ID of its own.
+            match (m.op.is_response(), m.message_id, m.responds_to) {
+                (true, _, Some(id)) | (false, None, Some(id)) => line += &format!(" re={id}"),
+                (_, Some(id), _) => line += &format!(" id={id}"),
                 _ => {}
             }
             if let Some(code) = m.status {
