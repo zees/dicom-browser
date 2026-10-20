@@ -231,8 +231,9 @@ impl LiveState {
             } else {
                 ui.label(RichText::new("●").color(ui.visuals().error_fg_color));
                 let (dev, filter) = self.running_on.clone().unwrap_or_default();
-                ui.label(RichText::new(format!("Capturing on {dev}")).strong());
-                ui.label(RichText::new(filter).monospace().weak());
+                // The BPF filter only as a tooltip: inline, its width pins the panel.
+                ui.label(RichText::new(format!("Capturing on {dev}")).strong())
+                    .on_hover_text(RichText::new(filter).monospace());
             }
             if ui.button("⏹ Stop").clicked() {
                 action = Some(TraceAction::StopLive);
