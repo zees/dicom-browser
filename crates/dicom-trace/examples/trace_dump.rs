@@ -84,6 +84,16 @@ fn live(args: &[String]) -> TraceStore {
 
 fn print(store: &TraceStore) {
     println!("{:?}", store.pipeline_stats());
+    for (g, s) in store.web_studies().iter().enumerate() {
+        let conns: Vec<String> = s.connections.iter().map(|c| format!("#{}", c.0)).collect();
+        println!(
+            "study {}: {} requests, {} failed, connections {}",
+            store.web_study_label(g),
+            s.requests,
+            s.failed,
+            conns.join(" ")
+        );
+    }
     for conn in store.connections() {
         let state = conn
             .association()

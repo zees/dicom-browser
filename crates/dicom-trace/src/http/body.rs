@@ -14,7 +14,8 @@ use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 
 use crate::dimse::{SUMMARY_TAGS, obj_str};
 use crate::model::{
-    BodyContent, BodyPart, DatasetRef, DatasetStorage, HttpBody, StowInstance, StowOutcome, header,
+    BodyContent, BodyPart, DatasetRef, DatasetStorage, HttpBody, StowInstance, StowOutcome,
+    StudySeen, header,
 };
 use crate::spill::Spill;
 
@@ -241,6 +242,79 @@ pub(crate) fn parse_dicom_json(json: &[u8]) -> Result<Vec<InMemDicomObject>, Str
         .collect()
 }
 
+/// The studies a decoded body names: from DICOM JSON datasets (QIDO-RS
+/// results, metadata) and from instances.
+pub(crate) fn studies_of(body: &HttpBody) -> Vec<StudySeen> {
+    let mut out: Vec<StudySeen> = Vec::new();
+    let mut add = |seen: StudySeen| {
+        if seen.study_uid.is_empty() {
+            return;
+        }
+        match out.iter_mut().find(|s| s.study_uid == seen.study_uid) {
+            Some(s) => s.merge(&seen),
+            None => out.push(seen),
+        }
+    };
+    if let BodyContent::DicomJson { json, .. } = &body.content
+        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(json)
+    {
+        let datasets = match &v {
+            serde_json::Value::Array(items) => items.iter().collect(),
+            o => vec![o],
+        };
+        for d in datasets {
+            let values = |tag: &str| -> Vec<&serde_json::Value> {
+                d.get(tag)
+                    .and_then(|e| e.get("Value"))
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().collect())
+                    .unwrap_or_default()
+            };
+            let text = |tag: &str| {
+                values(tag)
+                    .first()
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            };
+            let name = values("00100010")
+                .first()
+                .and_then(|v| v.get("Alphabetic"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            add(StudySeen {
+                study_uid: text("0020000D").unwrap_or_default(),
+                patient_name: name,
+                patient_id: text("00100020"),
+                modalities: ["00080061", "00080060"]
+                    .iter()
+                    .flat_map(|t| values(t))
+                    .filter_map(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            });
+        }
+    }
+    for d in body.instances() {
+        let summary = |tag: Tag| {
+            d.summary
+                .iter()
+                .find(|(t, _)| *t == tag)
+                .map(|(_, v)| v.clone())
+        };
+        add(StudySeen {
+            study_uid: summary(Tag(0x0020, 0x000D)).unwrap_or_default(),
+            patient_name: summary(Tag(0x0010, 0x0010)),
+            patient_id: summary(Tag(0x0010, 0x0020)),
+            modalities: summary(Tag(0x0008, 0x0060)).into_iter().collect(),
+        });
+    }
+    out
+}
+
 /// The Referenced / Failed SOP Sequences of a STOW-RS response.
 pub(crate) fn stow_outcome(content: &BodyContent) -> Option<StowOutcome> {
     let obj = content.dicom_json()?.ok()?.into_iter().next()?;
@@ -437,6 +511,7 @@ impl Multipart {
                 len,
                 content,
                 problem: problem.or(decode_problem),
+                studies: Vec::new(),
             },
         });
     }

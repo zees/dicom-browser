@@ -10,7 +10,9 @@ use common::*;
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_object::meta::FileMetaTableBuilder;
 use dicom_trace::describe::{StatusCategory, describe_http_response};
-use dicom_trace::export::{captured_instances, connection_report, query_results_csv};
+use dicom_trace::export::{
+    Scope, captured_instances, connection_report, query_results_csv, study_report,
+};
 use dicom_trace::{
     BodyContent, DatasetStorage, EventKind, HttpRequest, HttpResponse, Operation, Protocol,
     QueryLevel, TraceConfig, TraceStore, WadoKind, WebService,
@@ -76,6 +78,7 @@ fn part10(uid: &str, pixels: usize) -> Vec<u8> {
         (Tag(0x0008, 0x0016), VR::UI, CT_STORAGE),
         (Tag(0x0008, 0x0018), VR::UI, uid),
         (Tag(0x0010, 0x0020), VR::LO, "PAT9"),
+        (Tag(0x0020, 0x000D), VR::UI, "1.2.99"),
     ]);
     o.put(DataElement::new(
         Tag(0x0009, 0x0010),
@@ -210,7 +213,7 @@ fn qido_with_chunked_dicom_json() {
     assert_eq!(tx.final_category, Some(StatusCategory::Success));
     assert!(tx.rtt.is_some());
 
-    let csv = query_results_csv(&store, None);
+    let csv = query_results_csv(&store, Scope::All);
     let lines: Vec<&str> = csv.lines().collect();
     assert_eq!(lines.len(), 3, "{csv}");
     assert!(lines[0].contains("PatientID (0010,0020)"));
@@ -367,7 +370,7 @@ fn stow_multipart_with_continue_and_partial_failure() {
         StatusCategory::Warning
     );
 
-    let captured = captured_instances(&store, None);
+    let captured = captured_instances(&store, Scope::All);
     let uids: Vec<_> = captured
         .iter()
         .filter_map(|c| c.sop_instance.as_deref())
@@ -387,6 +390,14 @@ fn stow_multipart_with_continue_and_partial_failure() {
 
     let report = connection_report(&store, store.connections()[0].meta.id);
     assert!(report.contains("failed: 1.2.3.2"), "{report}");
+
+    // Filed under the study the instances belong to, the early 100
+    // Continue included.
+    let studies = store.web_studies();
+    assert_eq!(studies.len(), 1);
+    assert_eq!(studies[0].study_uid.as_deref(), Some("1.2.99"));
+    assert_eq!((studies[0].events.len(), studies[0].warnings), (3, 1));
+    assert_eq!(store.web_study_label(0), "PAT9");
 }
 
 #[test]
@@ -603,4 +614,101 @@ fn http_on_any_port_and_plain_requests() {
     assert_eq!(info.category, StatusCategory::Failure);
     assert_eq!(store.stats().failures, 1);
     assert_eq!(store.connections()[0].stats.failed, 1);
+}
+
+/// The browser's DICOMweb client retrieves a series over parallel
+/// connections and reuses them for another study: the store files the
+/// traffic by study, labelled with the patient a QIDO-RS result named.
+#[test]
+fn traffic_is_filed_by_study_across_connections() {
+    let mut cap = Capture::new();
+    let mut a = Conn::new(50_200, PORT);
+    let mut b = Conn::new(50_201, PORT);
+    a.handshake(&mut cap);
+    b.handshake(&mut cap);
+    let study_json = r#"[{"0020000D":{"vr":"UI","Value":["1.2.7"]},"00100010":{"vr":"PN","Value":[{"Alphabetic":"Doe^Jane"}]},"00100020":{"vr":"LO","Value":["P7"]},"00080061":{"vr":"CS","Value":["CT","RTSTRUCT"]}}]"#;
+    let json = [("Content-Type", "application/dicom+json")];
+    a.send(
+        &mut cap,
+        true,
+        &request("GET", "/rs/studies?PatientID=P7", &[], b""),
+    );
+    a.send(
+        &mut cap,
+        false,
+        &response("200 OK", &json, study_json.as_bytes()),
+    );
+    // Two instances of study 1.2.7 at once, one per connection.
+    let wado = |uid: &str| {
+        response(
+            "200 OK",
+            &[(
+                "Content-Type",
+                "multipart/related; type=\"application/dicom\"; boundary=q",
+            )],
+            &multipart("q", &[&part10(uid, 100)]),
+        )
+    };
+    a.send(
+        &mut cap,
+        true,
+        &request(
+            "GET",
+            "/rs/studies/1.2.7/series/1.3/instances/1.4.1",
+            &[],
+            b"",
+        ),
+    );
+    b.send(
+        &mut cap,
+        true,
+        &request(
+            "GET",
+            "/rs/studies/1.2.7/series/1.3/instances/1.4.2",
+            &[],
+            b"",
+        ),
+    );
+    b.send(&mut cap, false, &wado("1.4.2"));
+    a.send(&mut cap, false, &wado("1.4.1"));
+    // Connection b, kept alive, then serves another study.
+    b.send(
+        &mut cap,
+        true,
+        &request("GET", "/rs/studies/9.9/series", &[], b""),
+    );
+    b.send(&mut cap, false, &response("404 Not Found", &[], b""));
+    a.fin(&mut cap);
+    b.fin(&mut cap);
+
+    let store = cap.decode();
+    let studies = store.web_studies();
+    assert_eq!(studies.len(), 3, "{studies:#?}");
+    let find = |uid: Option<&str>| {
+        studies
+            .iter()
+            .position(|s| s.study_uid.as_deref() == uid)
+            .unwrap()
+    };
+    let (search, s7, s9) = (find(None), find(Some("1.2.7")), find(Some("9.9")));
+    assert_eq!(store.web_study_label(search), "Searches and other requests");
+    assert_eq!(store.web_study_label(s7), "Doe^Jane (P7) · CT, RTSTRUCT");
+    assert_eq!(store.web_study_label(s9), "Study 9.9");
+    let s = &studies[s7];
+    assert_eq!((s.requests, s.events.len(), s.connections.len()), (2, 4, 2));
+    assert!(s.events.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!((studies[s9].requests, studies[s9].failed), (1, 1));
+    // Responses follow their request.
+    for e in &s.events {
+        assert_eq!(store.web_study_of(*e), Some(s7));
+    }
+    let instances = captured_instances(&store, Scope::Events(&s.events));
+    assert_eq!(instances.len(), 2);
+    let report = study_report(&store, s7);
+    assert!(report.contains("Doe^Jane (P7)"), "{report}");
+    assert!(
+        report.contains("[conn #1]") && report.contains("[conn #2]"),
+        "{report}"
+    );
+    assert!(report.contains("Summary: 2 requests, 0 failed"));
 }

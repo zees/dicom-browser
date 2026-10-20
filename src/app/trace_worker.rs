@@ -15,12 +15,12 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use dicom_trace::export::{
-    PacketSelector, captured_instances, connection_report, events_csv, export_pcapng,
-    query_results_csv, save_instances,
+    PacketSelector, captured_instances, events_csv, export_pcapng, query_results_csv,
+    save_instances,
 };
 use dicom_trace::{
-    ConnectionId, EventBatch, KnownPeer, LiveAvailability, LiveConfig, LiveSource, PcapFileSource,
-    Protocol, RecordingSource, TraceConfig, TraceHandle, TraceSession,
+    EventBatch, KnownPeer, LiveAvailability, LiveConfig, LiveSource, PcapFileSource, Protocol,
+    RecordingSource, TraceConfig, TraceHandle, TraceSession,
 };
 use rfd::FileDialog;
 
@@ -30,7 +30,9 @@ use super::temp_dir::TempDirGuard;
 use super::types::{TabContent, TabGroup, TabId, TaskResult, ViewerTabInit};
 use crate::backend::{StoreItem, StoreShardError};
 use crate::config::{AppSettings, Connection};
-use crate::ui::trace_view::{CapturedFile, ExportKind, SendTarget, TraceAction, TraceViewer};
+use crate::ui::trace_view::{
+    CapturedFile, ExportKind, ScopeData, Selection, SendTarget, TraceAction, TraceViewer, report,
+};
 
 /// A failed probe is repeated at most this often (Tools menu opened).
 const REPROBE_AFTER: Duration = Duration::from_secs(5);
@@ -419,7 +421,7 @@ impl DicomBrowserApp {
 
     /// *Export ▾* (plan-65 §8): asks where to, builds the text exports
     /// here (the store lives on this thread) and writes on a worker.
-    fn export_trace(&mut self, tab_id: TabId, kind: ExportKind, scope: Option<ConnectionId>) {
+    fn export_trace(&mut self, tab_id: TabId, kind: ExportKind, scope: Selection) {
         let Some(tab) = self.tab_by_id(tab_id) else {
             return;
         };
@@ -427,15 +429,16 @@ impl DicomBrowserApp {
             return;
         };
         let store = &viewer.store;
-        let conns = scope.map(|c| store.with_sub_associations(c));
+        let data = ScopeData::of(store, scope);
         let stem = viewer
             .source()
             .and_then(Path::file_stem)
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "live-capture".to_owned());
         let stem = match scope {
-            Some(c) => format!("{stem}-connection-{}", c.0),
-            None => stem,
+            Selection::All => stem,
+            Selection::Connection(c) => format!("{stem}-connection-{}", c.0),
+            Selection::Study(g) => format!("{stem}-study-{}", g + 1),
         };
         // Spilled instances and a live recording live in the spill
         // directory; the job keeps it until it is done.
@@ -461,9 +464,7 @@ impl DicomBrowserApp {
                         return;
                     }
                 };
-                let all: Vec<ConnectionId> =
-                    store.connections().iter().map(|c| c.meta.id).collect();
-                let selector = PacketSelector::new(store, conns.as_deref().unwrap_or(&all));
+                let selector = PacketSelector::new(store, &data.connections(store));
                 let Some(target) = FileDialog::new()
                     .set_file_name(format!("{stem}.pcapng"))
                     .add_filter("pcapng", &["pcapng"])
@@ -496,7 +497,7 @@ impl DicomBrowserApp {
                 }
             }
             ExportKind::QueryCsv => {
-                let text = query_results_csv(store, conns.as_deref());
+                let text = query_results_csv(store, data.scope());
                 if text.lines().count() <= 1 {
                     self.status = "No C-FIND or QIDO-RS matches to export".to_owned();
                     return;
@@ -506,16 +507,15 @@ impl DicomBrowserApp {
                 }
             }
             ExportKind::Report => {
-                let Some(conn) = scope else {
+                let Some(text) = report(store, scope) else {
                     return;
                 };
-                let text = connection_report(store, conn);
                 if let Some(write) = job(format!("{stem}-report"), "txt", text) {
                     self.spawn_trace_job(write);
                 }
             }
             ExportKind::Instances => {
-                let instances = captured_instances(store, conns.as_deref());
+                let instances = captured_instances(store, data.scope());
                 let Some(dir) = FileDialog::new().pick_folder() else {
                     return;
                 };

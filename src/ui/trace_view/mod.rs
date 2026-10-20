@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use dicom_trace::describe::StatusCategory;
+use dicom_trace::export::Scope;
 use dicom_trace::stats::TraceStatistics;
 use dicom_trace::{
     Budget, ConnectionId, EventBatch, EventId, EventKind, KnownPeer, LiveAvailability, LiveConfig,
@@ -42,11 +43,10 @@ pub enum TraceAction {
     StopLive,
     /// Check again whether libpcap/Npcap and capture rights are there.
     Reprobe,
-    /// Export part of the trace (plan-65 §8). `scope` is the connection
-    /// the user selected (`None` = all).
+    /// Export part of the trace (plan-65 §8): what the list has selected.
     Export {
         kind: ExportKind,
-        scope: Option<ConnectionId>,
+        scope: Selection,
     },
     /// Send captured instances to a configured connection.
     SendInstances {
@@ -98,6 +98,90 @@ pub struct SendTarget {
     pub connection: Connection,
 }
 
+/// What the list has selected; the table shows its events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Selection {
+    #[default]
+    All,
+    /// An association (with its C-MOVE sub-associations for exports) or
+    /// an HTTP connection.
+    Connection(ConnectionId),
+    /// The HTTP traffic of one study (index into `TraceStore::web_studies`).
+    Study(usize),
+}
+
+/// How the list shows HTTP traffic: by study across connections (a
+/// DICOMweb client spreads one study over parallel connections and reuses
+/// them for others), or by TCP connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum HttpGrouping {
+    #[default]
+    Study,
+    Connection,
+}
+
+/// The data an export of a [`Selection`] covers.
+pub enum ScopeData {
+    All,
+    Connections(Vec<ConnectionId>),
+    /// A study's events, and the connections that carried them.
+    Study(Vec<EventId>, Vec<ConnectionId>),
+}
+
+impl ScopeData {
+    pub fn of(store: &TraceStore, sel: Selection) -> Self {
+        match sel {
+            Selection::All => ScopeData::All,
+            Selection::Connection(c) => ScopeData::Connections(store.with_sub_associations(c)),
+            Selection::Study(g) => match store.web_studies().get(g) {
+                Some(s) => ScopeData::Study(s.events.clone(), s.connections.clone()),
+                None => ScopeData::Study(Vec::new(), Vec::new()),
+            },
+        }
+    }
+
+    pub fn scope(&self) -> Scope<'_> {
+        match self {
+            ScopeData::All => Scope::All,
+            ScopeData::Connections(c) => Scope::Connections(c),
+            ScopeData::Study(e, _) => Scope::Events(e),
+        }
+    }
+
+    /// The connections whose packets an export takes.
+    pub fn connections(&self, store: &TraceStore) -> Vec<ConnectionId> {
+        match self {
+            ScopeData::All => store.connections().iter().map(|c| c.meta.id).collect(),
+            ScopeData::Connections(c) | ScopeData::Study(_, c) => c.clone(),
+        }
+    }
+}
+
+/// `#3 SCU → SCP and 2 C-MOVE sub-associations`, a study's label, or
+/// *All connections*.
+pub fn selection_label(store: &TraceStore, sel: Selection) -> String {
+    match sel {
+        Selection::All => "All connections".to_owned(),
+        Selection::Connection(c) => {
+            let label = store
+                .connection(c)
+                .map(|c| c.label())
+                .unwrap_or_else(|| format!("#{}", c.0));
+            match store.with_sub_associations(c).len() {
+                n if n > 1 => format!("{label} and {} C-MOVE sub-associations", n - 1),
+                _ => label,
+            }
+        }
+        Selection::Study(g) => {
+            let n = store
+                .web_studies()
+                .get(g)
+                .map_or(0, |s| s.connections.len());
+            format!("{} (over {n} connections)", store.web_study_label(g))
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Central {
     Events,
@@ -112,7 +196,7 @@ enum Source {
 /// What the cached filtered index was built from.
 #[derive(Clone, PartialEq)]
 struct IndexKey {
-    connection: Option<ConnectionId>,
+    selection: Selection,
     filter: String,
     failures_only: bool,
 }
@@ -120,14 +204,16 @@ struct IndexKey {
 pub struct TraceViewer {
     pub store: TraceStore,
     source: Source,
-    selected_connection: Option<ConnectionId>,
+    selection: Selection,
+    grouping: HttpGrouping,
     selected_event: Option<EventId>,
     filter: String,
     failures_only: bool,
     /// Events shown in the table, in order.
     index: Vec<EventId>,
     index_key: Option<IndexKey>,
-    /// Events of the store already considered for `index`.
+    /// Events of the store (or of the selected study) already considered
+    /// for `index`.
     indexed_upto: usize,
     scroll_to_selected: bool,
     detail: DetailState,
@@ -162,7 +248,8 @@ impl TraceViewer {
         Self {
             store: TraceStore::new(Budget::default()),
             source,
-            selected_connection: None,
+            selection: Selection::All,
+            grouping: HttpGrouping::Study,
             selected_event: None,
             filter: String::new(),
             failures_only: false,
@@ -243,7 +330,7 @@ impl TraceViewer {
     /// Clears the trace for a new capture.
     pub fn reset(&mut self) {
         self.store = TraceStore::new(Budget::default());
-        self.selected_connection = None;
+        self.selection = Selection::All;
         self.selected_event = None;
         self.index.clear();
         self.index_key = None;
@@ -279,11 +366,19 @@ impl TraceViewer {
             .min_size(220.0)
             .default_size(340.0)
             .show(ui, |ui| {
-                if let Some(conn) =
-                    sidebar::show(ui, &self.store, &self.peers, self.selected_connection)
-                {
-                    self.selected_connection = conn;
+                let grouping = self.grouping;
+                let picked = sidebar::show(
+                    ui,
+                    &self.store,
+                    &self.peers,
+                    self.selection,
+                    &mut self.grouping,
+                );
+                if let Some(sel) = picked {
+                    self.selection = sel;
                     self.scroll_to_selected = true;
+                } else if self.grouping != grouping && self.selection_hidden() {
+                    self.selection = Selection::All;
                 }
             });
         egui::Panel::bottom("trace_detail")
@@ -316,7 +411,10 @@ impl TraceViewer {
                 })
                 .inner;
             if let Some(conn) = picked {
-                self.selected_connection = Some(conn);
+                self.selection = Selection::Connection(conn);
+                if self.selection_hidden() {
+                    self.grouping = HttpGrouping::Connection;
+                }
                 self.central = Central::Events;
             }
             return action;
@@ -335,7 +433,7 @@ impl TraceViewer {
                             &self.store,
                             &self.index,
                             self.selected_event,
-                            self.selected_connection.is_none(),
+                            !matches!(self.selection, Selection::Connection(_)),
                             std::mem::take(&mut self.scroll_to_selected),
                             follow,
                         )
@@ -349,13 +447,37 @@ impl TraceViewer {
         action
     }
 
+    /// The selection has no entry in the list as it is grouped now (an
+    /// HTTP connection while grouped by study, or the reverse).
+    fn selection_hidden(&self) -> bool {
+        let http = |c: ConnectionId| {
+            self.store
+                .connection(c)
+                .is_some_and(|c| c.meta.protocol == dicom_trace::Protocol::Http)
+        };
+        match (self.selection, self.grouping) {
+            (Selection::Connection(c), HttpGrouping::Study) => http(c),
+            (Selection::Study(_), HttpGrouping::Connection) => true,
+            _ => false,
+        }
+    }
+
     /// Selects an event, widening the view if the filter hides it.
     fn select_event(&mut self, id: EventId) {
         let Some(ev) = self.store.event(id) else {
             return;
         };
-        if self.selected_connection.is_some_and(|c| c != ev.connection) {
-            self.selected_connection = Some(ev.connection);
+        let study = self.store.web_study_of(id);
+        let shown = match self.selection {
+            Selection::All => true,
+            Selection::Connection(c) => c == ev.connection,
+            Selection::Study(g) => study == Some(g),
+        };
+        if !shown {
+            self.selection = match (study, self.grouping) {
+                (Some(g), HttpGrouping::Study) => Selection::Study(g),
+                _ => Selection::Connection(ev.connection),
+            };
         }
         self.selected_event = Some(id);
         self.refresh_index();
@@ -463,29 +585,23 @@ impl TraceViewer {
         action
     }
 
-    /// *Export ▾*: everything is scoped to the selected connection (with
-    /// its C-MOVE sub-associations) or to all of them.
+    /// *Export ▾*: everything is scoped to the selection: an association
+    /// (with its C-MOVE sub-associations), an HTTP connection, a study, or
+    /// all of them.
     fn export_menu(&self, ui: &mut egui::Ui) -> Option<TraceAction> {
-        let scope = self.selected_connection;
-        let conns = scope.map(|c| self.store.with_sub_associations(c));
-        let label = |c: ConnectionId| {
-            self.store
-                .connection(c)
-                .map(|c| c.label())
-                .unwrap_or_else(|| format!("#{}", c.0))
-        };
-        let scope_text = match (scope, conns.as_ref().map(Vec::len)) {
-            (Some(c), Some(n)) if n > 1 => {
-                format!("{} and {} C-MOVE sub-associations", label(c), n - 1)
-            }
-            (Some(c), _) => label(c),
-            (None, _) => "All connections".to_owned(),
-        };
-        ui.label(RichText::new(scope_text).weak());
+        let scope = self.selection;
+        let data = ScopeData::of(&self.store, scope);
+        ui.label(RichText::new(selection_label(&self.store, scope)).weak());
         let mut kind = None;
+        let packets_hint = match scope {
+            Selection::Study(_) => {
+                "Every packet of the connections that carried this study (they may carry other studies too)"
+            }
+            _ => "The captured packets of these connections, for Wireshark or a ticket",
+        };
         if ui
             .button("Packets (pcapng)…")
-            .on_hover_text("The captured packets of these connections, for Wireshark or a ticket")
+            .on_hover_text(packets_hint)
             .clicked()
         {
             kind = Some(ExportKind::Packets);
@@ -507,7 +623,7 @@ impl TraceViewer {
         {
             kind = Some(ExportKind::QueryCsv);
         }
-        let instances = dicom_trace::export::captured_instances(&self.store, conns.as_deref());
+        let instances = dicom_trace::export::captured_instances(&self.store, data.scope());
         if ui
             .add_enabled(
                 !instances.is_empty(),
@@ -532,9 +648,10 @@ impl TraceViewer {
             });
         }
         ui.separator();
-        let no_selection = "Select a connection in the list first";
+        let no_selection = "Select a connection or study in the list first";
+        let selected = scope != Selection::All;
         if ui
-            .add_enabled(scope.is_some(), egui::Button::new("Connection report…"))
+            .add_enabled(selected, egui::Button::new("Report…"))
             .on_disabled_hover_text(no_selection)
             .on_hover_text(
                 "Negotiation (DICOM) and every operation with its status as text, for a ticket",
@@ -544,13 +661,12 @@ impl TraceViewer {
             kind = Some(ExportKind::Report);
         }
         if ui
-            .add_enabled(scope.is_some(), egui::Button::new("Copy connection report"))
+            .add_enabled(selected, egui::Button::new("Copy report"))
             .on_disabled_hover_text(no_selection)
             .clicked()
-            && let Some(c) = scope
+            && let Some(text) = report(&self.store, scope)
         {
-            ui.ctx()
-                .copy_text(dicom_trace::export::connection_report(&self.store, c));
+            ui.ctx().copy_text(text);
             ui.close();
         }
         let kind = kind?;
@@ -562,7 +678,7 @@ impl TraceViewer {
     /// changed, extended with new events otherwise.
     fn refresh_index(&mut self) {
         let key = IndexKey {
-            connection: self.selected_connection,
+            selection: self.selection,
             filter: self.filter.trim().to_lowercase(),
             failures_only: self.failures_only,
         };
@@ -571,18 +687,39 @@ impl TraceViewer {
             self.indexed_upto = 0;
             self.index_key = Some(key.clone());
         }
-        let events = self.store.events();
+        let store = &self.store;
+        let keep = |ev: &TraceEvent| {
+            (!key.failures_only || is_failure(ev))
+                && (key.filter.is_empty() || matches_filter(store, ev, &key.filter))
+        };
+        if let Selection::Study(g) = key.selection {
+            // A study's list can gain an event in the middle (a response
+            // decoded before its request completed): rebuilt when it grows.
+            let events = store
+                .web_studies()
+                .get(g)
+                .map(|s| s.events.as_slice())
+                .unwrap_or_default();
+            if events.len() != self.indexed_upto {
+                self.index = events
+                    .iter()
+                    .filter(|id| store.event(**id).is_some_and(keep))
+                    .copied()
+                    .collect();
+                self.indexed_upto = events.len();
+            }
+            return;
+        }
+        let events = store.events();
         for ev in &events[self.indexed_upto..] {
-            if key.connection.is_some_and(|c| c != ev.connection) {
+            if let Selection::Connection(c) = key.selection
+                && c != ev.connection
+            {
                 continue;
             }
-            if key.failures_only && !is_failure(ev) {
-                continue;
+            if keep(ev) {
+                self.index.push(ev.id);
             }
-            if !key.filter.is_empty() && !matches_filter(&self.store, ev, &key.filter) {
-                continue;
-            }
-            self.index.push(ev.id);
         }
         self.indexed_upto = events.len();
     }
@@ -660,6 +797,15 @@ fn matches_filter(store: &TraceStore, ev: &TraceEvent, needle: &str) -> bool {
                 })
         }
         _ => false,
+    }
+}
+
+/// The text report of a connection or study; `None` for everything.
+pub fn report(store: &TraceStore, sel: Selection) -> Option<String> {
+    match sel {
+        Selection::All => None,
+        Selection::Connection(c) => Some(dicom_trace::export::connection_report(store, c)),
+        Selection::Study(g) => Some(dicom_trace::export::study_report(store, g)),
     }
 }
 

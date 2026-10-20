@@ -6,13 +6,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::describe::{StatusCategory, describe_http_response, describe_status};
 use crate::model::{
     AssociateAc, AssociateRq, ConnectionId, ConnectionMeta, DatasetStorage, DimseMessage, DimseOp,
     Direction, EventBatch, EventId, EventKind, HttpBody, HttpRequest, HttpResponse,
-    NegotiatedContext, Operation, PipelineStats, Protocol, TraceEvent, header,
+    NegotiatedContext, Operation, PipelineStats, Protocol, StudySeen, TraceEvent, header,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -188,6 +188,29 @@ pub struct Negotiation<'a> {
     pub rows: Vec<NegotiatedContext>,
 }
 
+/// The HTTP traffic of one study, across every connection that carried it:
+/// a DICOMweb client opens connections in parallel and reuses them for
+/// other studies, so for HTTP the study, not the connection, is what the
+/// user looks for.
+#[derive(Debug, Clone)]
+pub struct WebStudy {
+    /// From the request path, or the request body (STOW-RS); `None`
+    /// collects requests naming no study
+    /// (searches, other HTTP) and responses whose request is not captured.
+    pub study_uid: Option<String>,
+    /// Requests, their responses, and capture gaps / protocol errors of the
+    /// connections while they carried this study; in event order.
+    pub events: Vec<EventId>,
+    /// In order of first use.
+    pub connections: Vec<ConnectionId>,
+    pub requests: usize,
+    pub failed: usize,
+    pub warnings: usize,
+    /// A capture gap hit one of its exchanges.
+    pub desynced: bool,
+    pub first_seen: SystemTime,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StoreStats {
     pub failures: usize,
@@ -216,6 +239,14 @@ pub struct TraceStore {
     /// HTTP responses decoded before their request completed (a server
     /// answering an upload early), by (connection, position).
     http_early: HashMap<(ConnectionId, u32), Vec<EventId>>,
+    web_studies: Vec<WebStudy>,
+    web_study_index: HashMap<Option<String>, usize>,
+    /// Parallel to `events`.
+    event_web_study: Vec<Option<usize>>,
+    /// The study of each HTTP connection's latest request.
+    conn_web_study: HashMap<ConnectionId, usize>,
+    /// What the bodies tell about each study (patient, modalities).
+    study_info: HashMap<String, StudySeen>,
     pipeline: PipelineStats,
     stats: StoreStats,
     budget: Budget,
@@ -400,6 +431,139 @@ impl TraceStore {
             }
         }
         self.event_tx.push(tx);
+        let study = self.index_web_study(ev, tx);
+        self.event_web_study.push(study);
+    }
+
+    /// Files an HTTP event under its study (plan-65 §16): a request by the
+    /// study in its path, a response with its request, a gap or protocol
+    /// error with the connection's latest request.
+    fn index_web_study(&mut self, ev: &TraceEvent, tx: Option<TxId>) -> Option<usize> {
+        let bodies = match &ev.kind {
+            EventKind::HttpRequest(r) => vec![&r.body],
+            EventKind::HttpResponse(r) => vec![&r.body],
+            _ => Vec::new(),
+        };
+        for seen in bodies.iter().flat_map(|b| &b.studies) {
+            self.study_info
+                .entry(seen.study_uid.clone())
+                .and_modify(|s| s.merge(seen))
+                .or_insert_with(|| seen.clone());
+        }
+        let g = match &ev.kind {
+            EventKind::HttpRequest(r) => {
+                // The path's study, else the one study the body names (a
+                // STOW-RS to `…/studies`).
+                let uid = r
+                    .resource
+                    .study
+                    .clone()
+                    .or_else(|| match r.body.studies.as_slice() {
+                        [one] => Some(one.study_uid.clone()),
+                        _ => None,
+                    });
+                let g = self.web_study(uid, ev.ts);
+                self.web_studies[g].requests += 1;
+                self.conn_web_study.insert(ev.connection, g);
+                // Responses that arrived before the request completed.
+                let early: Vec<EventId> = tx
+                    .map(|t| self.transactions[t.0].responses.clone())
+                    .unwrap_or_default();
+                for id in early {
+                    self.event_web_study[id.0 as usize] = Some(g);
+                    if let Some(EventKind::HttpResponse(resp)) =
+                        self.events.get(id.0 as usize).map(|e| &e.kind)
+                    {
+                        let resp = resp.clone();
+                        self.file_response(g, id, ev.connection, &resp);
+                    }
+                }
+                g
+            }
+            EventKind::HttpResponse(r) => {
+                let g = match tx {
+                    Some(t) => {
+                        let request = self.transactions[t.0].request;
+                        self.event_web_study[request.0 as usize]?
+                    }
+                    // Its request is still being received: filed then.
+                    None if r
+                        .seq
+                        .is_some_and(|s| self.http_early.contains_key(&(ev.connection, s))) =>
+                    {
+                        return None;
+                    }
+                    // No request captured: the study the body names, if one.
+                    None => {
+                        let uid = match r.body.studies.as_slice() {
+                            [one] => Some(one.study_uid.clone()),
+                            _ => None,
+                        };
+                        self.web_study(uid, ev.ts)
+                    }
+                };
+                self.file_response(g, ev.id, ev.connection, r);
+                return Some(g);
+            }
+            EventKind::Desync { .. } | EventKind::ProtocolError { .. }
+                if self
+                    .connection(ev.connection)
+                    .is_some_and(|c| c.meta.protocol == Protocol::Http) =>
+            {
+                let g = match self.conn_web_study.get(&ev.connection) {
+                    Some(&g) => g,
+                    None => self.web_study(None, ev.ts),
+                };
+                if matches!(ev.kind, EventKind::Desync { .. }) {
+                    self.web_studies[g].desynced = true;
+                }
+                g
+            }
+            _ => return None,
+        };
+        let s = &mut self.web_studies[g];
+        s.events.push(ev.id);
+        if !s.connections.contains(&ev.connection) {
+            s.connections.push(ev.connection);
+        }
+        Some(g)
+    }
+
+    fn web_study(&mut self, uid: Option<String>, ts: SystemTime) -> usize {
+        if let Some(&g) = self.web_study_index.get(&uid) {
+            return g;
+        }
+        let g = self.web_studies.len();
+        self.web_study_index.insert(uid.clone(), g);
+        self.web_studies.push(WebStudy {
+            study_uid: uid,
+            events: Vec::new(),
+            connections: Vec::new(),
+            requests: 0,
+            failed: 0,
+            warnings: 0,
+            desynced: false,
+            first_seen: ts,
+        });
+        g
+    }
+
+    /// Adds a response to a study, keeping event order (an early response
+    /// is filed after later events).
+    fn file_response(&mut self, g: usize, id: EventId, conn: ConnectionId, r: &HttpResponse) {
+        let s = &mut self.web_studies[g];
+        let at = s.events.partition_point(|e| *e < id);
+        s.events.insert(at, id);
+        if !s.connections.contains(&conn) {
+            s.connections.push(conn);
+        }
+        if !r.is_interim() {
+            match describe_http_response(r).category {
+                StatusCategory::Failure => s.failed += 1,
+                StatusCategory::Warning => s.warnings += 1,
+                _ => {}
+            }
+        }
     }
 
     /// DICOMweb instances written to the spill directory count against the
@@ -763,6 +927,46 @@ impl TraceStore {
     pub fn transaction_of(&self, event: EventId) -> Option<&Transaction> {
         let tx = (*self.event_tx.get(event.0 as usize)?)?;
         self.transactions.get(tx.0)
+    }
+
+    /// HTTP traffic by study, in order of first appearance.
+    pub fn web_studies(&self) -> &[WebStudy] {
+        &self.web_studies
+    }
+
+    /// The study an HTTP event is filed under (index into
+    /// [`Self::web_studies`]).
+    pub fn web_study_of(&self, event: EventId) -> Option<usize> {
+        *self.event_web_study.get(event.0 as usize)?
+    }
+
+    /// What the captured bodies say about a study.
+    pub fn study_info(&self, uid: &str) -> Option<&StudySeen> {
+        self.study_info.get(uid)
+    }
+
+    /// `Halcyon^Schulung (HAL1) · CT, RTSTRUCT`, the study UID when no body
+    /// named the patient, or *Searches and other requests*.
+    pub fn web_study_label(&self, i: usize) -> String {
+        let Some(s) = self.web_studies.get(i) else {
+            return String::new();
+        };
+        let Some(uid) = &s.study_uid else {
+            return "Searches and other requests".to_owned();
+        };
+        let Some(info) = self.study_info(uid) else {
+            return format!("Study {uid}");
+        };
+        let mut label = match (&info.patient_name, &info.patient_id) {
+            (Some(n), Some(id)) => format!("{} ({id})", n.trim_end_matches('^')),
+            (Some(n), None) => n.trim_end_matches('^').to_owned(),
+            (None, Some(id)) => id.clone(),
+            (None, None) => format!("Study {uid}"),
+        };
+        if !info.modalities.is_empty() {
+            label += &format!(" · {}", info.modalities.join(", "));
+        }
+        label
     }
 
     pub fn pipeline_stats(&self) -> &PipelineStats {

@@ -587,6 +587,36 @@ pub struct HttpBody {
     pub content: BodyContent,
     /// Incomplete (capture gap, connection closed) or not decodable.
     pub problem: Option<String>,
+    /// Studies the body names (DICOM JSON datasets, instances), with the
+    /// patient where it says, for labelling the trace by study.
+    pub studies: Vec<StudySeen>,
+}
+
+/// A study a body names, as far as it tells.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StudySeen {
+    pub study_uid: String,
+    pub patient_name: Option<String>,
+    pub patient_id: Option<String>,
+    /// Modality, or Modalities in Study.
+    pub modalities: Vec<String>,
+}
+
+impl StudySeen {
+    /// Fills what `self` lacks from `other` (the same study).
+    pub fn merge(&mut self, other: &StudySeen) {
+        if self.patient_name.is_none() {
+            self.patient_name.clone_from(&other.patient_name);
+        }
+        if self.patient_id.is_none() {
+            self.patient_id.clone_from(&other.patient_id);
+        }
+        for m in &other.modalities {
+            if !self.modalities.contains(m) {
+                self.modalities.push(m.clone());
+            }
+        }
+    }
 }
 
 impl HttpBody {

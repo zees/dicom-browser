@@ -40,5 +40,5 @@ pub use source::{
 };
 pub use store::{
     Association, AssociationState, Budget, Connection, ConnectionBody, HttpSession, MoveLink,
-    Negotiation, TraceStore, Transaction, TxId,
+    Negotiation, TraceStore, Transaction, TxId, WebStudy,
 };

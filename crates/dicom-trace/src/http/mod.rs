@@ -542,7 +542,8 @@ impl HttpDissector {
         if msg.switches_protocol {
             self.upgraded = true;
         }
-        let body = body_of(&mut msg, spill);
+        let mut body = body_of(&mut msg, spill);
+        body.studies = body::studies_of(&body);
         let kind = match msg.head {
             Head::Request {
                 seq,
@@ -732,6 +733,7 @@ fn body_of(msg: &mut Partial, spill: &mut Option<Spill>) -> HttpBody {
         len: msg.wire_len,
         content: BodyContent::Empty,
         problem: msg.problem.clone(),
+        studies: Vec::new(),
     };
     let sink = std::mem::replace(&mut msg.sink, Sink::Discard);
     match sink {

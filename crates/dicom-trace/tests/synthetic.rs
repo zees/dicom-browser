@@ -660,7 +660,7 @@ fn recording_source_records_what_it_passes_on() {
 
 #[test]
 fn csv_exports_and_report() {
-    use dicom_trace::export::{connection_report, events_csv, query_results_csv};
+    use dicom_trace::export::{Scope, connection_report, events_csv, query_results_csv};
     let store = find_capture().decode();
     let ids: Vec<_> = store.events().iter().map(|e| e.id).collect();
     let csv = events_csv(&store, &ids);
@@ -670,7 +670,7 @@ fn csv_exports_and_report() {
     assert!(csv.contains("C-FIND-RQ"));
     assert!(csv.contains("Pending (FF00H)"));
 
-    let find = query_results_csv(&store, None);
+    let find = query_results_csv(&store, Scope::All);
     let lines: Vec<&str> = find.lines().collect();
     // Header and three matches; the final response has no dataset.
     assert_eq!(lines.len(), 4, "{find}");
@@ -715,7 +715,7 @@ fn statistics_per_operation_and_status() {
 
 #[test]
 fn instances_saved_to_a_folder() {
-    use dicom_trace::export::{captured_instances, save_instances};
+    use dicom_trace::export::{Scope, captured_instances, save_instances};
     let cap = move_capture(true);
     let out = tempfile::tempdir().unwrap();
     // In memory (no spill directory) and spilled.
@@ -729,9 +729,9 @@ fn instances_saved_to_a_folder() {
     ] {
         let store = cap.decode_with(cfg);
         let a = store.connections()[0].meta.id;
-        assert!(captured_instances(&store, Some(&[a])).is_empty());
+        assert!(captured_instances(&store, Scope::Connections(&[a])).is_empty());
         let scope = store.with_sub_associations(a);
-        let instances = captured_instances(&store, Some(&scope));
+        let instances = captured_instances(&store, Scope::Connections(&scope));
         assert_eq!(instances.len(), 1);
         let report = save_instances(&instances, out.path());
         assert!(report.failed.is_empty(), "{:?}", report.failed);

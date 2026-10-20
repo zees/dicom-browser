@@ -88,8 +88,10 @@ pub(super) fn show(
             });
             if show_association {
                 h.col(|ui| {
-                    ui.strong("Association");
-                });
+                    ui.strong("Connection");
+                })
+                .1
+                .on_hover_text("The association or HTTP connection that carried the event");
             }
             h.col(|ui| {
                 ui.strong("Operation");

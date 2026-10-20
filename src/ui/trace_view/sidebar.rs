@@ -1,33 +1,58 @@
-//! Connection list: one entry per association or HTTP connection, coloured
-//! by outcome, C-MOVE store sub-associations nested under the association
-//! of their C-MOVE, and tagged with the configured connection they reached.
+//! Connection list: one entry per association, coloured by outcome, C-MOVE
+//! store sub-associations nested under the association of their C-MOVE, and
+//! tagged with the configured connection they reached. HTTP traffic is
+//! listed by study (across the connections that carried it) or, toggled, by
+//! TCP connection.
 
 use std::collections::HashMap;
 
 use dicom_trace::peers::peer_name;
 use dicom_trace::{
-    AssociationState, CloseReason, Connection, ConnectionBody, ConnectionId, KnownPeer, TraceStore,
+    AssociationState, CloseReason, Connection, ConnectionBody, ConnectionId, KnownPeer, Protocol,
+    TraceStore,
 };
 use egui::{Color32, RichText};
 
-use super::clock;
+use super::{HttpGrouping, Selection, clock};
 
-/// Returns the new selection when the user picked an entry (`Some(None)` =
-/// all connections).
+/// Returns the new selection when the user picked an entry.
 pub(super) fn show(
     ui: &mut egui::Ui,
     store: &TraceStore,
     peers: &[KnownPeer],
-    selected: Option<ConnectionId>,
-) -> Option<Option<ConnectionId>> {
+    selection: Selection,
+    grouping: &mut HttpGrouping,
+) -> Option<Selection> {
     let mut pick = None;
+    let has_http = store
+        .connections()
+        .iter()
+        .any(|c| c.meta.protocol == Protocol::Http);
+    if has_http {
+        ui.horizontal(|ui| {
+            ui.label("HTTP by");
+            ui.selectable_value(grouping, HttpGrouping::Study, "Study")
+                .on_hover_text(
+                    "DICOMweb traffic of each study, across the connections that carried it",
+                );
+            ui.selectable_value(grouping, HttpGrouping::Connection, "Connection")
+                .on_hover_text(
+                    "Each TCP connection, for transport problems (resets, gaps, keep-alive)",
+                );
+        });
+        ui.separator();
+    }
+    let by_study = has_http && *grouping == HttpGrouping::Study;
     egui::ScrollArea::vertical()
         .id_salt("trace_assoc_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let all = format!("All connections ({} events)", store.events().len());
-            if ui.selectable_label(selected.is_none(), all).clicked() {
-                pick = Some(None);
+            if ui
+                .selectable_label(selection == Selection::All, all)
+                .clicked()
+            {
+                pick = Some(Selection::All);
             }
             ui.separator();
             if store.connections().is_empty() && store.finished() {
@@ -37,14 +62,118 @@ pub(super) fn show(
                         .color(ui.visuals().weak_text_color()),
                 );
             }
+            let selected = match selection {
+                Selection::Connection(c) => Some(c),
+                _ => None,
+            };
             for (i, depth) in tree_order(store) {
                 let conn = &store.connections()[i];
+                if by_study && conn.meta.protocol == Protocol::Http {
+                    continue;
+                }
                 if let Some(id) = entry(ui, store, peers, conn, depth, selected) {
-                    pick = Some(Some(id));
+                    pick = Some(Selection::Connection(id));
+                }
+            }
+            if by_study && !store.web_studies().is_empty() {
+                if store
+                    .connections()
+                    .iter()
+                    .any(|c| c.meta.protocol == Protocol::Dimse)
+                {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("DICOMweb").strong());
+                }
+                for g in 0..store.web_studies().len() {
+                    if study_entry(ui, store, peers, g, selection == Selection::Study(g)) {
+                        pick = Some(Selection::Study(g));
+                    }
                 }
             }
         });
     pick
+}
+
+/// One study's HTTP traffic; `true` when clicked.
+fn study_entry(
+    ui: &mut egui::Ui,
+    store: &TraceStore,
+    peers: &[KnownPeer],
+    g: usize,
+    selected: bool,
+) -> bool {
+    let s = &store.web_studies()[g];
+    let color = if s.desynced {
+        ui.visuals().warn_fg_color
+    } else {
+        ui.visuals().text_color()
+    };
+    let mut text = egui::text::LayoutJob::default();
+    text.wrap.max_width = ui.available_width();
+    text.wrap.break_anywhere = true;
+    let font = |size: f32| egui::FontId::proportional(size);
+    text.append(
+        &store.web_study_label(g),
+        0.0,
+        egui::TextFormat {
+            color,
+            font_id: font(13.0),
+            ..Default::default()
+        },
+    );
+    let tag = s
+        .connections
+        .first()
+        .and_then(|c| store.connection(*c))
+        .and_then(|c| peer_name(peers, c));
+    if let Some(tag) = tag {
+        text.append(
+            &format!("  [{tag}]"),
+            0.0,
+            egui::TextFormat {
+                color: ui.visuals().strong_text_color(),
+                font_id: font(12.0),
+                ..Default::default()
+            },
+        );
+    }
+    let failed = if s.failed > 0 {
+        format!(", {} failed", s.failed)
+    } else {
+        String::new()
+    };
+    text.append(
+        &format!(
+            "\n{} requests{failed} over {} connection{}  {}",
+            s.requests,
+            s.connections.len(),
+            if s.connections.len() == 1 { "" } else { "s" },
+            clock(s.first_seen)
+        ),
+        0.0,
+        egui::TextFormat {
+            color: ui.visuals().weak_text_color(),
+            font_id: font(11.0),
+            ..Default::default()
+        },
+    );
+    let conns: Vec<String> = s
+        .connections
+        .iter()
+        .filter_map(|c| store.connection(*c))
+        .map(|c| format!("{}  {} → {}", c.label(), c.meta.client, c.meta.server))
+        .collect();
+    let mut hover = match &s.study_uid {
+        Some(uid) => format!("Study Instance UID {uid}"),
+        None => "Requests that name no study (searches, other HTTP), and responses whose request is not in the capture".to_owned(),
+    };
+    if s.desynced {
+        hover += "\nPackets missing from the capture";
+    }
+    hover += &format!("\nConnections:\n{}", conns.join("\n"));
+    ui.selectable_label(selected, text)
+        .on_hover_text(hover)
+        .clicked()
 }
 
 /// Connection positions in display order with their nesting depth: each

@@ -900,6 +900,25 @@ and text bodies; DICOMweb instances get *Open in browser*, *Save as…* and
 connections they reached, and add their ports to the mid-stream ports and
 to the live capture's default ports (with 80, 8080, 8042).
 
+**HTTP is listed by study, not by connection.** The browser's DICOMweb
+client (`reqwest`, pooled keep-alive) sends every study's requests over the
+same few connections and opens extra ones in parallel for a series
+retrieve, so one TCP connection mixes patients and one study spans several
+connections. `TraceStore::web_studies()` therefore files HTTP traffic by
+study: a request by the study UID in its path (else the one study its body
+names, for STOW-RS to `…/studies`), a response with its request (an early
+one when its request arrives), a capture gap or protocol error with its
+connection's latest request; requests naming no study go to *Searches and
+other requests*. Labels come from what the bodies say (`HttpBody::studies`:
+patient name and ID, modalities from QIDO-RS results, metadata and
+instances). The list shows one entry per study (requests, failures, how many
+connections), with an *HTTP by Study | Connection* toggle (default Study)
+for transport problems; associations are unchanged. A selected study's
+table shows its events from all connections with a *Connection* column; the
+exports (`export::Scope::Events`, `study_report`) follow the selection, and
+its packet export takes the connections that carried it. Pairing stays per
+connection, as HTTP/1.1 requires.
+
 Decisions and differences from the text above:
 
 | § | Plan | Implemented | Why |

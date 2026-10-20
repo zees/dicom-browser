@@ -32,6 +32,26 @@ use crate::source::{Next, PacketSource, RawPacket, SourceError};
 use crate::stats::secs_between;
 use crate::store::{AssociationState, TraceStore};
 
+/// What part of the trace an export covers.
+#[derive(Debug, Clone, Copy)]
+pub enum Scope<'a> {
+    All,
+    /// These connections (an association with its C-MOVE sub-associations).
+    Connections(&'a [ConnectionId]),
+    /// These events, sorted (the HTTP traffic of one study).
+    Events(&'a [EventId]),
+}
+
+impl Scope<'_> {
+    pub fn contains(&self, ev: &TraceEvent) -> bool {
+        match self {
+            Scope::All => true,
+            Scope::Connections(c) => c.contains(&ev.connection),
+            Scope::Events(e) => e.binary_search(&ev.id).is_ok(),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CSV
 // ---------------------------------------------------------------------------
@@ -178,7 +198,7 @@ fn endpoints(store: &TraceStore, ev: &TraceEvent) -> (String, String) {
 /// Query matches of the given connections (all when `None`): C-FIND
 /// pending responses and QIDO-RS results, one row per match, one column per
 /// returned attribute. Sequences are shown by their item count.
-pub fn query_results_csv(store: &TraceStore, scope: Option<&[ConnectionId]>) -> String {
+pub fn query_results_csv(store: &TraceStore, scope: Scope) -> String {
     struct Row<'a> {
         ev: &'a TraceEvent,
         request: Option<EventId>,
@@ -189,7 +209,7 @@ pub fn query_results_csv(store: &TraceStore, scope: Option<&[ConnectionId]>) -> 
     let mut rows: Vec<Row> = Vec::new();
     let mut tags = BTreeSet::new();
     for ev in store.events() {
-        if scope.is_some_and(|s| !s.contains(&ev.connection)) {
+        if !scope.contains(ev) {
             continue;
         }
         let request = store.transaction_of(ev.id).map(|t| t.request);
@@ -588,9 +608,64 @@ fn http_report(store: &TraceStore, c: &crate::store::Connection) -> String {
         );
     }
     let _ = writeln!(r, "\nExchanges (credential header values not included)");
-    let origin = c.meta.opened_at;
-    for ev in store.events_of(c.meta.id) {
+    let events: Vec<&TraceEvent> = store.events_of(c.meta.id).collect();
+    exchange_lines(&mut r, store, c.meta.opened_at, &events, false);
+    let _ = writeln!(
+        r,
+        "\nSummary: {} requests, {} failed, {} with warnings",
+        c.stats.requests, c.stats.failed, c.stats.warnings
+    );
+    r
+}
+
+/// The report of one study's HTTP traffic across its connections.
+pub fn study_report(store: &TraceStore, study: usize) -> String {
+    let Some(s) = store.web_studies().get(study) else {
+        return String::new();
+    };
+    let mut r = String::new();
+    let _ = writeln!(r, "DICOMweb traffic: {}", store.web_study_label(study));
+    if let Some(uid) = &s.study_uid {
+        let _ = writeln!(r, "Study Instance UID: {uid}");
+    }
+    let conns: Vec<String> = s
+        .connections
+        .iter()
+        .filter_map(|c| store.connection(*c))
+        .map(|c| format!("{} ({} -> {})", c.label(), c.meta.client, c.meta.server))
+        .collect();
+    let _ = writeln!(r, "Connections: {}", conns.join(", "));
+    if s.desynced {
+        let _ = writeln!(
+            r,
+            "WARNING:    packets of this traffic are missing from the capture"
+        );
+    }
+    let _ = writeln!(r, "\nExchanges (credential header values not included)");
+    let events: Vec<&TraceEvent> = s.events.iter().filter_map(|e| store.event(*e)).collect();
+    exchange_lines(&mut r, store, s.first_seen, &events, true);
+    let _ = writeln!(
+        r,
+        "\nSummary: {} requests, {} failed, {} with warnings",
+        s.requests, s.failed, s.warnings
+    );
+    r
+}
+
+/// One line per HTTP event, with body problems and STOW-RS failures;
+/// `with_connection` names the connection on each line.
+fn exchange_lines(
+    r: &mut String,
+    store: &TraceStore,
+    origin: SystemTime,
+    events: &[&TraceEvent],
+    with_connection: bool,
+) {
+    for &ev in events {
         let mut line = message_line(origin, ev);
+        if with_connection {
+            line += &format!("  [conn #{}]", ev.connection.0);
+        }
         match &ev.kind {
             EventKind::HttpRequest(req) => line += &format!("  {} {}", req.method, req.target),
             EventKind::HttpResponse(resp) if resp.seq.is_none() => {
@@ -628,12 +703,6 @@ fn http_report(store: &TraceStore, c: &crate::store::Connection) -> String {
             }
         }
     }
-    let _ = writeln!(
-        r,
-        "\nSummary: {} requests, {} failed, {} with warnings",
-        c.stats.requests, c.stats.failed, c.stats.warnings
-    );
-    r
 }
 
 /// `Name (uid)` or the bare UID.
@@ -752,13 +821,10 @@ pub struct CapturedInstance {
 }
 
 /// Every captured instance of the given connections (all when `None`).
-pub fn captured_instances(
-    store: &TraceStore,
-    scope: Option<&[ConnectionId]>,
-) -> Vec<CapturedInstance> {
+pub fn captured_instances(store: &TraceStore, scope: Scope) -> Vec<CapturedInstance> {
     let mut out = Vec::new();
     for ev in store.events() {
-        if scope.is_some_and(|s| !s.contains(&ev.connection)) {
+        if !scope.contains(ev) {
             continue;
         }
         let body = match &ev.kind {

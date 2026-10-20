@@ -556,6 +556,13 @@ fn header(ui: &mut egui::Ui, store: &TraceStore, ev: &TraceEvent, select: &mut O
         ui.label(RichText::new(ev.kind.label()).strong().size(15.0));
         ui.label(clock(ev.ts));
         ui.label(RichText::new(format!("{from} → {to}")).weak());
+        if let Some(c) = store.connection(ev.connection)
+            && let Some(g) = store.web_study_of(ev.id)
+        {
+            ui.separator();
+            ui.label(RichText::new(c.label()).weak());
+            ui.label(format!("study: {}", store.web_study_label(g)));
+        }
         if let Some((t, confirmed)) = store.move_parent(ev.connection) {
             ui.separator();
             ui.label("Sub-operation of");
