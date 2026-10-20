@@ -15,6 +15,18 @@ There are two ways to get traffic into it:
 
 ---
 
+## Why not use Wireshark
+
+[Wireshark](https://www.wireshark.org/) has many more features than the built-in network anaylzer. And although Wireshark can extract DICOM messages and store them, the built-in analyzer has the following advantages:
+
+- format DICOM messages for viewing
+- relate response messages to requests
+- directly store instances to an archive
+- extract DICOMWeb from http communication
+- view attribute contents (e.g. render pixel data)
+
+---
+
 ## What It Decodes
 
 **DIMSE**
