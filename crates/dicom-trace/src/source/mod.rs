@@ -73,6 +73,95 @@ pub trait PacketSource: Send {
     fn dropped(&self) -> u64 {
         0
     }
+
+    /// Bytes of raw packets written to disk ([`RecordingSource`]).
+    fn recorded_bytes(&self) -> u64 {
+        0
+    }
+}
+
+/// How often a [`RecordingSource`] flushes its file, so an export taken
+/// during a running capture sees recent packets.
+const RECORD_FLUSH_EVERY: Duration = Duration::from_secs(1);
+
+/// Passes packets through from another source and writes each one to a
+/// pcapng file, so a live capture can be exported later (plan-65 §8). A
+/// write failure stops the recording, never the capture.
+pub struct RecordingSource {
+    inner: Box<dyn PacketSource>,
+    sink: Option<crate::pcapng::PcapNgSink<std::io::BufWriter<File>>>,
+    written: u64,
+    last_flush: std::time::Instant,
+}
+
+impl RecordingSource {
+    /// Records to `path`. If the file cannot be created, packets still pass
+    /// through and nothing is recorded (logged).
+    pub fn new(inner: Box<dyn PacketSource>, path: &Path) -> Self {
+        let sink = File::create(path)
+            .and_then(|f| crate::pcapng::PcapNgSink::new(std::io::BufWriter::new(f)))
+            .map_err(|e| {
+                log::warn!(
+                    "trace: not recording raw packets to {}: {e}",
+                    path.display()
+                )
+            })
+            .ok();
+        Self {
+            inner,
+            sink,
+            written: 0,
+            last_flush: std::time::Instant::now(),
+        }
+    }
+
+    fn flush(&mut self) {
+        self.last_flush = std::time::Instant::now();
+        if let Some(sink) = &mut self.sink
+            && let Err(e) = sink.flush()
+        {
+            log::warn!("trace: raw packet recording stopped: {e}");
+            self.sink = None;
+        }
+    }
+}
+
+impl PacketSource for RecordingSource {
+    fn next(&mut self) -> Result<Next, SourceError> {
+        let next = self.inner.next()?;
+        match &next {
+            Next::Packet(p) => {
+                if let Some(sink) = &mut self.sink {
+                    match sink.write(p) {
+                        Ok(n) => self.written += n,
+                        Err(e) => {
+                            log::warn!("trace: raw packet recording stopped: {e}");
+                            self.sink = None;
+                        }
+                    }
+                }
+                if self.last_flush.elapsed() >= RECORD_FLUSH_EVERY {
+                    self.flush();
+                }
+            }
+            Next::Idle | Next::End => self.flush(),
+        }
+        Ok(next)
+    }
+
+    fn dropped(&self) -> u64 {
+        self.inner.dropped()
+    }
+
+    fn recorded_bytes(&self) -> u64 {
+        self.written
+    }
+}
+
+impl Drop for RecordingSource {
+    fn drop(&mut self) {
+        self.flush();
+    }
 }
 
 /// pcap (micro- and nanosecond, both byte orders) and pcapng magic numbers.

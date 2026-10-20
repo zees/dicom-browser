@@ -124,11 +124,13 @@ impl Capture {
         self.decode_with(TraceConfig::default())
     }
 
+    /// `ack` is the acknowledgment number sent with the 'A' flag.
     fn frame(
         &self,
         src: ([u8; 4], u16),
         dst: ([u8; 4], u16),
         seq: u32,
+        ack: u32,
         flags: &str,
         payload: &[u8],
     ) -> Vec<u8> {
@@ -139,7 +141,7 @@ impl Capture {
                 b = b.syn();
             }
             if flags.contains('A') {
-                b = b.ack(1);
+                b = b.ack(ack);
             }
             if flags.contains('F') {
                 b = b.fin();
@@ -204,25 +206,33 @@ impl Conn {
     }
 
     pub fn handshake(&mut self, cap: &mut Capture) {
-        let f = cap.frame(self.client, self.server, self.cseq, "S", b"");
+        let f = cap.frame(self.client, self.server, self.cseq, 0, "S", b"");
         cap.push_frame(f);
-        let f = cap.frame(self.server, self.client, self.sseq, "SA", b"");
+        let f = cap.frame(
+            self.server,
+            self.client,
+            self.sseq,
+            self.cseq.wrapping_add(1),
+            "SA",
+            b"",
+        );
         cap.push_frame(f);
         self.cseq = self.cseq.wrapping_add(1);
         self.sseq = self.sseq.wrapping_add(1);
     }
 
     /// The frames that would carry `payload`, advancing the sequence number.
+    /// Each acknowledges everything the other side has sent.
     pub fn segments(&mut self, cap: &Capture, from_client: bool, payload: &[u8]) -> Vec<Vec<u8>> {
         let (src, dst) = self.ends(from_client);
         let mut frames = Vec::new();
         for chunk in payload.chunks(self.mss) {
-            let seq = if from_client {
-                &mut self.cseq
+            let (seq, ack) = if from_client {
+                (&mut self.cseq, self.sseq)
             } else {
-                &mut self.sseq
+                (&mut self.sseq, self.cseq)
             };
-            frames.push(cap.frame(src, dst, *seq, "A", chunk));
+            frames.push(cap.frame(src, dst, *seq, ack, "A", chunk));
             *seq = seq.wrapping_add(chunk.len() as u32);
         }
         frames
@@ -235,9 +245,16 @@ impl Conn {
     }
 
     pub fn fin(&mut self, cap: &mut Capture) {
-        let f = cap.frame(self.client, self.server, self.cseq, "AF", b"");
+        let f = cap.frame(self.client, self.server, self.cseq, self.sseq, "AF", b"");
         cap.push_frame(f);
-        let f = cap.frame(self.server, self.client, self.sseq, "AF", b"");
+        let f = cap.frame(
+            self.server,
+            self.client,
+            self.sseq,
+            self.cseq.wrapping_add(1),
+            "AF",
+            b"",
+        );
         cap.push_frame(f);
         self.cseq = self.cseq.wrapping_add(1);
         self.sseq = self.sseq.wrapping_add(1);

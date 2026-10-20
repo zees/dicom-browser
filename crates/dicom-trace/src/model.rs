@@ -61,11 +61,21 @@ pub enum CloseReason {
     EndOfCapture,
 }
 
+/// What a decoded connection carries (plan-65 §4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Protocol {
+    /// DICOM upper layer: one association.
+    Dimse,
+    /// Plain HTTP/1.x: DICOMweb or other requests.
+    Http,
+}
+
 /// Transport-level facts about a connection, sent by the pipeline whenever
 /// they change. The store keeps the latest snapshot.
 #[derive(Debug, Clone)]
 pub struct ConnectionMeta {
     pub id: ConnectionId,
+    pub protocol: Protocol,
     pub client: SocketAddr,
     pub server: SocketAddr,
     /// Neither a SYN nor an A-ASSOCIATE-RQ told who the client is; the roles
@@ -118,7 +128,11 @@ pub enum EventKind {
     ProtocolError {
         message: String,
     },
-    // P4: Http(HttpExchange) — plan-65 §4.6
+    /// An HTTP request (plan-65 §4.6). Emitted once complete; the event
+    /// time is when its first byte arrived.
+    HttpRequest(Box<HttpRequest>),
+    /// An HTTP response, likewise.
+    HttpResponse(Box<HttpResponse>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -491,10 +505,303 @@ pub struct PipelineStats {
     /// Packets lost before they reached the pipeline (live capture: our
     /// channel plus kernel/interface drops). Always 0 for files.
     pub dropped_packets: u64,
+    /// Raw packet bytes recorded to disk for a later export (live capture).
+    pub recorded_bytes: u64,
     pub tcp_streams: u64,
     pub dimse_streams: u64,
+    pub http_streams: u64,
     pub tls_streams: u64,
     pub ignored_streams: u64,
     pub gaps: u64,
     pub bytes_missing: u64,
+}
+
+// ---------------------------------------------------------------------------
+// HTTP / DICOMweb (plan-65 §4.6)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    /// Position of the request on its connection, from 0. The response
+    /// with the same number answers it (HTTP/1.1 keeps the order).
+    pub seq: u32,
+    pub method: String,
+    /// The request target as sent: path and query.
+    pub target: String,
+    /// `HTTP/1.1`.
+    pub version: String,
+    /// In the order sent. Credentials (`Authorization`, `Cookie`) are kept;
+    /// the UI masks them ([`crate::describe::is_credential_header`]).
+    pub headers: Vec<(String, String)>,
+    pub service: WebService,
+    /// The UIDs in the request path.
+    pub resource: WebResource,
+    pub body: HttpBody,
+    /// When the last byte arrived.
+    pub completed: SystemTime,
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    /// The request this answers; `None` when it is not in the capture.
+    pub seq: Option<u32>,
+    pub status: u16,
+    pub reason: String,
+    pub version: String,
+    pub headers: Vec<(String, String)>,
+    /// The request's service; [`WebService::Other`] without a request.
+    pub service: WebService,
+    pub body: HttpBody,
+    /// When the last byte arrived.
+    pub completed: SystemTime,
+    /// STOW-RS: the per-instance outcome decoded from the body.
+    pub stow: Option<StowOutcome>,
+}
+
+impl HttpResponse {
+    /// A 1xx response; the final one follows on the same request.
+    pub fn is_interim(&self) -> bool {
+        (100..200).contains(&self.status)
+    }
+}
+
+/// First value of a header, by case-insensitive name.
+pub fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// A message body, after chunked framing and content coding were undone.
+#[derive(Debug, Clone, Default)]
+pub struct HttpBody {
+    /// The `Content-Type` header as sent.
+    pub content_type: Option<String>,
+    /// `Content-Encoding` (and transfer codings other than `chunked`).
+    pub content_encoding: Option<String>,
+    /// Bytes as transferred, without chunk framing.
+    pub wire_len: u64,
+    /// Bytes after content decoding.
+    pub len: u64,
+    pub content: BodyContent,
+    /// Incomplete (capture gap, connection closed) or not decodable.
+    pub problem: Option<String>,
+    /// Studies the body names (DICOM JSON datasets, instances), with the
+    /// patient where it says, for labelling the trace by study.
+    pub studies: Vec<StudySeen>,
+}
+
+/// A study a body names, as far as it tells.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StudySeen {
+    pub study_uid: String,
+    pub patient_name: Option<String>,
+    pub patient_id: Option<String>,
+    /// Modality, or Modalities in Study.
+    pub modalities: Vec<String>,
+}
+
+impl StudySeen {
+    /// Fills what `self` lacks from `other` (the same study).
+    pub fn merge(&mut self, other: &StudySeen) {
+        if self.patient_name.is_none() {
+            self.patient_name.clone_from(&other.patient_name);
+        }
+        if self.patient_id.is_none() {
+            self.patient_id.clone_from(&other.patient_id);
+        }
+        for m in &other.modalities {
+            if !self.modalities.contains(m) {
+                self.modalities.push(m.clone());
+            }
+        }
+    }
+}
+
+impl HttpBody {
+    /// Every DICOM instance in the body (a single one or multipart parts).
+    pub fn instances(&self) -> Vec<&DatasetRef> {
+        match &self.content {
+            BodyContent::Dicom(d) => vec![d],
+            BodyContent::Multipart(parts) => parts
+                .iter()
+                .filter_map(|p| match &p.body.content {
+                    BodyContent::Dicom(d) => Some(d),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// One line: what the body holds.
+    pub fn summary(&self) -> String {
+        let n = |count: usize, one: &str, many: &str| {
+            format!("{count} {}", if count == 1 { one } else { many })
+        };
+        match &self.content {
+            BodyContent::Empty => String::new(),
+            BodyContent::DicomJson { datasets, .. } => n(*datasets, "dataset", "datasets"),
+            BodyContent::Dicom(_) => "1 instance".to_owned(),
+            BodyContent::Multipart(parts) => {
+                let dicom = parts
+                    .iter()
+                    .filter(|p| matches!(p.body.content, BodyContent::Dicom(_)))
+                    .count();
+                if dicom == parts.len() {
+                    n(dicom, "instance", "instances")
+                } else {
+                    n(parts.len(), "part", "parts")
+                }
+            }
+            BodyContent::Text { .. } | BodyContent::Binary => {
+                let media = self
+                    .content_type
+                    .as_deref()
+                    .and_then(|c| c.split(';').next())
+                    .unwrap_or("body")
+                    .trim()
+                    .to_owned();
+                format!("{media}, {} bytes", self.len)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub enum BodyContent {
+    /// No body, or an empty one.
+    #[default]
+    Empty,
+    /// DICOM JSON (PS3.18 F.2): QIDO-RS matches, WADO-RS metadata, a
+    /// STOW-RS response.
+    DicomJson {
+        json: Arc<[u8]>,
+        /// Datasets in the top-level array (1 for a single object).
+        datasets: usize,
+    },
+    /// Text (DICOM XML, other JSON, an HTML error page, …).
+    Text {
+        bytes: Arc<[u8]>,
+        /// Only the first part was kept.
+        truncated: bool,
+    },
+    /// A DICOM Part-10 instance (`application/dicom`).
+    Dicom(DatasetRef),
+    /// `multipart/related`, split into its parts.
+    Multipart(Vec<BodyPart>),
+    /// Anything else (bulk data, rendered images); only its size is kept.
+    Binary,
+}
+
+impl BodyContent {
+    /// Parses DICOM JSON into datasets.
+    pub fn dicom_json(&self) -> Option<Result<Vec<InMemDicomObject>, String>> {
+        match self {
+            BodyContent::DicomJson { json, .. } => Some(crate::http::parse_dicom_json(json)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BodyPart {
+    pub headers: Vec<(String, String)>,
+    pub body: HttpBody,
+}
+
+/// The DICOMweb service of a request, by method and path (PS3.18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WebService {
+    /// QIDO-RS search at a level.
+    Qido(QueryLevel),
+    Wado(WadoKind),
+    Stow,
+    /// `?requestType=WADO`.
+    WadoUri,
+    /// Not recognised as DICOMweb.
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QueryLevel {
+    Studies,
+    Series,
+    Instances,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WadoKind {
+    /// Instances of a study, series or single instance.
+    Instances,
+    Metadata,
+    Rendered,
+    Thumbnail,
+    Frames,
+    Bulkdata,
+}
+
+impl WebService {
+    pub fn name(self) -> &'static str {
+        match self {
+            WebService::Qido(QueryLevel::Studies) => "QIDO-RS studies",
+            WebService::Qido(QueryLevel::Series) => "QIDO-RS series",
+            WebService::Qido(QueryLevel::Instances) => "QIDO-RS instances",
+            WebService::Wado(WadoKind::Instances) => "WADO-RS",
+            WebService::Wado(WadoKind::Metadata) => "WADO-RS metadata",
+            WebService::Wado(WadoKind::Rendered) => "WADO-RS rendered",
+            WebService::Wado(WadoKind::Thumbnail) => "WADO-RS thumbnail",
+            WebService::Wado(WadoKind::Frames) => "WADO-RS frames",
+            WebService::Wado(WadoKind::Bulkdata) => "WADO-RS bulk data",
+            WebService::Stow => "STOW-RS",
+            WebService::WadoUri => "WADO-URI",
+            WebService::Other => "HTTP",
+        }
+    }
+
+    pub fn is_qido(self) -> bool {
+        matches!(self, WebService::Qido(_))
+    }
+}
+
+/// UIDs named in a DICOMweb request path (or WADO-URI query).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebResource {
+    pub study: Option<String>,
+    pub series: Option<String>,
+    pub instance: Option<String>,
+}
+
+/// A STOW-RS response body (PS3.18 Table 10.5.3-1).
+#[derive(Debug, Clone, Default)]
+pub struct StowOutcome {
+    /// Referenced SOP Sequence; `reason` is the Warning Reason.
+    pub stored: Vec<StowInstance>,
+    /// Failed SOP Sequence; `reason` is the Failure Reason.
+    pub failed: Vec<StowInstance>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StowInstance {
+    pub sop_class: Option<String>,
+    pub sop_instance: Option<String>,
+    /// A DIMSE status code (C-STORE semantics).
+    pub reason: Option<u16>,
+}
+
+/// What a transaction is: a DIMSE request or an HTTP request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Operation {
+    Dimse(DimseOp),
+    Http(WebService),
+}
+
+impl Operation {
+    pub fn name(self) -> String {
+        match self {
+            Operation::Dimse(op) => op.name(),
+            Operation::Http(s) => s.name().to_owned(),
+        }
+    }
 }

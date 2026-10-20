@@ -88,6 +88,8 @@ pub(super) enum TaskResult {
         tab_id: TabId,
         message: String,
     },
+    /// A trace export or *Send to* finished; the status-bar text.
+    TraceStatus(String),
     ExternalOpenPaths {
         paths: Vec<std::path::PathBuf>,
         focus: bool,

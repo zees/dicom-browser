@@ -34,7 +34,8 @@ the UI thread on network/disk.
   conversion live in the app: `model/phantom.rs`, `app/phantom_worker.rs`).
   Built with `opt-level = 3` even in dev, so its tests are fast.
 - `crates/dicom-trace/` — passive DICOM connection debugger core (plan-65):
-  pcap/pcapng source, TCP reassembly, DIMSE dissection, `TraceStore`. **No
+  pcap/pcapng source, TCP reassembly, DIMSE and HTTP/1.1 (DICOMweb, `http/`)
+  dissection, `TraceStore`. **No
   egui** (dicom-rs is allowed: PDU and dataset decoding are its job). Tests run
   on synthetic captures (`tests/common/`); `examples/trace_dump.rs` prints a
   capture's decoded traffic. libpcap/Npcap is loaded at runtime (never linked):

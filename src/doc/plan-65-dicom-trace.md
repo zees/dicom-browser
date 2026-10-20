@@ -1,6 +1,6 @@
 # Plan 65 — DICOM Trace: passive DICOM connection debugger
 
-Status: **P0–P2 implemented** (see §12–§14); P3–P4 open. Brings the core of the stand-alone `dicom-trace` sniffer
+Status: **P0–P4 implemented** (see §12–§16). Brings the core of the stand-alone `dicom-trace` sniffer
 (`/mnt/data/dev/forgejo/dicom-trace`, same author, AGPL) into this repository as a
 tool for debugging DICOM connections *between any two systems* (modality → PACS,
 TPS → archive, …), not only the browser's own. `dicom-trace` is archived once this
@@ -360,7 +360,7 @@ pub enum EventKind {
     Abort { source: u8, reason: u8 },
     Dimse(DimseMessage),
     Desync { bytes_missing: u64 },     // gap in the capture (§4.2)
-    // P4: Http(HttpExchange) — see §4.6
+    // P4: HttpRequest / HttpResponse — see §4.6, §16
 }
 
 pub struct DimseMessage {
@@ -737,6 +737,7 @@ Where the code differs from the text above, and why:
 | 4.1 | `PacketSource::datalink()` | The link type travels on each `RawPacket` | pcapng files mix interfaces with different link types |
 | 4.1 | — | `pcap-file` 2.0 reads every EPB timestamp as nanoseconds; `PcapFileSource` rescales by `if_tsresol` (default µs) and adds `if_tsoffset` | Wireshark/tcpdump write µs; timestamps would be off by 1000× |
 | 4.2 | Sequence numbers in a `BTreeMap<u32,…>` | Mapped to 64-bit stream offsets relative to the next expected byte | Keyed by raw `u32`, wraparound misorders the out-of-order buffer |
+| 4.2 | Skip a gap after 1 MiB or 2 s | **ACK-aware**: a hole the receiver has acknowledged (delivered, but not captured) is skipped after 1 MiB / 2 s, up to the acknowledged point only; a hole it has not acknowledged waits for the retransmission (up to 60 s or 32 MiB buffered); without visible ACKs (one-directional capture) the 1 MiB / 2 s rule applies. An ACK is applied before its packet's payload | Found in a live capture: a lossy link's retransmissions took 3.4 s, and the 2 s rule declared a gap in a capture that was complete |
 | 4.2 | — | A closed stream lingers 60 s (packet time) as a tombstone that swallows late segments; only a SYN reopens the 4-tuple | Otherwise a retransmission after FIN starts a bogus mid-stream association |
 | 4.3 | All PDUs through `read_pdu` | `read_pdu` for A-ASSOCIATE-RQ/AC; P-DATA PDVs, RJ, release and abort decoded by hand | The PDV walk was kept as the inventory (§2.3) says; RJ/abort keep their raw codes even when `dicom-ul` has no enum value for them |
 | 4.3 / R1 | Verify leniency | **`read_pdu` rejects a whole A-ASSOCIATE-RQ/AC that contains any unknown variable item.** The lenient item walk is implemented as fallback and sets `lenient_note` instead of losing the contexts | Real-world peers do send private items |
@@ -827,3 +828,118 @@ Differences from §6:
   *Start* with the §6.1.3 message.
 - Budget: reaching it stops the capture (the store refuses further events and
   the app drops the worker), as for files.
+
+---
+
+## 15. P3 implementation notes
+
+Crate (`crates/dicom-trace`):
+
+| Path | Role |
+|---|---|
+| `store.rs` | C-MOVE ↔ sub-association linking: `Association::move_parent` (`MoveLink { tx, confirmed }`), `Transaction::{move_destination, sub_associations}`, `move_parent()`, `with_sub_associations()`; `negotiation()` (RQ/AC joined by PC-ID, shared by the detail pane and the report) |
+| `stats.rs` | `statistics(store)`: per association (duration, ops, bytes each way, throughput), per operation (requests, answered, failed, warnings, dataset bytes, RTT min/median/max), final-status histogram per operation |
+| `export.rs` | `events_csv`, `find_results_csv` (one row per match, one column per returned attribute), `association_report` (text), `PacketSelector` + `export_pcapng`, `captured_instances` + `save_instances` |
+| `pcapng.rs` | `PcapNgSink`: pcapng writer with one interface per link type, ns timestamps (`if_tsresol` 9) |
+| `peers.rs` | `KnownPeer` / `peer_name`: tags an association with the configured connection its acceptor matches |
+| `source/mod.rs` | `RecordingSource`: tees a live capture's packets into `capture.pcapng` in the spill directory; `PacketSource::recorded_bytes` → `PipelineStats::recorded_bytes` |
+| `pipeline.rs` | `EventKind::details()` (moved from the table, so the table, CSV and report agree) |
+
+App: *Export ▾* and an *Events / Statistics* switch in the trace toolbar
+(`ui/trace_view/mod.rs`, `stats.rs`); C-MOVE nesting and `[connection]` tags
+in the association list; *Sub-operation of C-MOVE #n* in the detail header and
+the sub-association links on C-MOVE requests/responses; *Send to* on a C-STORE
+instance and *Send n instances to* in the export menu. `trace_worker.rs` asks
+for the destination (rfd), builds text exports on the UI thread (the store
+lives there), and writes, copies, exports packets and sends on a worker
+thread that reports through `TaskResult::TraceStatus`; each job holds the
+spill directory until it is done.
+
+Decisions and differences from the text above:
+
+| § | Plan | Implemented | Why |
+|---|---|---|---|
+| 4.5 | Sub-association: *calling* AE = Move Destination | **Called** AE = Move Destination, opened while the C-MOVE is pending (another connection, request earlier). Among several candidates, the one whose association was called on the AE that now calls (the move SCP) wins, then the latest. A C-STORE-RQ with Move Originator Message ID (and AE) confirms or corrects the link | The move SCP opens the sub-association *towards* the destination, so the destination is the acceptor |
+| 7 | — | Export scope is the selected association **plus its C-MOVE sub-associations** (all associations without a selection) | The instances of a C-MOVE arrive on the sub-association |
+| 8 | pcapng of "the packets that made up" the associations | Packets are selected by address pair and time window: from a connection's opening until the next connection on the same pair opened (late ACKs after the close stay with it). File tabs re-read the input; live tabs read their recording | The reassembler's stream identity is not kept per packet; the window reproduces it |
+| 8 | .dcm via `FileMetaTableBuilder` + `write_atomic` | Spilled instances (already Part-10 with file meta) are copied; in-memory ones get `DatasetRef::load_file`'s meta. Both via `.part` + rename, named `<SOP Instance UID>.dcm`, numbered on collision | `write_atomic` is an app function; the crate keeps its own atomic write |
+| 8 | Text report | Never includes user identity values (only their type) | R4 |
+| 4.5 | Budget: 1 GiB spilled | The byte budget counts the raw packet recording too | Both are disk used by the session |
+| 7 | Connection-name tags for "AE/host pairs" | Port and called AE title must match; the host only when it is an IP literal or `localhost` (no DNS on the UI thread). Without a captured AE title the host must match. The browser's own move SCP (`move_aet`/`move_port`) is tagged `<name>: move SCP` | — |
+| P3 | *Send captured instance to connection* via `store_instance_object` | Via `store_shard`, one batch per SOP class and transfer syntax, proposing the captured transfer syntax | One association per batch instead of one per instance on DIMSE |
+
+The *Statistics* view is computed from the store on demand and cached until
+the event or packet count changes.
+
+---
+
+## 16. P4 implementation notes
+
+Crate (`crates/dicom-trace`, new dependencies `httparse`, `flate2`,
+`dicom-json`, `serde_json`):
+
+| Path | Role |
+|---|---|
+| `http/mod.rs` | `HttpDissector`: heads via `httparse`, bodies framed by `Content-Length`, `chunked` (extensions, trailers) or the close; 1xx interim responses, `HEAD`/204/304 without body, 101 / successful `CONNECT` end decoding; pairing in order; gap and resync handling; `request_line` / `status_line` for detection |
+| `http/body.rs` | Content coding (gzip, deflate; others are reported), `MediaType`, the streaming `multipart/related` splitter, Part-10 instances (meta read, dataset parsed for the summary, spilled as received via `Spill::write_part10`), DICOM JSON detection and parsing (`dicom-json`, arrays split by hand), STOW-RS outcome |
+| `http/classify.rs` | `WebService` (QIDO-RS per level, WADO-RS instances / metadata / rendered / thumbnail / frames / bulk data, STOW-RS, WADO-URI, other) and the path UIDs (`WebResource`); the resource path starts at the first `studies`/`series`/`instances` segment, so any base path works |
+| `model.rs` | `Protocol` on `ConnectionMeta`; `EventKind::HttpRequest` / `HttpResponse`; `HttpBody` / `BodyContent` / `BodyPart`; `StowOutcome`; `Operation { Dimse, Http }` |
+| `store.rs` | `ConnectionBody::Http(HttpSession)` (Host, User-Agent, Server, desynced); `Connection::association()` is now `Option`, `Connection::label()` / `desynced()`; HTTP transactions keyed by position; `Transaction::{op: Operation, message_id: u32, final_category}` |
+| `describe.rs` | `describe_http_status` (DICOMweb meaning per service), `describe_http_response` (2xx with a `Warning` header or STOW failures → warning), `is_credential_header` |
+| `export.rs` | `query_results_csv` (was `find_results_csv`; C-FIND and QIDO-RS rows, `operation` column), `connection_report` (was `association_report`; HTTP report without credential values), DICOMweb instances in `captured_instances` |
+| `tests/http.rs` | Synthetic HTTP: chunked DICOM JSON, gzip, multipart STOW with `100-continue` and a partial failure, pipelining, a chunked response cut by a gap, a length-framed body across a gap, a mid-stream join, plain HTTP on an arbitrary port |
+
+App: the trace tab lists HTTP connections next to associations
+(`#4 HTTP host`); the table shows HTTP status, request number and RTT; the
+detail pane shows request line / status with its DICOMweb meaning, the body,
+multipart parts, the STOW-RS outcome, request/response links and the
+headers (credentials masked, *Reveal* checkbox). A *Body* view shows DICOM
+JSON datasets and instances in the attribute viewer (item picker for several)
+and text bodies; DICOMweb instances get *Open in browser*, *Save as…* and
+*Send to*. Plain-HTTP DICOMweb connections from `connections.toml` tag the
+connections they reached, and add their ports to the mid-stream ports and
+to the live capture's default ports (with 80, 8080, 8042).
+
+**HTTP is listed by study, not by connection.** The browser's DICOMweb
+client (`reqwest`, pooled keep-alive) sends every study's requests over the
+same few connections and opens extra ones in parallel for a series
+retrieve, so one TCP connection mixes patients and one study spans several
+connections. `TraceStore::web_studies()` therefore files HTTP traffic by
+study: a request by the study UID in its path (else the one study its body
+names, for STOW-RS to `…/studies`), a response with its request (an early
+one when its request arrives), a capture gap or protocol error with its
+connection's latest request; requests naming no study go to *Searches and
+other requests*. Labels come from what the bodies say (`HttpBody::studies`:
+patient name and ID, modalities from QIDO-RS results, metadata and
+instances). The list shows one entry per study (requests, failures, how many
+connections), with an *HTTP by Study | Connection* toggle (default Study)
+for transport problems; associations are unchanged. A selected study's
+table shows its events from all connections with a *Connection* column; the
+exports (`export::Scope::Events`, `study_report`) follow the selection, and
+its packet export takes the connections that carried it. Pairing stays per
+connection, as HTTP/1.1 requires.
+
+Decisions and differences from the text above:
+
+| § | Plan | Implemented | Why |
+|---|---|---|---|
+| 5 | `EventKind::Http(HttpExchange)` | A request event and a response event, paired by the store like DIMSE | The table shows both directions with their own times; a hanging request is visible before it is answered |
+| 4.4 | HTTP request line after the DIMSE port fallback | Detection order: TLS, A-ASSOCIATE-RQ, HTTP request line **or status line**, then the DIMSE ports, then the HTTP ports (mid-stream join, resync on the next start line) | Content beats ports; a status line identifies a capture that missed the request side |
+| 4.6 | Pair in order | Pair in order, but a response never pairs with a request that started after it | Joined mid-stream, the first responses answer requests that are not in the capture |
+| 4.6 | — | A response decoded before its request completed (`Expect: 100-continue`, early error during an upload) is attached when the request arrives | The request event is emitted once complete |
+| 4.6 | Split multipart, spill `application/dicom` parts | Split **while the body streams**: only one part is in memory; bodies and parts above 256 MiB are counted, not decoded. Encoded (gzip) bodies are buffered, decoded, then split | A WADO-RS series retrieve is often larger than memory should hold |
+| 4.6 | Response cut by a gap | A `Content-Length` (or close-delimited) body stays in sync: it is marked incomplete and the next message decodes; complete multipart parts are kept. Other gaps end the message and resync on the next start line | Length framing still says where the next message starts |
+| 4.6 | DICOM XML as text | As planned; plain JSON, HTML error pages and other text too (first 4 MiB) | — |
+| 4.6 | Credentials masked | Masked in the UI, never in the report or CSV (which carry no headers) | R4 |
+
+Verified against the DICOM Gateway (archive mode,
+`http://localhost:5136/dicomweb`) with curl through a recording proxy
+(the session had no capture rights, so the TCP segmentation of that pcap is
+synthetic; the HTTP content is the gateway's): QIDO-RS at all three levels,
+WADO-RS metadata and three series retrieves (multipart, up to 19 MB) on one
+keep-alive connection plus a second one, and the gateway's 404 for root-level
+`/series` all decode, pair and parse (`TRACE_TEST_PCAP` now also checks HTTP
+bodies). Not exercised against a real server: STOW-RS (it would write to the
+archive) and gzip (the gateway does not compress); both are in the synthetic
+tests.
+

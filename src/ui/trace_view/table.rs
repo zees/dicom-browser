@@ -1,7 +1,7 @@
 //! The event table: one virtualised row per event of the filtered index.
 
-use dicom_trace::describe::{describe_abort, describe_reject, describe_status, uid_name};
-use dicom_trace::{Direction, EventId, EventKind, TraceStore};
+use dicom_trace::describe::uid_name;
+use dicom_trace::{Direction, EventId, EventKind, Protocol, TraceStore};
 use egui::RichText;
 use egui_extras::{Column, TableBuilder};
 
@@ -24,7 +24,7 @@ pub(super) fn show(
         ui.centered_and_justified(|ui| {
             let text = if store.events().is_empty() {
                 if store.finished() {
-                    "No DIMSE traffic decoded."
+                    "No DICOM or HTTP traffic decoded."
                 } else {
                     "Decoding…"
                 }
@@ -88,15 +88,21 @@ pub(super) fn show(
             });
             if show_association {
                 h.col(|ui| {
-                    ui.strong("Association");
-                });
+                    ui.strong("Connection");
+                })
+                .1
+                .on_hover_text("The association or HTTP connection that carried the event");
             }
             h.col(|ui| {
                 ui.strong("Operation");
             });
             h.col(|ui| {
                 ui.strong("Msg ID");
-            });
+            })
+            .1
+            .on_hover_text(
+                "DIMSE Message ID (↩ = the request answered); HTTP: the request's number on its connection",
+            );
             h.col(|ui| {
                 ui.strong("Status");
             });
@@ -139,26 +145,24 @@ pub(super) fn show(
                         ui.label(RichText::new(format!("{:.1} ms", dt.as_secs_f64() * 1e3)).weak());
                     }
                 });
+                let conn = store.connection(ev.connection);
+                let http = conn.is_some_and(|c| c.meta.protocol == Protocol::Http);
                 row.col(|ui| {
                     ui.label(match ev.direction {
                         Direction::ClientToServer => "→",
                         Direction::ServerToClient => "←",
                     })
-                    .on_hover_text(match ev.direction {
-                        Direction::ClientToServer => "association requestor → acceptor",
-                        Direction::ServerToClient => "acceptor → association requestor",
+                    .on_hover_text(match (ev.direction, http) {
+                        (Direction::ClientToServer, false) => "association requestor → acceptor",
+                        (Direction::ServerToClient, false) => "acceptor → association requestor",
+                        (Direction::ClientToServer, true) => "HTTP client → server",
+                        (Direction::ServerToClient, true) => "HTTP server → client",
                     });
                 });
                 if show_association {
                     row.col(|ui| {
-                        if let Some(c) = store.connection(ev.connection) {
-                            let a = c.association();
-                            ui.label(format!(
-                                "#{} {} → {}",
-                                c.meta.id.0,
-                                a.calling_ae.as_deref().unwrap_or("?"),
-                                a.called_ae.as_deref().unwrap_or("?")
-                            ));
+                        if let Some(c) = conn {
+                            ui.label(c.label());
                         }
                     });
                 }
@@ -169,7 +173,9 @@ pub(super) fn show(
                         | EventKind::Abort { .. }
                         | EventKind::Desync { .. }
                         | EventKind::ProtocolError { .. } => RichText::new(label).color(error),
-                        EventKind::Dimse(_) => RichText::new(label).strong(),
+                        EventKind::Dimse(_)
+                        | EventKind::HttpRequest(_)
+                        | EventKind::HttpResponse(_) => RichText::new(label).strong(),
                         _ => RichText::new(label),
                     };
                     ui.label(rt);
@@ -179,17 +185,14 @@ pub(super) fn show(
                     _ => None,
                 };
                 row.col(|ui| {
-                    if let Some(m) = msg {
-                        match (m.message_id, m.responds_to) {
-                            (Some(id), _) => ui.label(id.to_string()),
-                            (None, Some(id)) => ui.label(format!("↩ {id}")),
-                            _ => ui.label(""),
-                        };
-                    }
+                    match ev.kind.message_number() {
+                        Some((n, true)) => ui.label(format!("↩ {n}")),
+                        Some((n, false)) => ui.label(n.to_string()),
+                        None => ui.label(""),
+                    };
                 });
                 row.col(|ui| {
-                    if let Some(code) = msg.and_then(|m| m.status) {
-                        let info = describe_status(msg.unwrap().op, code);
+                    if let Some((_, info)) = ev.kind.status() {
                         ui.label(RichText::new(info.text).color(status_color(ui, info.category)));
                     }
                 });
@@ -199,7 +202,7 @@ pub(super) fn show(
                     }
                 });
                 row.col(|ui| {
-                    let text = details(&ev.kind);
+                    let text = ev.kind.details();
                     ui.label(&text).on_hover_text(text);
                 });
                 row.col(|ui| {
@@ -216,62 +219,4 @@ pub(super) fn show(
             });
         });
     clicked
-}
-
-/// The "instance / details" cell.
-fn details(kind: &EventKind) -> String {
-    match kind {
-        EventKind::AssociateRq(rq) => format!(
-            "{} → {}, {} presentation contexts",
-            rq.calling_ae,
-            rq.called_ae,
-            rq.contexts.len()
-        ),
-        EventKind::AssociateAc(ac) => {
-            let accepted = ac.contexts.iter().filter(|c| c.accepted()).count();
-            format!("{accepted} of {} contexts accepted", ac.contexts.len())
-        }
-        EventKind::AssociateRj {
-            result,
-            source,
-            reason,
-        } => describe_reject(*result, *source, *reason),
-        EventKind::Abort { source, reason } => describe_abort(*source, *reason),
-        EventKind::ReleaseRq | EventKind::ReleaseRp => String::new(),
-        EventKind::Desync { bytes_missing, .. } => {
-            format!("{bytes_missing} bytes missing from the capture")
-        }
-        EventKind::ProtocolError { message } => message.clone(),
-        EventKind::Dimse(m) => {
-            let mut parts = Vec::new();
-            if let Some(uid) = m.command.sop_instance() {
-                parts.push(uid.to_owned());
-            }
-            if let Some(dest) = &m.command.move_destination {
-                parts.push(format!("to {dest}"));
-            }
-            if let (Some(c), Some(f)) = (m.command.completed, m.command.failed) {
-                let r = m
-                    .command
-                    .remaining
-                    .map(|r| format!(", {r} remaining"))
-                    .unwrap_or_default();
-                parts.push(format!("{c} completed, {f} failed{r}"));
-            }
-            if let Some(comment) = &m.command.error_comment {
-                parts.push(format!("\"{comment}\""));
-            }
-            if let Some(ds) = &m.dataset {
-                let values: Vec<&str> =
-                    ds.summary.iter().map(|(_, v)| v.as_str()).take(3).collect();
-                if parts.is_empty() && !values.is_empty() {
-                    parts.push(values.join(" · "));
-                }
-            }
-            if m.parse_error.is_some() {
-                parts.push("⚠ decoding problem".to_owned());
-            }
-            parts.join("  ")
-        }
-    }
 }

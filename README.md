@@ -33,7 +33,7 @@ The main motivations for this project are:
       - DICOMWeb
       - file system
   - **Multiple Associations** – handle multiple parallel associations (default: 10)
-- **DICOM Sniffer** - Trace DICOM communication
+- **DICOM Sniffer** - Trace DICOM communication (DIMSE and DICOMweb over plain HTTP)
 - **Anonymizer** - Full anonymization with de-facing option
 - **Attribute Viewer** – View DICOM attributes
   - **ROI Overview** – show ROI details for RT Structure Sets

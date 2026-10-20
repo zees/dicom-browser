@@ -2,8 +2,16 @@
 //!
 //! Ported from `dicom-trace`'s `tcp_reassembly.rs` with the plan-65 §4.2 fixes:
 //! each direction starts at its first seen segment (D3), capture gaps are
-//! skipped after a byte or time threshold instead of stalling forever (D1/D2),
-//! and streams end on FIN+FIN, RST, idle timeout or 4-tuple reuse (D4).
+//! skipped instead of stalling forever (D1/D2), and streams end on FIN+FIN,
+//! RST, idle timeout or 4-tuple reuse (D4).
+//!
+//! A hole in a direction is either data still in flight (the network lost
+//! it and the sender will retransmit) or data the capture missed. The
+//! receiver's ACKs tell them apart: once they pass the hole's start, the
+//! bytes arrived without the capture seeing them, and the gap is skipped
+//! after a short wait. A hole the receiver has not acknowledged waits for its
+//! retransmission, which can take seconds under loss. Without visible ACKs
+//! (a one-directional capture) the short wait applies.
 //!
 //! Sequence numbers are mapped to 64-bit stream offsets relative to the next
 //! expected byte, so wraparound never misorders the out-of-order buffer.
@@ -19,10 +27,16 @@ use crate::source::{Linktype, RawPacket};
 
 #[derive(Debug, Clone)]
 pub struct ReassemblyConfig {
-    /// Skip a gap once this many bytes wait behind it.
+    /// Skip a gap the receiver acknowledged (or one in a capture without
+    /// ACKs) once this many bytes wait behind it.
     pub gap_skip_bytes: usize,
-    /// Skip a gap once its oldest waiting segment is this old (packet time).
+    /// … or once its oldest waiting segment is this old (packet time).
     pub gap_skip_after: Duration,
+    /// Skip a gap the receiver has not acknowledged (a retransmission is
+    /// due) once this many bytes wait behind it: a memory bound.
+    pub retransmit_max_bytes: usize,
+    /// … or once it has waited this long for the retransmission.
+    pub retransmit_wait: Duration,
     /// Evict a stream after this long without packets (packet time).
     pub idle_timeout: Duration,
     /// How long a closed stream's 4-tuple swallows stray late segments.
@@ -34,6 +48,8 @@ impl Default for ReassemblyConfig {
         Self {
             gap_skip_bytes: 1 << 20,
             gap_skip_after: Duration::from_secs(2),
+            retransmit_max_bytes: 32 << 20,
+            retransmit_wait: Duration::from_secs(60),
             idle_timeout: Duration::from_secs(300),
             closed_linger: Duration::from_secs(60),
         }
@@ -82,6 +98,8 @@ pub struct TcpPacket<'a> {
     pub seq: u32,
     pub syn: bool,
     pub ack: bool,
+    /// The acknowledgment number, when the ACK flag is set.
+    pub ack_no: Option<u32>,
     pub fin: bool,
     pub rst: bool,
     pub payload: &'a [u8],
@@ -127,6 +145,7 @@ pub fn slice_tcp(packet: &RawPacket) -> Option<TcpPacket<'_>> {
         seq: tcp.sequence_number(),
         syn: tcp.syn(),
         ack: tcp.ack(),
+        ack_no: tcp.ack().then(|| tcp.acknowledgment_number()),
         fin: tcp.fin(),
         rst: tcp.rst(),
         payload: tcp.payload(),
@@ -169,6 +188,10 @@ struct Dir {
     ooo_since: Option<SystemTime>,
     /// Stream offset just past the FIN's data.
     fin_off: Option<u64>,
+    /// The other side has sent ACKs.
+    peer_acks: bool,
+    /// Highest stream offset the other side acknowledged.
+    acked_off: u64,
 }
 
 impl Dir {
@@ -221,6 +244,17 @@ impl Dir {
         }
     }
 
+    /// An ACK of this direction's bytes, seen from the other side.
+    fn on_peer_ack(&mut self, ack: u32) {
+        self.peer_acks = true;
+        if self.initialized {
+            let off = self.offset_of(ack);
+            if off > self.acked_off as i64 {
+                self.acked_off = off as u64;
+            }
+        }
+    }
+
     /// Moves every in-order buffered byte to `out`.
     fn drain(&mut self, out: &mut Vec<Chunk>) {
         let mut merged: Vec<u8> = Vec::new();
@@ -267,12 +301,31 @@ impl Dir {
                 .ooo_since
                 .and_then(|since| now.duration_since(since).ok())
                 .unwrap_or_default();
-            if !force && self.ooo_bytes <= cfg.gap_skip_bytes && waited < cfg.gap_skip_after {
-                return;
-            }
-            let missing = first - self.next_off;
+            let short = waited >= cfg.gap_skip_after || self.ooo_bytes > cfg.gap_skip_bytes;
+            let target = if force {
+                first
+            } else if self.acked_off > self.next_off {
+                // Delivered, but not captured: up to what the receiver
+                // has; the rest of the hole may still be retransmitted.
+                if !short {
+                    return;
+                }
+                self.acked_off.min(first)
+            } else if !self.peer_acks {
+                if !short {
+                    return;
+                }
+                first
+            } else {
+                // Not acknowledged yet: the sender will retransmit.
+                if waited < cfg.retransmit_wait && self.ooo_bytes <= cfg.retransmit_max_bytes {
+                    return;
+                }
+                first
+            };
+            let missing = target - self.next_off;
             self.next_seq = self.next_seq.wrapping_add(missing as u32);
-            self.next_off = first;
+            self.next_off = target;
             out.push(Chunk::Gap(missing));
             self.drain(out);
             if !force {
@@ -372,6 +425,15 @@ impl TcpReassembler {
         }
 
         let id = stream.id;
+        // The ACK says what the sender had received before sending this
+        // payload, so the other direction comes first.
+        if let Some(ack) = p.ack_no {
+            let other = &mut stream.dirs[1 - side];
+            other.on_peer_ack(ack);
+            let mut chunks = Vec::new();
+            other.skip_gaps(ts, &self.cfg, false, &mut chunks);
+            emit(id, ts, p.dst, chunks, out);
+        }
         let dir = &mut stream.dirs[side];
         let mut seq = p.seq;
         if p.syn {
@@ -520,19 +582,52 @@ mod tests {
         }
 
         fn pkt(&mut self, from: &str, to: &str, seq: u32, flags: &str, payload: &[u8]) {
+            self.send(from, to, seq, flags, None, payload);
+        }
+
+        /// A bare ACK from `from` acknowledging `ack`.
+        fn ack(&mut self, from: &str, to: &str, seq: u32, ack: u32) {
+            self.send(from, to, seq, "A", Some(ack), b"");
+        }
+
+        fn send(
+            &mut self,
+            from: &str,
+            to: &str,
+            seq: u32,
+            flags: &str,
+            ack_no: Option<u32>,
+            payload: &[u8],
+        ) {
             self.t += 1;
             let p = TcpPacket {
                 src: addr(from),
                 dst: addr(to),
                 seq,
                 syn: flags.contains('S'),
-                ack: flags.contains('A'),
+                ack: flags.contains('A') || ack_no.is_some(),
+                ack_no,
                 fin: flags.contains('F'),
                 rst: flags.contains('R'),
                 payload,
             };
             let ts = UNIX_EPOCH + Duration::from_millis(self.t);
             self.r.push(ts, &p, &mut self.out);
+        }
+
+        /// Moves packet time forward.
+        fn wait(&mut self, ms: u64) {
+            self.t += ms;
+        }
+
+        fn gaps(&self) -> Vec<u64> {
+            self.out
+                .iter()
+                .filter_map(|e| match e {
+                    StreamEvent::Gap { bytes_missing, .. } => Some(*bytes_missing),
+                    _ => None,
+                })
+                .collect()
         }
 
         fn data_from(&self, from: &str) -> Vec<u8> {
@@ -634,6 +729,72 @@ mod tests {
             }
         )));
         assert_eq!(t.data_from(C), b"abcde");
+    }
+
+    #[test]
+    fn unacknowledged_hole_waits_for_a_slow_retransmission() {
+        // The network lost "def"; the receiver keeps acknowledging only up
+        // to the hole, and the retransmission comes 5 s later (RTO backoff).
+        let mut t = T::new();
+        t.pkt(C, S, 100, "S", b"");
+        t.pkt(S, C, 900, "SA", b"");
+        t.pkt(C, S, 101, "A", b"abc");
+        t.pkt(C, S, 107, "A", b"ghi");
+        t.ack(S, C, 901, 104); // duplicate ACK: still missing 104
+        for _ in 0..5 {
+            t.wait(1_000);
+            t.pkt(C, S, 110, "A", b""); // packets keep the sweep going
+            t.ack(S, C, 901, 104);
+        }
+        assert!(t.gaps().is_empty());
+        t.pkt(C, S, 104, "A", b"def");
+        assert_eq!(t.data_from(C), b"abcdefghi");
+        assert!(t.gaps().is_empty());
+    }
+
+    #[test]
+    fn acknowledged_hole_is_capture_loss() {
+        // The receiver acknowledges past the hole: the bytes arrived, the
+        // capture missed them.
+        let mut t = T::new();
+        t.pkt(C, S, 100, "S", b"");
+        t.pkt(S, C, 900, "SA", b"");
+        t.pkt(C, S, 101, "A", b"abc");
+        t.pkt(C, S, 107, "A", b"ghi");
+        t.ack(S, C, 901, 110);
+        assert!(t.gaps().is_empty(), "not before the short wait");
+        t.wait(2_100);
+        t.pkt(C, S, 110, "A", b"jk");
+        assert_eq!(t.gaps(), [3]);
+        assert_eq!(t.data_from(C), b"abcghijk");
+    }
+
+    #[test]
+    fn partly_acknowledged_hole_skips_only_what_was_delivered() {
+        let mut t = T::new();
+        t.pkt(C, S, 100, "S", b"");
+        t.pkt(S, C, 900, "SA", b"");
+        t.pkt(C, S, 101, "A", b"ab");
+        t.pkt(C, S, 109, "A", b"ij"); // 103..109 missing
+        t.ack(S, C, 901, 105); // 103, 104 delivered unseen
+        t.wait(2_100);
+        t.pkt(C, S, 111, "A", b"");
+        assert_eq!(t.gaps(), [2]);
+        // The unacknowledged rest is retransmitted and fills in.
+        t.pkt(C, S, 105, "A", b"efgh");
+        assert_eq!(t.data_from(C), b"abefghij");
+    }
+
+    #[test]
+    fn unacknowledged_hole_gives_up_eventually() {
+        let mut t = T::new();
+        t.pkt(C, S, 100, "S", b"");
+        t.pkt(S, C, 900, "SA", b"");
+        t.pkt(C, S, 104, "A", b"def");
+        t.ack(S, C, 901, 101);
+        t.wait(61_000);
+        t.ack(S, C, 901, 101);
+        assert_eq!(t.gaps(), [3]);
     }
 
     #[test]
