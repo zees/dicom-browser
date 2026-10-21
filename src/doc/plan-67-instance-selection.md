@@ -1,6 +1,7 @@
 # Plan 67 — Instance selection: pick, search, send
 
-Status: **proposed**.
+Status: **phase 1 implemented** (§3, with the deviations noted in §3.7);
+phases 2–5 proposed.
 
 Users want to send part of a scope, not all of it: a few instances from one or
 more series, or the hits of a search. Today Trans-Move acts on exactly one tree
@@ -212,6 +213,32 @@ the spec, with the reason on hover (D4).
   SERIES; unknown count → IMAGE; push mode never falls back to SERIES.
 - `build_trans_move_spec`: an instance node gives `Only([..])`, a series node
   gives `All { known }`.
+
+### 3.7 As implemented
+
+- **No constructors that reject empty lists.** With "all" and "these" as
+  separate variants, an empty `Only` already means *nothing*. Every transport
+  treats it that way (tested), so there's nothing a constructor would protect.
+  `TransMoveSpec::has_instance_subset` and `scope_summary` are the helpers the
+  dialog uses.
+- **No SERIES promotion for a complete `Only` list.** Producers mark a full
+  series as `All` (`build_trans_move_spec` today, the phase 2 tab's
+  `to_trans_move_spec` later), so promotion would only save moves for a
+  spec nothing builds. It would also need a count query per series.
+  `plan_move_units` is untouched.
+- **Detecting an IMAGE-level push the archive ignores.** A move that ends
+  without error but reported no sub-operations in any response marks the
+  archive as not serving IMAGE level for the rest of the transfer. The
+  remaining selected instances are reported as not sent (`run_cmove_push`).
+  The connection's `image_level_move_unsupported` flag (set by retrievals,
+  read through `CMovePushCapable::supports_instance_push`) is not set from a
+  push: an archive that leaves out the counters would trip it wrongly.
+- **Instance moves run one after another**, one association each. O1 (UID-list
+  moves) or parallel moves can come later.
+- **SEND-RS window:** at most `SEND_RS_MAX_IN_FLIGHT` = 8 open transactions.
+  Polling waits for the shortest `Retry-After` among them, and cancel is
+  checked every 200 ms while waiting. The dialog updates a label's progress
+  line in place even when it isn't the last log line.
 
 ---
 

@@ -5,7 +5,7 @@
 //! and may use `egui::Context` for repaint requests. The data types it operates
 //! on are shared with the dialog and live in `backend::trans_move`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
@@ -17,13 +17,14 @@ use std::time::Duration;
 use dicom_object::{DefaultDicomObject, open_file as dicom_open_file};
 
 use crate::backend::trans_move::{
-    InstanceRef, Shard, ShardInstance, TransMoveInstance, TransMoveSeries, TransMoveSource,
-    TransMoveSpec, TransMoveStudy, TransMoveTransport, TransMoveUpdate, chunk_into_shards,
-    phase_label,
+    InstanceRef, SeriesInstances, Shard, ShardInstance, StudySeries, TransMoveInstance,
+    TransMoveSeries, TransMoveSource, TransMoveSpec, TransMoveStudy, TransMoveTransport,
+    TransMoveUpdate, chunk_into_shards, phase_label,
 };
 use crate::backend::{
-    BackendError, CMovePushScope, DicomBackend, Instance, SendRsScope, SendRsStatus, Series,
-    StoreItem, StoreOutcome, StoreShardError, is_retryable_transfer_error, new_transaction_uid,
+    BackendError, CMovePushScope, DicomBackend, Instance, SendRsResult, SendRsScope, SendRsStatus,
+    Series, StoreItem, StoreOutcome, StoreShardError, is_retryable_transfer_error,
+    new_transaction_uid,
 };
 
 /// Spawn the trans-move worker on a new thread.
@@ -299,48 +300,50 @@ fn build_shards(
                 if cancel.load(Ordering::Relaxed) {
                     break 'studies;
                 }
-                let series_list: Vec<TransMoveSeries> = if study.series.is_empty() {
-                    match src.query_series(&study.study_uid) {
-                        Ok(vec) => vec.into_iter().map(series_to_spec).collect(),
-                        Err(e) => {
-                            let _ = tx.send(TransMoveUpdate::Log {
-                                message: format!(
-                                    "Error querying series for {}: {e}",
-                                    study.study_uid
-                                ),
-                                is_error: true,
-                            });
-                            ctx.request_repaint();
-                            failed += 1;
-                            continue 'studies;
+                let series_list: Vec<TransMoveSeries> = match &study.series {
+                    StudySeries::All { known } if known.is_empty() => {
+                        match src.query_series(&study.study_uid) {
+                            Ok(vec) => vec.into_iter().map(series_to_spec).collect(),
+                            Err(e) => {
+                                let _ = tx.send(TransMoveUpdate::Log {
+                                    message: format!(
+                                        "Error querying series for {}: {e}",
+                                        study.study_uid
+                                    ),
+                                    is_error: true,
+                                });
+                                ctx.request_repaint();
+                                failed += 1;
+                                continue 'studies;
+                            }
                         }
                     }
-                } else {
-                    study.series.clone()
+                    series => series.listed().to_vec(),
                 };
 
                 for series in &series_list {
                     if cancel.load(Ordering::Relaxed) {
                         break 'studies;
                     }
-                    let instances: Vec<TransMoveInstance> = if series.instances.is_empty() {
-                        match src.query_instances(&study.study_uid, &series.series_uid, "") {
-                            Ok(vec) => vec.into_iter().map(instance_to_spec).collect(),
-                            Err(e) => {
-                                let _ = tx.send(TransMoveUpdate::Log {
-                                    message: format!(
-                                        "Error querying instances for series {}: {e}",
-                                        series.series_uid
-                                    ),
-                                    is_error: true,
-                                });
-                                ctx.request_repaint();
-                                failed += 1;
-                                continue;
+                    let instances: Vec<TransMoveInstance> = match &series.instances {
+                        SeriesInstances::All { known } if known.is_empty() => {
+                            match src.query_instances(&study.study_uid, &series.series_uid, "") {
+                                Ok(vec) => vec.into_iter().map(instance_to_spec).collect(),
+                                Err(e) => {
+                                    let _ = tx.send(TransMoveUpdate::Log {
+                                        message: format!(
+                                            "Error querying instances for series {}: {e}",
+                                            series.series_uid
+                                        ),
+                                        is_error: true,
+                                    });
+                                    ctx.request_repaint();
+                                    failed += 1;
+                                    continue;
+                                }
                             }
                         }
-                    } else {
-                        series.instances.clone()
+                        instances => instances.listed().to_vec(),
                     };
 
                     // A local-file source (filesystem backend) resolves every
@@ -564,6 +567,32 @@ fn run_direct_send(
 // C-MOVE Push worker
 // ---------------------------------------------------------------------------
 
+/// The C-MOVE-RQs that push one series: a whole series is one SERIES-level
+/// move, a partial one is one IMAGE-level move per chosen instance. A partial
+/// series is never moved at SERIES level — unlike a retrieval, which can drop
+/// what it did not ask for, a push delivers everything it moves to the
+/// external destination (plan-67 D4).
+fn cmove_push_scopes(study_uid: &str, series: &TransMoveSeries) -> Vec<CMovePushScope> {
+    let scope = |sop_uid: Option<String>| CMovePushScope {
+        study_uid: study_uid.to_owned(),
+        series_uid: Some(series.series_uid.clone()),
+        sop_uid,
+    };
+    match &series.instances {
+        SeriesInstances::All { .. } => vec![scope(None)],
+        SeriesInstances::Only(list) => list
+            .iter()
+            .map(|i| scope(Some(i.sop_uid.clone())))
+            .collect(),
+    }
+}
+
+/// A sub-operation count for [`TransMoveUpdate::ServerPushProgress`],
+/// saturated into its `u16`.
+fn sat_u16(n: u32) -> u16 {
+    u16::try_from(n).unwrap_or(u16::MAX)
+}
+
 fn run_cmove_push(
     source: Arc<dyn DicomBackend>,
     spec: TransMoveSpec,
@@ -577,30 +606,37 @@ fn run_cmove_push(
         .expect("C-MOVE Push dispatched but source is not CMovePushCapable");
     let mut total_done = 0usize;
     let mut total_errors = 0usize;
+    // Set once the archive is known not to serve IMAGE-level C-MOVE; partial
+    // series are then reported as not sent instead of being widened.
+    let mut image_level_refused = !capable.supports_instance_push();
+    let log = |message: String, is_error: bool| {
+        let _ = tx.send(TransMoveUpdate::Log { message, is_error });
+        ctx.request_repaint();
+    };
 
     'studies: for study in &spec.studies {
         if cancel.load(Ordering::Relaxed) {
             break 'studies;
         }
 
-        let series_list: Vec<TransMoveSeries> = if study.series.is_empty() {
-            match source.query_series(&study.study_uid) {
-                Ok(vec) => vec.into_iter().map(series_to_spec).collect(),
-                Err(e) => {
-                    let _ = tx.send(TransMoveUpdate::Log {
-                        message: format!(
-                            "C-MOVE Push: error querying series for {}: {e}",
-                            study.study_uid
-                        ),
-                        is_error: true,
-                    });
-                    ctx.request_repaint();
-                    total_errors += 1;
-                    continue 'studies;
+        let series_list: Vec<TransMoveSeries> = match &study.series {
+            StudySeries::All { known } if known.is_empty() => {
+                match source.query_series(&study.study_uid) {
+                    Ok(vec) => vec.into_iter().map(series_to_spec).collect(),
+                    Err(e) => {
+                        log(
+                            format!(
+                                "C-MOVE Push: error querying series for {}: {e}",
+                                study.study_uid
+                            ),
+                            true,
+                        );
+                        total_errors += 1;
+                        continue 'studies;
+                    }
                 }
             }
-        } else {
-            study.series.clone()
+            series => series.listed().to_vec(),
         };
 
         for series in &series_list {
@@ -608,42 +644,86 @@ fn run_cmove_push(
                 break 'studies;
             }
 
-            let scope = CMovePushScope {
-                study_uid: study.study_uid.clone(),
-                series_uid: Some(series.series_uid.clone()),
-                sop_uid: None,
-            };
-            let label = series.series_label.clone();
-            let _ = tx.send(TransMoveUpdate::Log {
-                message: format!("▶ C-MOVE Push: {label} → {destination_aet}"),
-                is_error: false,
-            });
-            ctx.request_repaint();
+            let label = &series.series_label;
+            let scopes = cmove_push_scopes(&study.study_uid, series);
+            let partial = matches!(series.instances, SeriesInstances::Only(_));
+            if partial && image_level_refused {
+                total_errors += scopes.len();
+                log(
+                    format!(
+                        "  ✗ {label}: {} selected instance(s) not sent — the archive does not \
+                         serve instance-level C-MOVE. Select whole series, or use Direct.",
+                        scopes.len()
+                    ),
+                    true,
+                );
+                continue;
+            }
+            if partial {
+                log(
+                    format!(
+                        "▶ C-MOVE Push: {label} — {} selected instance(s) → {destination_aet}",
+                        scopes.len()
+                    ),
+                    false,
+                );
+            } else {
+                log(format!("▶ C-MOVE Push: {label} → {destination_aet}"), false);
+            }
 
-            let tx2 = tx.clone();
-            let ctx2 = ctx.clone();
-            let label2 = label.clone();
-            let result = capable.cmove_push(&scope, &destination_aet, &mut |p| {
-                let _ = tx2.send(TransMoveUpdate::ServerPushProgress {
-                    label: label2.clone(),
-                    completed: p.completed,
-                    failed: p.failed,
-                    warning: p.warning,
-                    remaining: p.remaining,
-                });
-                ctx2.request_repaint();
-            });
-            match result {
-                Ok(()) => {
-                    total_done += 1;
+            // Counters of the moves already finished in this series, so a
+            // partial series shows one running total, not a line per instance.
+            let mut finished = [0u32; 3]; // completed, failed, warning
+            for (k, scope) in scopes.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    break 'studies;
                 }
-                Err(e) => {
-                    total_errors += 1;
-                    let _ = tx.send(TransMoveUpdate::Log {
-                        message: format!("  ✗ C-MOVE Push error for {label}: {e}"),
-                        is_error: true,
+                let moves_left = (scopes.len() - k - 1) as u32;
+                let mut last = [0u32; 3];
+                let mut any_suboperation = false;
+                let result = capable.cmove_push(scope, &destination_aet, &mut |p| {
+                    let counts = [p.completed, p.failed, p.warning].map(u32::from);
+                    any_suboperation |= counts.iter().sum::<u32>() + u32::from(p.remaining) > 0;
+                    last = counts;
+                    let _ = tx.send(TransMoveUpdate::ServerPushProgress {
+                        label: label.clone(),
+                        completed: sat_u16(finished[0] + counts[0]),
+                        failed: sat_u16(finished[1] + counts[1]),
+                        warning: sat_u16(finished[2] + counts[2]),
+                        remaining: sat_u16(u32::from(p.remaining) + moves_left),
                     });
                     ctx.request_repaint();
+                });
+                match result {
+                    // An archive that does not serve IMAGE level may complete
+                    // the move without a single sub-operation. Retrying at
+                    // SERIES level is not an option for a push, so stop here.
+                    Ok(()) if scope.sop_uid.is_some() && !any_suboperation => {
+                        image_level_refused = true;
+                        let skipped = scopes.len() - k;
+                        total_errors += skipped;
+                        log(
+                            format!(
+                                "  ✗ {label}: the archive moved nothing for an instance-level \
+                                 C-MOVE and may not serve that level; {skipped} selected \
+                                 instance(s) not sent. Select whole series, or use Direct."
+                            ),
+                            true,
+                        );
+                        break;
+                    }
+                    Ok(()) => total_done += 1,
+                    Err(e) => {
+                        total_errors += 1;
+                        let what = match &scope.sop_uid {
+                            Some(sop) => format!("{label} (instance {sop})"),
+                            None => label.clone(),
+                        };
+                        log(format!("  ✗ C-MOVE Push error for {what}: {e}"), true);
+                    }
+                }
+                for (sum, n) in finished.iter_mut().zip(last) {
+                    *sum += n;
                 }
             }
         }
@@ -660,6 +740,75 @@ fn run_cmove_push(
 // SEND-RS Push worker
 // ---------------------------------------------------------------------------
 
+/// Most SEND-RS transactions open at once. A selection of single instances is
+/// one transaction each, and posting hundreds at once would swamp the origin
+/// server; this many keep it busy while the worker polls.
+const SEND_RS_MAX_IN_FLIGHT: usize = 8;
+
+/// One posted, not yet terminal SEND-RS transaction.
+struct SendRsJob {
+    target: SendRsTarget,
+    label: String,
+    tx_uid: String,
+    /// Latest counters reported: completed, failed, warning, remaining.
+    last: [u32; 4],
+    /// Seconds the server asked us to wait before polling again.
+    poll_secs: u64,
+}
+
+fn send_rs_counts(r: &SendRsResult) -> [u32; 4] {
+    [r.completed, r.failed, r.warning, r.remaining].map(u32::from)
+}
+
+fn send_rs_poll_secs(r: &SendRsResult) -> u64 {
+    r.retry_after.unwrap_or(5).clamp(2, 30)
+}
+
+/// One progress line per label (a series, or a study), summing its finished
+/// and open transactions; transactions still queued count as remaining.
+fn send_rs_progress(
+    label: &str,
+    finished: &HashMap<String, [u32; 4]>,
+    in_flight: &[SendRsJob],
+    queued: &VecDeque<PlannedSend>,
+) -> TransMoveUpdate {
+    let mut sum = finished.get(label).copied().unwrap_or_default();
+    for job in in_flight.iter().filter(|j| j.label == label) {
+        for (s, n) in sum.iter_mut().zip(job.last) {
+            *s += n;
+        }
+    }
+    sum[3] += queued.iter().filter(|p| p.label == label).count() as u32;
+    TransMoveUpdate::ServerPushProgress {
+        label: label.to_owned(),
+        completed: sat_u16(sum[0]),
+        failed: sat_u16(sum[1]),
+        warning: sat_u16(sum[2]),
+        remaining: sat_u16(sum[3]),
+    }
+}
+
+/// Fold a terminal transaction's final counters into its label's total. Its
+/// `remaining` is dropped: a terminal transaction has nothing left to do.
+fn retire(job: &SendRsJob, finished: &mut HashMap<String, [u32; 4]>) {
+    let sum = finished.entry(job.label.clone()).or_default();
+    for (s, n) in sum.iter_mut().zip(job.last).take(3) {
+        *s += n;
+    }
+}
+
+/// Sleep `secs`, waking early when the transfer is cancelled.
+fn sleep_unless_cancelled(secs: u64, cancel: &AtomicBool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    while !cancel.load(Ordering::Relaxed) {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(200)));
+    }
+}
+
 fn run_send_rs_push(
     source: Arc<dyn DicomBackend>,
     spec: TransMoveSpec,
@@ -673,129 +822,143 @@ fn run_send_rs_push(
         .expect("SEND-RS Push dispatched but source is not SendRsCapable");
     let mut total_done = 0usize;
     let mut total_errors = 0usize;
-
-    'studies: for study in &spec.studies {
-        if cancel.load(Ordering::Relaxed) {
-            break 'studies;
-        }
-
-        let target = SendRsTarget::for_study(study);
-        let is_single_instance = matches!(target, SendRsTarget::Instance { .. });
-
-        let label: String = if is_single_instance {
-            let s = &study.series[0];
-            format!("Instance {} in {}", s.instances[0].sop_uid, s.series_label)
-        } else if let Some(s) = study.series.first().filter(|_| study.series.len() == 1) {
-            s.series_label.clone()
-        } else {
-            format!("Study {}", study.study_uid)
-        };
-
-        let tx_uid = new_transaction_uid();
-        let _ = tx.send(TransMoveUpdate::Log {
-            message: format!("▶ SEND-RS Push: {label} → {destination_url}"),
-            is_error: false,
-        });
+    let send = |update: TransMoveUpdate| {
+        let _ = tx.send(update);
         ctx.request_repaint();
+    };
 
-        let post_result =
-            capable.post_send_request(target.scope(), &tx_uid, &destination_url, &target.filter());
-        let initial = match post_result {
-            Ok(r) => r,
-            Err(e) => {
-                total_errors += 1;
-                let _ = tx.send(TransMoveUpdate::Log {
-                    message: format!("  ✗ SEND-RS POST error for {label}: {e}"),
-                    is_error: true,
+    let mut queued: VecDeque<PlannedSend> =
+        spec.studies.iter().flat_map(SendRsTarget::plan).collect();
+    let mut targets_per_label: HashMap<String, usize> = HashMap::new();
+    for p in &queued {
+        *targets_per_label.entry(p.label.clone()).or_default() += 1;
+    }
+    let mut announced: HashSet<String> = HashSet::new();
+    let mut in_flight: Vec<SendRsJob> = Vec::new();
+    // Counters of terminal transactions, per label.
+    let mut finished: HashMap<String, [u32; 4]> = HashMap::new();
+
+    while !cancel.load(Ordering::Relaxed) {
+        // ── Post until the window is full ─────────────────────────────────
+        while in_flight.len() < SEND_RS_MAX_IN_FLIGHT
+            && let Some(planned) = queued.pop_front()
+        {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let label = planned.label.clone();
+            if announced.insert(label.clone()) {
+                let message = match (&planned.target, targets_per_label[&label]) {
+                    (SendRsTarget::Instance { .. }, n) => format!(
+                        "▶ SEND-RS Push: {label} — {n} selected instance(s) → {destination_url}"
+                    ),
+                    _ => format!("▶ SEND-RS Push: {label} → {destination_url}"),
+                };
+                send(TransMoveUpdate::Log {
+                    message,
+                    is_error: false,
                 });
-                ctx.request_repaint();
-                continue 'studies;
             }
-        };
 
-        // Emit initial progress.
-        let _ = tx.send(TransMoveUpdate::ServerPushProgress {
-            label: label.clone(),
-            completed: initial.completed,
-            failed: initial.failed,
-            warning: initial.warning,
-            remaining: initial.remaining,
-        });
-        ctx.request_repaint();
-
-        // Check if already terminal.
-        if !matches!(initial.status, SendRsStatus::Pending) {
-            if matches!(
-                initial.status,
-                SendRsStatus::Success | SendRsStatus::Warning
+            let tx_uid = new_transaction_uid();
+            let target = planned.target;
+            match capable.post_send_request(
+                target.scope(),
+                &tx_uid,
+                &destination_url,
+                &target.filter(),
             ) {
-                total_done += 1;
-            } else {
-                total_errors += 1;
-            }
-            continue 'studies;
-        }
-
-        let poll_secs = initial.retry_after.unwrap_or(5).clamp(2, 30);
-
-        // Polling loop.
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-
-            std::thread::sleep(Duration::from_secs(poll_secs));
-
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-
-            let poll_result = capable.get_send_result(target.scope(), &tx_uid);
-            match poll_result {
                 Err(e) => {
                     total_errors += 1;
-                    let _ = tx.send(TransMoveUpdate::Log {
-                        message: format!("  ✗ SEND-RS poll error for {label}: {e}"),
+                    send(TransMoveUpdate::Log {
+                        message: format!(
+                            "  ✗ SEND-RS POST error for {}: {e}",
+                            target.describe(&label)
+                        ),
                         is_error: true,
                     });
-                    ctx.request_repaint();
-                    break;
                 }
                 Ok(r) => {
-                    let _ = tx.send(TransMoveUpdate::ServerPushProgress {
+                    let job = SendRsJob {
+                        target,
                         label: label.clone(),
-                        completed: r.completed,
-                        failed: r.failed,
-                        warning: r.warning,
-                        remaining: r.remaining,
-                    });
-                    ctx.request_repaint();
-
-                    match r.status {
-                        SendRsStatus::Pending => continue,
-                        SendRsStatus::Success => {
+                        tx_uid,
+                        last: send_rs_counts(&r),
+                        poll_secs: send_rs_poll_secs(&r),
+                    };
+                    if matches!(r.status, SendRsStatus::Pending) {
+                        in_flight.push(job);
+                    } else {
+                        if matches!(r.status, SendRsStatus::Success | SendRsStatus::Warning) {
                             total_done += 1;
-                            break;
+                        } else {
+                            total_errors += 1;
                         }
-                        SendRsStatus::Warning => {
+                        retire(&job, &mut finished);
+                    }
+                    send(send_rs_progress(&label, &finished, &in_flight, &queued));
+                }
+            }
+        }
+
+        // The window only stays empty once nothing is left to post.
+        if in_flight.is_empty() {
+            break;
+        }
+
+        let wait = in_flight.iter().map(|j| j.poll_secs).min().unwrap_or(5);
+        sleep_unless_cancelled(wait, &cancel);
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+
+        // ── Poll every open transaction once ──────────────────────────────
+        let mut i = 0;
+        while i < in_flight.len() {
+            let job = &mut in_flight[i];
+            let label = job.label.clone();
+            let terminal = match capable.get_send_result(job.target.scope(), &job.tx_uid) {
+                Err(e) => {
+                    total_errors += 1;
+                    send(TransMoveUpdate::Log {
+                        message: format!(
+                            "  ✗ SEND-RS poll error for {}: {e}",
+                            job.target.describe(&label)
+                        ),
+                        is_error: true,
+                    });
+                    true
+                }
+                Ok(r) => {
+                    job.last = send_rs_counts(&r);
+                    job.poll_secs = send_rs_poll_secs(&r);
+                    match r.status {
+                        SendRsStatus::Pending => false,
+                        SendRsStatus::Success | SendRsStatus::Warning => {
                             total_done += 1;
-                            break;
+                            true
                         }
                         SendRsStatus::Failure => {
                             total_errors += 1;
-                            break;
+                            true
                         }
                     }
                 }
+            };
+            if terminal {
+                let job = in_flight.remove(i);
+                retire(&job, &mut finished);
+            } else {
+                i += 1;
             }
+            send(send_rs_progress(&label, &finished, &in_flight, &queued));
         }
     }
 
-    let _ = tx.send(TransMoveUpdate::Done {
+    send(TransMoveUpdate::Done {
         total_done,
         total_errors,
     });
-    ctx.request_repaint();
 }
 
 /// What one SEND-RS transaction covers.
@@ -805,12 +968,6 @@ fn run_send_rs_push(
 /// origin server sends every match of the request's QIDO-style filter within
 /// it. Unfiltered, `/studies/send-requests/{tx}` is the whole archive, so
 /// every target carries the UID filter that narrows it to the selection.
-///
-/// Built on how `TransMoveSpec` is filled (`app/trans_move.rs`): a selected
-/// study or series lists everything loaded under it, so the only proper subset
-/// a spec can express is a single instance. A study with one series is sent
-/// as that series, and a series with one instance as that instance — the same
-/// objects either way.
 #[derive(Debug, Clone, PartialEq)]
 enum SendRsTarget {
     Study {
@@ -827,23 +984,59 @@ enum SendRsTarget {
     },
 }
 
+/// A target together with the progress label it reports under: its series,
+/// or `Study <uid>` for a whole study.
+#[derive(Debug)]
+struct PlannedSend {
+    target: SendRsTarget,
+    label: String,
+}
+
 impl SendRsTarget {
-    fn for_study(study: &TransMoveStudy) -> Self {
-        let study_uid = study.study_uid.clone();
-        let [series] = study.series.as_slice() else {
-            return SendRsTarget::Study { study_uid };
+    /// The transactions that send exactly what `study` selects: a whole study
+    /// is one, a whole series is one, and each chosen instance of a partial
+    /// series is one (plan-67 §3.4) — never a wider collection than selected.
+    fn plan(study: &TransMoveStudy) -> Vec<PlannedSend> {
+        let study_uid = &study.study_uid;
+        let series = match &study.series {
+            StudySeries::All { .. } => {
+                return vec![PlannedSend {
+                    target: SendRsTarget::Study {
+                        study_uid: study_uid.clone(),
+                    },
+                    label: format!("Study {study_uid}"),
+                }];
+            }
+            StudySeries::Only(series) => series,
         };
-        let series_uid = series.series_uid.clone();
-        match series.instances.as_slice() {
-            [instance] => SendRsTarget::Instance {
-                study_uid,
-                series_uid,
-                sop_uid: instance.sop_uid.clone(),
-            },
-            _ => SendRsTarget::Series {
-                study_uid,
-                series_uid,
-            },
+        let mut planned = Vec::new();
+        for s in series {
+            let planned_send = |target| PlannedSend {
+                target,
+                label: s.series_label.clone(),
+            };
+            match &s.instances {
+                SeriesInstances::All { .. } => planned.push(planned_send(SendRsTarget::Series {
+                    study_uid: study_uid.clone(),
+                    series_uid: s.series_uid.clone(),
+                })),
+                SeriesInstances::Only(list) => planned.extend(list.iter().map(|i| {
+                    planned_send(SendRsTarget::Instance {
+                        study_uid: study_uid.clone(),
+                        series_uid: s.series_uid.clone(),
+                        sop_uid: i.sop_uid.clone(),
+                    })
+                })),
+            }
+        }
+        planned
+    }
+
+    /// `label`, naming the instance for an instance target — for error lines.
+    fn describe(&self, label: &str) -> String {
+        match self {
+            SendRsTarget::Instance { sop_uid, .. } => format!("{label} (instance {sop_uid})"),
+            _ => label.to_owned(),
         }
     }
 
@@ -891,7 +1084,7 @@ fn series_to_spec(s: Series) -> TransMoveSeries {
         series_uid: s.series_instance_uid,
         series_label: label,
         modality: s.modality,
-        instances: Vec::new(),
+        instances: SeriesInstances::All { known: Vec::new() },
     }
 }
 
@@ -1057,91 +1250,220 @@ mod tests {
         assert_eq!(phase_labels, vec!["CT", "RTStruct", "RTPlan", "RTDose"]);
     }
 
-    fn spec_study(series: &[&[&str]]) -> TransMoveStudy {
+    fn spec_instance(sop: &str) -> TransMoveInstance {
+        TransMoveInstance {
+            sop_uid: sop.to_owned(),
+            sop_class_uid: String::new(),
+            instance_number: String::new(),
+        }
+    }
+
+    /// Series `1.2.3.{n}` labelled `S{n}`: `None` is the whole series, `Some`
+    /// exactly the listed SOP Instance UIDs.
+    fn spec_series(n: usize, sops: Option<&[&str]>) -> TransMoveSeries {
+        TransMoveSeries {
+            series_uid: format!("1.2.3.{n}"),
+            series_label: format!("S{n}"),
+            modality: String::new(),
+            instances: match sops {
+                None => SeriesInstances::All { known: Vec::new() },
+                Some(sops) => {
+                    SeriesInstances::Only(sops.iter().map(|s| spec_instance(s)).collect())
+                }
+            },
+        }
+    }
+
+    fn whole_study() -> TransMoveStudy {
         TransMoveStudy {
             study_uid: "1.2.3".to_owned(),
-            series: series
-                .iter()
-                .enumerate()
-                .map(|(n, sops)| TransMoveSeries {
-                    series_uid: format!("1.2.3.{n}"),
-                    series_label: String::new(),
-                    modality: String::new(),
-                    instances: sops
-                        .iter()
-                        .map(|sop| TransMoveInstance {
-                            sop_uid: (*sop).to_owned(),
-                            sop_class_uid: String::new(),
-                            instance_number: String::new(),
-                        })
-                        .collect(),
-                })
-                .collect(),
+            series: StudySeries::All {
+                known: vec![spec_series(0, None), spec_series(1, None)],
+            },
         }
     }
 
-    fn filter_of(study: &TransMoveStudy) -> Vec<(String, String)> {
-        SendRsTarget::for_study(study).filter()
+    fn study_of(series: Vec<TransMoveSeries>) -> TransMoveStudy {
+        TransMoveStudy {
+            study_uid: "1.2.3".to_owned(),
+            series: StudySeries::Only(series),
+        }
     }
 
-    /// A study whose series were never loaded is still narrowed to that study —
-    /// the unfiltered `/studies` collection is the whole archive.
+    fn targets(study: &TransMoveStudy) -> Vec<SendRsTarget> {
+        SendRsTarget::plan(study)
+            .into_iter()
+            .map(|p| p.target)
+            .collect()
+    }
+
+    /// A whole study is one transaction narrowed to that study — the
+    /// unfiltered `/studies` collection is the whole archive — whether or not
+    /// its series were loaded.
     #[test]
-    fn send_rs_study_without_loaded_series_is_filtered_by_study() {
-        let study = spec_study(&[]);
-        let target = SendRsTarget::for_study(&study);
-        assert!(matches!(target.scope(), SendRsScope::Studies));
+    fn send_rs_whole_study_is_one_study_target() {
+        let empty = TransMoveStudy {
+            study_uid: "1.2.3".to_owned(),
+            series: StudySeries::All { known: Vec::new() },
+        };
+        for study in [empty, whole_study()] {
+            let planned = SendRsTarget::plan(&study);
+            assert_eq!(planned.len(), 1);
+            assert!(matches!(planned[0].target.scope(), SendRsScope::Studies));
+            assert_eq!(
+                planned[0].target.filter(),
+                [("StudyInstanceUID".to_owned(), "1.2.3".to_owned())]
+            );
+        }
+    }
+
+    /// A whole series is that series of that study, not every series in it.
+    #[test]
+    fn send_rs_whole_series_is_one_series_target() {
+        let study = study_of(vec![spec_series(0, None)]);
+        let planned = SendRsTarget::plan(&study);
+        assert_eq!(planned.len(), 1);
+        let target = &planned[0].target;
+        assert!(
+            matches!(target.scope(), SendRsScope::Series { study_uid: "1.2.3" }),
+            "{target:?}"
+        );
         assert_eq!(
             target.filter(),
-            [("StudyInstanceUID".to_owned(), "1.2.3".to_owned())]
+            [("SeriesInstanceUID".to_owned(), "1.2.3.0".to_owned())]
         );
-    }
-
-    #[test]
-    fn send_rs_multi_series_study_is_filtered_by_study() {
-        let study = spec_study(&[&["1.1"], &["2.1", "2.2"]]);
-        assert!(matches!(
-            SendRsTarget::for_study(&study).scope(),
-            SendRsScope::Studies
-        ));
-        assert_eq!(
-            filter_of(&study),
-            [("StudyInstanceUID".to_owned(), "1.2.3".to_owned())]
-        );
-    }
-
-    /// One series — loaded or not — is that series of that study, not every
-    /// series in the study.
-    #[test]
-    fn send_rs_single_series_is_filtered_by_series() {
-        for sops in [&[][..], &["1.1", "1.2", "1.3"][..]] {
-            let study = spec_study(&[sops]);
-            let target = SendRsTarget::for_study(&study);
-            assert!(
-                matches!(target.scope(), SendRsScope::Series { study_uid: "1.2.3" }),
-                "{target:?}"
-            );
-            assert_eq!(
-                target.filter(),
-                [("SeriesInstanceUID".to_owned(), "1.2.3.0".to_owned())]
-            );
-        }
+        assert_eq!(planned[0].label, "S0");
     }
 
     #[test]
     fn send_rs_single_instance_is_filtered_by_sop_instance() {
-        let study = spec_study(&[&["1.1"]]);
-        let target = SendRsTarget::for_study(&study);
+        let study = study_of(vec![spec_series(0, Some(&["1.1"]))]);
+        let planned = SendRsTarget::plan(&study);
+        assert_eq!(planned.len(), 1);
         assert!(matches!(
-            target.scope(),
+            planned[0].target.scope(),
             SendRsScope::Instances {
                 study_uid: "1.2.3",
                 series_uid: "1.2.3.0"
             }
         ));
         assert_eq!(
-            target.filter(),
+            planned[0].target.filter(),
             [("SOPInstanceUID".to_owned(), "1.1".to_owned())]
         );
+    }
+
+    /// Several instances of one series used to widen to the whole series:
+    /// each must be its own transaction, reporting under the series label.
+    #[test]
+    fn send_rs_instance_subset_is_never_widened_to_the_series() {
+        let study = study_of(vec![spec_series(0, Some(&["1.1", "1.2", "1.3"]))]);
+        let planned = SendRsTarget::plan(&study);
+        assert_eq!(planned.len(), 3);
+        assert!(planned.iter().all(|p| p.label == "S0"));
+        let sops: Vec<_> = planned
+            .iter()
+            .map(|p| match &p.target {
+                SendRsTarget::Instance { sop_uid, .. } => sop_uid.as_str(),
+                other => panic!("widened to {other:?}"),
+            })
+            .collect();
+        assert_eq!(sops, ["1.1", "1.2", "1.3"]);
+    }
+
+    /// Two of a study's series used to widen to the whole study.
+    #[test]
+    fn send_rs_series_subset_is_never_widened_to_the_study() {
+        let study = study_of(vec![spec_series(0, None), spec_series(1, Some(&["2.1"]))]);
+        assert_eq!(
+            targets(&study),
+            [
+                SendRsTarget::Series {
+                    study_uid: "1.2.3".to_owned(),
+                    series_uid: "1.2.3.0".to_owned(),
+                },
+                SendRsTarget::Instance {
+                    study_uid: "1.2.3".to_owned(),
+                    series_uid: "1.2.3.1".to_owned(),
+                    sop_uid: "2.1".to_owned(),
+                },
+            ]
+        );
+    }
+
+    /// An empty selection means nothing, never "everything".
+    #[test]
+    fn empty_selections_send_nothing() {
+        assert!(targets(&study_of(Vec::new())).is_empty());
+        assert!(targets(&study_of(vec![spec_series(0, Some(&[]))])).is_empty());
+        assert!(cmove_push_scopes("1.2.3", &spec_series(0, Some(&[]))).is_empty());
+    }
+
+    #[test]
+    fn cmove_push_moves_a_whole_series_at_series_level() {
+        assert_eq!(
+            cmove_push_scopes("1.2.3", &spec_series(0, None)),
+            [CMovePushScope {
+                study_uid: "1.2.3".to_owned(),
+                series_uid: Some("1.2.3.0".to_owned()),
+                sop_uid: None,
+            }]
+        );
+    }
+
+    /// A partial series is one IMAGE-level move per chosen instance — before
+    /// plan-67 it was one SERIES-level move, sending the whole series.
+    #[test]
+    fn cmove_push_moves_a_partial_series_instance_by_instance() {
+        let scopes = cmove_push_scopes("1.2.3", &spec_series(0, Some(&["1.1", "1.2"])));
+        assert_eq!(
+            scopes,
+            ["1.1", "1.2"].map(|sop| CMovePushScope {
+                study_uid: "1.2.3".to_owned(),
+                series_uid: Some("1.2.3.0".to_owned()),
+                sop_uid: Some(sop.to_owned()),
+            })
+        );
+    }
+
+    fn job(label: &str, last: [u32; 4]) -> SendRsJob {
+        SendRsJob {
+            target: SendRsTarget::Study {
+                study_uid: "1.2.3".to_owned(),
+            },
+            label: label.to_owned(),
+            tx_uid: String::new(),
+            last,
+            poll_secs: 5,
+        }
+    }
+
+    /// One progress line per label: finished plus open transactions, and
+    /// each still-queued transaction counted as remaining.
+    #[test]
+    fn send_rs_progress_sums_a_label_across_transactions() {
+        let mut finished = HashMap::new();
+        retire(&job("S0", [1, 0, 0, 7]), &mut finished);
+        retire(&job("S1", [9, 9, 9, 9]), &mut finished);
+        let in_flight = [job("S0", [0, 1, 0, 1]), job("S1", [5, 0, 0, 0])];
+        let queued: VecDeque<PlannedSend> = SendRsTarget::plan(&study_of(vec![
+            spec_series(0, Some(&["a", "b"])),
+            spec_series(1, Some(&["c"])),
+        ]))
+        .into();
+
+        let TransMoveUpdate::ServerPushProgress {
+            label,
+            completed,
+            failed,
+            warning,
+            remaining,
+        } = send_rs_progress("S0", &finished, &in_flight, &queued)
+        else {
+            panic!("not a progress update");
+        };
+        assert_eq!(label, "S0");
+        // A retired transaction's last `remaining` (7) no longer counts.
+        assert_eq!((completed, failed, warning, remaining), (1, 1, 0, 1 + 2));
     }
 }

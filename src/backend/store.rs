@@ -81,6 +81,7 @@ pub struct CMovePushProgress {
 }
 
 /// Scope for a C-MOVE Push operation (external Move Destination).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CMovePushScope {
     pub study_uid: String,
     pub series_uid: Option<String>,
@@ -96,4 +97,12 @@ pub trait CMovePushCapable: Send + Sync {
         destination_aet: &str,
         on_progress: &mut dyn FnMut(CMovePushProgress),
     ) -> Result<(), BackendError>;
+
+    /// Whether an IMAGE-level push (one SOP instance) is expected to work.
+    /// `false` once the archive is known not to serve IMAGE-level C-MOVE: a
+    /// push cannot fall back to SERIES level the way a retrieval does, since
+    /// the external destination would receive the whole series (plan-67 D4).
+    fn supports_instance_push(&self) -> bool {
+        true
+    }
 }
