@@ -777,6 +777,10 @@ impl CMovePushCapable for super::DimseBackend {
     ) -> Result<(), BackendError> {
         self.do_cmove_push(scope, destination_aet, on_progress)
     }
+
+    fn supports_instance_push(&self) -> bool {
+        !self.skips_image_level_move()
+    }
 }
 
 // ── Persistent C-MOVE SCP ────────────────────────────────────────────────────

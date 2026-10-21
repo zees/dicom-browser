@@ -8,6 +8,10 @@
 //! [`ScopeTree::show`], and finally walks the checked-and-retrieved instances
 //! with [`ScopeTree::for_each_selected`].
 //!
+//! The selection tab of plan-67 uses the same tree without retrieving anything
+//! ([`ScopeTree::query_only`]) and hands the checked set on as UIDs
+//! ([`ScopeTree::to_trans_move_spec`], [`ScopeTree::checked_subset`]).
+//!
 //! Instance selection is the source of truth; the Series/Study/Patient states
 //! are always derived from it, so a partially-checked parent can never
 //! disagree with its children.
@@ -17,7 +21,11 @@ use std::path::{Path, PathBuf};
 
 use egui::{Color32, RichText, Ui};
 
-use crate::backend::scope_fetch::ScopeFetchMsg;
+use crate::backend::modality_from_sop_class_uid;
+use crate::backend::scope_fetch::{ScopeFetchMsg, ScopeSpec};
+use crate::backend::trans_move::{
+    SeriesInstances, StudySeries, TransMoveInstance, TransMoveSeries, TransMoveSpec, TransMoveStudy,
+};
 
 const AVAILABLE_COLOR: Color32 = Color32::from_rgb(232, 232, 236);
 const MISSING_COLOR: Color32 = Color32::from_rgb(120, 120, 128);
@@ -38,6 +46,7 @@ struct InstanceNode {
     path: Option<PathBuf>,
     /// Retrieval error, if any.
     error: Option<String>,
+    note: Option<RowNote>,
 }
 
 struct SeriesNode {
@@ -47,9 +56,16 @@ struct SeriesNode {
     instances: Vec<InstanceNode>,
     /// Instances are still being queried.
     loading: bool,
+    /// `instances` is the series' complete list, as an IMAGE-level query
+    /// answered it. Only then can "every instance checked" mean "the whole
+    /// series".
+    listed: bool,
     open: bool,
     /// Check value applied to instances that arrive later.
     desired_check: bool,
+    /// SOP UID of the instance last clicked, where a Shift-click range starts.
+    anchor: Option<String>,
+    note: Option<RowNote>,
 }
 
 struct StudyNode {
@@ -59,8 +75,28 @@ struct StudyNode {
     series: Vec<SeriesNode>,
     /// Series are still being queried.
     loading: bool,
+    /// `series` is the study's complete list, as a SERIES-level query
+    /// answered it (not just the one series a series scope was opened on).
+    whole: bool,
     open: bool,
     desired_check: bool,
+    note: Option<RowNote>,
+}
+
+/// A dimmed suffix on a row, with more on hover: why a search hit matched
+/// (plan-67 §5.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowNote {
+    pub text: String,
+    pub hover: String,
+}
+
+/// Show `note` (if any) after a row's label.
+fn note_label(ui: &mut Ui, note: Option<&RowNote>) {
+    if let Some(note) = note {
+        ui.label(RichText::new(&note.text).weak())
+            .on_hover_text(&note.hover);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,6 +191,69 @@ fn tri_checkbox(ui: &mut Ui, state: Tri) -> Option<bool> {
     if resp.clicked() { Some(checked) } else { None }
 }
 
+/// The order a series' instances are shown in: by InstanceNumber, numbers
+/// before anything unparsable, ties in stored order. Display only — storage
+/// stays in archive answer order, and the returned values index it.
+fn display_order(instances: &[InstanceNode]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..instances.len()).collect();
+    order.sort_by_cached_key(|&i| {
+        let n = instances[i].instance_number.trim().parse::<i64>().ok();
+        (n.is_none(), n.unwrap_or(0))
+    });
+    order
+}
+
+/// The stored indices shown from `a` to `b` (both inclusive, either order).
+/// `None` when either is not in `order`.
+fn display_range(order: &[usize], a: usize, b: usize) -> Option<&[usize]> {
+    let pa = order.iter().position(|&i| i == a)?;
+    let pb = order.iter().position(|&i| i == b)?;
+    Some(&order[pa.min(pb)..=pa.max(pb)])
+}
+
+/// The user clicked instance `ii`'s checkbox, which now reads `val`. With
+/// Shift held, every instance shown between the series' anchor and `ii` takes
+/// `val` too. The clicked instance becomes the next anchor either way.
+fn click_instance(s: &mut SeriesNode, order: &[usize], ii: usize, val: bool, shift: bool) {
+    let anchor = s
+        .anchor
+        .as_deref()
+        .and_then(|uid| s.instances.iter().position(|i| i.sop_uid == uid));
+    match anchor
+        .filter(|_| shift)
+        .and_then(|a| display_range(order, a, ii))
+    {
+        Some(range) => {
+            for &i in range {
+                s.instances[i].checked = val;
+            }
+        }
+        None => s.instances[ii].checked = val,
+    }
+    s.anchor = Some(s.instances[ii].sop_uid.clone());
+}
+
+/// A per-series context-menu command.
+#[derive(Clone, Copy)]
+enum SeriesOp {
+    CheckAll,
+    CheckNone,
+    Invert,
+}
+
+fn apply_series_op(s: &mut SeriesNode, op: SeriesOp) {
+    match op {
+        SeriesOp::CheckAll => set_series_checked(s, true),
+        SeriesOp::CheckNone => set_series_checked(s, false),
+        SeriesOp::Invert => {
+            s.desired_check = !s.desired_check;
+            for i in &mut s.instances {
+                i.checked = !i.checked;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Selected-instance view
 // ---------------------------------------------------------------------------
@@ -202,6 +301,12 @@ pub struct ScopeTree {
     /// Non-fatal query errors, for the tab's warning line.
     query_errors: Vec<String>,
 
+    /// Nothing is retrieved into this tree (the selection tab): instances are
+    /// not dimmed as "not yet retrieved".
+    query_only: bool,
+
+    patient_note: Option<RowNote>,
+
     /// Distinguishes this tree's egui row ids from another tab's.
     id_salt: &'static str,
 }
@@ -218,8 +323,16 @@ impl ScopeTree {
             query_done: false,
             retrieve_done: false,
             query_errors: Vec::new(),
+            query_only: false,
+            patient_note: None,
             id_salt,
         }
+    }
+
+    /// A tree whose fetch only queries (plan-67 §4.1).
+    pub fn query_only(mut self) -> Self {
+        self.query_only = true;
+        self
     }
 
     pub fn patient_name(&self) -> &str {
@@ -261,8 +374,10 @@ impl ScopeTree {
             description,
             series: Vec::new(),
             loading,
+            whole: false,
             open,
             desired_check: true,
+            note: None,
         });
     }
 
@@ -286,8 +401,11 @@ impl ScopeTree {
                 description,
                 instances: Vec::new(),
                 loading,
+                listed: false,
                 open,
                 desired_check,
+                anchor: None,
+                note: None,
             });
         }
     }
@@ -315,7 +433,91 @@ impl ScopeTree {
                 available: false,
                 path: None,
                 error: None,
+                note: None,
             });
+        }
+    }
+
+    // ── Seeding a complete tree (search results, plan-67 §5) ──────────────
+    //
+    // A tree built entirely from the browser model, with no fetch behind it:
+    // the caller says what the model knows to be complete, sets the checks
+    // and notes, then calls `mark_fetch_finished`.
+
+    fn study_mut(&mut self, study_uid: &str) -> Option<&mut StudyNode> {
+        self.studies.iter_mut().find(|s| s.study_uid == study_uid)
+    }
+
+    fn series_mut(&mut self, study_uid: &str, series_uid: &str) -> Option<&mut SeriesNode> {
+        self.study_mut(study_uid)?
+            .series
+            .iter_mut()
+            .find(|s| s.series_uid == series_uid)
+    }
+
+    fn instance_mut(
+        &mut self,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+    ) -> Option<&mut InstanceNode> {
+        self.series_mut(study_uid, series_uid)?
+            .instances
+            .iter_mut()
+            .find(|i| i.sop_uid == sop_uid)
+    }
+
+    /// The seeded series list is the study's complete one.
+    pub fn mark_study_whole(&mut self, study_uid: &str) {
+        if let Some(st) = self.study_mut(study_uid) {
+            st.whole = true;
+        }
+    }
+
+    /// The seeded instance list is the series' complete one.
+    pub fn mark_series_listed(&mut self, study_uid: &str, series_uid: &str) {
+        if let Some(s) = self.series_mut(study_uid, series_uid) {
+            s.listed = true;
+        }
+    }
+
+    pub fn set_instance_checked(
+        &mut self,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+        val: bool,
+    ) {
+        if let Some(i) = self.instance_mut(study_uid, series_uid, sop_uid) {
+            i.checked = val;
+        }
+    }
+
+    pub fn set_patient_note(&mut self, note: RowNote) {
+        self.patient_note = Some(note);
+    }
+
+    pub fn set_study_note(&mut self, study_uid: &str, note: RowNote) {
+        if let Some(st) = self.study_mut(study_uid) {
+            st.note = Some(note);
+        }
+    }
+
+    pub fn set_series_note(&mut self, study_uid: &str, series_uid: &str, note: RowNote) {
+        if let Some(s) = self.series_mut(study_uid, series_uid) {
+            s.note = Some(note);
+        }
+    }
+
+    pub fn set_instance_note(
+        &mut self,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+        note: RowNote,
+    ) {
+        if let Some(i) = self.instance_mut(study_uid, series_uid, sop_uid) {
+            i.note = Some(note);
         }
     }
 
@@ -348,6 +550,7 @@ impl ScopeTree {
             ScopeFetchMsg::SeriesFound { study_uid, series } => {
                 if let Some(st) = self.studies.iter_mut().find(|s| s.study_uid == study_uid) {
                     st.loading = false;
+                    st.whole = true;
                     let desired_check = st.desired_check;
                     for seed in series {
                         if st.series.iter().any(|s| s.series_uid == seed.series_uid) {
@@ -359,8 +562,11 @@ impl ScopeTree {
                             description: seed.description,
                             instances: Vec::new(),
                             loading: true,
+                            listed: false,
                             open: false,
                             desired_check,
+                            anchor: None,
+                            note: None,
                         });
                     }
                 }
@@ -374,6 +580,7 @@ impl ScopeTree {
                     && let Some(s) = st.series.iter_mut().find(|s| s.series_uid == series_uid)
                 {
                     s.loading = false;
+                    s.listed = true;
                     let checked = s.desired_check;
                     for seed in instances {
                         if s.instances.iter().any(|i| i.sop_uid == seed.sop_uid) {
@@ -387,6 +594,7 @@ impl ScopeTree {
                             available: false,
                             path: None,
                             error: None,
+                            note: None,
                         });
                     }
                 }
@@ -546,6 +754,121 @@ impl ScopeTree {
         }
     }
 
+    /// Series with at least one checked instance.
+    pub fn checked_series_count(&self) -> usize {
+        self.studies
+            .iter()
+            .flat_map(|st| &st.series)
+            .filter(|s| s.instances.iter().any(|i| i.checked))
+            .count()
+    }
+
+    // ── Hand-over (plan-67 §4.4) ──────────────────────────────────────────
+
+    /// The checked set as a Trans-Move spec. A series is `All` only when the
+    /// query listed it completely and every instance is checked; with some
+    /// checked it is `Only` those; with none it is left out. A study is `All`
+    /// when its series list is complete and every series in it is `All`.
+    pub fn to_trans_move_spec(&self, source_label: String) -> TransMoveSpec {
+        let mut studies = Vec::new();
+        for st in &self.studies {
+            let mut series = Vec::new();
+            let mut every_series_whole = st.whole;
+            for s in &st.series {
+                let checked: Vec<TransMoveInstance> = s
+                    .instances
+                    .iter()
+                    .filter(|i| i.checked)
+                    .map(|i| TransMoveInstance {
+                        sop_uid: i.sop_uid.clone(),
+                        sop_class_uid: i.sop_class_uid.clone(),
+                        instance_number: i.instance_number.clone(),
+                    })
+                    .collect();
+                if checked.is_empty() {
+                    every_series_whole = false;
+                    continue;
+                }
+                let instances = if s.listed && checked.len() == s.instances.len() {
+                    SeriesInstances::All { known: checked }
+                } else {
+                    every_series_whole = false;
+                    SeriesInstances::Only(checked)
+                };
+                series.push(TransMoveSeries {
+                    series_uid: s.series_uid.clone(),
+                    series_label: format!("[{}] {}", s.modality, s.description),
+                    modality: s.modality.clone(),
+                    instances,
+                });
+            }
+            if series.is_empty() {
+                continue;
+            }
+            studies.push(TransMoveStudy {
+                study_uid: st.study_uid.clone(),
+                series: if every_series_whole {
+                    StudySeries::All { known: series }
+                } else {
+                    StudySeries::Only(series)
+                },
+            });
+        }
+        TransMoveSpec {
+            studies,
+            source_label,
+        }
+    }
+
+    /// A new tree holding only the checked instances (all checked), and the
+    /// scope that retrieves exactly them — how the selection hands over to
+    /// *Create Zip file…* and *Modify / Anonymize…*.
+    pub fn checked_subset(&self, id_salt: &'static str) -> (ScopeTree, ScopeSpec) {
+        let mut tree = ScopeTree::new(self.patient_name.clone(), self.patient_id.clone(), id_salt);
+        let mut items = Vec::new();
+        let series_total = self.checked_series_count();
+        for st in &self.studies {
+            for s in &st.series {
+                let order = display_order(&s.instances);
+                let mut checked = order.iter().map(|&i| &s.instances[i]).filter(|i| i.checked);
+                let Some(first) = checked.next() else {
+                    continue;
+                };
+                tree.seed_study(
+                    st.study_uid.clone(),
+                    st.date.clone(),
+                    st.description.clone(),
+                    false,
+                    true,
+                );
+                tree.seed_series(
+                    &st.study_uid,
+                    s.series_uid.clone(),
+                    s.modality.clone(),
+                    s.description.clone(),
+                    false,
+                    series_total == 1,
+                );
+                for i in std::iter::once(first).chain(checked) {
+                    tree.seed_instance(
+                        &st.study_uid,
+                        &s.series_uid,
+                        i.sop_uid.clone(),
+                        i.sop_class_uid.clone(),
+                        i.instance_number.clone(),
+                    );
+                    items.push((
+                        st.study_uid.clone(),
+                        s.series_uid.clone(),
+                        i.sop_uid.clone(),
+                        i.sop_class_uid.clone(),
+                    ));
+                }
+            }
+        }
+        (tree, ScopeSpec::Instances(items))
+    }
+
     // ── Rendering ─────────────────────────────────────────────────────────
 
     /// Render the checkbox tree. The fields it needs are taken apart up front so
@@ -558,6 +881,8 @@ impl ScopeTree {
         let patient_name = self.patient_name.as_str();
         let patient_id = self.patient_id.as_str();
         let salt = self.id_salt;
+        let query_only = self.query_only;
+        let patient_note = self.patient_note.as_ref();
 
         // ── Patient row ────────────────────────────────────────────────────
         ui.horizontal(|ui| {
@@ -568,6 +893,7 @@ impl ScopeTree {
                 }
             }
             ui.label(RichText::new(format!("👤 {patient_name} [{patient_id}]")).strong());
+            note_label(ui, patient_note);
         });
 
         for si in 0..studies.len() {
@@ -599,6 +925,7 @@ impl ScopeTree {
                         }
                     );
                     ui.label(label);
+                    note_label(ui, st.note.as_ref());
                     if st.loading {
                         ui.add(egui::Spinner::new().size(12.0));
                     }
@@ -612,6 +939,7 @@ impl ScopeTree {
                     // ── Series row ─────────────────────────────────────────
                     let ser_tri = series_tri(&studies[si].series[ri]);
                     let ser_open = studies[si].series[ri].open;
+                    let mut series_op = None;
                     ui.indent((salt, "ser", si, ri), |ui| {
                         ui.horizontal(|ui| {
                             if ui
@@ -641,34 +969,66 @@ impl ScopeTree {
                                 },
                                 s.instances.len()
                             );
-                            ui.label(label);
-                            if s.loading {
+                            let loading = s.loading;
+                            let note = s.note.clone();
+                            ui.label(label).context_menu(|ui| {
+                                for (text, op) in [
+                                    ("Check all", SeriesOp::CheckAll),
+                                    ("Check none", SeriesOp::CheckNone),
+                                    ("Invert", SeriesOp::Invert),
+                                ] {
+                                    if ui.button(text).clicked() {
+                                        series_op = Some(op);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            note_label(ui, note.as_ref());
+                            if loading {
                                 ui.add(egui::Spinner::new().size(12.0));
                             }
                         });
+                        if let Some(op) = series_op.take() {
+                            apply_series_op(&mut studies[si].series[ri], op);
+                        }
 
                         if !studies[si].series[ri].open {
                             return;
                         }
 
-                        for ii in 0..studies[si].series[ri].instances.len() {
+                        // Shown by InstanceNumber; `ii` stays the stored index, so
+                        // row ids and the anchor survive the sort.
+                        let order = display_order(&studies[si].series[ri].instances);
+                        let mut click = None;
+                        for &ii in &order {
                             // ── Instance row ───────────────────────────────
                             ui.indent((salt, "inst", si, ri, ii), |ui| {
                                 ui.horizontal(|ui| {
-                                    let inst = &mut studies[si].series[ri].instances[ii];
-                                    let mut checked = inst.checked;
-                                    if ui.add(egui::Checkbox::without_text(&mut checked)).clicked()
-                                    {
-                                        inst.checked = checked;
-                                    }
                                     let inst = &studies[si].series[ri].instances[ii];
+                                    let mut checked = inst.checked;
+                                    if ui
+                                        .add(egui::Checkbox::without_text(&mut checked))
+                                        .on_hover_text("Shift-click: set a range")
+                                        .clicked()
+                                    {
+                                        let shift = ui.input(|i| i.modifiers.shift);
+                                        click = Some((ii, checked, shift));
+                                    }
                                     let uid_tail = {
                                         let u = &inst.sop_uid;
                                         &u[u.len().saturating_sub(12)..]
                                     };
-                                    let label =
-                                        format!("🖼 #{} […{}]", inst.instance_number, uid_tail);
-                                    let color = if inst.available {
+                                    let class = modality_from_sop_class_uid(&inst.sop_class_uid);
+                                    let label = if class.is_empty() {
+                                        format!("🖼 #{} […{}]", inst.instance_number, uid_tail)
+                                    } else {
+                                        format!(
+                                            "🖼 #{} {class} […{}]",
+                                            inst.instance_number, uid_tail
+                                        )
+                                    };
+                                    let shown = inst.available || query_only;
+                                    let color = if shown {
                                         AVAILABLE_COLOR
                                     } else {
                                         MISSING_COLOR
@@ -677,17 +1037,242 @@ impl ScopeTree {
                                     if let Some(err) = &inst.error {
                                         ui.label(RichText::new("⚠").color(Color32::RED))
                                             .on_hover_text(err);
-                                    } else if inst.available {
-                                        resp.on_hover_text(&inst.sop_uid);
+                                    } else if shown {
+                                        resp.on_hover_text(format!(
+                                            "{}\nSOP Class {}",
+                                            inst.sop_uid, inst.sop_class_uid
+                                        ));
                                     } else {
                                         resp.on_hover_text("Not yet retrieved");
                                     }
+                                    note_label(ui, inst.note.as_ref());
                                 });
                             });
+                        }
+                        if let Some((ii, val, shift)) = click {
+                            click_instance(&mut studies[si].series[ri], &order, ii, val, shift);
                         }
                     });
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::scope_fetch::{InstanceSeed, SeriesSeed};
+
+    /// A tree over one study whose series list and instance lists came from
+    /// queries: `series` is `(series_uid, instance count)`.
+    fn queried_tree(series: &[(&str, usize)]) -> ScopeTree {
+        let mut tree = ScopeTree::new("Doe^J".into(), "P1".into(), "test").query_only();
+        tree.seed_study("ST".into(), String::new(), String::new(), true, true);
+        let mut msgs = vec![ScopeFetchMsg::SeriesFound {
+            study_uid: "ST".into(),
+            series: series
+                .iter()
+                .map(|(uid, _)| SeriesSeed {
+                    series_uid: (*uid).into(),
+                    modality: "CT".into(),
+                    description: String::new(),
+                })
+                .collect(),
+        }];
+        for (uid, n) in series {
+            msgs.push(ScopeFetchMsg::InstancesFound {
+                study_uid: "ST".into(),
+                series_uid: (*uid).into(),
+                instances: (1..=*n)
+                    .map(|k| InstanceSeed {
+                        sop_uid: format!("{uid}.{k}"),
+                        sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".into(),
+                        instance_number: k.to_string(),
+                    })
+                    .collect(),
+            });
+        }
+        msgs.push(ScopeFetchMsg::QueryDone);
+        tree.apply_msgs(msgs);
+        tree
+    }
+
+    fn uncheck(tree: &mut ScopeTree, sop_uid: &str) {
+        for st in &mut tree.studies {
+            for s in &mut st.series {
+                for i in &mut s.instances {
+                    if i.sop_uid == sop_uid {
+                        i.checked = false;
+                    }
+                }
+            }
+        }
+    }
+
+    fn sops(list: &[TransMoveInstance]) -> Vec<&str> {
+        list.iter().map(|i| i.sop_uid.as_str()).collect()
+    }
+
+    #[test]
+    fn everything_checked_is_the_whole_study() {
+        let tree = queried_tree(&[("A", 3), ("B", 2)]);
+        let spec = tree.to_trans_move_spec(String::new());
+        assert_eq!(spec.studies.len(), 1);
+        let StudySeries::All { known } = &spec.studies[0].series else {
+            panic!("expected the whole study");
+        };
+        assert_eq!(known.len(), 2);
+        assert!(!spec.has_instance_subset());
+    }
+
+    #[test]
+    fn partial_and_empty_series() {
+        let mut tree = queried_tree(&[("A", 3), ("B", 2), ("C", 2)]);
+        // A: one instance off → Only the other two. B: untouched → All.
+        // C: everything off → left out.
+        uncheck(&mut tree, "A.2");
+        uncheck(&mut tree, "C.1");
+        uncheck(&mut tree, "C.2");
+        let spec = tree.to_trans_move_spec(String::new());
+        let StudySeries::Only(series) = &spec.studies[0].series else {
+            panic!("a partial study must list its series");
+        };
+        assert_eq!(series.len(), 2);
+        assert_eq!(series[0].series_uid, "A");
+        let SeriesInstances::Only(list) = &series[0].instances else {
+            panic!("A is partial");
+        };
+        assert_eq!(sops(list), ["A.1", "A.3"]);
+        assert_eq!(series[1].series_uid, "B");
+        assert!(matches!(series[1].instances, SeriesInstances::All { .. }));
+    }
+
+    #[test]
+    fn a_study_with_nothing_checked_is_left_out() {
+        let mut tree = queried_tree(&[("A", 1)]);
+        uncheck(&mut tree, "A.1");
+        assert!(tree.to_trans_move_spec(String::new()).studies.is_empty());
+    }
+
+    /// A series scope seeds the study without querying its series: the one
+    /// series fully checked is the whole series, but not the whole study.
+    #[test]
+    fn series_scope_is_never_the_whole_study() {
+        let mut tree = ScopeTree::new(String::new(), String::new(), "test");
+        tree.seed_study("ST".into(), String::new(), String::new(), false, true);
+        tree.seed_series("ST", "A".into(), "CT".into(), String::new(), true, true);
+        tree.apply_msgs([ScopeFetchMsg::InstancesFound {
+            study_uid: "ST".into(),
+            series_uid: "A".into(),
+            instances: vec![InstanceSeed {
+                sop_uid: "A.1".into(),
+                sop_class_uid: String::new(),
+                instance_number: "1".into(),
+            }],
+        }]);
+        let spec = tree.to_trans_move_spec(String::new());
+        let StudySeries::Only(series) = &spec.studies[0].series else {
+            panic!("the study's other series are unknown");
+        };
+        assert!(matches!(series[0].instances, SeriesInstances::All { .. }));
+    }
+
+    /// A series whose instance query failed lists nothing, so even "checked"
+    /// it cannot stand for the whole series.
+    #[test]
+    fn an_unlisted_series_is_not_sent_whole() {
+        let mut tree = ScopeTree::new(String::new(), String::new(), "test");
+        tree.seed_study("ST".into(), String::new(), String::new(), true, true);
+        tree.apply_msgs([
+            ScopeFetchMsg::SeriesFound {
+                study_uid: "ST".into(),
+                series: vec![SeriesSeed {
+                    series_uid: "A".into(),
+                    modality: "CT".into(),
+                    description: String::new(),
+                }],
+            },
+            ScopeFetchMsg::QueryError("instances for A".into()),
+            ScopeFetchMsg::QueryDone,
+        ]);
+        assert!(tree.to_trans_move_spec(String::new()).studies.is_empty());
+    }
+
+    #[test]
+    fn checked_subset_retrieves_exactly_the_checked_instances() {
+        let mut tree = queried_tree(&[("A", 3), ("B", 1)]);
+        uncheck(&mut tree, "A.1");
+        uncheck(&mut tree, "B.1");
+        let (subset, scope) = tree.checked_subset("zip");
+        let ScopeSpec::Instances(items) = scope else {
+            panic!("expected an instance scope");
+        };
+        let uids: Vec<&str> = items.iter().map(|(_, _, sop, _)| sop.as_str()).collect();
+        assert_eq!(uids, ["A.2", "A.3"]);
+        assert_eq!(subset.selection_counts().0, 2);
+        assert_eq!(subset.checked_series_count(), 1);
+    }
+
+    fn series_with_numbers(numbers: &[&str]) -> SeriesNode {
+        SeriesNode {
+            series_uid: "S".into(),
+            modality: String::new(),
+            description: String::new(),
+            instances: numbers
+                .iter()
+                .enumerate()
+                .map(|(k, n)| InstanceNode {
+                    sop_uid: format!("S.{k}"),
+                    sop_class_uid: String::new(),
+                    instance_number: (*n).into(),
+                    checked: true,
+                    available: false,
+                    path: None,
+                    error: None,
+                    note: None,
+                })
+                .collect(),
+            loading: false,
+            listed: true,
+            open: true,
+            desired_check: true,
+            anchor: None,
+            note: None,
+        }
+    }
+
+    fn flags(s: &SeriesNode) -> Vec<bool> {
+        s.instances.iter().map(|i| i.checked).collect()
+    }
+
+    #[test]
+    fn display_order_is_by_instance_number() {
+        let s = series_with_numbers(&["3", "1", "x", "2"]);
+        assert_eq!(display_order(&s.instances), [1, 3, 0, 2]);
+    }
+
+    #[test]
+    fn shift_click_sets_the_shown_range() {
+        // Stored 3,1,4,2 → shown 1,2,3,4 (stored indices 1,3,0,2).
+        let mut s = series_with_numbers(&["3", "1", "4", "2"]);
+        let order = display_order(&s.instances);
+        // Plain click on #1 sets the anchor.
+        click_instance(&mut s, &order, 1, false, false);
+        assert_eq!(flags(&s), [true, false, true, true]);
+        // Shift-click on #3: #1..#3 are cleared, #4 is not.
+        click_instance(&mut s, &order, 0, false, true);
+        assert_eq!(flags(&s), [false, false, true, false]);
+        // The anchor moved to #3; Shift-click on #4 back to checked.
+        click_instance(&mut s, &order, 2, true, true);
+        assert_eq!(flags(&s), [true, false, true, false]);
+    }
+
+    #[test]
+    fn shift_click_without_anchor_is_a_plain_click() {
+        let mut s = series_with_numbers(&["1", "2", "3"]);
+        let order = display_order(&s.instances);
+        click_instance(&mut s, &order, 2, false, true);
+        assert_eq!(flags(&s), [true, true, false]);
     }
 }

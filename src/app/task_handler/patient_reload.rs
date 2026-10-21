@@ -585,6 +585,7 @@ mod tests {
         let mut tab = BrowserTab::new(1);
         tab.tree_state = TreeViewState::from_patients(&patients);
         tab.selection = TreeSelection::default();
+        tab.multi_selection.clear();
         tab.patients = patients;
         tab
     }

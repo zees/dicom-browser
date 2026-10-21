@@ -2,10 +2,11 @@ use std::sync::Arc;
 
 use crate::app::trans_move_worker::spawn_trans_move_worker;
 use crate::backend::trans_move::{
-    LocalTransMoveInstance, LocalTransMoveSeries, TransMoveInstance, TransMoveRequest,
-    TransMoveSeries, TransMoveSource, TransMoveSpec, TransMoveStudy, TransMoveTransport,
+    LocalTransMoveInstance, LocalTransMoveSeries, SeriesInstances, StudySeries, TransMoveInstance,
+    TransMoveRequest, TransMoveSeries, TransMoveSource, TransMoveSpec, TransMoveStudy,
+    TransMoveTransport,
 };
-use crate::backend::{DicomBackend, resolve_address};
+use crate::backend::{DicomBackend, Instance, Series, Study, resolve_address};
 use crate::config::{AppSettings, Connection, FileSystemConfig, StoreLayout};
 use crate::ui::address_bar::should_persist_in_server_history;
 use dicom_object::open_file as dicom_open_file;
@@ -29,122 +30,37 @@ impl DicomBrowserApp {
             self.build_scope_label(pi, si, ri, ii)
         );
 
+        let tab = &self.browser_tabs[self.active_browser];
+        let patient = &tab.patients[pi];
+        // A node selects everything below it (`All`, carrying what is already
+        // loaded); only an instance node is a proper subset of its series.
         let studies = match (si, ri, ii) {
             // Single instance
             (Some(si), Some(ri), Some(ii)) => {
-                let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
+                let study = &patient.studies[si];
                 let series = &study.series[ri];
-                let inst = &series.instances[ii];
                 vec![TransMoveStudy {
                     study_uid: study.study_instance_uid.clone(),
-                    series: vec![TransMoveSeries {
-                        series_uid: series.series_instance_uid.clone(),
-                        series_label: format!(
-                            "[{}] {} – {}",
-                            series.modality, series.series_number, series.series_description
-                        ),
-                        modality: series.modality.clone(),
-                        instances: vec![TransMoveInstance {
-                            sop_uid: inst.sop_instance_uid.clone(),
-                            sop_class_uid: inst.sop_class_uid.clone(),
-                            instance_number: inst.instance_number.clone(),
-                        }],
-                    }],
+                    series: StudySeries::Only(vec![TransMoveSeries {
+                        instances: SeriesInstances::Only(vec![instance_spec(
+                            &series.instances[ii],
+                        )]),
+                        ..whole_series_spec(series)
+                    }]),
                 }]
             }
             // Single series (instances may or may not be loaded)
             (Some(si), Some(ri), None) => {
-                let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
-                let series = &study.series[ri];
-                let instances = series
-                    .instances
-                    .iter()
-                    .map(|i| TransMoveInstance {
-                        sop_uid: i.sop_instance_uid.clone(),
-                        sop_class_uid: i.sop_class_uid.clone(),
-                        instance_number: i.instance_number.clone(),
-                    })
-                    .collect();
+                let study = &patient.studies[si];
                 vec![TransMoveStudy {
                     study_uid: study.study_instance_uid.clone(),
-                    series: vec![TransMoveSeries {
-                        series_uid: series.series_instance_uid.clone(),
-                        series_label: format!(
-                            "[{}] {} – {}",
-                            series.modality, series.series_number, series.series_description
-                        ),
-                        modality: series.modality.clone(),
-                        instances,
-                    }],
+                    series: StudySeries::Only(vec![whole_series_spec(&study.series[ri])]),
                 }]
             }
             // Single study (series may or may not be loaded)
-            (Some(si), None, _) => {
-                let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
-                let series = study
-                    .series
-                    .iter()
-                    .map(|s| {
-                        let instances = s
-                            .instances
-                            .iter()
-                            .map(|i| TransMoveInstance {
-                                sop_uid: i.sop_instance_uid.clone(),
-                                sop_class_uid: i.sop_class_uid.clone(),
-                                instance_number: i.instance_number.clone(),
-                            })
-                            .collect();
-                        TransMoveSeries {
-                            series_uid: s.series_instance_uid.clone(),
-                            series_label: format!(
-                                "[{}] {} – {}",
-                                s.modality, s.series_number, s.series_description
-                            ),
-                            modality: s.modality.clone(),
-                            instances,
-                        }
-                    })
-                    .collect();
-                vec![TransMoveStudy {
-                    study_uid: study.study_instance_uid.clone(),
-                    series,
-                }]
-            }
+            (Some(si), None, _) => vec![whole_study_spec(&patient.studies[si])],
             // Patient — all studies
-            (None, _, _) => self.browser_tabs[self.active_browser].patients[pi]
-                .studies
-                .iter()
-                .map(|study| {
-                    let series = study
-                        .series
-                        .iter()
-                        .map(|s| {
-                            let instances = s
-                                .instances
-                                .iter()
-                                .map(|i| TransMoveInstance {
-                                    sop_uid: i.sop_instance_uid.clone(),
-                                    sop_class_uid: i.sop_class_uid.clone(),
-                                    instance_number: i.instance_number.clone(),
-                                })
-                                .collect();
-                            TransMoveSeries {
-                                series_uid: s.series_instance_uid.clone(),
-                                series_label: format!(
-                                    "[{}] {} – {}",
-                                    s.modality, s.series_number, s.series_description
-                                ),
-                                modality: s.modality.clone(),
-                                instances,
-                            }
-                        })
-                        .collect();
-                    TransMoveStudy {
-                        study_uid: study.study_instance_uid.clone(),
-                        series,
-                    }
-                })
-                .collect(),
+            (None, _, _) => patient.studies.iter().map(whole_study_spec).collect(),
         };
 
         Some(TransMoveSpec {
@@ -378,18 +294,51 @@ fn spec_for_selection(selection: &DiffSelection, backend_name: &str) -> TransMov
     TransMoveSpec {
         studies: vec![TransMoveStudy {
             study_uid: selection.study_uid.clone(),
-            series: vec![TransMoveSeries {
+            series: StudySeries::Only(vec![TransMoveSeries {
                 series_uid: selection.series_uid.clone(),
                 series_label: selection.label.clone(),
                 modality: String::new(),
-                instances: vec![TransMoveInstance {
+                instances: SeriesInstances::Only(vec![TransMoveInstance {
                     sop_uid: selection.sop_uid.clone(),
                     sop_class_uid: selection.sop_class_uid.clone(),
                     instance_number: String::new(),
-                }],
-            }],
+                }]),
+            }]),
         }],
         source_label: format!("{backend_name} — {}", selection.label),
+    }
+}
+
+fn instance_spec(i: &Instance) -> TransMoveInstance {
+    TransMoveInstance {
+        sop_uid: i.sop_instance_uid.clone(),
+        sop_class_uid: i.sop_class_uid.clone(),
+        instance_number: i.instance_number.clone(),
+    }
+}
+
+/// A whole series, carrying the instances the tree has already loaded.
+fn whole_series_spec(s: &Series) -> TransMoveSeries {
+    TransMoveSeries {
+        series_uid: s.series_instance_uid.clone(),
+        series_label: format!(
+            "[{}] {} – {}",
+            s.modality, s.series_number, s.series_description
+        ),
+        modality: s.modality.clone(),
+        instances: SeriesInstances::All {
+            known: s.instances.iter().map(instance_spec).collect(),
+        },
+    }
+}
+
+/// A whole study, carrying the series the tree has already loaded.
+fn whole_study_spec(study: &Study) -> TransMoveStudy {
+    TransMoveStudy {
+        study_uid: study.study_instance_uid.clone(),
+        series: StudySeries::All {
+            known: study.series.iter().map(whole_series_spec).collect(),
+        },
     }
 }
 

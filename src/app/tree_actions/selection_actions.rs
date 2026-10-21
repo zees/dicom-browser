@@ -1,0 +1,223 @@
+//! *Select instances…* (plan-67 §4): open the query-only selection tab, and
+//! hand its checked set on to Trans-Move, Zip or Anonymize. The search
+//! panel's *Show results* opens the same tab on the hits (§5), and the main
+//! tree's Ctrl/Shift-click picks on exactly those instances (§7).
+
+use std::sync::Arc;
+
+use crate::app::scope_fetch_worker::FetchMode;
+use crate::backend::trans_move::TransMoveSource;
+use crate::ui::anonymize_tab::ScopeLevel;
+use crate::ui::selection_tab::{SCOPE_TREE_SALT, SelectionRequest, SelectionTab};
+
+use super::super::DicomBrowserApp;
+use super::super::search_results::{SearchScope, picked_tree, results_tree};
+use super::super::types::{TabContent, ViewerTabInit};
+use super::scope_open::{SeededScope, scope_labels, spawn_scope_fetch};
+
+impl DicomBrowserApp {
+    /// Open a selection tab on a patient, study or series of the active
+    /// browser tab. Everything starts checked; nothing is downloaded.
+    pub(super) fn handle_open_selection(
+        &mut self,
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ui: &mut egui::Ui,
+    ) {
+        let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+            self.status = "No active backend".to_owned();
+            return;
+        };
+        let backend = Arc::clone(backend);
+        let browser_id = self.browser_tabs[self.active_browser].id;
+        let seeded = self.seed_scope(pi, si, ri, None, "Select", SCOPE_TREE_SALT);
+        let (cancel, rx) = spawn_scope_fetch(
+            Arc::clone(&backend),
+            seeded.scope,
+            FetchMode::QueryOnly,
+            ui.ctx(),
+        );
+        let tab = SelectionTab::new(seeded.context_label, seeded.tree.query_only(), cancel, rx);
+
+        self.push_tab(ViewerTabInit {
+            origin_address: self.active_origin_address(),
+            group: self.patient_group(pi),
+            label: seeded.tab_label,
+            detail: None,
+            content: TabContent::Selection {
+                viewer: Box::new(tab),
+                backend,
+                browser_id,
+            },
+        });
+        self.active_tab = self.instance_tabs.len() - 1;
+        self.show_viewer = true;
+    }
+
+    /// *Select instances (n)…*: open a selection tab with exactly the
+    /// instances picked by Ctrl/Shift-click in the active browser tab
+    /// checked (plan-67 §7). Like search results, the tree is copied out of
+    /// the browser model as UIDs, with nothing left to query.
+    pub(super) fn handle_open_multi_selection(&mut self) {
+        let tab = &self.browser_tabs[self.active_browser];
+        let Some(backend) = tab.backend.as_ref() else {
+            self.status = "No active backend".to_owned();
+            return;
+        };
+        let Some((pi, picks)) = tab.multi_selection.resolve(&tab.patients) else {
+            self.status = "The picked instances are no longer in the tree".to_owned();
+            return;
+        };
+        let backend = Arc::clone(backend);
+        let browser_id = tab.id;
+        let tree = picked_tree(&tab.patients, pi, &picks, SCOPE_TREE_SALT);
+        let (_, patient_label) = scope_labels(&tab.patients[pi], None, None, None, "");
+        let n = picks.len();
+        let viewer =
+            SelectionTab::picked(format!("{n} picked instance(s) of {patient_label}"), tree);
+
+        self.push_tab(ViewerTabInit {
+            origin_address: self.active_origin_address(),
+            group: self.patient_group(pi),
+            label: format!("Select: {n} picked"),
+            detail: None,
+            content: TabContent::Selection {
+                viewer: Box::new(viewer),
+                backend,
+                browser_id,
+            },
+        });
+        self.active_tab = self.instance_tabs.len() - 1;
+        self.show_viewer = true;
+    }
+
+    /// *Show results*: open a selection tab on the hits of the finished
+    /// search in browser tab `tab_idx`. The hits are copied out as UIDs now,
+    /// so the tab no longer depends on the tree's positions.
+    pub(in crate::app) fn open_search_results(&mut self, tab_idx: usize) {
+        let tab = &self.browser_tabs[tab_idx];
+        if !tab.search_marks.active || tab.search.running {
+            return;
+        }
+        let Some(backend) = tab.backend.as_ref() else {
+            self.status = "No active backend".to_owned();
+            return;
+        };
+        let backend = Arc::clone(backend);
+        let browser_id = tab.id;
+        let pi = tab.search.scope_pi;
+        let Some(patient) = tab.patients.get(pi) else {
+            return;
+        };
+        let scope = SearchScope {
+            si: tab.search.scope_si,
+            ri: tab.search.scope_ri,
+            ii: tab.search.scope_ii,
+        };
+        let tree = results_tree(&tab.patients, pi, scope, &tab.search_marks, SCOPE_TREE_SALT);
+        let (_, scope_label) = scope_labels(patient, scope.si, scope.ri, scope.ii, "");
+        let needle = &tab.search_marks.needle;
+        let label = format!("Results: \"{needle}\"");
+        let context_label = format!("hits for \"{needle}\" in {scope_label}");
+        let viewer = SelectionTab::search_results(context_label, tree);
+
+        self.push_tab(ViewerTabInit {
+            origin_address: self.active_origin_address(),
+            group: self.patient_group(pi),
+            label,
+            detail: None,
+            content: TabContent::Selection {
+                viewer: Box::new(viewer),
+                backend,
+                browser_id,
+            },
+        });
+        self.active_tab = self.instance_tabs.len() - 1;
+        self.show_viewer = true;
+    }
+
+    /// A selection tab's *Trans-Move…*, *Create Zip file…* or *Modify /
+    /// Anonymize…*. Everything acts on the backend the tab was opened on.
+    pub(in crate::app) fn handle_selection_request(
+        &mut self,
+        tab_idx: usize,
+        request: SelectionRequest,
+        ui: &mut egui::Ui,
+    ) {
+        let Some(tab) = self.instance_tabs.get(tab_idx) else {
+            return;
+        };
+        let TabContent::Selection {
+            viewer,
+            backend,
+            browser_id,
+        } = &tab.content
+        else {
+            return;
+        };
+        let backend = Arc::clone(backend);
+        let browser_id = *browser_id;
+        let origin_address = tab.origin_address.clone();
+        let group = tab.group.clone();
+
+        match request {
+            SelectionRequest::TransMove => {
+                let spec = viewer.tree().to_trans_move_spec(format!(
+                    "{} — selection from {}",
+                    backend.name(),
+                    viewer.context_label
+                ));
+                let first_addr = self
+                    .address_bar
+                    .history
+                    .first()
+                    .map(|c| c.address().to_owned());
+                self.trans_move_dialog.open_for(
+                    spec,
+                    TransMoveSource::Backend(backend),
+                    first_addr.as_deref(),
+                );
+            }
+            SelectionRequest::CreateZip => {
+                let salt = crate::ui::create_zip_tab::SCOPE_TREE_SALT;
+                let seeded = checked_scope(viewer, "Zip", salt);
+                if let Some(open) = self.start_scope_fetch(backend, seeded, salt, ui.ctx()) {
+                    self.push_zip_tab(open, origin_address, group);
+                }
+            }
+            SelectionRequest::Anonymize => {
+                let salt = crate::ui::anonymize_tab::SCOPE_TREE_SALT;
+                let seeded = checked_scope(viewer, "Modify", salt);
+                if let Some(open) =
+                    self.start_scope_fetch(Arc::clone(&backend), seeded, salt, ui.ctx())
+                {
+                    self.push_anonymize_tab(
+                        open,
+                        ScopeLevel::Selection,
+                        backend,
+                        browser_id,
+                        origin_address,
+                        group,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The selection's checked instances as a scope that retrieves exactly them.
+fn checked_scope(viewer: &SelectionTab, prefix: &str, salt: &'static str) -> SeededScope {
+    let (tree, scope) = viewer.tree().checked_subset(salt);
+    let (instances, _) = viewer.tree().selection_counts();
+    let series = viewer.tree().checked_series_count();
+    SeededScope {
+        tree,
+        scope,
+        tab_label: format!("{prefix}: {instances} selected"),
+        context_label: format!(
+            "{instances} selected instance(s) in {series} series — {}",
+            viewer.context_label
+        ),
+    }
+}
