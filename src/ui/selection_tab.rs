@@ -6,6 +6,9 @@
 //! *Create Zip file…* or *Modify / Anonymize…*. Only the last two retrieve
 //! anything, and only the checked instances.
 //!
+//! The search panel's *Show results* opens the same tab on the hits
+//! (plan-67 §5), with a tree built from the browser model and no fetch.
+//!
 //! The tree and the worker are shared with the Zip and Anonymize tabs:
 //! [`crate::ui::scope_tree::ScopeTree`] and
 //! [`crate::app::scope_fetch_worker`].
@@ -31,6 +34,8 @@ pub enum SelectionRequest {
 }
 
 pub struct SelectionTab {
+    /// Heading above the tree.
+    title: &'static str,
     /// Long label shown on tab hover.
     pub context_label: String,
     tree: ScopeTree,
@@ -47,10 +52,24 @@ impl SelectionTab {
         rx: Receiver<ScopeFetchMsg>,
     ) -> Self {
         Self {
+            title: "Select instances",
             context_label,
             tree,
             rx: Some(rx),
             cancel,
+        }
+    }
+
+    /// A tab over a tree that is already complete: search results, seeded
+    /// from the browser model with nothing left to query.
+    pub fn search_results(context_label: String, mut tree: ScopeTree) -> Self {
+        tree.mark_fetch_finished();
+        Self {
+            title: "Search results",
+            context_label,
+            tree,
+            rx: None,
+            cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -92,7 +111,7 @@ impl SelectionTab {
         let mut request = None;
 
         ui.horizontal(|ui| {
-            ui.strong("Select instances");
+            ui.strong(self.title);
             ui.weak(&self.context_label);
         });
         ui.add_space(2.0);

@@ -1,5 +1,6 @@
 //! *Select instances…* (plan-67 §4): open the query-only selection tab, and
-//! hand its checked set on to Trans-Move, Zip or Anonymize.
+//! hand its checked set on to Trans-Move, Zip or Anonymize. The search
+//! panel's *Show results* opens the same tab on the hits (§5).
 
 use std::sync::Arc;
 
@@ -9,8 +10,9 @@ use crate::ui::anonymize_tab::ScopeLevel;
 use crate::ui::selection_tab::{SCOPE_TREE_SALT, SelectionRequest, SelectionTab};
 
 use super::super::DicomBrowserApp;
+use super::super::search_results::{SearchScope, results_tree};
 use super::super::types::{TabContent, ViewerTabInit};
-use super::scope_open::{SeededScope, spawn_scope_fetch};
+use super::scope_open::{SeededScope, scope_labels, spawn_scope_fetch};
 
 impl DicomBrowserApp {
     /// Open a selection tab on a patient, study or series of the active
@@ -44,6 +46,51 @@ impl DicomBrowserApp {
             detail: None,
             content: TabContent::Selection {
                 viewer: Box::new(tab),
+                backend,
+                browser_id,
+            },
+        });
+        self.active_tab = self.instance_tabs.len() - 1;
+        self.show_viewer = true;
+    }
+
+    /// *Show results*: open a selection tab on the hits of the finished
+    /// search in browser tab `tab_idx`. The hits are copied out as UIDs now,
+    /// so the tab no longer depends on the tree's positions.
+    pub(in crate::app) fn open_search_results(&mut self, tab_idx: usize) {
+        let tab = &self.browser_tabs[tab_idx];
+        if !tab.search_marks.active || tab.search.running {
+            return;
+        }
+        let Some(backend) = tab.backend.as_ref() else {
+            self.status = "No active backend".to_owned();
+            return;
+        };
+        let backend = Arc::clone(backend);
+        let browser_id = tab.id;
+        let pi = tab.search.scope_pi;
+        let Some(patient) = tab.patients.get(pi) else {
+            return;
+        };
+        let scope = SearchScope {
+            si: tab.search.scope_si,
+            ri: tab.search.scope_ri,
+            ii: tab.search.scope_ii,
+        };
+        let tree = results_tree(&tab.patients, pi, scope, &tab.search_marks, SCOPE_TREE_SALT);
+        let (_, scope_label) = scope_labels(patient, scope.si, scope.ri, scope.ii, "");
+        let needle = &tab.search_marks.needle;
+        let label = format!("Results: \"{needle}\"");
+        let context_label = format!("hits for \"{needle}\" in {scope_label}");
+        let viewer = SelectionTab::search_results(context_label, tree);
+
+        self.push_tab(ViewerTabInit {
+            origin_address: self.active_origin_address(),
+            group: self.patient_group(pi),
+            label,
+            detail: None,
+            content: TabContent::Selection {
+                viewer: Box::new(viewer),
                 backend,
                 browser_id,
             },

@@ -14,8 +14,8 @@ use std::sync::mpsc::Receiver;
 
 use crate::app::TempDirGuard;
 use crate::app::scope_fetch_worker::{FetchMode, run_scope_fetch};
-use crate::backend::DicomBackend;
 use crate::backend::scope_fetch::{ScopeFetchMsg, ScopeSpec};
+use crate::backend::{DicomBackend, Patient};
 use crate::ui::scope_tree::ScopeTree;
 
 use super::super::DicomBrowserApp;
@@ -121,45 +121,7 @@ impl DicomBrowserApp {
         let patient_name = patient.patient_name.clone();
         let patient_id = patient.patient_id.clone();
 
-        let (tab_label, context_label) = match (si, ri, ii) {
-            (Some(si), Some(ri), Some(ii)) => {
-                let series = &patient.studies[si].series[ri];
-                let inst = &series.instances[ii];
-                (
-                    format!("{prefix}: #{}", inst.instance_number),
-                    format!(
-                        "Instance #{} of [{}] {}",
-                        inst.instance_number, series.modality, series.series_description
-                    ),
-                )
-            }
-            (Some(si), Some(ri), None) => {
-                let series = &patient.studies[si].series[ri];
-                (
-                    format!(
-                        "{prefix}: [{}] {}",
-                        series.modality, series.series_description
-                    ),
-                    format!(
-                        "Series [{}] {} ({} img)",
-                        series.modality,
-                        series.series_description,
-                        series.instances.len()
-                    ),
-                )
-            }
-            (Some(si), _, _) => {
-                let study = &patient.studies[si];
-                (
-                    format!("{prefix}: {}", study.study_description),
-                    format!("Study {} – {}", study.study_date, study.study_description),
-                )
-            }
-            _ => (
-                format!("{prefix}: {patient_name}"),
-                format!("Patient {patient_name} [{patient_id}]"),
-            ),
-        };
+        let (tab_label, context_label) = scope_labels(patient, si, ri, ii, prefix);
 
         let mut tree = ScopeTree::new(patient_name, patient_id, salt);
 
@@ -261,6 +223,56 @@ impl DicomBrowserApp {
             tab_label,
             context_label,
         }
+    }
+}
+
+/// The tab label (`"<prefix>: …"`) and the long context label of a tree
+/// scope of `patient`.
+pub(super) fn scope_labels(
+    patient: &Patient,
+    si: Option<usize>,
+    ri: Option<usize>,
+    ii: Option<usize>,
+    prefix: &str,
+) -> (String, String) {
+    match (si, ri, ii) {
+        (Some(si), Some(ri), Some(ii)) => {
+            let series = &patient.studies[si].series[ri];
+            let inst = &series.instances[ii];
+            (
+                format!("{prefix}: #{}", inst.instance_number),
+                format!(
+                    "Instance #{} of [{}] {}",
+                    inst.instance_number, series.modality, series.series_description
+                ),
+            )
+        }
+        (Some(si), Some(ri), None) => {
+            let series = &patient.studies[si].series[ri];
+            (
+                format!(
+                    "{prefix}: [{}] {}",
+                    series.modality, series.series_description
+                ),
+                format!(
+                    "Series [{}] {} ({} img)",
+                    series.modality,
+                    series.series_description,
+                    series.instances.len()
+                ),
+            )
+        }
+        (Some(si), _, _) => {
+            let study = &patient.studies[si];
+            (
+                format!("{prefix}: {}", study.study_description),
+                format!("Study {} – {}", study.study_date, study.study_description),
+            )
+        }
+        _ => (
+            format!("{prefix}: {}", patient.patient_name),
+            format!("Patient {} [{}]", patient.patient_name, patient.patient_id),
+        ),
     }
 }
 

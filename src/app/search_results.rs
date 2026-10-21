@@ -1,0 +1,448 @@
+//! *Show results* (plan-67 §5): the hits of a finished search as a
+//! [`ScopeTree`] for the selection tab.
+//!
+//! The tree is built from the browser model in the frame the button is
+//! pressed and holds only UIDs and copied labels (plan-67 D5), so a later
+//! reload or collapse of the main tree cannot change it. Search has already
+//! loaded every series in its scope, so nothing is left to query.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::backend::{LoadState, Patient};
+use crate::ui::scope_tree::{RowNote, ScopeTree};
+use crate::ui::tree_view::{MatchReason, SearchMarks};
+
+use super::search::search_match_targets;
+
+/// Longest value shown in a row note; the hover has all of it.
+const NOTE_VALUE_MAX_CHARS: usize = 40;
+
+/// The search's scope below its patient, as `SearchUiState` holds it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SearchScope {
+    pub si: Option<usize>,
+    pub ri: Option<usize>,
+    pub ii: Option<usize>,
+}
+
+/// Which instances of a shown series start checked.
+enum Checks {
+    All,
+    Only(BTreeSet<usize>),
+}
+
+/// The hits of `marks` within patient `pi` as a results tree.
+///
+/// What is shown and checked follows the most specific hit per branch
+/// ([`search_match_targets`]):
+/// - an instance hit shows its whole series with only the hits checked;
+/// - a series hit shows the series fully checked;
+/// - a study hit (nothing deeper) shows the study's series in scope, all
+///   checked; a patient hit does the same for every study in scope.
+///
+/// Series and studies without a hit are left out. A shown series is marked
+/// complete when its instance list is loaded; a study only when all of its
+/// series are shown and its series list is loaded, so a results tree is never
+/// sent as a whole study it doesn't cover.
+pub(super) fn results_tree(
+    patients: &[Patient],
+    pi: usize,
+    scope: SearchScope,
+    marks: &SearchMarks,
+    salt: &'static str,
+) -> ScopeTree {
+    let Some(patient) = patients.get(pi) else {
+        return ScopeTree::new(String::new(), String::new(), salt).query_only();
+    };
+    let mut tree = ScopeTree::new(
+        patient.patient_name.clone(),
+        patient.patient_id.clone(),
+        salt,
+    )
+    .query_only();
+
+    // What a whole study / series hit covers within the scope.
+    let series_in_scope = |si: usize| -> Vec<usize> {
+        match scope.ri {
+            Some(ri) => vec![ri],
+            None => (0..patient.studies.get(si).map_or(0, |st| st.series.len())).collect(),
+        }
+    };
+    let all_in_scope = || match scope.ii {
+        Some(ii) => Checks::Only(BTreeSet::from([ii])),
+        None => Checks::All,
+    };
+
+    let mut shown: BTreeMap<(usize, usize), Checks> = BTreeMap::new();
+    let mut studies: BTreeSet<usize> = BTreeSet::new();
+    // Studies hit as a whole (by themselves or through the patient).
+    let mut study_hits: Vec<usize> = Vec::new();
+
+    for target in search_match_targets(patients, marks) {
+        if target.patient_idx != Some(pi) {
+            continue;
+        }
+        match (target.study_idx, target.series_idx, target.instance_idx) {
+            (Some(si), Some(ri), Some(ii)) => {
+                studies.insert(si);
+                match shown
+                    .entry((si, ri))
+                    .or_insert_with(|| Checks::Only(BTreeSet::new()))
+                {
+                    Checks::All => {}
+                    Checks::Only(set) => {
+                        set.insert(ii);
+                    }
+                }
+            }
+            (Some(si), Some(ri), None) => {
+                studies.insert(si);
+                shown.insert((si, ri), all_in_scope());
+            }
+            (Some(si), None, _) => study_hits.push(si),
+            (None, _, _) => match scope.si {
+                Some(si) => study_hits.push(si),
+                None => study_hits.extend(0..patient.studies.len()),
+            },
+        }
+    }
+
+    let mut whole_studies: BTreeSet<usize> = BTreeSet::new();
+    for si in study_hits {
+        studies.insert(si);
+        for ri in series_in_scope(si) {
+            shown.insert((si, ri), all_in_scope());
+        }
+        if scope.ri.is_none()
+            && patient
+                .studies
+                .get(si)
+                .is_some_and(|st| st.load_state == LoadState::Loaded)
+        {
+            whole_studies.insert(si);
+        }
+    }
+
+    if let Some(reason) = marks.reasons.get(&(pi, None, None, None)) {
+        tree.set_patient_note(note(reason));
+    }
+    for &si in &studies {
+        let Some(study) = patient.studies.get(si) else {
+            continue;
+        };
+        let study_uid = &study.study_instance_uid;
+        tree.seed_study(
+            study_uid.clone(),
+            study.study_date.clone(),
+            study.study_description.clone(),
+            false,
+            true,
+        );
+        if whole_studies.contains(&si) {
+            tree.mark_study_whole(study_uid);
+        }
+        if let Some(reason) = marks.reasons.get(&(pi, Some(si), None, None)) {
+            tree.set_study_note(study_uid, note(reason));
+        }
+
+        for (&(_, ri), checks) in shown.range((si, 0)..=(si, usize::MAX)) {
+            let Some(series) = study.series.get(ri) else {
+                continue;
+            };
+            let series_uid = &series.series_instance_uid;
+            tree.seed_series(
+                study_uid,
+                series_uid.clone(),
+                series.modality.clone(),
+                series.series_description.clone(),
+                false,
+                // Open a partial series so the hits among the rest show.
+                matches!(checks, Checks::Only(_)),
+            );
+            if series.load_state == LoadState::Loaded {
+                tree.mark_series_listed(study_uid, series_uid);
+            }
+            if let Some(reason) = marks.reasons.get(&(pi, Some(si), Some(ri), None)) {
+                tree.set_series_note(study_uid, series_uid, note(reason));
+            }
+            for inst in &series.instances {
+                tree.seed_instance(
+                    study_uid,
+                    series_uid,
+                    inst.sop_instance_uid.clone(),
+                    inst.sop_class_uid.clone(),
+                    inst.instance_number.clone(),
+                );
+            }
+            if let Checks::Only(hits) = checks {
+                tree.set_series_checked(series_uid, false);
+                for &ii in hits {
+                    if let Some(inst) = series.instances.get(ii) {
+                        tree.set_instance_checked(
+                            study_uid,
+                            series_uid,
+                            &inst.sop_instance_uid,
+                            true,
+                        );
+                    }
+                }
+            }
+            for (ii, inst) in series.instances.iter().enumerate() {
+                if let Some(reason) = marks.reasons.get(&(pi, Some(si), Some(ri), Some(ii))) {
+                    tree.set_instance_note(
+                        study_uid,
+                        series_uid,
+                        &inst.sop_instance_uid,
+                        note(reason),
+                    );
+                }
+            }
+        }
+    }
+    tree
+}
+
+/// `Name = value`, the value shortened; the hover has the tag and all of it.
+fn note(reason: &MatchReason) -> RowNote {
+    let mut chars = reason.value.chars();
+    let short: String = chars.by_ref().take(NOTE_VALUE_MAX_CHARS).collect();
+    let short = if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
+    };
+    RowNote {
+        text: format!("{} = {short}", reason.name),
+        hover: format!("{} {}\n{}", reason.tag, reason.name, reason.value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::trans_move::{SeriesInstances, StudySeries, TransMoveSpec};
+    use crate::backend::{Instance, Series, Study};
+
+    fn instance(uid: &str) -> Instance {
+        Instance {
+            sop_instance_uid: uid.into(),
+            sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".into(),
+            instance_number: uid.rsplit('.').next().unwrap().into(),
+            attributes: Vec::new(),
+        }
+    }
+
+    fn series(uid: &str, n: usize) -> Series {
+        Series {
+            series_instance_uid: uid.into(),
+            series_number: String::new(),
+            modality: "CT".into(),
+            series_description: String::new(),
+            series_date: String::new(),
+            series_time: String::new(),
+            instances: (1..=n).map(|k| instance(&format!("{uid}.{k}"))).collect(),
+            attributes: Vec::new(),
+            number_of_series_related_instances: Some(n),
+            load_state: LoadState::Loaded,
+        }
+    }
+
+    /// One patient, one loaded study with series A (4 instances), B (2) and
+    /// C (3).
+    fn patients() -> Vec<Patient> {
+        vec![Patient {
+            patient_id: "P1".into(),
+            patient_name: "Doe^J".into(),
+            birth_date: String::new(),
+            sex: String::new(),
+            studies: vec![Study {
+                study_instance_uid: "ST".into(),
+                study_date: String::new(),
+                study_description: String::new(),
+                accession_number: String::new(),
+                series: vec![series("A", 4), series("B", 2), series("C", 3)],
+                attributes: Vec::new(),
+                load_state: LoadState::Loaded,
+            }],
+            attributes: Vec::new(),
+        }]
+    }
+
+    fn reason() -> MatchReason {
+        MatchReason {
+            tag: "(300A,0002)".into(),
+            name: "RT Plan Label".into(),
+            value: "Boost".into(),
+        }
+    }
+
+    /// Marks as `finalize_search` leaves them: every ancestor of a hit is
+    /// marked, and the nodes that matched themselves have a reason.
+    fn marks(series_hits: &[usize], instance_hits: &[(usize, usize)]) -> SearchMarks {
+        let mut m = SearchMarks {
+            active: true,
+            needle: "boost".into(),
+            ..Default::default()
+        };
+        m.patients.insert(0);
+        m.studies.insert((0, 0));
+        for &ri in series_hits {
+            m.series.insert((0, 0, ri));
+            m.reasons.insert((0, Some(0), Some(ri), None), reason());
+        }
+        for &(ri, ii) in instance_hits {
+            m.series.insert((0, 0, ri));
+            m.instances.insert((0, 0, ri, ii));
+            m.reasons.insert((0, Some(0), Some(ri), Some(ii)), reason());
+        }
+        m
+    }
+
+    fn spec(tree: &ScopeTree) -> TransMoveSpec {
+        tree.to_trans_move_spec(String::new())
+    }
+
+    #[test]
+    fn instance_hits_show_the_whole_series_with_only_the_hits_checked() {
+        let tree = results_tree(
+            &patients(),
+            0,
+            SearchScope::default(),
+            &marks(&[], &[(0, 1), (0, 3)]),
+            "test",
+        );
+        // All four instances of A are in the tree, two of them checked.
+        assert_eq!(tree.retrieval_counts().0, 4);
+        assert_eq!(tree.selection_counts().0, 2);
+        let spec = spec(&tree);
+        let StudySeries::Only(series) = &spec.studies[0].series else {
+            panic!("a results tree with one series is not the whole study");
+        };
+        assert_eq!(series.len(), 1);
+        let SeriesInstances::Only(list) = &series[0].instances else {
+            panic!("A is partial");
+        };
+        let uids: Vec<&str> = list.iter().map(|i| i.sop_uid.as_str()).collect();
+        assert_eq!(uids, ["A.2", "A.4"]);
+    }
+
+    #[test]
+    fn a_series_hit_is_fully_checked_and_untouched_series_are_absent() {
+        let tree = results_tree(
+            &patients(),
+            0,
+            SearchScope::default(),
+            &marks(&[1], &[(2, 0)]),
+            "test",
+        );
+        // B (2, all checked) and C (3, one checked); A is not in the tree.
+        assert_eq!(tree.retrieval_counts().0, 5);
+        let spec = spec(&tree);
+        let StudySeries::Only(series) = &spec.studies[0].series else {
+            panic!("A is missing, so this is not the whole study");
+        };
+        let uids: Vec<&str> = series.iter().map(|s| s.series_uid.as_str()).collect();
+        assert_eq!(uids, ["B", "C"]);
+        assert!(matches!(series[0].instances, SeriesInstances::All { .. }));
+        assert!(matches!(&series[1].instances, SeriesInstances::Only(l) if l.len() == 1));
+    }
+
+    /// A series hit that also has instance hits: the instances are the most
+    /// specific hits, so only they are checked.
+    #[test]
+    fn instance_hits_win_over_their_series_hit() {
+        let tree = results_tree(
+            &patients(),
+            0,
+            SearchScope::default(),
+            &marks(&[0], &[(0, 0)]),
+            "test",
+        );
+        assert_eq!(tree.selection_counts().0, 1);
+    }
+
+    #[test]
+    fn a_study_hit_is_the_whole_study() {
+        let mut m = marks(&[], &[]);
+        m.reasons.insert((0, Some(0), None, None), reason());
+        let tree = results_tree(&patients(), 0, SearchScope::default(), &m, "test");
+        assert_eq!(tree.selection_counts().0, 9);
+        assert!(matches!(
+            spec(&tree).studies[0].series,
+            StudySeries::All { .. }
+        ));
+    }
+
+    /// A study hit in a search scoped to one series covers only that series,
+    /// and is never sent as the whole study.
+    #[test]
+    fn a_study_hit_stays_inside_a_series_scope() {
+        let mut m = marks(&[], &[]);
+        m.reasons.insert((0, Some(0), None, None), reason());
+        let scope = SearchScope {
+            si: Some(0),
+            ri: Some(2),
+            ii: None,
+        };
+        let tree = results_tree(&patients(), 0, scope, &m, "test");
+        let spec = spec(&tree);
+        let StudySeries::Only(series) = &spec.studies[0].series else {
+            panic!("one series of the study is not the whole study");
+        };
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].series_uid, "C");
+        assert!(matches!(series[0].instances, SeriesInstances::All { .. }));
+    }
+
+    /// A series whose instance list never loaded is shown but not complete,
+    /// so it is not sent as the whole series.
+    #[test]
+    fn an_unloaded_series_is_not_whole() {
+        let mut patients = patients();
+        patients[0].studies[0].series[1].load_state = LoadState::NotLoaded;
+        let tree = results_tree(
+            &patients,
+            0,
+            SearchScope::default(),
+            &marks(&[1], &[]),
+            "test",
+        );
+        let spec = spec(&tree);
+        let StudySeries::Only(series) = &spec.studies[0].series else {
+            panic!("expected a series list");
+        };
+        assert!(matches!(series[0].instances, SeriesInstances::Only(_)));
+    }
+
+    /// The tree holds UIDs, not positions: changing the model afterwards
+    /// leaves it as it was.
+    #[test]
+    fn the_snapshot_outlives_the_model() {
+        let mut patients = patients();
+        let tree = results_tree(
+            &patients,
+            0,
+            SearchScope::default(),
+            &marks(&[1], &[]),
+            "test",
+        );
+        patients[0].studies.clear();
+        let spec = spec(&tree);
+        assert_eq!(spec.studies[0].study_uid, "ST");
+        let StudySeries::Only(series) = &spec.studies[0].series else {
+            panic!("expected a series list");
+        };
+        assert_eq!(series[0].series_uid, "B");
+    }
+
+    #[test]
+    fn notes_shorten_long_values() {
+        let n = note(&MatchReason {
+            tag: "(0008,103E)".into(),
+            name: "Series Description".into(),
+            value: "x".repeat(50),
+        });
+        assert_eq!(n.text, format!("Series Description = {}…", "x".repeat(40)));
+        assert!(n.hover.ends_with(&"x".repeat(50)));
+    }
+}

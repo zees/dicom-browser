@@ -46,6 +46,7 @@ struct InstanceNode {
     path: Option<PathBuf>,
     /// Retrieval error, if any.
     error: Option<String>,
+    note: Option<RowNote>,
 }
 
 struct SeriesNode {
@@ -64,6 +65,7 @@ struct SeriesNode {
     desired_check: bool,
     /// SOP UID of the instance last clicked, where a Shift-click range starts.
     anchor: Option<String>,
+    note: Option<RowNote>,
 }
 
 struct StudyNode {
@@ -78,6 +80,23 @@ struct StudyNode {
     whole: bool,
     open: bool,
     desired_check: bool,
+    note: Option<RowNote>,
+}
+
+/// A dimmed suffix on a row, with more on hover: why a search hit matched
+/// (plan-67 §5.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowNote {
+    pub text: String,
+    pub hover: String,
+}
+
+/// Show `note` (if any) after a row's label.
+fn note_label(ui: &mut Ui, note: Option<&RowNote>) {
+    if let Some(note) = note {
+        ui.label(RichText::new(&note.text).weak())
+            .on_hover_text(&note.hover);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -286,6 +305,8 @@ pub struct ScopeTree {
     /// not dimmed as "not yet retrieved".
     query_only: bool,
 
+    patient_note: Option<RowNote>,
+
     /// Distinguishes this tree's egui row ids from another tab's.
     id_salt: &'static str,
 }
@@ -303,6 +324,7 @@ impl ScopeTree {
             retrieve_done: false,
             query_errors: Vec::new(),
             query_only: false,
+            patient_note: None,
             id_salt,
         }
     }
@@ -355,6 +377,7 @@ impl ScopeTree {
             whole: false,
             open,
             desired_check: true,
+            note: None,
         });
     }
 
@@ -382,6 +405,7 @@ impl ScopeTree {
                 open,
                 desired_check,
                 anchor: None,
+                note: None,
             });
         }
     }
@@ -409,7 +433,91 @@ impl ScopeTree {
                 available: false,
                 path: None,
                 error: None,
+                note: None,
             });
+        }
+    }
+
+    // ── Seeding a complete tree (search results, plan-67 §5) ──────────────
+    //
+    // A tree built entirely from the browser model, with no fetch behind it:
+    // the caller says what the model knows to be complete, sets the checks
+    // and notes, then calls `mark_fetch_finished`.
+
+    fn study_mut(&mut self, study_uid: &str) -> Option<&mut StudyNode> {
+        self.studies.iter_mut().find(|s| s.study_uid == study_uid)
+    }
+
+    fn series_mut(&mut self, study_uid: &str, series_uid: &str) -> Option<&mut SeriesNode> {
+        self.study_mut(study_uid)?
+            .series
+            .iter_mut()
+            .find(|s| s.series_uid == series_uid)
+    }
+
+    fn instance_mut(
+        &mut self,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+    ) -> Option<&mut InstanceNode> {
+        self.series_mut(study_uid, series_uid)?
+            .instances
+            .iter_mut()
+            .find(|i| i.sop_uid == sop_uid)
+    }
+
+    /// The seeded series list is the study's complete one.
+    pub fn mark_study_whole(&mut self, study_uid: &str) {
+        if let Some(st) = self.study_mut(study_uid) {
+            st.whole = true;
+        }
+    }
+
+    /// The seeded instance list is the series' complete one.
+    pub fn mark_series_listed(&mut self, study_uid: &str, series_uid: &str) {
+        if let Some(s) = self.series_mut(study_uid, series_uid) {
+            s.listed = true;
+        }
+    }
+
+    pub fn set_instance_checked(
+        &mut self,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+        val: bool,
+    ) {
+        if let Some(i) = self.instance_mut(study_uid, series_uid, sop_uid) {
+            i.checked = val;
+        }
+    }
+
+    pub fn set_patient_note(&mut self, note: RowNote) {
+        self.patient_note = Some(note);
+    }
+
+    pub fn set_study_note(&mut self, study_uid: &str, note: RowNote) {
+        if let Some(st) = self.study_mut(study_uid) {
+            st.note = Some(note);
+        }
+    }
+
+    pub fn set_series_note(&mut self, study_uid: &str, series_uid: &str, note: RowNote) {
+        if let Some(s) = self.series_mut(study_uid, series_uid) {
+            s.note = Some(note);
+        }
+    }
+
+    pub fn set_instance_note(
+        &mut self,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+        note: RowNote,
+    ) {
+        if let Some(i) = self.instance_mut(study_uid, series_uid, sop_uid) {
+            i.note = Some(note);
         }
     }
 
@@ -458,6 +566,7 @@ impl ScopeTree {
                             open: false,
                             desired_check,
                             anchor: None,
+                            note: None,
                         });
                     }
                 }
@@ -485,6 +594,7 @@ impl ScopeTree {
                             available: false,
                             path: None,
                             error: None,
+                            note: None,
                         });
                     }
                 }
@@ -772,6 +882,7 @@ impl ScopeTree {
         let patient_id = self.patient_id.as_str();
         let salt = self.id_salt;
         let query_only = self.query_only;
+        let patient_note = self.patient_note.as_ref();
 
         // ── Patient row ────────────────────────────────────────────────────
         ui.horizontal(|ui| {
@@ -782,6 +893,7 @@ impl ScopeTree {
                 }
             }
             ui.label(RichText::new(format!("👤 {patient_name} [{patient_id}]")).strong());
+            note_label(ui, patient_note);
         });
 
         for si in 0..studies.len() {
@@ -813,6 +925,7 @@ impl ScopeTree {
                         }
                     );
                     ui.label(label);
+                    note_label(ui, st.note.as_ref());
                     if st.loading {
                         ui.add(egui::Spinner::new().size(12.0));
                     }
@@ -857,6 +970,7 @@ impl ScopeTree {
                                 s.instances.len()
                             );
                             let loading = s.loading;
+                            let note = s.note.clone();
                             ui.label(label).context_menu(|ui| {
                                 for (text, op) in [
                                     ("Check all", SeriesOp::CheckAll),
@@ -869,6 +983,7 @@ impl ScopeTree {
                                     }
                                 }
                             });
+                            note_label(ui, note.as_ref());
                             if loading {
                                 ui.add(egui::Spinner::new().size(12.0));
                             }
@@ -930,6 +1045,7 @@ impl ScopeTree {
                                     } else {
                                         resp.on_hover_text("Not yet retrieved");
                                     }
+                                    note_label(ui, inst.note.as_ref());
                                 });
                             });
                         }
@@ -1114,6 +1230,7 @@ mod tests {
                     available: false,
                     path: None,
                     error: None,
+                    note: None,
                 })
                 .collect(),
             loading: false,
@@ -1121,6 +1238,7 @@ mod tests {
             open: true,
             desired_check: true,
             anchor: None,
+            note: None,
         }
     }
 

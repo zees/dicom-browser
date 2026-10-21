@@ -5,6 +5,7 @@ use crate::ui::tree_view;
 
 use super::super::DicomBrowserApp;
 use super::super::navigation::TreeNav;
+use super::super::search::search_match_targets;
 use super::super::tabs::{
     BrowserTabAction, StructureTabAction, show_browser_tab_strip, show_loading_spinner,
     show_structure_tab_strip,
@@ -410,7 +411,13 @@ impl DicomBrowserApp {
 
         // ── Active tab body ─────────────────────────────────────────────────
         let mut close_request = false;
+        let mut show_results = false;
         let tab = &mut self.browser_tabs[self.active_browser];
+        let result_count = if tab.search.running {
+            0
+        } else {
+            search_match_targets(&tab.patients, &tab.search_marks).len()
+        };
         let mut search_ctx = QueryAttributesSearch {
             active: tab.search.active,
             focus_request: &mut tab.search.focus_request,
@@ -419,6 +426,8 @@ impl DicomBrowserApp {
             running: tab.search.running,
             pending: tab.search.pending,
             total: tab.search.total,
+            result_count,
+            show_results: &mut show_results,
         };
         let search_triggered = structure_view::show_structure_view(
             ui,
@@ -431,6 +440,9 @@ impl DicomBrowserApp {
             // Esc in an empty search field: close the panel and drop highlights.
             self.browser_tabs[self.active_browser].search.active = false;
             self.browser_tabs[self.active_browser].search_marks.clear();
+        }
+        if show_results {
+            self.open_search_results(self.active_browser);
         }
         if search_triggered {
             if self.browser_tabs[self.active_browser].search.running {

@@ -1,7 +1,7 @@
 # Plan 67 — Instance selection: pick, search, send
 
-Status: **phases 1–2 implemented** (§3, §4, with the deviations noted in
-§3.7 and §4.7); phases 3–5 proposed.
+Status: **phases 1–3 implemented** (§3, §4, §5, with the deviations noted in
+§3.7, §4.7 and §5.5); phases 4–5 proposed.
 
 Users want to send part of a scope, not all of it: a few instances from one or
 more series, or the hits of a search. Today Trans-Move acts on exactly one tree
@@ -393,6 +393,33 @@ The tab label is `Results: "<needle>"`.
   untouched series absent.
 - Snapshot by UID: open, then remove a study from the model; the tab is
   unaffected.
+
+### 5.5 As implemented
+
+- **Reasons** live in `SearchMarks::reasons`, one map keyed by `MarkKey =
+  (pi, Option<si>, Option<ri>, Option<ii>)`, only for nodes whose *own*
+  attributes matched. `SearchMarks::needle` keeps the searched text, since
+  the field may be edited after the search.
+- **`search_match_targets` is a free function** (`app/search.rs`) over
+  `(&[Patient], &SearchMarks)`, shared by F3 stepping, the button's count and
+  the results tree.
+- **The tree is built by `results_tree`** (`app/search_results.rs`), a pure
+  function, and opened with `SelectionTab::search_results` (no worker; the
+  tree is marked finished). The opener is `open_search_results` in
+  `tree_actions/selection_actions.rs`.
+- **Hits stay inside the search scope.** A study or patient hit covers only
+  the series (or, in an instance scope, the instance) the search was scoped
+  to — the coarse hits are expanded over the scope, not the whole study.
+- **"All" needs the model to be complete**, as in §4.7: a shown series is
+  `listed` only when its `load_state` is `Loaded`; a study is `whole` only
+  for a study/patient hit with no series scope and a loaded series list. A
+  results tree with some of a study's series is therefore never sent as the
+  whole study.
+- Notes are on patient, study, series and instance rows (`ScopeTree::set_*_note`,
+  `RowNote`); text `Name = value` (value cut at 40 chars), hover tag, name and
+  full value. Series with hits among their instances start expanded.
+- The button reads *Show results (n)*, `n` = number of navigation targets; it
+  is hidden while a search runs.
 
 ---
 

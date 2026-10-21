@@ -138,22 +138,43 @@ fn reload_button(ui: &mut Ui, label: &str, hint: &str, blocked: Option<&'static 
     false
 }
 
+/// Which attribute made a node match (plan-67 §5.1): the first of the node's
+/// own attributes that contains the search text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchReason {
+    pub tag: String,
+    pub name: String,
+    pub value: String,
+}
+
+/// A node's address in `SearchMarks::reasons`: `(pi, si, ri, ii)` with the
+/// levels below the node `None`.
+pub type MarkKey = (usize, Option<usize>, Option<usize>, Option<usize>);
+
 #[derive(Default, Clone)]
 pub struct SearchMarks {
     pub active: bool,
+    /// The text the marks were computed for (the field may have been edited
+    /// since).
+    pub needle: String,
     pub patients: HashSet<usize>,
     pub studies: HashSet<(usize, usize)>,
     pub series: HashSet<(usize, usize, usize)>,
     pub instances: HashSet<(usize, usize, usize, usize)>,
+    /// Why each node whose *own* attributes matched did so. An ancestor that
+    /// is marked only because of a descendant has no entry.
+    pub reasons: HashMap<MarkKey, MatchReason>,
 }
 
 impl SearchMarks {
     pub fn clear(&mut self) {
         self.active = false;
+        self.needle.clear();
         self.patients.clear();
         self.studies.clear();
         self.series.clear();
         self.instances.clear();
+        self.reasons.clear();
     }
 }
 
