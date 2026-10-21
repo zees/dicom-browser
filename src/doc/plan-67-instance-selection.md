@@ -1,7 +1,7 @@
 # Plan 67 — Instance selection: pick, search, send
 
 Status: **phases 1–3 and 5 implemented** (§3, §4, §5, §7, with the
-deviations noted in §3.7, §4.7, §5.5 and §7.1); phase 4 proposed.
+deviations noted in §3.7, §4.7, §5.5 and §7.1). Phase 4 moved to plan-68.
 
 Users want to send part of a scope, not all of it: a few instances from one or
 more series, or the hits of a search. Today Trans-Move acts on exactly one tree
@@ -18,7 +18,7 @@ land first: without it, a selection would be widened again when it is sent.
 | 1 | Push transports send exactly the instances in the spec | — |
 | 2 | *Select instances…* tab (query only, no download) → Trans-Move / Zip / Anonymize | 1 |
 | 3 | Search panel *Show results* → the same tab, seeded from the hits | 2 |
-| 4 | User-chosen extra instance-level return keys for search and the tab | 2 (3 for search) |
+| 4 | *Moved to plan-68* (extra return keys at every level) | — |
 | 5 | Optional: Ctrl/Shift-click multi-select in the main tree | 2 |
 
 ---
@@ -277,8 +277,8 @@ querying.
   per series, by SOP UID.
 - Per-series context menu: *Check all*, *Check none*, *Invert*.
 - Instance rows show InstanceNumber, a short SOP class name (CT / RTDOSE /
-  RTSTRUCT / …, from `dicomhelper` SOP-class utilities) and the UID tail. Phase
-  4 adds extra columns.
+  RTSTRUCT / …, from `dicomhelper` SOP-class utilities) and the UID tail.
+  Plan-68 adds extra columns.
 - Rows stay in archive answer order. Sorting by InstanceNumber is display-only
   and must not change the stored order: `seed_*` and `apply_msg` dedupe by UID,
   and render indices feed the egui ids.
@@ -423,36 +423,11 @@ The tab label is `Results: "<needle>"`.
 
 ---
 
-## 6. Phase 4 — Extra instance-level return keys
+## 6. Phase 4 — moved to plan-68
 
-Outline only; it gets its own detailed section or plan once phases 1–3 have
-landed.
-
-- **Settings, per connection:** a list of extra instance-level tags, chosen with
-  `AttributeLookupDialog` in picker mode (`picker_id`). Per connection because
-  archives differ in which optional keys they support.
-- **Query:** when the list isn't empty, the search and the selection tab's query
-  use `query_instances_with_keys` (plan-57). It is currently gated on the RT
-  metadata-query setting, which needs to become *"the RT setting or a
-  non-empty extra-key list"*. The answers' extra attributes are merged into
-  `Instance.attributes` (shown in Query Attributes and searchable). For the
-  tab, `InstanceSeed` gains `extra: Vec<DicomAttribute>` and each key becomes a
-  column.
-- **Already loaded series:** search skips them today, so with extra keys it has
-  to query them again or they can never match. That costs one query per series
-  in scope; show it in the progress count.
-- **Caching:** answers with extra keys must not replace the cached default
-  answers in the caching backend or archive-tree cache, or be mistaken for
-  them. Either add the key set to the cache key or don't cache these answers.
-- **Missing values:** distinguish "the archive did not return this key" (the
-  element is absent or empty in **every** answer of the series) from a real
-  empty value, and show "not returned by archive" for the key.
-- **Filesystem backend:** `query_instances_with_keys` returns `Ok(None)` and the
-  index has fixed columns (`filesystem/db/schema.rs`). Follow-up: read headers
-  on demand, stopping before PixelData.
-- **Out of scope here:** *matching* keys (server-side filtering). If added
-  later, results must be re-checked on the client, because archives may ignore
-  unsupported filters.
+Extra return keys are not only an instance-level matter: many useful
+attributes live at the study or series level. The topic is now its own plan,
+`plan-68-extra-return-keys.md`, covering all four query levels.
 
 ---
 
@@ -549,7 +524,7 @@ Phase 5
 - **O2** SEND-RS multi-value SOP filter (§3.4).
 - **O3** Selecting across patients: `ScopeTree` and search are single-patient.
   Needs a patient level in the tree and multi-patient search, which is
-  expensive client-side; phase 4 matching keys would make it practical.
+  expensive client-side; plan-68's matching keys would make it practical.
 - **O4** Saving a selection as a Key Object Selection document (DICOM-native,
   can be sent along). Needs KOS *writing*; only viewing exists
   (`kos_worker.rs`).
