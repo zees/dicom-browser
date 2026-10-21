@@ -120,18 +120,33 @@ fn configure_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// egui-wgpu's device setup, except that `max_buffer_size` is raised from the
-/// 256 MiB WebGPU default to whatever the adapter supports: a 3D iso-surface
-/// of a full-resolution series can need a bigger vertex buffer than that.
+/// Upper bound for the raised `max_buffer_size`. Some drivers (Intel's Vulkan
+/// ICD among them) advertise limits they cannot actually honour, and requesting
+/// them crashes inside the driver; 2 GiB is far above any mesh we upload.
+const MAX_BUFFER_SIZE_CAP: u64 = 2 << 30;
+
+/// egui-wgpu's device setup, with two changes:
+/// - `max_buffer_size` is raised from the 256 MiB WebGPU default (capped at
+///   [`MAX_BUFFER_SIZE_CAP`]): a 3D iso-surface of a full-resolution series can
+///   need a bigger vertex buffer than that.
+/// - On Windows, Vulkan is left out unless `WGPU_BACKEND` asks for it. Merely
+///   enumerating Vulkan adapters loads every installed Vulkan driver, and buggy
+///   ones (notably Intel's `iqvk64.dll`) crash the process even when DX12 would
+///   have been picked.
 fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetupCreateNew};
+    use eframe::wgpu::Backends;
 
     let mut setup = WgpuSetupCreateNew::without_display_handle();
+    if cfg!(windows) && Backends::from_env().is_none() {
+        setup.instance_descriptor.backends = Backends::DX12 | Backends::GL;
+    }
     let base_descriptor = setup.device_descriptor.clone();
     setup.device_descriptor = std::sync::Arc::new(move |adapter| {
         let mut descriptor = base_descriptor(adapter);
         let limits = &mut descriptor.required_limits;
-        limits.max_buffer_size = limits.max_buffer_size.max(adapter.limits().max_buffer_size);
+        let supported = adapter.limits().max_buffer_size.min(MAX_BUFFER_SIZE_CAP);
+        limits.max_buffer_size = limits.max_buffer_size.max(supported);
         descriptor
     });
     WgpuConfiguration {
