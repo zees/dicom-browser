@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
-use crate::backend::{AddressKind, classify_address};
+use crate::backend::{AddressKind, DicomBackend, classify_address};
 use crate::ui::anonymize_tab::{AnonymizeTab, SCOPE_TREE_SALT, ScopeLevel, SourceKind};
 
 use super::super::DicomBrowserApp;
-use super::super::types::{TabContent, ViewerTabInit};
+use super::super::types::{TabContent, TabGroup, ViewerTabInit};
+use super::scope_open::ScopeOpen;
 
 impl DicomBrowserApp {
     /// Open a "Modify / Anonymize…" tab for the selected scope (plan-33 §9.5,
@@ -18,21 +19,12 @@ impl DicomBrowserApp {
         ii: Option<usize>,
         ui: &mut egui::Ui,
     ) {
-        // Which destinations the tab may offer is decided by the source: only a
-        // local folder can have its files replaced (plan-33 §9.3).
-        let source = match classify_address(&self.active_origin_address()) {
-            AddressKind::FileSystem => SourceKind::Folder,
-            AddressKind::Dimse | AddressKind::DICOMweb => SourceKind::Connection,
-        };
         let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return;
         };
         let backend = Arc::clone(backend);
         let browser_id = self.browser_tabs[self.active_browser].id;
-        let references = self.browser_tabs[self.active_browser]
-            .reference_backend
-            .clone();
         let level = match (si, ri, ii) {
             (None, _, _) => ScopeLevel::Patient,
             (Some(_), None, _) => ScopeLevel::Study,
@@ -44,10 +36,35 @@ impl DicomBrowserApp {
         else {
             return;
         };
+        let origin_address = self.active_origin_address();
+        let group = self.patient_group(pi);
+        self.push_anonymize_tab(open, level, backend, browser_id, origin_address, group);
+    }
 
+    /// Open the Anonymize tab on a fetch that is already running — from the
+    /// tree, or from a selection tab's checked set (plan-67 §4.4). `backend`
+    /// and `browser_id` are where the scope was read from.
+    pub(super) fn push_anonymize_tab(
+        &mut self,
+        open: ScopeOpen,
+        level: ScopeLevel,
+        backend: Arc<dyn DicomBackend>,
+        browser_id: u64,
+        origin_address: String,
+        group: TabGroup,
+    ) {
+        // Which destinations the tab may offer is decided by the source: only a
+        // local folder can have its files replaced (plan-33 §9.3).
+        let source = match classify_address(&origin_address) {
+            AddressKind::FileSystem => SourceKind::Folder,
+            AddressKind::Dimse | AddressKind::DICOMweb => SourceKind::Connection,
+        };
+        let references = self
+            .browser_idx_by_id(browser_id)
+            .and_then(|bi| self.browser_tabs[bi].reference_backend.clone());
         // The archive root of a folder connection is its address.
-        let archive_root = (source == SourceKind::Folder)
-            .then(|| std::path::PathBuf::from(self.active_origin_address()));
+        let archive_root =
+            (source == SourceKind::Folder).then(|| std::path::PathBuf::from(&origin_address));
 
         let tab = AnonymizeTab::new(
             open.context_label,
@@ -62,8 +79,8 @@ impl DicomBrowserApp {
         );
 
         self.push_tab(ViewerTabInit {
-            origin_address: self.active_origin_address(),
-            group: self.patient_group(pi),
+            origin_address,
+            group,
             label: open.tab_label,
             detail: None,
             content: TabContent::Anonymize {

@@ -641,6 +641,9 @@ impl DicomBrowserApp {
                         );
                     });
                 }
+                TabAction::Selection { tab_idx, request } => {
+                    self.handle_selection_request(tab_idx, request, ui);
+                }
                 TabAction::StartAnonymize { tab_idx, request } => {
                     use crate::app::anonymize_worker::run_anonymize_worker;
                     use std::sync::Arc;

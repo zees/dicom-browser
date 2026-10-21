@@ -283,6 +283,14 @@ pub(super) fn show_active_tab_content(
             TabContent::CreateZip { viewer } => {
                 viewer.show_inline(ui);
             }
+            TabContent::Selection { viewer, .. } => {
+                if let Some(request) = viewer.show_inline(ui) {
+                    actions.push(TabAction::Selection {
+                        tab_idx: active,
+                        request,
+                    });
+                }
+            }
             TabContent::Phantom { viewer } => {
                 use crate::ui::phantom_tab::PhantomRequest;
                 match viewer.show_inline(ui) {

@@ -24,6 +24,7 @@ pub mod radial_viewer;
 pub mod recent_dialog;
 pub mod rt_bundle_viewer;
 pub mod scope_tree;
+pub mod selection_tab;
 pub mod series_overview;
 pub mod settings_dialog;
 pub mod splash;

@@ -8,6 +8,7 @@ mod patient_overview_open;
 mod remote_open;
 mod rt_bundles;
 mod scope_open;
+mod selection_actions;
 mod series_overview;
 mod viewer_open;
 
@@ -1138,6 +1139,9 @@ impl DicomBrowserApp {
                     });
                     self.active_tab = self.instance_tabs.len() - 1;
                     self.show_viewer = true;
+                }
+                TreeAction::OpenSelection { pi, si, ri } => {
+                    self.handle_open_selection(pi, si, ri, ui);
                 }
                 TreeAction::CreateZip { pi, si, ri, ii } => {
                     self.handle_create_zip(pi, si, ri, ii, ui);

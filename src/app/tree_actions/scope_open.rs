@@ -1,17 +1,20 @@
-//! Opening a scope-fetch tab: the part *Create Zip file…* and *Anonymize…*
-//! share.
+//! Opening a scope-fetch tab: the part *Create Zip file…*, *Anonymize…* and
+//! *Select instances…* share.
 //!
-//! Both take a tree scope (Patient / Study / Series / Instance), seed a
+//! All take a tree scope (Patient / Study / Series / Instance), seed a
 //! [`ScopeTree`] from what the browser already knows, derive a [`ScopeSpec`] for
-//! the rest, and start [`run_scope_fetch`] against a per-tab temp folder. Only
-//! what they do with the retrieved files differs, so everything up to that point
-//! lives here — the same argument plan-33 §9.1 makes for `ScopeTree` itself.
+//! the rest, and start [`run_scope_fetch`] — against a per-tab temp folder for
+//! the first two, query-only for the selection tab (plan-67 §4.1). Only what
+//! they do with the result differs, so everything up to that point lives here
+//! — the same argument plan-33 §9.1 makes for `ScopeTree` itself.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 
 use crate::app::TempDirGuard;
+use crate::app::scope_fetch_worker::{FetchMode, run_scope_fetch};
+use crate::backend::DicomBackend;
 use crate::backend::scope_fetch::{ScopeFetchMsg, ScopeSpec};
 use crate::ui::scope_tree::ScopeTree;
 
@@ -27,6 +30,14 @@ pub(super) struct ScopeOpen {
     pub temp_guard: Arc<TempDirGuard>,
     pub cancel: Arc<AtomicBool>,
     pub rx: Receiver<ScopeFetchMsg>,
+}
+
+/// A tree scope seeded into a [`ScopeTree`], before any worker runs.
+pub(super) struct SeededScope {
+    pub tree: ScopeTree,
+    pub scope: ScopeSpec,
+    pub tab_label: String,
+    pub context_label: String,
 }
 
 impl DicomBrowserApp {
@@ -49,17 +60,25 @@ impl DicomBrowserApp {
         salt: &'static str,
         ui: &mut egui::Ui,
     ) -> Option<ScopeOpen> {
-        use super::super::scope_fetch_worker::run_scope_fetch;
-
         let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return None;
         };
         let backend = Arc::clone(backend);
-        let patient = &self.browser_tabs[self.active_browser].patients[pi];
-        let patient_name = patient.patient_name.clone();
-        let patient_id = patient.patient_id.clone();
+        let seeded = self.seed_scope(pi, si, ri, ii, prefix, salt);
+        self.start_scope_fetch(backend, seeded, salt, ui.ctx())
+    }
 
+    /// Start the query + retrieval of an already seeded scope into a new
+    /// per-tab temp folder. `None` (with `self.status` set) when the folder
+    /// cannot be created.
+    pub(super) fn start_scope_fetch(
+        &mut self,
+        backend: Arc<dyn DicomBackend>,
+        seeded: SeededScope,
+        salt: &'static str,
+        ctx: &egui::Context,
+    ) -> Option<ScopeOpen> {
         // Per-tab temporary folder for retrieved instances. Wrapped in a shared
         // guard so it is removed only once both the tab and the worker have
         // released it. `cancel` lets the tab stop the worker on close.
@@ -70,7 +89,37 @@ impl DicomBrowserApp {
             return None;
         }
         let temp_guard = Arc::new(TempDirGuard { path: temp_dir });
-        let cancel = Arc::new(AtomicBool::new(false));
+        let (cancel, rx) = spawn_scope_fetch(
+            backend,
+            seeded.scope,
+            FetchMode::QueryAndRetrieve(Arc::clone(&temp_guard)),
+            ctx,
+        );
+        Some(ScopeOpen {
+            tree: seeded.tree,
+            tab_label: seeded.tab_label,
+            context_label: seeded.context_label,
+            temp_guard,
+            cancel,
+            rx,
+        })
+    }
+
+    /// Seed a [`ScopeTree`] for a tree scope of the active browser tab from
+    /// what it has loaded, with the labels for its tab and the [`ScopeSpec`]
+    /// that queries the rest.
+    pub(super) fn seed_scope(
+        &self,
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+        prefix: &str,
+        salt: &'static str,
+    ) -> SeededScope {
+        let patient = &self.browser_tabs[self.active_browser].patients[pi];
+        let patient_name = patient.patient_name.clone();
+        let patient_id = patient.patient_id.clone();
 
         let (tab_label, context_label) = match (si, ri, ii) {
             (Some(si), Some(ri), Some(ii)) => {
@@ -112,7 +161,6 @@ impl DicomBrowserApp {
             ),
         };
 
-        let (tx, rx) = std::sync::mpsc::channel::<ScopeFetchMsg>();
         let mut tree = ScopeTree::new(patient_name, patient_id, salt);
 
         // Seed the initial tree from the in-memory model and build the worker
@@ -207,20 +255,29 @@ impl DicomBrowserApp {
             }
         };
 
-        let worker_guard = Arc::clone(&temp_guard);
-        let worker_cancel = Arc::clone(&cancel);
-        let ctx = ui.ctx().clone();
-        std::thread::spawn(move || {
-            run_scope_fetch(backend, scope, worker_guard, worker_cancel, tx, ctx);
-        });
-
-        Some(ScopeOpen {
+        SeededScope {
             tree,
+            scope,
             tab_label,
             context_label,
-            temp_guard,
-            cancel,
-            rx,
-        })
+        }
     }
+}
+
+/// Run [`run_scope_fetch`] on its own thread. Returns the flag that stops it
+/// and the channel its progress arrives on.
+pub(super) fn spawn_scope_fetch(
+    backend: Arc<dyn DicomBackend>,
+    scope: ScopeSpec,
+    mode: FetchMode,
+    ctx: &egui::Context,
+) -> (Arc<AtomicBool>, Receiver<ScopeFetchMsg>) {
+    let (tx, rx) = std::sync::mpsc::channel::<ScopeFetchMsg>();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        run_scope_fetch(backend, scope, mode, worker_cancel, tx, ctx);
+    });
+    (cancel, rx)
 }

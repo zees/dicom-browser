@@ -1,7 +1,7 @@
 # Plan 67 — Instance selection: pick, search, send
 
-Status: **phase 1 implemented** (§3, with the deviations noted in §3.7);
-phases 2–5 proposed.
+Status: **phases 1–2 implemented** (§3, §4, with the deviations noted in
+§3.7 and §4.7); phases 3–5 proposed.
 
 Users want to send part of a scope, not all of it: a few instances from one or
 more series, or the hits of a search. Today Trans-Move acts on exactly one tree
@@ -316,6 +316,35 @@ as in the Zip tab.
 - Shift-range logic as a pure function over a series' instance flags.
 - `run_scope_fetch` in `QueryOnly` against a stub backend: no
   `get_instance_files` calls; `QueryDone` then `RetrieveDone`.
+
+### 4.7 As implemented
+
+- **`FetchMode` carries the temp folder.** `FetchMode::QueryAndRetrieve(guard)`
+  / `QueryOnly` live in `app/scope_fetch_worker.rs`; a query-only fetch gets
+  no temp folder at all. `scope_open.rs` is split into `seed_scope` (tree +
+  labels + `ScopeSpec` from tree indices), `start_scope_fetch` (temp folder +
+  retrieving worker) and `spawn_scope_fetch` (the thread).
+- **Backend and browser id sit on `TabContent::Selection`**, not inside
+  `SelectionTab`, the same way `Anonymize` holds them.
+- **No `for_each_checked`.** The two hand-overs read the tree directly:
+  `ScopeTree::to_trans_move_spec` and `ScopeTree::checked_subset` (a new
+  tree of only the checked instances plus `ScopeSpec::Instances` for them —
+  the existing UID scope, so no new `ScopeSpec` variant was needed).
+- **"All" needs a complete list, not just full checkboxes.** A series is
+  `All` only when its IMAGE-level query answered (`SeriesNode.listed`); a
+  study is `All` only when its SERIES-level query answered
+  (`StudyNode.whole`). So a selection opened on one series is never sent as
+  the whole study, and a series whose instance query failed is left out
+  rather than sent whole.
+- **Anonymize from a selection** opens with a new `ScopeLevel::Selection`
+  (between Series and Study): its warnings say "only in this selection", and
+  widening to the study or patient is offered.
+- **Instance rows** show the class via `backend::modality_from_sop_class_uid`
+  (CT / RTDOSE / …); the full SOP and class UIDs are on hover. They are shown
+  by InstanceNumber (unparsable last); Shift-click ranges follow that shown
+  order, and the anchor is kept per series by SOP UID.
+- The spec's series label is `[modality] description`; the scope tree has no
+  series number.
 
 ---
 

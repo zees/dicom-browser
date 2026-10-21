@@ -354,6 +354,14 @@ pub enum TreeAction {
     ExtractDataStudy { pi: usize, si: usize },
     /// User chose "Extract Data…" on a series node.
     ExtractDataSeries { pi: usize, si: usize, ri: usize },
+    /// User chose "Select instances…" on a patient, study or series: open the
+    /// selection tab (plan-67 §4.5). `si`/`ri` are `None` for levels above
+    /// the chosen scope.
+    OpenSelection {
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+    },
     /// User chose "Create Zip file…" on any hierarchy level.
     /// `si`/`ri`/`ii` are `None` for levels above the chosen scope.
     CreateZip {
@@ -760,6 +768,21 @@ pub fn patient_menu(
         ui.close();
     }
     if ui
+        .button("Select instances…")
+        .on_hover_text(
+            "Pick instances from this scope, then send, zip or modify only those. \
+             Nothing is downloaded until you do.",
+        )
+        .clicked()
+    {
+        actions.push(TreeAction::OpenSelection {
+            pi,
+            si: None,
+            ri: None,
+        });
+        ui.close();
+    }
+    if ui
         .button("Download…")
         .on_hover_text(
             "Copy these files into a folder on disk. The folder structure is \
@@ -860,6 +883,21 @@ pub fn study_menu(
         ui.close();
     }
     if ui
+        .button("Select instances…")
+        .on_hover_text(
+            "Pick instances from this scope, then send, zip or modify only those. \
+             Nothing is downloaded until you do.",
+        )
+        .clicked()
+    {
+        actions.push(TreeAction::OpenSelection {
+            pi,
+            si: Some(si),
+            ri: None,
+        });
+        ui.close();
+    }
+    if ui
         .button("Download…")
         .on_hover_text(
             "Copy these files into a folder on disk. The folder structure is \
@@ -947,6 +985,21 @@ pub fn series_menu(
             si: Some(si),
             ri: Some(ri),
             ii: None,
+        });
+        ui.close();
+    }
+    if ui
+        .button("Select instances…")
+        .on_hover_text(
+            "Pick instances from this scope, then send, zip or modify only those. \
+             Nothing is downloaded until you do.",
+        )
+        .clicked()
+    {
+        actions.push(TreeAction::OpenSelection {
+            pi,
+            si: Some(si),
+            ri: Some(ri),
         });
         ui.close();
     }

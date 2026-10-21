@@ -40,6 +40,9 @@ pub use deface::DefineRequest;
 pub enum ScopeLevel {
     Instance,
     Series,
+    /// Instances picked in a selection tab (plan-67), possibly from several
+    /// series; never a whole study.
+    Selection,
     Study,
     Patient,
 }
@@ -49,6 +52,7 @@ impl ScopeLevel {
         match self {
             ScopeLevel::Instance => "instance",
             ScopeLevel::Series => "series",
+            ScopeLevel::Selection => "selection",
             ScopeLevel::Study => "study",
             ScopeLevel::Patient => "patient",
         }
