@@ -1,6 +1,7 @@
 //! *Select instances…* (plan-67 §4): open the query-only selection tab, and
 //! hand its checked set on to Trans-Move, Zip or Anonymize. The search
-//! panel's *Show results* opens the same tab on the hits (§5).
+//! panel's *Show results* opens the same tab on the hits (§5), and the main
+//! tree's Ctrl/Shift-click picks on exactly those instances (§7).
 
 use std::sync::Arc;
 
@@ -10,7 +11,7 @@ use crate::ui::anonymize_tab::ScopeLevel;
 use crate::ui::selection_tab::{SCOPE_TREE_SALT, SelectionRequest, SelectionTab};
 
 use super::super::DicomBrowserApp;
-use super::super::search_results::{SearchScope, results_tree};
+use super::super::search_results::{SearchScope, picked_tree, results_tree};
 use super::super::types::{TabContent, ViewerTabInit};
 use super::scope_open::{SeededScope, scope_labels, spawn_scope_fetch};
 
@@ -46,6 +47,43 @@ impl DicomBrowserApp {
             detail: None,
             content: TabContent::Selection {
                 viewer: Box::new(tab),
+                backend,
+                browser_id,
+            },
+        });
+        self.active_tab = self.instance_tabs.len() - 1;
+        self.show_viewer = true;
+    }
+
+    /// *Select instances (n)…*: open a selection tab with exactly the
+    /// instances picked by Ctrl/Shift-click in the active browser tab
+    /// checked (plan-67 §7). Like search results, the tree is copied out of
+    /// the browser model as UIDs, with nothing left to query.
+    pub(super) fn handle_open_multi_selection(&mut self) {
+        let tab = &self.browser_tabs[self.active_browser];
+        let Some(backend) = tab.backend.as_ref() else {
+            self.status = "No active backend".to_owned();
+            return;
+        };
+        let Some((pi, picks)) = tab.multi_selection.resolve(&tab.patients) else {
+            self.status = "The picked instances are no longer in the tree".to_owned();
+            return;
+        };
+        let backend = Arc::clone(backend);
+        let browser_id = tab.id;
+        let tree = picked_tree(&tab.patients, pi, &picks, SCOPE_TREE_SALT);
+        let (_, patient_label) = scope_labels(&tab.patients[pi], None, None, None, "");
+        let n = picks.len();
+        let viewer =
+            SelectionTab::picked(format!("{n} picked instance(s) of {patient_label}"), tree);
+
+        self.push_tab(ViewerTabInit {
+            origin_address: self.active_origin_address(),
+            group: self.patient_group(pi),
+            label: format!("Select: {n} picked"),
+            detail: None,
+            content: TabContent::Selection {
+                viewer: Box::new(viewer),
                 backend,
                 browser_id,
             },

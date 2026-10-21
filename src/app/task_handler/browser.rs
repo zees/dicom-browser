@@ -951,6 +951,7 @@ impl DicomBrowserApp {
                 tab.patients = patients;
                 tab.tree_state = crate::ui::tree_view::TreeViewState::from_patients(&tab.patients);
                 tab.selection = crate::ui::tree_view::TreeSelection::default();
+                tab.multi_selection.clear();
                 self.status = format!(
                     "Connected: {}  ({} patients)",
                     self.browser_tabs[bi].address,

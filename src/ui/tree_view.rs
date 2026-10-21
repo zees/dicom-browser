@@ -32,6 +32,184 @@ impl TreeSelection {
     }
 }
 
+/// One instance of the main tree, by UID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceKey {
+    pub study_uid: String,
+    pub series_uid: String,
+    pub sop_uid: String,
+}
+
+/// Instances picked with Ctrl/Shift-click in the main tree (plan-67 §7).
+///
+/// Lives next to [`TreeSelection`], which stays the focused node for every
+/// other consumer. Keyed by UID, never by position, and confined to one
+/// patient: a pick in another patient starts a new set. The set is only a
+/// way to open the selection tab with these instances checked.
+#[derive(Debug, Clone, Default)]
+pub struct MultiSelection {
+    /// SOP Instance UID → (Study UID, Series UID).
+    picks: HashMap<String, (String, String)>,
+    /// The last instance clicked without Shift: where a Shift range starts.
+    anchor: Option<InstanceKey>,
+}
+
+/// An instance's `(si, ri, ii)` position within its patient.
+pub type InstancePos = (usize, usize, usize);
+
+/// Which modifiers an instance click carried.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PickModifiers {
+    /// Ctrl (Cmd on macOS): toggle one instance, or add a range to the set.
+    pub toggle: bool,
+    /// Shift: a range from the anchor, within the anchor's series.
+    pub range: bool,
+}
+
+impl MultiSelection {
+    pub fn clear(&mut self) {
+        self.picks.clear();
+        self.anchor = None;
+    }
+
+    pub fn len(&self) -> usize {
+        self.picks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.picks.is_empty()
+    }
+
+    pub fn contains(&self, sop_uid: &str) -> bool {
+        self.picks.contains_key(sop_uid)
+    }
+
+    /// Apply a click on instance `ii` of series `ri` in study `si` of
+    /// `patient`. A plain click drops the set and only moves the anchor.
+    pub fn click(
+        &mut self,
+        patient: &Patient,
+        si: usize,
+        ri: usize,
+        ii: usize,
+        mods: PickModifiers,
+    ) {
+        let Some(study) = patient.studies.get(si) else {
+            return;
+        };
+        let Some(series) = study.series.get(ri) else {
+            return;
+        };
+        let Some(instance) = series.instances.get(ii) else {
+            return;
+        };
+        let key = InstanceKey {
+            study_uid: study.study_instance_uid.clone(),
+            series_uid: series.series_instance_uid.clone(),
+            sop_uid: instance.sop_instance_uid.clone(),
+        };
+        let in_patient = |study_uid: &str| {
+            patient
+                .studies
+                .iter()
+                .any(|s| s.study_instance_uid == study_uid)
+        };
+        if self
+            .picks
+            .values()
+            .next()
+            .is_some_and(|(study_uid, _)| !in_patient(study_uid))
+        {
+            self.picks.clear();
+        }
+        if self
+            .anchor
+            .as_ref()
+            .is_some_and(|a| !in_patient(&a.study_uid))
+        {
+            self.anchor = None;
+        }
+
+        // Shift: from the anchor to here, if the anchor is in this series.
+        let anchor_ii = self
+            .anchor
+            .as_ref()
+            .filter(|a| a.study_uid == key.study_uid && a.series_uid == key.series_uid)
+            .and_then(|a| {
+                series
+                    .instances
+                    .iter()
+                    .position(|inst| inst.sop_instance_uid == a.sop_uid)
+            });
+        if mods.range
+            && let Some(from) = anchor_ii
+        {
+            if !mods.toggle {
+                self.picks.clear();
+            }
+            for inst in &series.instances[from.min(ii)..=from.max(ii)] {
+                self.insert(&key.study_uid, &key.series_uid, &inst.sop_instance_uid);
+            }
+            return;
+        }
+
+        if mods.toggle {
+            // The first Ctrl-click keeps the instance clicked before it, as
+            // in a file manager: click A, Ctrl-click B → both.
+            if self.picks.is_empty()
+                && let Some(a) = self.anchor.take()
+                && a.sop_uid != key.sop_uid
+            {
+                self.insert(&a.study_uid, &a.series_uid, &a.sop_uid);
+            }
+            if self.picks.remove(&key.sop_uid).is_none() {
+                self.insert(&key.study_uid, &key.series_uid, &key.sop_uid);
+            }
+        } else if mods.range {
+            // Shift without a usable anchor picks just this one.
+            self.picks.clear();
+            self.insert(&key.study_uid, &key.series_uid, &key.sop_uid);
+        } else {
+            self.picks.clear();
+        }
+        self.anchor = Some(key);
+    }
+
+    fn insert(&mut self, study_uid: &str, series_uid: &str, sop_uid: &str) {
+        self.picks.insert(
+            sop_uid.to_owned(),
+            (study_uid.to_owned(), series_uid.to_owned()),
+        );
+    }
+
+    /// The picks as positions in `patients`, in tree order, with the patient
+    /// they are in. Picks the tree no longer has are left out; `None` when
+    /// none is left.
+    pub fn resolve(&self, patients: &[Patient]) -> Option<(usize, Vec<InstancePos>)> {
+        for (pi, patient) in patients.iter().enumerate() {
+            let mut found = Vec::new();
+            for (si, study) in patient.studies.iter().enumerate() {
+                for (ri, series) in study.series.iter().enumerate() {
+                    for (ii, inst) in series.instances.iter().enumerate() {
+                        if self.picks.get(&inst.sop_instance_uid).is_some_and(
+                            |(study_uid, series_uid)| {
+                                *study_uid == study.study_instance_uid
+                                    && *series_uid == series.series_instance_uid
+                            },
+                        ) {
+                            found.push((si, ri, ii));
+                        }
+                    }
+                }
+            }
+            if !found.is_empty() {
+                return Some((pi, found));
+            }
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SelectionLevel {
     None,
@@ -383,6 +561,10 @@ pub enum TreeAction {
         si: Option<usize>,
         ri: Option<usize>,
     },
+    /// User chose "Select instances (n)…" with instances picked by
+    /// Ctrl/Shift-click: open the selection tab with exactly those checked
+    /// (plan-67 §7). The picks are read from the browser tab.
+    OpenMultiSelection,
     /// User chose "Create Zip file…" on any hierarchy level.
     /// `si`/`ri`/`ii` are `None` for levels above the chosen scope.
     CreateZip {
@@ -1097,9 +1279,26 @@ pub fn instance_menu(
     instance: &crate::backend::Instance,
     modality: &str,
     open_attribute_files: &[(String, String)],
+    picked: usize,
     has_ref_backend: bool,
     has_delete_backend: bool,
 ) {
+    // Instances picked with Ctrl/Shift-click (plan-67 §7). First, because
+    // every other entry acts on this one instance only.
+    if picked > 0 {
+        if ui
+            .button(format!("Select instances ({picked})…"))
+            .on_hover_text(
+                "Open the instances picked with Ctrl/Shift-click as a selection, \
+                 then send, zip or modify only those.",
+            )
+            .clicked()
+        {
+            actions.push(TreeAction::OpenMultiSelection);
+            ui.close();
+        }
+        ui.separator();
+    }
     // "View Registration" only for (Deformable) Spatial Registration Storage.
     if matches!(
         instance.sop_class_uid.as_str(),
@@ -1309,6 +1508,7 @@ pub fn selection_menu(
     ui: &mut Ui,
     patients: &[Patient],
     selection: &TreeSelection,
+    multi: &MultiSelection,
     open_attribute_files: &[(String, String)],
     reload: ReloadState<'_>,
     has_ref_backend: bool,
@@ -1370,6 +1570,7 @@ pub fn selection_menu(
         instance,
         &series.modality,
         open_attribute_files,
+        multi.len(),
         has_ref_backend,
         has_delete_backend,
     );
@@ -1399,6 +1600,7 @@ pub fn show_tree(
     patients: &[Patient],
     state: &mut TreeViewState,
     selection: &mut TreeSelection,
+    multi: &mut MultiSelection,
     open_attribute_files: &[(String, String)],
     search_marks: &SearchMarks,
     changed: &ChangeMarks<'_>,
@@ -1440,6 +1642,15 @@ pub fn show_tree(
     let mut open_selection_menu = !ui.ctx().egui_wants_keyboard_input()
         && ui.rect_contains_pointer(ui.max_rect())
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    // Escape drops the Ctrl/Shift-click picks, under the same scoping.
+    if !multi.is_empty()
+        && !ui.ctx().egui_wants_keyboard_input()
+        && ui.rect_contains_pointer(ui.max_rect())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        multi.clear();
+    }
+    let multi_count = multi.len();
 
     egui::ScrollArea::vertical()
         .id_salt("tree_scroll")
@@ -1506,6 +1717,7 @@ pub fn show_tree(
                             patient_idx: Some(pi),
                             ..Default::default()
                         };
+                        multi.clear();
                     }
                     if resp.double_clicked() {
                         state.patients_open[pi] = !state.patients_open[pi];
@@ -1592,6 +1804,7 @@ pub fn show_tree(
                                     series_idx: None,
                                     instance_idx: None,
                                 };
+                                multi.clear();
                             }
                             let menu_resp =
                                 row_menu_button(ui, ("stu_menu", pi, si), &resp, study_selected);
@@ -1759,6 +1972,7 @@ pub fn show_tree(
                                             series_idx: Some(ri),
                                             instance_idx: None,
                                         };
+                                        multi.clear();
                                     }
                                     let menu_resp = row_menu_button(
                                         ui,
@@ -1854,6 +2068,8 @@ pub fn show_tree(
                                         && selection.study_idx == Some(si)
                                         && selection.series_idx == Some(ri)
                                         && selection.instance_idx == Some(ii);
+                                    let inst_highlighted =
+                                        inst_selected || multi.contains(&instance.sop_instance_uid);
 
                                     let sop_uid = instance.sop_instance_uid.clone();
                                     let refs = instance_refs.get(&sop_uid);
@@ -1892,8 +2108,10 @@ pub fn show_tree(
                                                             .small(),
                                                     );
                                                 }
-                                                let resp =
-                                                    ui.selectable_label(inst_selected, &inst_label);
+                                                let resp = ui.selectable_label(
+                                                    inst_highlighted,
+                                                    &inst_label,
+                                                );
                                                 let menu_resp = row_menu_button(
                                                     ui,
                                                     ("inst_menu", pi, si, ri, ii),
@@ -1927,6 +2145,7 @@ pub fn show_tree(
                                                 instance,
                                                 &series.modality,
                                                 open_attribute_files,
+                                                multi_count,
                                                 has_ref_backend,
                                                 has_delete_backend,
                                             );
@@ -1938,6 +2157,11 @@ pub fn show_tree(
                                                 series_idx: Some(ri),
                                                 instance_idx: Some(ii),
                                             };
+                                            let mods = ui.input(|i| PickModifiers {
+                                                toggle: i.modifiers.command,
+                                                range: i.modifiers.shift,
+                                            });
+                                            multi.click(patient, si, ri, ii, mods);
                                         }
                                         if resp.double_clicked() {
                                             *selection = TreeSelection {
@@ -2146,5 +2370,149 @@ mod tests {
         let busy: HashSet<String> = ["PAT001".to_owned()].into_iter().collect();
         assert!(reload_blocked("PAT001", false, &busy).is_some());
         assert!(reload_blocked("PAT002", false, &busy).is_none());
+    }
+
+    // -- Ctrl/Shift-click picks (plan-67 §7) ---------------------------------
+
+    use crate::backend::{Instance, Series, Study};
+
+    fn series(uid: &str, n: usize) -> Series {
+        Series {
+            series_instance_uid: uid.into(),
+            series_number: String::new(),
+            modality: "CT".into(),
+            series_description: String::new(),
+            series_date: String::new(),
+            series_time: String::new(),
+            instances: (0..n)
+                .map(|k| Instance {
+                    sop_instance_uid: format!("{uid}.{k}"),
+                    sop_class_uid: String::new(),
+                    instance_number: k.to_string(),
+                    attributes: Vec::new(),
+                })
+                .collect(),
+            attributes: Vec::new(),
+            number_of_series_related_instances: Some(n),
+            load_state: LoadState::Loaded,
+        }
+    }
+
+    /// Patient `id` with one study `<id>S` holding series `<id>A` (5
+    /// instances) and `<id>B` (3).
+    fn patient(id: &str) -> Patient {
+        Patient {
+            patient_id: id.into(),
+            patient_name: String::new(),
+            birth_date: String::new(),
+            sex: String::new(),
+            studies: vec![Study {
+                study_instance_uid: format!("{id}S"),
+                study_date: String::new(),
+                study_description: String::new(),
+                accession_number: String::new(),
+                series: vec![series(&format!("{id}A"), 5), series(&format!("{id}B"), 3)],
+                attributes: Vec::new(),
+                load_state: LoadState::Loaded,
+            }],
+            attributes: Vec::new(),
+        }
+    }
+
+    const PLAIN: PickModifiers = PickModifiers {
+        toggle: false,
+        range: false,
+    };
+    const CTRL: PickModifiers = PickModifiers {
+        toggle: true,
+        range: false,
+    };
+    const SHIFT: PickModifiers = PickModifiers {
+        toggle: false,
+        range: true,
+    };
+    const CTRL_SHIFT: PickModifiers = PickModifiers {
+        toggle: true,
+        range: true,
+    };
+
+    fn picked(m: &MultiSelection, patients: &[Patient]) -> Vec<(usize, usize, usize)> {
+        m.resolve(patients).map(|(_, p)| p).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_plain_click_picks_nothing_and_ctrl_keeps_the_clicked_one() {
+        let p = vec![patient("P")];
+        let mut m = MultiSelection::default();
+        m.click(&p[0], 0, 0, 1, PLAIN);
+        assert!(m.is_empty());
+        // Click A, Ctrl-click B → both, as in a file manager.
+        m.click(&p[0], 0, 1, 2, CTRL);
+        assert_eq!(picked(&m, &p), [(0, 0, 1), (0, 1, 2)]);
+        // Ctrl-click again → toggled off.
+        m.click(&p[0], 0, 1, 2, CTRL);
+        assert_eq!(picked(&m, &p), [(0, 0, 1)]);
+        // A plain click drops the set.
+        m.click(&p[0], 0, 1, 0, PLAIN);
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn shift_picks_a_range_from_the_anchor_within_its_series() {
+        let p = vec![patient("P")];
+        let mut m = MultiSelection::default();
+        m.click(&p[0], 0, 0, 3, PLAIN);
+        m.click(&p[0], 0, 0, 1, SHIFT);
+        assert_eq!(picked(&m, &p), [(0, 0, 1), (0, 0, 2), (0, 0, 3)]);
+        // The anchor stays: a second Shift-click replaces the range.
+        m.click(&p[0], 0, 0, 4, SHIFT);
+        assert_eq!(picked(&m, &p), [(0, 0, 3), (0, 0, 4)]);
+    }
+
+    #[test]
+    fn ctrl_shift_adds_a_range_to_the_set() {
+        let p = vec![patient("P")];
+        let mut m = MultiSelection::default();
+        m.click(&p[0], 0, 1, 0, PLAIN);
+        m.click(&p[0], 0, 1, 0, CTRL);
+        m.click(&p[0], 0, 0, 0, CTRL);
+        m.click(&p[0], 0, 0, 2, CTRL_SHIFT);
+        assert_eq!(picked(&m, &p), [(0, 0, 0), (0, 0, 1), (0, 0, 2), (0, 1, 0)]);
+    }
+
+    /// A range never crosses series: with the anchor in another series,
+    /// Shift picks only the clicked instance.
+    #[test]
+    fn shift_into_another_series_picks_only_the_clicked_one() {
+        let p = vec![patient("P")];
+        let mut m = MultiSelection::default();
+        m.click(&p[0], 0, 0, 1, PLAIN);
+        m.click(&p[0], 0, 1, 2, SHIFT);
+        assert_eq!(picked(&m, &p), [(0, 1, 2)]);
+    }
+
+    #[test]
+    fn a_pick_in_another_patient_starts_a_new_set() {
+        let p = vec![patient("P"), patient("Q")];
+        let mut m = MultiSelection::default();
+        m.click(&p[0], 0, 0, 0, CTRL);
+        m.click(&p[0], 0, 0, 1, CTRL);
+        m.click(&p[1], 0, 0, 2, CTRL);
+        assert_eq!(m.resolve(&p), Some((1, vec![(0, 0, 2)])));
+    }
+
+    /// Picks are UIDs: they follow their instances when positions shift, and
+    /// a pick the tree no longer has is left out.
+    #[test]
+    fn picks_resolve_by_uid() {
+        let mut p = vec![patient("P")];
+        let mut m = MultiSelection::default();
+        m.click(&p[0], 0, 1, 0, CTRL);
+        m.click(&p[0], 0, 1, 2, CTRL);
+        p[0].studies[0].series.remove(0);
+        p[0].studies[0].series[0].instances.remove(0);
+        assert_eq!(picked(&m, &p), [(0, 0, 1)]);
+        p[0].studies.clear();
+        assert_eq!(m.resolve(&p), None);
     }
 }

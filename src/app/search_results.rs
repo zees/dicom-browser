@@ -1,5 +1,6 @@
 //! *Show results* (plan-67 §5): the hits of a finished search as a
-//! [`ScopeTree`] for the selection tab.
+//! [`ScopeTree`] for the selection tab. The main tree's Ctrl/Shift-click
+//! picks (§7) are seeded the same way.
 //!
 //! The tree is built from the browser model in the frame the button is
 //! pressed and holds only UIDs and copied labels (plan-67 D5), so a later
@@ -10,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::backend::{LoadState, Patient};
 use crate::ui::scope_tree::{RowNote, ScopeTree};
-use crate::ui::tree_view::{MatchReason, SearchMarks};
+use crate::ui::tree_view::{MarkKey, MatchReason, SearchMarks};
 
 use super::search::search_match_targets;
 
@@ -123,10 +124,77 @@ pub(super) fn results_tree(
         }
     }
 
-    if let Some(reason) = marks.reasons.get(&(pi, None, None, None)) {
-        tree.set_patient_note(note(reason));
+    let notes = |key: &MarkKey| marks.reasons.get(key).map(note);
+    seed_rows(
+        &mut tree,
+        patient,
+        pi,
+        &studies,
+        &shown,
+        &whole_studies,
+        notes,
+    );
+    tree
+}
+
+/// Instances picked with Ctrl/Shift-click in the main tree (plan-67 §7) as
+/// a tree for the selection tab: each picked instance's series is shown
+/// whole, with only the picks checked, and nothing else. `picks` are
+/// `(si, ri, ii)` positions in patient `pi`, resolved in this frame.
+pub(super) fn picked_tree(
+    patients: &[Patient],
+    pi: usize,
+    picks: &[(usize, usize, usize)],
+    salt: &'static str,
+) -> ScopeTree {
+    let Some(patient) = patients.get(pi) else {
+        return ScopeTree::new(String::new(), String::new(), salt).query_only();
+    };
+    let mut tree = ScopeTree::new(
+        patient.patient_name.clone(),
+        patient.patient_id.clone(),
+        salt,
+    )
+    .query_only();
+    let mut shown: BTreeMap<(usize, usize), Checks> = BTreeMap::new();
+    let mut studies: BTreeSet<usize> = BTreeSet::new();
+    for &(si, ri, ii) in picks {
+        studies.insert(si);
+        if let Checks::Only(set) = shown
+            .entry((si, ri))
+            .or_insert_with(|| Checks::Only(BTreeSet::new()))
+        {
+            set.insert(ii);
+        }
     }
-    for &si in &studies {
+    seed_rows(
+        &mut tree,
+        patient,
+        pi,
+        &studies,
+        &shown,
+        &BTreeSet::new(),
+        |_| None,
+    );
+    tree
+}
+
+/// Seed `studies` of `patient` and their `shown` series into `tree`, with
+/// the checks given per series. Only `whole_studies` are marked complete; a
+/// shown series is complete when its instance list is loaded.
+fn seed_rows(
+    tree: &mut ScopeTree,
+    patient: &Patient,
+    pi: usize,
+    studies: &BTreeSet<usize>,
+    shown: &BTreeMap<(usize, usize), Checks>,
+    whole_studies: &BTreeSet<usize>,
+    notes: impl Fn(&MarkKey) -> Option<RowNote>,
+) {
+    if let Some(n) = notes(&(pi, None, None, None)) {
+        tree.set_patient_note(n);
+    }
+    for &si in studies {
         let Some(study) = patient.studies.get(si) else {
             continue;
         };
@@ -141,8 +209,8 @@ pub(super) fn results_tree(
         if whole_studies.contains(&si) {
             tree.mark_study_whole(study_uid);
         }
-        if let Some(reason) = marks.reasons.get(&(pi, Some(si), None, None)) {
-            tree.set_study_note(study_uid, note(reason));
+        if let Some(n) = notes(&(pi, Some(si), None, None)) {
+            tree.set_study_note(study_uid, n);
         }
 
         for (&(_, ri), checks) in shown.range((si, 0)..=(si, usize::MAX)) {
@@ -156,14 +224,14 @@ pub(super) fn results_tree(
                 series.modality.clone(),
                 series.series_description.clone(),
                 false,
-                // Open a partial series so the hits among the rest show.
+                // Open a partial series so the checked ones among the rest show.
                 matches!(checks, Checks::Only(_)),
             );
             if series.load_state == LoadState::Loaded {
                 tree.mark_series_listed(study_uid, series_uid);
             }
-            if let Some(reason) = marks.reasons.get(&(pi, Some(si), Some(ri), None)) {
-                tree.set_series_note(study_uid, series_uid, note(reason));
+            if let Some(n) = notes(&(pi, Some(si), Some(ri), None)) {
+                tree.set_series_note(study_uid, series_uid, n);
             }
             for inst in &series.instances {
                 tree.seed_instance(
@@ -188,18 +256,12 @@ pub(super) fn results_tree(
                 }
             }
             for (ii, inst) in series.instances.iter().enumerate() {
-                if let Some(reason) = marks.reasons.get(&(pi, Some(si), Some(ri), Some(ii))) {
-                    tree.set_instance_note(
-                        study_uid,
-                        series_uid,
-                        &inst.sop_instance_uid,
-                        note(reason),
-                    );
+                if let Some(n) = notes(&(pi, Some(si), Some(ri), Some(ii))) {
+                    tree.set_instance_note(study_uid, series_uid, &inst.sop_instance_uid, n);
                 }
             }
         }
     }
-    tree
 }
 
 /// `Name = value`, the value shortened; the hover has the tag and all of it.
@@ -433,6 +495,36 @@ mod tests {
             panic!("expected a series list");
         };
         assert_eq!(series[0].series_uid, "B");
+    }
+
+    /// Picks show their series whole with only the picks checked; series
+    /// without a pick are absent, and the study is never sent whole.
+    #[test]
+    fn picked_tree_checks_exactly_the_picks() {
+        let tree = picked_tree(&patients(), 0, &[(0, 0, 0), (0, 0, 2), (0, 2, 1)], "test");
+        assert_eq!(tree.retrieval_counts().0, 7);
+        assert_eq!(tree.selection_counts().0, 3);
+        let spec = spec(&tree);
+        let StudySeries::Only(series) = &spec.studies[0].series else {
+            panic!("picks are never the whole study");
+        };
+        let uids: Vec<&str> = series.iter().map(|s| s.series_uid.as_str()).collect();
+        assert_eq!(uids, ["A", "C"]);
+        let SeriesInstances::Only(list) = &series[0].instances else {
+            panic!("A is partial");
+        };
+        let sops: Vec<&str> = list.iter().map(|i| i.sop_uid.as_str()).collect();
+        assert_eq!(sops, ["A.1", "A.3"]);
+    }
+
+    /// Every instance of a series picked is still that series, sent whole.
+    #[test]
+    fn picking_a_whole_series_sends_it_whole() {
+        let tree = picked_tree(&patients(), 0, &[(0, 1, 0), (0, 1, 1)], "test");
+        let StudySeries::Only(series) = &spec(&tree).studies[0].series else {
+            panic!("expected a series list");
+        };
+        assert!(matches!(series[0].instances, SeriesInstances::All { .. }));
     }
 
     #[test]

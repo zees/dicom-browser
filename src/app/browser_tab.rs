@@ -11,7 +11,7 @@ use crate::backend::references::{InstanceReferences, ReferenceQueryable};
 use crate::backend::{DicomBackend, Patient, QueryCancel};
 use crate::config::Connection;
 use crate::ui::structure_view::StructureViewContent;
-use crate::ui::tree_view::{SearchMarks, TreeSelection, TreeViewState};
+use crate::ui::tree_view::{MultiSelection, SearchMarks, TreeSelection, TreeViewState};
 
 use super::TempDirGuard;
 use super::search::SearchUiState;
@@ -170,6 +170,9 @@ pub(super) struct BrowserTab {
     // Tree state
     pub tree_state: TreeViewState,
     pub selection: TreeSelection,
+    /// Instances picked with Ctrl/Shift-click (plan-67 §7). Dropped whenever
+    /// the tree is rebuilt.
+    pub multi_selection: MultiSelection,
 
     // True while the initial patient/study query is in flight
     pub loading_patients: bool,
@@ -242,6 +245,7 @@ impl BrowserTab {
             patients,
             tree_state,
             selection: TreeSelection::default(),
+            multi_selection: MultiSelection::default(),
             loading_patients: false,
             patients_load_progress: None,
             query_generation: 0,

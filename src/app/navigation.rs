@@ -452,6 +452,7 @@ impl DicomBrowserApp {
         tab.patients = Vec::new();
         tab.tree_state = TreeViewState::from_patients(&tab.patients);
         tab.selection = TreeSelection::default();
+        tab.multi_selection.clear();
         tab.patients_load_progress = None;
         tab.partial_inbox.clear();
         tab.partial_applied_at = None;
@@ -678,6 +679,7 @@ impl DicomBrowserApp {
         tab.patients = Vec::new();
         tab.tree_state = TreeViewState::from_patients(&tab.patients);
         tab.selection = TreeSelection::default();
+        tab.multi_selection.clear();
         tab.search_marks.clear();
         tab.loading_patients = true;
         tab.patients_load_progress = None;

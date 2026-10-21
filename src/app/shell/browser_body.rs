@@ -111,6 +111,7 @@ impl DicomBrowserApp {
                         ui,
                         &tab.patients,
                         &tab.selection,
+                        &tab.multi_selection,
                         &open_attribute_files,
                         tree_view::ReloadState {
                             loading_patients: tab.loading_patients,
@@ -667,6 +668,7 @@ impl DicomBrowserApp {
                     &tab.patients,
                     &mut tab.tree_state,
                     &mut tab.selection,
+                    &mut tab.multi_selection,
                     &open_attribute_files,
                     &tab.search_marks,
                     &tree_view::ChangeMarks {

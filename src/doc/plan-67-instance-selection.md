@@ -1,7 +1,7 @@
 # Plan 67 — Instance selection: pick, search, send
 
-Status: **phases 1–3 implemented** (§3, §4, §5, with the deviations noted in
-§3.7, §4.7 and §5.5); phases 4–5 proposed.
+Status: **phases 1–3 and 5 implemented** (§3, §4, §5, §7, with the
+deviations noted in §3.7, §4.7, §5.5 and §7.1); phase 4 proposed.
 
 Users want to send part of a scope, not all of it: a few instances from one or
 more series, or the hits of a search. Today Trans-Move acts on exactly one tree
@@ -469,6 +469,33 @@ Only if users still want it once the tab exists:
   opens the phase 2 tab with exactly those checked, so confirming and sending
   always go through the same path.
 
+### 7.1 As implemented
+
+- **`MultiSelection`** (`ui/tree_view.rs`, field `BrowserTab::multi_selection`)
+  holds the picks as SOP UID → (study UID, series UID) plus a Shift
+  **anchor** (the last instance clicked without Shift). The click logic is
+  the pure `MultiSelection::click`; `resolve` maps the picks back to
+  positions in the frame the tab is opened.
+- **Clicks:** a plain click on an instance empties the set and moves the
+  anchor; Ctrl (Cmd) toggles one instance, and the first Ctrl-click also
+  keeps the instance clicked before it (click A, Ctrl-click B → both).
+  Shift replaces the set with the range anchor → clicked; Ctrl+Shift adds
+  the range. With the anchor in another series, Shift picks only the
+  clicked instance. A plain click on a patient, study or series row, and
+  Escape over the tree, empty the set.
+- **One patient:** a pick in another patient starts a new set (D6).
+- **Dropped** wherever the tree is rebuilt (`TreeViewState::from_patients`
+  sites: new query, connect-without-query, patient list result, patient
+  reload rebuild). In-place merges keep it: picks are UIDs, and a pick whose
+  instance is gone is left out when the tab opens.
+- **Menu:** *Select instances (n)…* heads the **instance** menu (row,
+  ⋮ button and the *Actions* menu) while the set is non-empty. Patient,
+  study and series menus don't offer it.
+- **The tree** is `picked_tree` (`app/search_results.rs`), sharing
+  `seed_rows` with `results_tree`: each pick's series is shown whole with
+  only the picks checked; a study is never `whole`. Opened by
+  `handle_open_multi_selection` as `SelectionTab::picked` (no worker).
+
 ---
 
 ## 8. Manual test checklist (GUI, user)
@@ -502,6 +529,17 @@ Phase 3
 11. Collapse or reload the main tree after opening results → the results tab is
     unaffected.
 12. Trans-Move from results → exactly the checked instances arrive.
+
+Phase 5
+13. Click an instance, Ctrl-click two more (one in another series) → all
+    three highlighted; right-click one → *Select instances (3)…* opens a tab
+    with exactly those checked, their series shown whole.
+14. Click instance 5, Shift-click instance 15 of the same series → 11
+    highlighted; Ctrl+Shift-click a range further down → added. Shift-click
+    in another series → only that instance.
+15. Ctrl-click an instance of another patient → the set restarts there.
+16. Plain click on a series row, or Escape over the tree → highlights gone.
+    Re-run the query → highlights gone.
 
 ---
 

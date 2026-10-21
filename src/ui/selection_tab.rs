@@ -62,10 +62,20 @@ impl SelectionTab {
 
     /// A tab over a tree that is already complete: search results, seeded
     /// from the browser model with nothing left to query.
-    pub fn search_results(context_label: String, mut tree: ScopeTree) -> Self {
+    pub fn search_results(context_label: String, tree: ScopeTree) -> Self {
+        Self::complete("Search results", context_label, tree)
+    }
+
+    /// A tab over the instances picked with Ctrl/Shift-click in the main tree
+    /// (plan-67 §7), likewise seeded from the browser model.
+    pub fn picked(context_label: String, tree: ScopeTree) -> Self {
+        Self::complete("Select instances", context_label, tree)
+    }
+
+    fn complete(title: &'static str, context_label: String, mut tree: ScopeTree) -> Self {
         tree.mark_fetch_finished();
         Self {
-            title: "Search results",
+            title,
             context_label,
             tree,
             rx: None,

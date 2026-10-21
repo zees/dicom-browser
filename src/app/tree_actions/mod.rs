@@ -1143,6 +1143,9 @@ impl DicomBrowserApp {
                 TreeAction::OpenSelection { pi, si, ri } => {
                     self.handle_open_selection(pi, si, ri, ui);
                 }
+                TreeAction::OpenMultiSelection => {
+                    self.handle_open_multi_selection();
+                }
                 TreeAction::CreateZip { pi, si, ri, ii } => {
                     self.handle_create_zip(pi, si, ri, ii, ui);
                 }
