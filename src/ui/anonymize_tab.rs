@@ -544,7 +544,10 @@ impl AnonymizeTab {
         });
         let mut groups: Vec<NotIncludedSeries> = Vec::new();
         for failed in &self.errors {
-            let idx = match groups.iter().position(|g| g.series_uid == failed.series_uid) {
+            let idx = match groups
+                .iter()
+                .position(|g| g.series_uid == failed.series_uid)
+            {
                 Some(idx) => idx,
                 None => {
                     let label = labels
