@@ -17,6 +17,17 @@ pub(super) enum Phase {
     Stopped,
 }
 
+/// *Grant rights…* on the missing-rights guidance (Linux, `pkexec`).
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Grant {
+    Idle,
+    /// The authorization dialog is open.
+    Asking,
+    /// Set on the binary; they apply from the next start.
+    Granted,
+    Failed(String),
+}
+
 pub(super) struct LiveState {
     /// `None` while the startup probe hasn't answered.
     availability: Option<LiveAvailability>,
@@ -39,6 +50,7 @@ pub(super) struct LiveState {
     pub(super) running_on: Option<(String, String)>,
     error: Option<String>,
     warnings: Vec<String>,
+    grant: Grant,
 }
 
 impl LiveState {
@@ -63,6 +75,7 @@ impl LiveState {
             running_on: None,
             error: None,
             warnings: Vec::new(),
+            grant: Grant::Idle,
         }
     }
 
@@ -81,6 +94,13 @@ impl LiveState {
     pub(super) fn failed(&mut self, message: String) {
         self.phase = Phase::Setup;
         self.error = Some(message);
+    }
+
+    pub(super) fn rights_granted(&mut self, result: Result<(), String>) {
+        self.grant = match result {
+            Ok(()) => Grant::Granted,
+            Err(e) => Grant::Failed(e),
+        };
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -140,6 +160,34 @@ impl LiveState {
             }
             Some(LiveAvailability::NeedsRights { version, hint }) => {
                 ui.label(RichText::new(hint).color(warn));
+                ui.horizontal(|ui| match &self.grant {
+                    Grant::Idle | Grant::Failed(_) => {
+                        if ui
+                            .button("Grant rights…")
+                            .on_hover_text(
+                                "Run the command with your password (pkexec), then restart \
+                                 the browser",
+                            )
+                            .clicked()
+                        {
+                            self.grant = Grant::Asking;
+                            action = Some(TraceAction::GrantRights);
+                        }
+                    }
+                    Grant::Asking => {
+                        ui.add(egui::Spinner::new());
+                        ui.label("Waiting for authorization…");
+                    }
+                    Grant::Granted => {
+                        ui.label("Rights granted; they apply from the next start.");
+                        if ui.button("Restart now").clicked() {
+                            action = Some(TraceAction::Restart);
+                        }
+                    }
+                });
+                if let Grant::Failed(e) = &self.grant {
+                    ui.label(RichText::new(e).color(error));
+                }
                 ui.horizontal(|ui| {
                     if ui.button("Copy command").clicked() {
                         ui.ctx().copy_text(live::setcap_command());
@@ -162,6 +210,11 @@ impl LiveState {
         }
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).color(error));
+            // A permission-denied Start carries the rights hint (Linux).
+            let command = live::setcap_command();
+            if e.contains(&command) && ui.button("Copy command").clicked() {
+                ui.ctx().copy_text(command);
+            }
         }
         for w in &self.warnings {
             ui.label(RichText::new(w).color(warn));
@@ -178,8 +231,9 @@ impl LiveState {
             } else {
                 ui.label(RichText::new("●").color(ui.visuals().error_fg_color));
                 let (dev, filter) = self.running_on.clone().unwrap_or_default();
-                ui.label(RichText::new(format!("Capturing on {dev}")).strong());
-                ui.label(RichText::new(filter).monospace().weak());
+                // The BPF filter only as a tooltip: inline, its width pins the panel.
+                ui.label(RichText::new(format!("Capturing on {dev}")).strong())
+                    .on_hover_text(RichText::new(filter).monospace());
             }
             if ui.button("⏹ Stop").clicked() {
                 action = Some(TraceAction::StopLive);

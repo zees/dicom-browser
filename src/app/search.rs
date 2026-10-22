@@ -1,7 +1,8 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::backend::LoadState;
-use crate::ui::tree_view::TreeSelection;
+use crate::backend::{LoadState, Patient};
+use crate::ui::tree_view::{MarkKey, MatchReason, SearchMarks, TreeSelection};
 
 use super::DicomBrowserApp;
 use super::tree_update::StudyKey;
@@ -327,23 +328,47 @@ impl DicomBrowserApp {
         }
 
         tab.search_marks.active = true;
+        tab.search_marks.needle = tab.search.text.clone();
         let pi = tab.search.scope_pi;
         let scope_si = tab.search.scope_si;
         let scope_ri = tab.search.scope_ri;
         let scope_ii = tab.search.scope_ii;
 
-        let attrs_match = |attrs: &[crate::backend::DicomAttribute]| -> bool {
-            attrs.iter().any(|a| {
-                a.tag.to_lowercase().contains(&needle)
-                    || a.name.to_lowercase().contains(&needle)
-                    || a.value.to_lowercase().contains(&needle)
-            })
+        let first_match = |attrs: &[crate::backend::DicomAttribute]| -> Option<MatchReason> {
+            attrs
+                .iter()
+                .find(|a| {
+                    a.tag.to_lowercase().contains(&needle)
+                        || a.name.to_lowercase().contains(&needle)
+                        || a.value.to_lowercase().contains(&needle)
+                })
+                .map(|a| MatchReason {
+                    tag: a.tag.clone(),
+                    name: a.name.clone(),
+                    value: a.value.clone(),
+                })
         };
+        let marks = &mut tab.search_marks;
+        // Record the node's own match; true when there was one.
+        let mut hit = |key: MarkKey, attrs: &[crate::backend::DicomAttribute]| -> bool {
+            match first_match(attrs) {
+                Some(reason) => {
+                    marks.reasons.insert(key, reason);
+                    true
+                }
+                None => false,
+            }
+        };
+
+        let mut patient_hits = HashSet::new();
+        let mut study_hits = HashSet::new();
+        let mut series_hits = HashSet::new();
+        let mut instance_hits = HashSet::new();
 
         // Patient-level attributes only live on the patient node for backends
         // that don't repeat them in every study response (e.g. filesystem).
-        if attrs_match(&tab.patients[pi].attributes) {
-            tab.search_marks.patients.insert(pi);
+        if hit((pi, None, None, None), &tab.patients[pi].attributes) {
+            patient_hits.insert(pi);
         }
 
         let si_range: Vec<usize> = match scope_si {
@@ -353,7 +378,7 @@ impl DicomBrowserApp {
 
         for si in si_range {
             let study = &tab.patients[pi].studies[si];
-            let mut study_hit = attrs_match(&study.attributes);
+            let mut study_hit = hit((pi, Some(si), None, None), &study.attributes);
 
             let ri_range: Vec<usize> = match (scope_si, scope_ri) {
                 (Some(_), Some(ri)) => vec![ri],
@@ -362,7 +387,7 @@ impl DicomBrowserApp {
 
             for ri in ri_range {
                 let series = &tab.patients[pi].studies[si].series[ri];
-                let mut series_hit = attrs_match(&series.attributes);
+                let mut series_hit = hit((pi, Some(si), Some(ri), None), &series.attributes);
 
                 let ii_range: Vec<usize> = match (scope_si, scope_ri, scope_ii) {
                     (Some(_), Some(_), Some(ii)) => vec![ii],
@@ -371,23 +396,27 @@ impl DicomBrowserApp {
 
                 for ii in ii_range {
                     let instance = &series.instances[ii];
-                    if attrs_match(&instance.attributes) {
-                        tab.search_marks.instances.insert((pi, si, ri, ii));
+                    if hit((pi, Some(si), Some(ri), Some(ii)), &instance.attributes) {
+                        instance_hits.insert((pi, si, ri, ii));
                         series_hit = true;
                     }
                 }
 
                 if series_hit {
-                    tab.search_marks.series.insert((pi, si, ri));
+                    series_hits.insert((pi, si, ri));
                     study_hit = true;
                 }
             }
 
             if study_hit {
-                tab.search_marks.studies.insert((pi, si));
-                tab.search_marks.patients.insert(pi);
+                study_hits.insert((pi, si));
+                patient_hits.insert(pi);
             }
         }
+        marks.patients = patient_hits;
+        marks.studies = study_hits;
+        marks.series = series_hits;
+        marks.instances = instance_hits;
 
         let total = tab.search_marks.instances.len()
             + tab.search_marks.series.len()
@@ -399,80 +428,12 @@ impl DicomBrowserApp {
         );
     }
 
-    /// Ordered list of search-match navigation targets (the most-specific
-    /// matched node at each hit), in tree display order. A node is a target
-    /// only when it has no matched descendant, so a single deep hit is one
-    /// stop rather than one per ancestor level.
-    fn search_match_targets(&self, tab_idx: usize) -> Vec<TreeSelection> {
-        let tab = &self.browser_tabs[tab_idx];
-        let marks = &tab.search_marks;
-        if !marks.active {
-            return Vec::new();
-        }
-        let mut targets = Vec::new();
-        for (pi, patient) in tab.patients.iter().enumerate() {
-            if !marks.patients.contains(&pi) {
-                continue;
-            }
-            let mut any_study = false;
-            for (si, study) in patient.studies.iter().enumerate() {
-                if !marks.studies.contains(&(pi, si)) {
-                    continue;
-                }
-                any_study = true;
-                let mut any_series = false;
-                for (ri, series) in study.series.iter().enumerate() {
-                    if !marks.series.contains(&(pi, si, ri)) {
-                        continue;
-                    }
-                    any_series = true;
-                    let mut any_inst = false;
-                    for ii in 0..series.instances.len() {
-                        if marks.instances.contains(&(pi, si, ri, ii)) {
-                            any_inst = true;
-                            targets.push(TreeSelection {
-                                patient_idx: Some(pi),
-                                study_idx: Some(si),
-                                series_idx: Some(ri),
-                                instance_idx: Some(ii),
-                            });
-                        }
-                    }
-                    if !any_inst {
-                        targets.push(TreeSelection {
-                            patient_idx: Some(pi),
-                            study_idx: Some(si),
-                            series_idx: Some(ri),
-                            instance_idx: None,
-                        });
-                    }
-                }
-                if !any_series {
-                    targets.push(TreeSelection {
-                        patient_idx: Some(pi),
-                        study_idx: Some(si),
-                        series_idx: None,
-                        instance_idx: None,
-                    });
-                }
-            }
-            if !any_study {
-                targets.push(TreeSelection {
-                    patient_idx: Some(pi),
-                    study_idx: None,
-                    series_idx: None,
-                    instance_idx: None,
-                });
-            }
-        }
-        targets
-    }
-
     /// Step the tree selection to the next (or previous, when `backwards`)
     /// search match: select the node, expand its ancestors so it is visible,
     /// and request a scroll to it on the next render.
     pub(super) fn goto_search_match(&mut self, tab_idx: usize, backwards: bool) {
-        let targets = self.search_match_targets(tab_idx);
+        let tab = &self.browser_tabs[tab_idx];
+        let targets = search_match_targets(&tab.patients, &tab.search_marks);
         if targets.is_empty() {
             return;
         }
@@ -501,4 +462,74 @@ impl DicomBrowserApp {
         tab.tree_state.scroll_to_selection = crate::ui::tree_view::PendingScroll::Center;
         self.status = format!("Match {}/{}", next_idx + 1, targets.len());
     }
+}
+
+/// Ordered list of search-match navigation targets (the most-specific
+/// matched node at each hit), in tree display order. A node is a target
+/// only when it has no matched descendant, so a single deep hit is one
+/// stop rather than one per ancestor level.
+pub(super) fn search_match_targets(
+    patients: &[Patient],
+    marks: &SearchMarks,
+) -> Vec<TreeSelection> {
+    if !marks.active {
+        return Vec::new();
+    }
+    let mut targets = Vec::new();
+    for (pi, patient) in patients.iter().enumerate() {
+        if !marks.patients.contains(&pi) {
+            continue;
+        }
+        let mut any_study = false;
+        for (si, study) in patient.studies.iter().enumerate() {
+            if !marks.studies.contains(&(pi, si)) {
+                continue;
+            }
+            any_study = true;
+            let mut any_series = false;
+            for (ri, series) in study.series.iter().enumerate() {
+                if !marks.series.contains(&(pi, si, ri)) {
+                    continue;
+                }
+                any_series = true;
+                let mut any_inst = false;
+                for ii in 0..series.instances.len() {
+                    if marks.instances.contains(&(pi, si, ri, ii)) {
+                        any_inst = true;
+                        targets.push(TreeSelection {
+                            patient_idx: Some(pi),
+                            study_idx: Some(si),
+                            series_idx: Some(ri),
+                            instance_idx: Some(ii),
+                        });
+                    }
+                }
+                if !any_inst {
+                    targets.push(TreeSelection {
+                        patient_idx: Some(pi),
+                        study_idx: Some(si),
+                        series_idx: Some(ri),
+                        instance_idx: None,
+                    });
+                }
+            }
+            if !any_series {
+                targets.push(TreeSelection {
+                    patient_idx: Some(pi),
+                    study_idx: Some(si),
+                    series_idx: None,
+                    instance_idx: None,
+                });
+            }
+        }
+        if !any_study {
+            targets.push(TreeSelection {
+                patient_idx: Some(pi),
+                study_idx: None,
+                series_idx: None,
+                instance_idx: None,
+            });
+        }
+    }
+    targets
 }

@@ -88,6 +88,11 @@ pub(super) enum TaskResult {
         tab_id: TabId,
         message: String,
     },
+    /// *Grant rights…* finished (`pkexec setcap`).
+    TraceRightsGranted {
+        tab_id: TabId,
+        result: Result<(), String>,
+    },
     /// A trace export or *Send to* finished; the status-bar text.
     TraceStatus(String),
     ExternalOpenPaths {
@@ -971,6 +976,17 @@ pub(super) enum TabContent {
     },
     CreateZip {
         viewer: Box<CreateZipTab>,
+    },
+    /// *Select instances…* (plan-67 §4): a query-only checkbox tree whose
+    /// checked set goes to Trans-Move, Zip or Anonymize. Holds the backend it
+    /// was opened on, like `Anonymize`: the user selected from *that* source,
+    /// whatever the browser tab is connected to by the time they act.
+    Selection {
+        viewer: Box<crate::ui::selection_tab::SelectionTab>,
+        backend: std::sync::Arc<dyn crate::backend::DicomBackend>,
+        /// Browser tab the scope came from (its reference index, for
+        /// Anonymize).
+        browser_id: u64,
     },
     /// De-identification job (plan-33). Holds the backend the scope was
     /// enumerated on so a *replace the originals* run still targets the right

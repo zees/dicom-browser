@@ -15,6 +15,18 @@ There are two ways to get traffic into it:
 
 ---
 
+## Why not use Wireshark
+
+[Wireshark](https://www.wireshark.org/) has many more features than the built-in network anaylzer. And although Wireshark can extract DICOM messages and store them, the built-in analyzer has the following advantages:
+
+- format DICOM messages for viewing
+- relate response messages to requests
+- directly store instances to an archive
+- extract DICOMWeb from http communication
+- view attribute contents (e.g. render pixel data)
+
+---
+
 ## What It Decodes
 
 **DIMSE**
@@ -124,7 +136,12 @@ It is installed on most desktops already (Wireshark, tcpdump and many other tool
 sudo setcap cap_net_raw,cap_net_admin+eip /path/to/dicom_browser
 ```
 
-When the rights are missing, the live trace tab shows this command with the actual path of the running binary, a **Copy command** button and **Check again** (to re-check after running it, without restarting the browser).
+When the rights are missing, the live trace tab shows this command with the actual path of the running binary and offers two ways to apply it:
+
+- **Grant rights…** runs the command for you: your desktop asks for your password (polkit/`pkexec`), and once it succeeds the tab offers **Restart now**. The browser closes (asking first if attribute edits are unsaved) and starts again with the same arguments.
+- **Copy command** copies it to the clipboard, to run it in a terminal yourself; then restart the browser.
+
+The rights apply only from the next start of the binary: a running browser never gains them, so **Check again** still reports them missing until you restart.
 
 Notes:
 
@@ -249,7 +266,7 @@ Reports and CSV files never contain user identity or credential values. Packet e
 | Symptom | Cause and fix |
 |---|---|
 | *Live Capture…* is disabled: "Live capture needs libpcap …" / "… needs Npcap" | Install the capture library ([Linux](#linux), [Windows](#windows)). On macOS live capture is not available. |
-| The tab shows the `setcap` command instead of the interface list | Linux capture rights are missing. Run the command (**Copy command**), then **Check again**. Needed again after every update of the binary. |
+| The tab shows the `setcap` command instead of the interface list | Linux capture rights are missing. Click **Grant rights…** and then **Restart now**, or run the command yourself (**Copy command**) and restart the browser. Needed again after every update of the binary. |
 | *Start* fails with "Npcap refused access …" / "access denied" | Npcap was installed for administrators only. Reinstall without *Restrict Npcap driver's access to Administrators only*. |
 | *Start* fails: "The interface … no longer exists" / "is down" | The adapter went away (VPN, docking station, Wi-Fi). Click **⟳** and pick another interface. |
 | Capture runs but nothing appears | Wrong interface (local traffic is only on the loopback interface; on Windows only with Npcap's loopback support), a too-narrow host/port filter, traffic between two other systems that never reaches this computer, or the connection uses TLS (see *TLS streams* in the status line). |

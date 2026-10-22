@@ -20,6 +20,11 @@ mod workspace;
 
 use egui::{FontData, FontDefinitions, FontFamily};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set before closing the window to start the browser again once it has
+/// shut down (e.g. so freshly granted capture rights take effect).
+pub(crate) static RESTART_ON_EXIT: AtomicBool = AtomicBool::new(false);
 
 fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -115,18 +120,33 @@ fn configure_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// egui-wgpu's device setup, except that `max_buffer_size` is raised from the
-/// 256 MiB WebGPU default to whatever the adapter supports: a 3D iso-surface
-/// of a full-resolution series can need a bigger vertex buffer than that.
+/// Upper bound for the raised `max_buffer_size`. Some drivers (Intel's Vulkan
+/// ICD among them) advertise limits they cannot actually honour, and requesting
+/// them crashes inside the driver; 2 GiB is far above any mesh we upload.
+const MAX_BUFFER_SIZE_CAP: u64 = 2 << 30;
+
+/// egui-wgpu's device setup, with two changes:
+/// - `max_buffer_size` is raised from the 256 MiB WebGPU default (capped at
+///   [`MAX_BUFFER_SIZE_CAP`]): a 3D iso-surface of a full-resolution series can
+///   need a bigger vertex buffer than that.
+/// - On Windows, Vulkan is left out unless `WGPU_BACKEND` asks for it. Merely
+///   enumerating Vulkan adapters loads every installed Vulkan driver, and buggy
+///   ones (notably Intel's `iqvk64.dll`) crash the process even when DX12 would
+///   have been picked.
 fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetupCreateNew};
+    use eframe::wgpu::Backends;
 
     let mut setup = WgpuSetupCreateNew::without_display_handle();
+    if cfg!(windows) && Backends::from_env().is_none() {
+        setup.instance_descriptor.backends = Backends::DX12 | Backends::GL;
+    }
     let base_descriptor = setup.device_descriptor.clone();
     setup.device_descriptor = std::sync::Arc::new(move |adapter| {
         let mut descriptor = base_descriptor(adapter);
         let limits = &mut descriptor.required_limits;
-        limits.max_buffer_size = limits.max_buffer_size.max(adapter.limits().max_buffer_size);
+        let supported = adapter.limits().max_buffer_size.min(MAX_BUFFER_SIZE_CAP);
+        limits.max_buffer_size = limits.max_buffer_size.max(supported);
         descriptor
     });
     WgpuConfiguration {
@@ -209,7 +229,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "DICOM Browser",
         native_options,
         Box::new(move |cc| {
@@ -250,5 +270,21 @@ fn main() -> eframe::Result<()> {
                 Ok(Box::new(app::DicomBrowserApp::new(cc, ipc_rx)))
             }
         }),
-    )
+    );
+    if RESTART_ON_EXIT.load(Ordering::Relaxed) {
+        restart();
+    }
+    result
+}
+
+/// Starts this binary again with the same arguments.
+fn restart() {
+    let spawned = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .spawn()
+    });
+    if let Err(e) = spawned {
+        log::error!("[APP] could not restart: {e}");
+    }
 }

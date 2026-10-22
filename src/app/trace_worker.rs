@@ -224,6 +224,34 @@ impl DicomBrowserApp {
         }
     }
 
+    /// *Grant rights…*: `pkexec setcap` on a worker, as it waits for the
+    /// password dialog.
+    fn grant_trace_rights(&mut self, tab_id: TabId) {
+        let tx = self.task_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::Builder::new()
+            .name("dicom-trace-grant".into())
+            .spawn(move || {
+                let result = dicom_trace::live::grant_rights();
+                match &result {
+                    Ok(()) => log::info!("trace: capture rights granted"),
+                    Err(e) => log::warn!("trace: granting capture rights failed: {e}"),
+                }
+                let _ = tx.send(TaskResult::TraceRightsGranted { tab_id, result });
+                ctx.request_repaint();
+            })
+            .map_err(|e| log::error!("trace: could not spawn grant: {e}"))
+            .ok();
+    }
+
+    pub(super) fn on_trace_rights_granted(&mut self, tab_id: TabId, result: Result<(), String>) {
+        if let Some(tab) = super::tab_ids::tab_mut(&mut self.instance_tabs, tab_id)
+            && let TabContent::Trace { viewer, .. } = &mut tab.content
+        {
+            viewer.live_rights_granted(result);
+        }
+    }
+
     /// Ports on which a stream joined mid-way is taken for DIMSE: the
     /// defaults plus every port of the configured DIMSE connections.
     fn trace_ports(&self) -> Vec<u16> {
@@ -412,6 +440,12 @@ impl DicomBrowserApp {
                 self.tab_pending.workers.remove(&tab_id);
             }
             TraceAction::Reprobe => self.start_trace_probe(),
+            TraceAction::GrantRights => self.grant_trace_rights(tab_id),
+            TraceAction::Restart => {
+                crate::RESTART_ON_EXIT.store(true, Ordering::Relaxed);
+                self.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             TraceAction::Export { kind, scope } => self.export_trace(tab_id, kind, scope),
             TraceAction::SendInstances { instances, target } => {
                 self.send_captured(tab_id, instances, *target)

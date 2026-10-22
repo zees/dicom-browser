@@ -156,13 +156,7 @@ fn show_row(body: &mut egui_extras::TableBody<'_>, row: &mut DiffRow, depth: usi
             );
         });
         table_row.col(|ui| {
-            cell_label(
-                ui,
-                shared.map(|v| v.vr.as_str()),
-                row.vr_status,
-                true,
-                None,
-            );
+            cell_label(ui, shared.map(|v| v.vr.as_str()), row.vr_status, true, None);
         });
         table_row.col(|ui| {
             separator_cell(ui);

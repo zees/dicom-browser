@@ -299,9 +299,9 @@ impl DefaceSummary {
         }
     }
 
-    /// The *Defacing* section. `other_codes` is what every object that was
-    /// not defaced claims.
-    pub fn to_markdown(&self, other_codes: &[(String, String)]) -> String {
+    /// The *Defacing* section. The codes defaced objects claim are listed with
+    /// the run's other options, not here.
+    pub fn to_markdown(&self) -> String {
         let mut out = String::from("\n## Defacing\n\n");
         out.push_str(
             "Operator-positioned cut plane and dental block, applied to every image \
@@ -341,12 +341,8 @@ impl DefaceSummary {
         }
         out.push_str(&format!("| Refused by defacing | {} |\n", self.failed));
 
-        out.push_str("\n**Codes claimed by defaced objects:** ");
-        out.push_str(&codes_line(&self.codes));
-        out.push_str("\n\n**Codes claimed by all other objects:** ");
-        out.push_str(&codes_line(other_codes));
         out.push_str(
-            "\n\nWhether the face is gone is the operator's judgement of the 3-D \
+            "\nWhether the face is gone is the operator's judgement of the 3-D \
              preview; ears and other features are not covered.\n",
         );
         out
@@ -565,6 +561,7 @@ impl RunReport {
             }
             None => out.push_str(&format!("- **Run:** {}\n", self.started)),
         }
+        out.push_str(&software_line());
         out.push_str(&format!("- **Profile:** {}\n", self.profile));
         if with_destination {
             out.push_str(&format!("- **Destination:** {}\n", self.destination_name()));
@@ -592,12 +589,23 @@ impl RunReport {
                 "DeidentificationMethodCodeSequence (0012,0064), coding scheme `DCM`:\n\n",
             );
             for (value, meaning) in &self.method_codes {
-                out.push_str(&format!("- `{value}` {meaning}\n"));
+                out.push_str(&format!("- `{value}` {meaning}: claimed by all objects\n"));
+            }
+            // What only a defaced object adds (113102).
+            let defaced_only = self
+                .deface
+                .iter()
+                .flat_map(|d| &d.codes)
+                .filter(|code| !self.method_codes.iter().any(|(value, _)| *value == code.0));
+            for (value, meaning) in defaced_only {
+                out.push_str(&format!(
+                    "- `{value}` {meaning}: claimed by defaced objects\n"
+                ));
             }
         }
 
         if let Some(deface) = &self.deface {
-            out.push_str(&deface.to_markdown(&self.method_codes));
+            out.push_str(&deface.to_markdown());
         }
 
         out.push_str("\n## Attributes\n\n");
@@ -919,6 +927,7 @@ impl RunReport {
         let mut out = String::new();
         out.push_str("# Modification run report\n\n");
         out.push_str(&format!("- **Run:** {}\n", self.started));
+        out.push_str(&software_line());
         out.push_str(&format!("- **Settings:** {}\n", self.profile));
         out.push_str(&format!("- **Destination:** {}\n", self.destination));
         out.push_str(&format!(
@@ -1045,16 +1054,15 @@ fn redact_uids(text: &str) -> String {
     out
 }
 
-fn codes_line(codes: &[(String, String)]) -> String {
-    if codes.is_empty() {
-        "none".to_owned()
-    } else {
-        codes
-            .iter()
-            .map(|(value, _)| format!("`{value}`"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
+/// The software that ran the job, as the written objects name it in their
+/// Contributing Equipment Sequence.
+fn software_line() -> String {
+    format!(
+        "- **Software:** {} {} ({})\n",
+        super::EQUIPMENT_MODEL_NAME,
+        env!("CARGO_PKG_VERSION"),
+        super::EQUIPMENT_MANUFACTURER
+    )
 }
 
 /// A value for the report: at most [`MAX_REPORT_VALUE_CHARS`] characters.
@@ -1394,6 +1402,10 @@ mod tests {
             .to_string();
         let md = run.to_markdown();
         assert!(md.contains("- **Destination:** study.zip\n"), "{md}");
+        assert!(md.contains(&format!(
+            "- **Software:** DICOM Browser {} (IHE-RO Tooling)\n",
+            env!("CARGO_PKG_VERSION")
+        )));
         assert!(!md.contains("Doe_John"), "no path: {md}");
 
         assert!(md.contains("# De-identification run report"));
@@ -1567,7 +1579,13 @@ mod tests {
         assert!(md.contains("7 contours cut, 2 removed"));
         assert!(md.contains("12 frames touched, 900 voxels"));
         assert!(md.contains("Written unmasked — no plane geometry | 1"));
-        assert!(md.contains("**Codes claimed by defaced objects:** `113100`, `113102`"));
-        assert!(md.contains("**Codes claimed by all other objects:** `113100`"));
+        assert!(
+            md.contains("- `113100` Basic: claimed by all objects\n"),
+            "{md}"
+        );
+        assert!(md.contains(
+            "- `113102` Clean Recognizable Visual Features: claimed by defaced objects\n"
+        ));
+        assert!(!md.contains("Codes claimed"));
     }
 }

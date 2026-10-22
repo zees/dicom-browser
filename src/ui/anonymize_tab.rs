@@ -40,6 +40,9 @@ pub use deface::DefineRequest;
 pub enum ScopeLevel {
     Instance,
     Series,
+    /// Instances picked in a selection tab (plan-67), possibly from several
+    /// series; never a whole study.
+    Selection,
     Study,
     Patient,
 }
@@ -49,6 +52,7 @@ impl ScopeLevel {
         match self {
             ScopeLevel::Instance => "instance",
             ScopeLevel::Series => "series",
+            ScopeLevel::Selection => "selection",
             ScopeLevel::Study => "study",
             ScopeLevel::Patient => "patient",
         }
@@ -540,7 +544,10 @@ impl AnonymizeTab {
         });
         let mut groups: Vec<NotIncludedSeries> = Vec::new();
         for failed in &self.errors {
-            let idx = match groups.iter().position(|g| g.series_uid == failed.series_uid) {
+            let idx = match groups
+                .iter()
+                .position(|g| g.series_uid == failed.series_uid)
+            {
                 Some(idx) => idx,
                 None => {
                     let label = labels

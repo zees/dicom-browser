@@ -134,12 +134,80 @@ pub fn rights_hint() -> String {
     )
 }
 
+/// The file capabilities live capture needs (Linux).
+const CAPTURE_CAPS: &str = "cap_net_raw,cap_net_admin+eip";
+
 /// `sudo setcap cap_net_raw,cap_net_admin+eip <current exe>`.
 pub fn setcap_command() -> String {
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "/path/to/dicom_browser".to_owned());
-    format!("sudo setcap cap_net_raw,cap_net_admin+eip '{exe}'")
+    format!("sudo setcap {CAPTURE_CAPS} '{exe}'")
+}
+
+/// Linux: sets the capture capabilities on the browser binary through
+/// `pkexec`, which asks for the password in a desktop dialog. Blocks until
+/// that is answered, so call it off the UI thread. File capabilities apply
+/// when a binary starts: the running process keeps lacking them until the
+/// browser is restarted.
+pub fn grant_rights() -> Result<(), String> {
+    let exe =
+        std::env::current_exe().map_err(|e| format!("Could not locate the browser binary: {e}"))?;
+    if on_nosuid_mount(&exe) {
+        return Err(format!(
+            "{} is on a file system mounted nosuid, where Linux ignores file capabilities. \
+             Install the browser elsewhere (e.g. under your home directory).",
+            exe.display()
+        ));
+    }
+    // The caller's PATH often lacks the sbin directories.
+    let setcap = ["/usr/sbin/setcap", "/sbin/setcap", "/usr/bin/setcap"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .unwrap_or("setcap");
+    let out = std::process::Command::new("pkexec")
+        .args([setcap, CAPTURE_CAPS])
+        .arg(&exe)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!("Could not run pkexec ({e}). Copy the command and run it in a terminal.")
+        })?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    match out.status.code() {
+        Some(0) => Ok(()),
+        Some(126) => Err("The authorization dialog was dismissed.".to_owned()),
+        Some(127) => Err(format!(
+            "Not authorized ({}). Copy the command and run it in a terminal.",
+            stderr.trim()
+        )),
+        _ => Err(format!("setcap failed: {}", stderr.trim())),
+    }
+}
+
+/// Whether `path` lies on a mount with the `nosuid` option, which makes the
+/// kernel ignore file capabilities. `false` when it can't be told.
+fn on_nosuid_mount(path: &std::path::Path) -> bool {
+    let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    mount_options_of(&info, &path).is_some_and(|opts| opts.split(',').any(|o| o == "nosuid"))
+}
+
+/// The per-mount options of the deepest mount point containing `path`, from
+/// `/proc/self/mountinfo` text (field 5 is the mount point, 6 the options).
+fn mount_options_of<'a>(mountinfo: &'a str, path: &std::path::Path) -> Option<&'a str> {
+    mountinfo
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split(' ');
+            let point = f.nth(4)?.replace("\\040", " ");
+            let opts = f.next()?;
+            path.starts_with(&point).then_some((point.len(), opts))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, opts)| opts)
 }
 
 /// Capture devices; needs no rights.
@@ -419,6 +487,19 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert!(msg.contains("setcap cap_net_raw,cap_net_admin+eip"));
         }
+    }
+
+    #[test]
+    fn deepest_mount_wins() {
+        let info = "\
+22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+40 22 8:2 / /mnt/data rw,nosuid,nodev shared:2 - ext4 /dev/sda2 rw
+41 22 8:3 / /mnt/my\\040disk rw,nosuid shared:3 - ext4 /dev/sda3 rw";
+        let opts = |p: &str| mount_options_of(info, std::path::Path::new(p));
+        assert_eq!(opts("/home/u/app/dicom_browser"), Some("rw,relatime"));
+        assert_eq!(opts("/mnt/data/dev/x"), Some("rw,nosuid,nodev"));
+        assert_eq!(opts("/mnt/database/x"), Some("rw,relatime"));
+        assert_eq!(opts("/mnt/my disk/x"), Some("rw,nosuid"));
     }
 
     #[test]

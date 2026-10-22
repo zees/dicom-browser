@@ -3,7 +3,8 @@ use std::sync::Arc;
 use crate::ui::create_zip_tab::{CreateZipTab, SCOPE_TREE_SALT};
 
 use super::super::DicomBrowserApp;
-use super::super::types::{TabContent, ViewerTabInit};
+use super::super::types::{TabContent, TabGroup, ViewerTabInit};
+use super::scope_open::ScopeOpen;
 
 impl DicomBrowserApp {
     /// Open a "Create Zip file…" tab for the selected scope. The scope tree,
@@ -21,7 +22,17 @@ impl DicomBrowserApp {
         else {
             return;
         };
+        self.push_zip_tab(open, self.active_origin_address(), self.patient_group(pi));
+    }
 
+    /// Open the Zip tab on a fetch that is already running — from the tree,
+    /// or from a selection tab's checked set (plan-67 §4.4).
+    pub(super) fn push_zip_tab(
+        &mut self,
+        open: ScopeOpen,
+        origin_address: String,
+        group: TabGroup,
+    ) {
         let tab = CreateZipTab::new(
             open.context_label,
             open.tree,
@@ -31,8 +42,8 @@ impl DicomBrowserApp {
         );
 
         self.push_tab(ViewerTabInit {
-            origin_address: self.active_origin_address(),
-            group: self.patient_group(pi),
+            origin_address,
+            group,
             label: open.tab_label,
             detail: None,
             content: TabContent::CreateZip {

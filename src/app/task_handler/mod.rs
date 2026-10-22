@@ -107,6 +107,9 @@ impl DicomBrowserApp {
                 TaskResult::TraceLiveFailed { tab_id, message } => {
                     self.on_trace_live_failed(tab_id, message)
                 }
+                TaskResult::TraceRightsGranted { tab_id, result } => {
+                    self.on_trace_rights_granted(tab_id, result)
+                }
                 TaskResult::ExternalOpenPaths { paths, focus } => {
                     self.on_external_open_paths(paths, focus, ui)
                 }

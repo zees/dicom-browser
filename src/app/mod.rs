@@ -37,6 +37,7 @@ mod rtplan_worker;
 mod rtstruct_worker;
 mod scope_fetch_worker;
 mod search;
+mod search_results;
 mod seg_worker;
 mod series_overview;
 mod series_worker;

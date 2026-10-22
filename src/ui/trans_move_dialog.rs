@@ -294,7 +294,29 @@ impl TransMoveDialog {
                         .small()
                         .color(Color32::from_gray(170)),
                 );
+                let scope = spec.scope_summary();
+                if !scope.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Sends:  {scope}"))
+                            .small()
+                            .color(Color32::from_gray(170)),
+                    );
+                }
                 ui.add_space(6.0);
+
+                // A partial series can only be pushed instance by instance;
+                // C-MOVE Push is offered only where that works, never as a
+                // SERIES-level move that would send more (plan-67 D4).
+                let cmove_blocked = (source.supports_cmove_push()
+                    && spec.has_instance_subset()
+                    && !source.supports_instance_cmove_push())
+                .then_some(
+                    "C-MOVE Push is unavailable: this archive does not serve \
+                     instance-level C-MOVE, and the selection includes part of a \
+                     series. Select whole series, or use Direct.",
+                );
+                let is_send_rs = source.supports_send_rs_push();
+                let is_cmove = source.supports_cmove_push() && cmove_blocked.is_none();
 
                 // ── Transport selector ───────────────────────────────────
                 // A download's transport is fixed (Direct into a folder), so the
@@ -327,9 +349,10 @@ impl TransMoveDialog {
                         }
                     });
                 } else if self.push_enabled {
+                    if let Some(reason) = cmove_blocked {
+                        ui.label(RichText::new(reason).small().color(Color32::YELLOW));
+                    }
                     // Filter destinations by what the source supports.
-                    let is_send_rs = source.supports_send_rs_push();
-                    let is_cmove = source.supports_cmove_push();
                     let compatible: Vec<(usize, &SendDestination)> = send_destinations
                         .iter()
                         .enumerate()
@@ -457,9 +480,14 @@ impl TransMoveDialog {
                         false
                     } else if !self.running {
                         if self.push_enabled {
+                            // The selection may be left over from another
+                            // source, or be a destination this spec can't use.
                             self.selected_dest_idx
                                 .and_then(|idx| send_destinations.get(idx))
-                                .is_some()
+                                .is_some_and(|d| match d {
+                                    SendDestination::DicomWeb { .. } => is_send_rs,
+                                    SendDestination::Dimse { .. } => is_cmove,
+                                })
                         } else {
                             !self.target_editing.trim().is_empty()
                         }
@@ -643,15 +671,21 @@ impl TransMoveDialog {
                 warning,
                 remaining,
             } => {
-                // Update the last log entry for this label in-place to avoid flooding.
-                let new_msg =
-                    format!("  {label}  ✓{completed}  ✗{failed}  ⚠{warning}  ↻{remaining}");
-                if let Some(last) = self.log.last_mut()
-                    && !last.0
-                    && last.1.contains(&label)
-                {
-                    last.1 = new_msg;
-                    return;
+                // Update this label's progress line in place to avoid flooding.
+                // Several transactions report in turn (SEND-RS polls up to
+                // eight at once), so the line need not be the last one — but
+                // a later ▶/✗ line for the label starts a fresh one.
+                let prefix = format!("  {label}  ✓");
+                let new_msg = format!("{prefix}{completed}  ✗{failed}  ⚠{warning}  ↻{remaining}");
+                for entry in self.log.iter_mut().rev() {
+                    if !entry.1.contains(&label) {
+                        continue;
+                    }
+                    if !entry.0 && entry.1.starts_with(&prefix) {
+                        entry.1 = new_msg;
+                        return;
+                    }
+                    break;
                 }
                 self.log.push((false, new_msg));
             }

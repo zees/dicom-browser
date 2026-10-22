@@ -43,6 +43,10 @@ pub enum TraceAction {
     StopLive,
     /// Check again whether libpcap/Npcap and capture rights are there.
     Reprobe,
+    /// Set the capture rights on the binary (`pkexec setcap`).
+    GrantRights,
+    /// Restart the browser, so granted rights take effect.
+    Restart,
     /// Export part of the trace (plan-65 §8): what the list has selected.
     Export {
         kind: ExportKind,
@@ -318,6 +322,13 @@ impl TraceViewer {
     pub fn live_started(&mut self, warnings: Vec<String>) {
         if let Source::Live(l) = &mut self.source {
             l.started(warnings);
+        }
+    }
+
+    /// *Grant rights…* finished.
+    pub fn live_rights_granted(&mut self, result: Result<(), String>) {
+        if let Source::Live(l) = &mut self.source {
+            l.rights_granted(result);
         }
     }
 

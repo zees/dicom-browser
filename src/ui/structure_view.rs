@@ -43,6 +43,10 @@ pub struct QueryAttributesSearch<'a> {
     pub pending: usize,
     /// Total C-FIND queries launched for this search.
     pub total: usize,
+    /// Navigation targets of the finished search (0 hides *Show results*).
+    pub result_count: usize,
+    /// Set when *Show results* is pressed (plan-67 §5.2).
+    pub show_results: &'a mut bool,
 }
 
 /// Render the body of the active Structure View tab.
@@ -208,11 +212,26 @@ fn show_query_attributes(
             }
         });
 
-        ui.label(
-            RichText::new("Enter to search · F3 / Shift+F3 to step matches")
-                .small()
-                .color(Color32::from_gray(140)),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Enter to search · F3 / Shift+F3 to step matches")
+                    .small()
+                    .color(Color32::from_gray(140)),
+            );
+            if !search.running && search.result_count > 0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button(format!("Show results ({})", search.result_count))
+                        .on_hover_text(
+                            "Open the hits as a checkbox tree, to send, zip or anonymize them",
+                        )
+                        .clicked()
+                    {
+                        *search.show_results = true;
+                    }
+                });
+            }
+        });
 
         if search.running {
             ui.horizontal(|ui| {

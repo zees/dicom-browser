@@ -58,6 +58,11 @@ pub(in crate::app) enum TabAction {
         tab_idx: usize,
         request: Box<crate::ui::anonymize_tab::AnonymizeRequest>,
     },
+    /// A *Select instances* tab hands its checked set on (plan-67 §4.4).
+    Selection {
+        tab_idx: usize,
+        request: crate::ui::selection_tab::SelectionRequest,
+    },
     /// An MPR viewer hands its defacing geometry over (plan-57 §6): to the
     /// anonymize tab `target`, or — without one — to a new anonymize tab on
     /// its study.
@@ -725,6 +730,7 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         | TabContent::EncapsulatedPdf { loading, .. } => *loading,
         TabContent::ExtractData { .. } => false,
         TabContent::CreateZip { .. } => false,
+        TabContent::Selection { .. } => false,
         TabContent::Phantom { .. } => false,
         TabContent::Trace { viewer, .. } => viewer.busy(),
         TabContent::Anonymize { .. } => false,
@@ -778,6 +784,7 @@ fn tab_hover_base(tab: &ViewerTab) -> String {
         | TabContent::EncapsulatedPdf { sop_uid, .. } => sop_uid.clone(),
         TabContent::ExtractData { viewer } => viewer.context_label.clone(),
         TabContent::CreateZip { viewer } => viewer.context_label.clone(),
+        TabContent::Selection { viewer, .. } => viewer.context_label.clone(),
         TabContent::Phantom { viewer } => viewer.context_label(),
         TabContent::Trace { viewer, .. } => viewer.title(),
         TabContent::Anonymize { viewer, .. } => viewer.context_label.clone(),

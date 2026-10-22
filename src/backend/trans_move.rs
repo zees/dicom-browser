@@ -70,20 +70,65 @@ pub struct TransMoveInstance {
     pub instance_number: String,
 }
 
+/// Which instances of a series a transfer covers (plan-67 §3.1).
+///
+/// "All" and "these" are distinct on purpose: an empty list is not a stand-in
+/// for "everything". `Only` with an empty list sends nothing.
+#[derive(Clone, Debug)]
+pub enum SeriesInstances {
+    /// The whole series. `known` is what the browser had already loaded (may
+    /// be empty, in which case the worker queries the source); the push
+    /// transports ignore it and move the series as one.
+    All { known: Vec<TransMoveInstance> },
+    /// Exactly these instances, nothing else.
+    Only(Vec<TransMoveInstance>),
+}
+
+impl SeriesInstances {
+    /// The instances the spec lists: the loaded ones for `All`, the chosen
+    /// ones for `Only`.
+    pub fn listed(&self) -> &[TransMoveInstance] {
+        match self {
+            SeriesInstances::All { known } => known,
+            SeriesInstances::Only(list) => list,
+        }
+    }
+}
+
+/// Which series of a study a transfer covers — the study-level counterpart of
+/// [`SeriesInstances`].
+#[derive(Clone, Debug)]
+pub enum StudySeries {
+    /// The whole study. `known` is what the browser had already loaded (may be
+    /// empty); every series in it is itself [`SeriesInstances::All`].
+    All { known: Vec<TransMoveSeries> },
+    /// Exactly these series (each whole or partial), nothing else.
+    Only(Vec<TransMoveSeries>),
+}
+
+impl StudySeries {
+    /// The series the spec lists: the loaded ones for `All`, the chosen ones
+    /// for `Only`.
+    pub fn listed(&self) -> &[TransMoveSeries] {
+        match self {
+            StudySeries::All { known } => known,
+            StudySeries::Only(list) => list,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TransMoveSeries {
     pub series_uid: String,
     pub series_label: String,
     pub modality: String,
-    /// Pre-loaded instances; empty = worker queries source backend.
-    pub instances: Vec<TransMoveInstance>,
+    pub instances: SeriesInstances,
 }
 
 #[derive(Clone, Debug)]
 pub struct TransMoveStudy {
     pub study_uid: String,
-    /// Pre-loaded series; empty = worker queries source backend.
-    pub series: Vec<TransMoveSeries>,
+    pub series: StudySeries,
 }
 
 /// The complete description of what should be transferred.
@@ -92,6 +137,62 @@ pub struct TransMoveSpec {
     pub studies: Vec<TransMoveStudy>,
     /// Human-readable summary shown in the dialog header.
     pub source_label: String,
+}
+
+impl TransMoveSpec {
+    /// Whether some series is sent only in part — the case a push transport
+    /// has to move instance by instance.
+    pub fn has_instance_subset(&self) -> bool {
+        self.studies.iter().any(|study| match &study.series {
+            StudySeries::All { .. } => false,
+            StudySeries::Only(series) => series
+                .iter()
+                .any(|s| matches!(s.instances, SeriesInstances::Only(_))),
+        })
+    }
+
+    /// What the transfer covers, for the dialog: e.g. "1 whole study,
+    /// 3 instances from 1 series". Empty for a spec without studies (a
+    /// local-file send carries its files in the source instead).
+    pub fn scope_summary(&self) -> String {
+        let mut whole_studies = 0usize;
+        let mut whole_series = 0usize;
+        let mut partial_series = 0usize;
+        let mut instances = 0usize;
+        for study in &self.studies {
+            match &study.series {
+                StudySeries::All { .. } => whole_studies += 1,
+                StudySeries::Only(series) => {
+                    for s in series {
+                        match &s.instances {
+                            SeriesInstances::All { .. } => whole_series += 1,
+                            SeriesInstances::Only(list) => {
+                                partial_series += 1;
+                                instances += list.len();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let plural =
+            |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let mut parts = Vec::new();
+        if whole_studies > 0 {
+            parts.push(plural(whole_studies, "whole study", "whole studies"));
+        }
+        if whole_series > 0 {
+            parts.push(plural(whole_series, "whole series", "whole series"));
+        }
+        if partial_series > 0 {
+            parts.push(format!(
+                "{} from {}",
+                plural(instances, "instance", "instances"),
+                plural(partial_series, "series", "series")
+            ));
+        }
+        parts.join(", ")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -131,6 +232,17 @@ impl TransMoveSource {
     pub fn supports_cmove_push(&self) -> bool {
         match self {
             TransMoveSource::Backend(b) => b.as_cmove_push_capable().is_some(),
+            TransMoveSource::LocalFiles(_) => false,
+        }
+    }
+
+    /// Whether C-MOVE Push can move single instances (IMAGE level) from this
+    /// source, so a partial series can be pushed without widening it.
+    pub fn supports_instance_cmove_push(&self) -> bool {
+        match self {
+            TransMoveSource::Backend(b) => b
+                .as_cmove_push_capable()
+                .is_some_and(|c| c.supports_instance_push()),
             TransMoveSource::LocalFiles(_) => false,
         }
     }
@@ -334,6 +446,85 @@ mod tests {
         assert_eq!(ct_shard.order_rank, 0);
         assert_eq!(dose_shard.instances.len(), 1);
         assert_eq!(dose_shard.order_rank, 3);
+    }
+
+    fn series(n: usize, instances: SeriesInstances) -> TransMoveSeries {
+        TransMoveSeries {
+            series_uid: format!("1.2.3.{n}"),
+            series_label: String::new(),
+            modality: String::new(),
+            instances,
+        }
+    }
+
+    fn only(count: usize) -> SeriesInstances {
+        SeriesInstances::Only(
+            (0..count)
+                .map(|n| TransMoveInstance {
+                    sop_uid: format!("1.2.3.4.{n}"),
+                    sop_class_uid: CT.to_owned(),
+                    instance_number: n.to_string(),
+                })
+                .collect(),
+        )
+    }
+
+    fn spec(studies: Vec<StudySeries>) -> TransMoveSpec {
+        TransMoveSpec {
+            studies: studies
+                .into_iter()
+                .enumerate()
+                .map(|(n, series)| TransMoveStudy {
+                    study_uid: format!("1.2.{n}"),
+                    series,
+                })
+                .collect(),
+            source_label: String::new(),
+        }
+    }
+
+    fn all_series() -> SeriesInstances {
+        SeriesInstances::All { known: Vec::new() }
+    }
+
+    #[test]
+    fn instance_subset_is_detected_only_for_partial_series() {
+        let whole = spec(vec![
+            StudySeries::All { known: Vec::new() },
+            StudySeries::Only(vec![series(0, all_series())]),
+        ]);
+        assert!(!whole.has_instance_subset());
+        let partial = spec(vec![StudySeries::Only(vec![
+            series(0, all_series()),
+            series(1, only(2)),
+        ])]);
+        assert!(partial.has_instance_subset());
+    }
+
+    #[test]
+    fn scope_summary_names_what_is_sent() {
+        assert_eq!(
+            spec(vec![StudySeries::All { known: Vec::new() }]).scope_summary(),
+            "1 whole study"
+        );
+        assert_eq!(
+            spec(vec![
+                StudySeries::All { known: Vec::new() },
+                StudySeries::All { known: Vec::new() },
+                StudySeries::Only(vec![
+                    series(0, all_series()),
+                    series(1, only(1)),
+                    series(2, only(2)),
+                ]),
+            ])
+            .scope_summary(),
+            "2 whole studies, 1 whole series, 3 instances from 2 series"
+        );
+        assert_eq!(
+            spec(vec![StudySeries::Only(vec![series(0, only(1))])]).scope_summary(),
+            "1 instance from 1 series"
+        );
+        assert_eq!(spec(Vec::new()).scope_summary(), "");
     }
 
     #[test]

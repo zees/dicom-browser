@@ -268,6 +268,7 @@ impl DicomBrowserApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if cancel || dirty == 0 {
             self.quit_confirm = false;
+            crate::RESTART_ON_EXIT.store(false, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
