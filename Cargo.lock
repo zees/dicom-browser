@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "dicom_browser"
-version = "26.10.0"
+version = "26.10.1"
 dependencies = [
  "bytemuck",
  "bytes",
