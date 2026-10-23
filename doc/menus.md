@@ -57,7 +57,9 @@ Hiding a panel gives more horizontal space to the remaining ones. Hiding the Bro
 | Item | Action |
 |---|---|
 | **Lookup Attribute…** | Opens the [Attribute Lookup dialog](tools.md#attribute-lookup) to search the registered DICOM attribute dictionary by name or tag fragment. Works offline; no connection required. |
-| **Generate Phantom...** | Opens the [phantom form](tools.md#generate-phantom): a synthetic head CT, optionally with [brain metastases](tools.md#brain-metastases), previewed in an MPR tab and exported as DICOM. |
+| **Phantom Definition → Generate Phantom...** | Opens the [phantom form](tools.md#generate-phantom): a synthetic head CT, optionally with [brain metastases](tools.md#brain-metastases), previewed in an MPR tab and exported as DICOM. |
+| **Phantom Definition → Load Recipe...** | Loads a saved [phantom recipe](tools.md#generate-phantom), with its export settings, into the phantom form (opening it if needed). |
+| **Phantom Definition → Save Recipe...** | Saves the phantom form's recipe (phantom, CT rendering and export settings) as JSON. Disabled while no phantom form is open. |
 | **DICOM Trace → Open Capture File…** | Opens a `.pcap` / `.pcapng` capture in a [trace tab](dicom_trace.md#opening-a-capture-file) that decodes its DIMSE and DICOMweb traffic. Always available. |
 | **DICOM Trace → Live Capture…** | Opens a [live trace tab](dicom_trace.md#live-capture) that captures on a network interface. Needs libpcap (Linux) or Npcap (Windows); disabled with an explanation when neither is installed — see [requirements](dicom_trace.md#requirements-for-live-capture). |
 

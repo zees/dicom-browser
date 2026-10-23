@@ -29,7 +29,38 @@ const PROGRESS_STEPS: usize = 200;
 pub(super) const PHANTOM_TAB_PREFIX: &str = "phantom:";
 
 impl DicomBrowserApp {
-    /// *Tools → Generate Phantom…*: focus the phantom form, or open one.
+    /// *Tools → Phantom Definition → Load Recipe…*: into the phantom form,
+    /// opened first if there is none.
+    pub(super) fn load_phantom_recipe(&mut self) {
+        self.open_phantom_tab();
+        if let Some(form) = self.phantom_form() {
+            form.load_recipe();
+        }
+    }
+
+    /// *Tools → Phantom Definition → Save Recipe…*: the phantom form's
+    /// definition, focusing the form so its outcome shows.
+    pub(super) fn save_phantom_recipe(&mut self) {
+        if self.phantom_form().is_some() {
+            self.open_phantom_tab();
+        }
+        if let Some(form) = self.phantom_form() {
+            form.save_recipe();
+        }
+    }
+
+    /// The phantom form, if a tab holds one.
+    pub(super) fn phantom_form(&mut self) -> Option<&mut PhantomTab> {
+        self.instance_tabs
+            .iter_mut()
+            .find_map(|t| match &mut t.content {
+                TabContent::Phantom { viewer } => Some(viewer.as_mut()),
+                _ => None,
+            })
+    }
+
+    /// *Tools → Phantom Definition → Generate Phantom…*: focus the phantom
+    /// form, or open one.
     pub(super) fn open_phantom_tab(&mut self) {
         let existing = self
             .instance_tabs

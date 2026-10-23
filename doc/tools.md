@@ -151,15 +151,15 @@ Not covered: burned-in text is never removed (only defacing changes pixel data),
 
 ## Generate Phantom
 
-Opened from **Tools → Generate Phantom...**. Builds a synthetic head CT from a seed (clearly marked as synthetic, never patient data), previews it in an MPR tab and exports it as a DICOM CT series, optionally with a Segmentation and an RT Structure Set of its ROIs. *Save recipe…* / *Load recipe…* store everything that reproduces a phantom as JSON.
+Opened from **Tools → Phantom Definition → Generate Phantom...**. Builds a synthetic head CT from a seed (clearly marked as synthetic, never patient data), previews it in an MPR tab and exports it as a DICOM CT series, optionally with a Segmentation and an RT Structure Set of its ROIs. **Tools → Phantom Definition → Save Recipe...** / **Load Recipe...** store a phantom as JSON: everything that reproduces it (*Phantom*, *CT rendering*) together with its *Export DICOM* settings. The export settings change only the files written: two recipes that differ only there give the same phantom and the same preview tab.
 
-**Name** (optional, up to 48 characters) labels the phantom: it becomes the viewer tab's title, the default file name for *Save recipe…* and zip exports, and the Study Description of an export, whose CT, SEG and RT Structure Set series are described as *name*, *name segments* and *name structures*. Without a name these read *Phantom seed N* (Study Description *Phantom head CT*). The name is saved with the recipe but does not change the phantom: renaming keeps the same image and, with *Same UIDs on every export*, the same UIDs. The patient name is set separately in *Export DICOM*.
+**Name** (optional, up to 48 characters) labels the phantom: it becomes the viewer tab's title, the default file name for *Save Recipe…* and zip exports, and the Study Description of an export, whose CT, SEG and RT Structure Set series are described as *name*, *name segments* and *name structures*. Without a name these read *Phantom seed N* (Study Description *Phantom head CT*). The name is saved with the recipe but does not change the phantom: renaming keeps the same image and, with *Same UIDs on every export*, the same UIDs. The patient name is set separately in *Export DICOM*.
 
 ### Brain metastases
 
 The collapsible **Brain metastases** section puts lesions into the brain, as test data for radiosurgery planning, multi-lesion DVHs and contour import/export.
 
-- **None** (default) — no lesions. Recipes saved before this feature load with no lesions.
+- **None** (default) — no lesions.
 - **Random** — *Count* lesions (up to 100) with diameters between the two *Diameter* values (1–60 mm; default 3–40 mm). Small lesions are more frequent than large ones. About 80 % land in the cerebrum (mostly near the grey–white junction), 15 % in the cerebellum and 5 % in the brainstem, clear of the ventricles, deep grey nuclei and each other. **🎲 Reroll** draws new positions without changing the anatomy; raising the count keeps the lesions already placed. When not all fit, the section says how many were placed.
 - **Defined** — a table of lesions, each with a centre (x, y, z in mm), a diameter (1–80 mm), a *Haem.* (haemorrhagic) flag and an oedema margin (*auto* draws one). **Convert to defined** (in Random mode) copies the placed lesions into this table so they can be adjusted; **➕ Add lesion** adds a 10 mm lesion in the left frontal white matter. A lesion reaching outside the brain or overlapping another is kept but reported.
 - **Oedema** — scales every lesion's oedema margin; 0 switches oedema off.

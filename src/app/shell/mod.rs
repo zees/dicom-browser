@@ -140,10 +140,37 @@ impl eframe::App for DicomBrowserApp {
                             self.attribute_lookup_dialog.open();
                             ui.close();
                         }
-                        if ui.button("Generate Phantom...").clicked() {
-                            self.open_phantom_tab();
-                            ui.close();
-                        }
+                        ui.menu_button("Phantom Definition", |ui| {
+                            if ui.button("Generate Phantom...").clicked() {
+                                self.open_phantom_tab();
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .button("Load Recipe...")
+                                .on_hover_text(
+                                    "Open a saved phantom with its export settings \
+                                     in the phantom form",
+                                )
+                                .clicked()
+                            {
+                                self.load_phantom_recipe();
+                                ui.close();
+                            }
+                            let has_form = self.phantom_form().is_some();
+                            if ui
+                                .add_enabled(has_form, egui::Button::new("Save Recipe..."))
+                                .on_hover_text(
+                                    "Save the phantom form's phantom, CT rendering and \
+                                     export settings as JSON",
+                                )
+                                .on_disabled_hover_text("Open Generate Phantom first")
+                                .clicked()
+                            {
+                                self.save_phantom_recipe();
+                                ui.close();
+                            }
+                        });
                         ui.menu_button("DICOM Trace", |ui| {
                             if ui
                                 .button("Open Capture File...")
