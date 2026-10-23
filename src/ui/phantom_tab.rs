@@ -791,19 +791,9 @@ impl PhantomTab {
                 );
                 ui.end_row();
             });
-        let g = self.export_grid_now();
-        let [nx, ny, nz] = g.dims;
-        let [dx, dy, dz] = g.spacing;
-        let mm = |v: f64| (v * 1000.0).round() / 1000.0;
         ui.weak(format!(
-            "Image grid: {nx} × {ny} × {nz} voxels of {} × {} × {} mm, \
-             {} × {} × {} mm — marked SyntheticData = YES, manufacturer IHERO",
-            mm(dx),
-            mm(dy),
-            mm(dz),
-            mm(nx as f64 * dx),
-            mm(ny as f64 * dy),
-            mm(nz as f64 * dz),
+            "Image grid: {} — marked SyntheticData = YES, manufacturer IHERO",
+            grid_summary(self.export_grid_now())
         ));
 
         let mut request = None;
@@ -866,6 +856,20 @@ impl PhantomTab {
             self.export_grid_cache = Some((key, grid));
         }
         &self.export_grid_cache.as_ref().expect("just filled").1
+    }
+
+    /// The recipe's fingerprint, the grid its export would be rendered on
+    /// now and a summary of that grid: what a preview of this recipe
+    /// outlines.
+    pub fn preview_export_grid(&mut self) -> (String, Grid, String) {
+        let fingerprint = self.recipe.fingerprint();
+        let grid = self.export_grid_now().clone();
+        let mut summary = grid_summary(&grid);
+        let geometry = self.export.geometry_label();
+        if !geometry.is_empty() {
+            summary += &format!(",{geometry}");
+        }
+        (fingerprint, grid, summary)
     }
 
     /// An export grid's label; the internal one names its spacing.
@@ -955,6 +959,22 @@ impl PhantomTab {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
+}
+
+/// "512 × 512 × 120 voxels of 0.488 × 0.488 × 1 mm, 250 × 250 × 120 mm".
+fn grid_summary(g: &Grid) -> String {
+    let [nx, ny, nz] = g.dims;
+    let [dx, dy, dz] = g.spacing;
+    let mm = |v: f64| (v * 1000.0).round() / 1000.0;
+    format!(
+        "{nx} × {ny} × {nz} voxels of {} × {} × {} mm, {} × {} × {} mm",
+        mm(dx),
+        mm(dy),
+        mm(dz),
+        mm(nx as f64 * dx),
+        mm(ny as f64 * dy),
+        mm(nz as f64 * dz),
+    )
 }
 
 fn kernel_label(k: Kernel) -> &'static str {

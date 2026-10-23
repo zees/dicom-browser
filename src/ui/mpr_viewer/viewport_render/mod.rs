@@ -1,7 +1,7 @@
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 
 use super::{
-    MprViewer, dose_layer, field_layer,
+    MprViewer, dose_layer, field_layer, image_grid_layer,
     types::{GeometryTool, HoveredVertex, PaneDirtyFlags, Plane},
 };
 use crate::model::frame_to_color_image;
@@ -239,6 +239,9 @@ pub(super) fn render_viewport_cells(
 
         // Deformation field (deformable registrations): grid and arrows.
         field_layer::draw_field_overlay(&painter, rect, viewer, vp_idx, plane_transform);
+
+        // Another image grid's voxel boundaries (phantom export grid).
+        image_grid_layer::draw_image_grid(&painter, rect, viewer, vp_idx, plane_transform);
 
         // RT structures (contours) projected onto the current plane.
         let hover_result = cells::draw_structure_hover_overlay(

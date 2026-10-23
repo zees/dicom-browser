@@ -31,6 +31,7 @@ impl eframe::App for DicomBrowserApp {
 
         self.handle_os_drop(ui.ctx());
         self.process_background_results(ui);
+        self.sync_phantom_export_grid();
         self.guard_unsaved_edits_on_close(ui.ctx());
 
         // One-time background sweep of all configured FHIR servers: discover our

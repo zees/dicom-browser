@@ -16,6 +16,7 @@ mod dose_layer;
 mod dvh;
 mod field_layer;
 mod geometry;
+mod image_grid_layer;
 mod image_sets;
 mod info_pane;
 pub(crate) mod linac_room;
@@ -58,6 +59,7 @@ type RegMatrixPair = ([[f32; 4]; 4], [[f32; 4]; 4]);
 // Public types (defined in types.rs, re-exported here)
 // ---------------------------------------------------------------------------
 
+pub use image_grid_layer::ImageGrid;
 pub use image_sets::{
     BaseImageSet, BaseSetState, BundleImageSets, BundleImageSetsStatus, LoadedBaseSet,
 };
@@ -299,6 +301,11 @@ pub struct MprViewer {
     reg_show_undeformed: bool,
     /// Overlay pane: the deformation-field arrows and grid.
     reg_field: field_layer::FieldOverlay,
+    /// Another image grid to outline over the slices: a phantom preview's
+    /// export grid, kept in step with the form by the app.
+    image_grid: Option<image_grid_layer::ImageGrid>,
+    /// Sidebar toggle for `image_grid`.
+    image_grid_visible: bool,
     /// The user's rigid adjustment of the secondary image set (edit mode).
     reg_adjustment: crate::model::RigidAdjustment,
     /// Edit mode (Overlay pane): left-drag in the viewports moves the
@@ -533,6 +540,8 @@ impl MprViewer {
             reg_deformable: None,
             reg_show_undeformed: false,
             reg_field: field_layer::FieldOverlay::default(),
+            image_grid: None,
+            image_grid_visible: true,
             reg_adjustment: crate::model::RigidAdjustment::IDENTITY,
             reg_edit_mode: false,
             reg_show_original: false,

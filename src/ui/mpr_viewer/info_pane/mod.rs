@@ -190,6 +190,14 @@ pub(super) fn show_info_sidebar(
                 show_cursor_coordinates(viewer, ui, vol_dims, spacing, dirty);
             });
 
+        if viewer.image_grid.is_some() {
+            ui.separator();
+            egui::CollapsingHeader::new(RichText::new("Image Grid").strong().color(TEXT_PRIMARY))
+                .id_salt("mpr_sidebar_image_grid")
+                .default_open(true)
+                .show(ui, |ui| viewer.show_image_grid_controls(ui));
+        }
+
         ui.separator();
         // Open by default when the viewer was opened to author for an
         // anonymize tab.
