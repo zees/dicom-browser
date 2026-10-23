@@ -114,46 +114,44 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
         }
 
         // Raw mode and the geometric fallback are contour-only. SEG voxel-mask
-        // structures always render through their reconstructed mesh; until it
-        // is ready they simply draw nothing. Only raw mode produces `ghost`
+        // structures (and generated phantom ROIs) have no raw contours, so
+        // they render through their reconstructed mesh in either mode; until
+        // it is ready they simply draw nothing. Only raw mode produces `ghost`
         // (axial out-of-slab) and `dashed` (tilted coronal/sagittal ladder)
         // segments.
+        let raw_cg = structure
+            .contour_geometry()
+            .filter(|_| matches!(settings.display, ContourDisplay::Raw));
         let (solid_mm, ghost_mm, dashed_mm, depth_k): (
             SegmentsMm,
             Vec<GhostSegment>,
             SegmentsMm,
             f32,
-        ) = if matches!(settings.display, ContourDisplay::Raw) {
-            structure
-                .contour_geometry()
-                .map(|cg| {
-                    // Axial slab half-width adapts per ROI to the contour
-                    // density; the perpendicular path ignores it.
-                    let axial_tol = axial_capture_tolerance_mm(
-                        cg,
-                        dz,
-                        basis.fixed,
-                        settings.capture,
-                        settings.capture_mm,
-                    );
-                    let raw = raw_contour_segments(cg, plane, plane_mm, axial_tol, &basis);
-                    // The shading ramp is normalised to how far this ROI's
-                    // ghost actually reaches off-plane on this slice, so a
-                    // gentle tilt gets the same full dark→light spread as a
-                    // steep one.
-                    let extent = raw
-                        .ghost
-                        .iter()
-                        .map(|g| g.wa.abs().max(g.wb.abs()))
-                        .fold(0.0_f32, f32::max);
-                    (
-                        raw.solid,
-                        raw.ghost,
-                        raw.dashed,
-                        depth_scale_mm(extent, axial_tol),
-                    )
-                })
-                .unwrap_or_default()
+        ) = if let Some(cg) = raw_cg {
+            // Axial slab half-width adapts per ROI to the contour density;
+            // the perpendicular path ignores it.
+            let axial_tol = axial_capture_tolerance_mm(
+                cg,
+                dz,
+                basis.fixed,
+                settings.capture,
+                settings.capture_mm,
+            );
+            let raw = raw_contour_segments(cg, plane, plane_mm, axial_tol, &basis);
+            // The shading ramp is normalised to how far this ROI's ghost
+            // actually reaches off-plane on this slice, so a gentle tilt gets
+            // the same full dark→light spread as a steep one.
+            let extent = raw
+                .ghost
+                .iter()
+                .map(|g| g.wa.abs().max(g.wb.abs()))
+                .fold(0.0_f32, f32::max);
+            (
+                raw.solid,
+                raw.ghost,
+                raw.dashed,
+                depth_scale_mm(extent, axial_tol),
+            )
         } else if let Some(mesh) = structure_masks
             .and_then(|cache| cache.per_structure.get(si))
             .and_then(|c| c.as_ref())
