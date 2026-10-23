@@ -10,7 +10,11 @@
 // ---------------------------------------------------------------------------
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
+
+use crate::model::deface::DefaceSpec;
+
+use super::structure_mesh::StructureMesh;
 
 mod camera;
 mod gpu;
@@ -50,9 +54,10 @@ pub(super) struct ThreeDState {
     /// Initial radius set on first build (used to clamp zoom).
     pub(super) base_radius: f32,
 
-    // CPU-side meshes — built lazily on a background thread.
-    pub(super) skin: Option<SurfaceMesh>,
-    pub(super) bone: Option<SurfaceMesh>,
+    // CPU-side meshes — built lazily on a background thread. Shared, so the
+    // per-frame upload snapshot is a pointer copy, not a mesh copy.
+    pub(super) skin: Option<Arc<SurfaceMesh>>,
+    pub(super) bone: Option<Arc<SurfaceMesh>>,
     pub(super) pending: Option<mpsc::Receiver<IsoBuildResult>>,
     pub(super) build_started: bool,
     pub(super) build_failed: bool,
@@ -64,6 +69,14 @@ pub(super) struct ThreeDState {
     /// to detect structure visibility changes and bump `generation` so the
     /// next paint reuploads.
     pub(super) last_structures_signature: u64,
+    /// Structure surfaces as last converted for upload, by structure index:
+    /// the mask-cache mesh each came from and its surface. The conversion
+    /// (normals, origin shift, defacing cut) is linear in the mesh, so it
+    /// reruns only for a mesh that changed, never per frame.
+    pub(super) structure_surfaces: Vec<Option<(Arc<StructureMesh>, Arc<SurfaceMesh>)>>,
+    /// The volume origin and defacing cut `structure_surfaces` were made
+    /// with; a change discards them all.
+    pub(super) structure_surfaces_key: Option<([f32; 3], Option<DefaceSpec>)>,
 
     // Isodose shells — built lazily, and only while the toggle is on.
     /// Meshed dose levels, ascending by `level_gy`. Colours are *not* stored
@@ -94,6 +107,8 @@ impl ThreeDState {
             build_failed: false,
             generation: fresh_generation(),
             last_structures_signature: 0,
+            structure_surfaces: Vec::new(),
+            structure_surfaces_key: None,
             isodose: Vec::new(),
             isodose_pending: None,
             isodose_signature: 0,
@@ -113,6 +128,8 @@ impl ThreeDState {
         // counter (e.g. both at 1 after their first build).
         self.generation = fresh_generation();
         self.last_structures_signature = 0;
+        self.structure_surfaces = Vec::new();
+        self.structure_surfaces_key = None;
         self.isodose = Vec::new();
         self.isodose_pending = None;
         self.isodose_signature = 0;

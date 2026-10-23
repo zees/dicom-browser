@@ -36,7 +36,7 @@ const MAX_LEVELS: usize = 12;
 /// One meshed isodose level, in absolute patient LPS millimetres.
 pub(in crate::ui::mpr_viewer) struct IsodoseShell {
     pub(in crate::ui::mpr_viewer) level_gy: f32,
-    pub(in crate::ui::mpr_viewer) mesh: SurfaceMesh,
+    pub(in crate::ui::mpr_viewer) mesh: Arc<SurfaceMesh>,
 }
 
 pub(in crate::ui::mpr_viewer) struct IsodoseBuildResult {
@@ -141,7 +141,7 @@ pub(super) fn build_isodose_shells(
             Some(mesh) if !mesh.indices.is_empty() => {
                 shells.push(IsodoseShell {
                     level_gy: level,
-                    mesh,
+                    mesh: Arc::new(mesh),
                 });
             }
             // A level above the grid maximum simply has no surface — the same

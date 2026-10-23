@@ -166,8 +166,8 @@ pub(super) fn render_three_d(
                         .as_ref()
                         .map(|m| m.indices.len() / 3)
                         .unwrap_or(0);
-                    viewer.three_d_state.skin = result.skin;
-                    viewer.three_d_state.bone = result.bone;
+                    viewer.three_d_state.skin = result.skin.map(Arc::new);
+                    viewer.three_d_state.bone = result.bone.map(Arc::new);
                     viewer.three_d_state.target = result.center_mm;
                     viewer.three_d_state.radius = result.radius_mm * 2.5;
                     viewer.three_d_state.base_radius = viewer.three_d_state.radius;
@@ -950,8 +950,10 @@ fn couch_summary(traj: &crate::model::BeamTrajectory) -> String {
 }
 
 pub(super) fn collect_structure_uploads(
-    viewer: &MprViewer,
-) -> Vec<(three_d::SurfaceMesh, egui::Color32)> {
+    viewer: &mut MprViewer,
+) -> Vec<(std::sync::Arc<three_d::SurfaceMesh>, egui::Color32)> {
+    use std::sync::Arc;
+
     let Some(cache) = viewer.structure_masks.as_ref() else {
         return Vec::new();
     };
@@ -968,12 +970,27 @@ pub(super) fn collect_structure_uploads(
     // The defacing preview cuts the meshes the way it cuts the image: a
     // triangle whose centre it removes is not drawn (display only).
     let clip = viewer.deface_preview_patient_spec();
+    let state = &mut viewer.three_d_state;
+    let key = Some((origin, clip.clone()));
+    if state.structure_surfaces_key != key {
+        state.structure_surfaces.clear();
+        state.structure_surfaces_key = key;
+    }
+    state
+        .structure_surfaces
+        .resize(viewer.structures.len(), None);
     let mut out = Vec::new();
     for (i, structure) in viewer.structures.iter().enumerate() {
         if !structure.visible {
             continue;
         }
         if let Some(Some(mesh)) = cache.per_structure.get(i) {
+            if let Some((source, surface)) = &state.structure_surfaces[i]
+                && Arc::ptr_eq(source, mesh)
+            {
+                out.push((Arc::clone(surface), structure.color));
+                continue;
+            }
             let mut surface = three_d::structure_to_surface_with_offset(mesh, origin);
             if let Some(spec) = &clip {
                 let v = &surface.vertices;
@@ -992,6 +1009,8 @@ pub(super) fn collect_structure_uploads(
                     .collect();
                 surface.indices = indices;
             }
+            let surface = Arc::new(surface);
+            state.structure_surfaces[i] = Some((Arc::clone(mesh), Arc::clone(&surface)));
             out.push((surface, structure.color));
         }
     }
@@ -1065,7 +1084,9 @@ fn sync_isodose_build(viewer: &mut MprViewer, ui: &mut Ui) {
 
 /// Pair each cached shell with its current dose-wash colour, ascending by
 /// level so the paint order puts hotter levels on top.
-fn collect_isodose_uploads(viewer: &MprViewer) -> Vec<(three_d::SurfaceMesh, egui::Color32)> {
+fn collect_isodose_uploads(
+    viewer: &MprViewer,
+) -> Vec<(std::sync::Arc<three_d::SurfaceMesh>, egui::Color32)> {
     if !viewer.show_isodose_surfaces {
         return Vec::new();
     }
@@ -1080,7 +1101,9 @@ fn collect_isodose_uploads(viewer: &MprViewer) -> Vec<(three_d::SurfaceMesh, egu
         .collect()
 }
 
-pub(super) fn structure_signature(uploads: &[(three_d::SurfaceMesh, egui::Color32)]) -> u64 {
+pub(super) fn structure_signature(
+    uploads: &[(std::sync::Arc<three_d::SurfaceMesh>, egui::Color32)],
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     uploads.len().hash(&mut hasher);

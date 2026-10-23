@@ -1,5 +1,7 @@
 // ── GPU resources / paint callback ───────────────────────────────────────────
 
+use std::sync::Arc;
+
 use eframe::egui_wgpu::{self, CallbackTrait};
 use eframe::wgpu;
 use eframe::wgpu::util::DeviceExt;
@@ -466,12 +468,14 @@ pub(in super::super) struct ThreeDPaintCallback {
     pub(in super::super) upload: Option<MeshUpload>,
 }
 
+/// Built every frame but read only when the GPU cache is stale, so the meshes
+/// are shared rather than copied.
 pub(in super::super) struct MeshUpload {
-    pub(in super::super) skin: Option<SurfaceMesh>,
-    pub(in super::super) bone: Option<SurfaceMesh>,
-    pub(in super::super) structures: Vec<(SurfaceMesh, Color32)>,
+    pub(in super::super) skin: Option<Arc<SurfaceMesh>>,
+    pub(in super::super) bone: Option<Arc<SurfaceMesh>>,
+    pub(in super::super) structures: Vec<(Arc<SurfaceMesh>, Color32)>,
     /// Isodose shells with their dose-wash colours, ascending by level.
-    pub(in super::super) isodose: Vec<(SurfaceMesh, Color32)>,
+    pub(in super::super) isodose: Vec<(Arc<SurfaceMesh>, Color32)>,
 }
 
 impl CallbackTrait for ThreeDPaintCallback {
