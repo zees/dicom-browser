@@ -38,15 +38,17 @@ mod tests {
         obj.put(DataElement::new(
             Tag(0x0008, 0x0018),
             VR::UI,
-            "1.2.3.edited",
+            "1.2.3.2",
         ));
+        // Numeric UIDs only: dicom-object (0.10.1+) refuses to read a meta UID
+        // with any other character.
         // `with_exact_meta`: a meta that disagrees with the data set, as a file
         // read from disk after an edit carries it (`with_meta` would fill the
         // meta from the data set instead).
         let meta = FileMetaTableBuilder::new()
             .transfer_syntax("1.2.840.10008.1.2.1")
             .media_storage_sop_class_uid("1.2.840.10008.5.1.4.1.1.2")
-            .media_storage_sop_instance_uid("1.2.3.original")
+            .media_storage_sop_instance_uid("1.2.3.1")
             .implementation_class_uid("1.2.3.4.5.6")
             .implementation_version_name("THEIRS_1")
             .build()
@@ -62,7 +64,7 @@ mod tests {
         let meta = back.meta();
         assert_eq!(
             meta.media_storage_sop_instance_uid().trim_end_matches('\0'),
-            "1.2.3.original"
+            "1.2.3.1"
         );
         assert_eq!(
             meta.implementation_class_uid().trim_end_matches('\0'),
@@ -75,7 +77,7 @@ mod tests {
             Some("THEIRS_1")
         );
         let sop = back.element(Tag(0x0008, 0x0018)).unwrap().to_str().unwrap();
-        assert_eq!(sop.trim_end_matches('\0'), "1.2.3.edited");
+        assert_eq!(sop.trim_end_matches('\0'), "1.2.3.2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
