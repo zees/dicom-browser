@@ -534,8 +534,18 @@ fn show_marker(
         Sense::click(),
     );
     let c = card_colors(ui, resp.hovered());
-    if resp.hovered() {
-        paint_card_bg(ui, r, true, &c);
+    let selected = rt.highlight.is_some() && bundle.key() == rt.highlight.as_deref();
+    if resp.hovered() || selected {
+        paint_card_bg(ui, r, resp.hovered(), &c);
+    }
+    if selected {
+        // The same outline the bundle's own card wears in the RT half.
+        ui.painter().rect_stroke(
+            r,
+            4.0,
+            Stroke::new(2.0, ui.visuals().selection.bg_fill),
+            egui::StrokeKind::Inside,
+        );
     }
     let mut cursor = TextCursor::new(r.left() + 4.0, r.top() + 3.0, r.width() - 8.0);
     cursor.line(
@@ -556,6 +566,11 @@ fn show_marker(
         && let Some(action) = open
     {
         sink.tree_actions.push(action);
+    } else if resp.clicked()
+        && let Some(key) = bundle.key()
+    {
+        sink.actions
+            .push(super::SeriesOverviewAction::SelectRtBundle(key.to_owned()));
     }
     let _ = resp.on_hover_ui(|ui| {
         ui.label(RichText::new(&bundle.label).strong());
@@ -575,9 +590,9 @@ fn show_marker(
         }
         ui.label(
             RichText::new(if can_open {
-                "Double-click to open"
+                "Click to show it in the RT Bundles panel · double-click to open"
             } else {
-                "Opens once the RT scan has finished"
+                "Click to show it in the RT Bundles panel · opens once the RT scan has finished"
             })
             .small()
             .weak(),

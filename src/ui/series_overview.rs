@@ -69,6 +69,10 @@ pub enum SeriesOverviewAction {
     Stop,
     /// Restart the thumbnail queue over what is still pending.
     Resume,
+    /// A timeline marker was clicked: select that RT bundle (by
+    /// `RtBundle::key`) in the RT Bundles half and scroll it into view
+    /// (plan-71). Handled by the combined tab, never by the app.
+    SelectRtBundle(String),
 }
 
 /// Everything the panel needs, assembled by the caller each frame.

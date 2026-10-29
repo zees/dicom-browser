@@ -155,6 +155,9 @@ impl DicomBrowserApp {
                 }
                 self.status = "Series overview: thumbnail fetching stopped".to_owned();
             }
+            // Applied inside the combined tab (`ui::patient_overview`), which
+            // owns both halves; it never reaches the app.
+            SeriesOverviewAction::SelectRtBundle(_) => {}
             SeriesOverviewAction::Resume => self.resume_series_overview(tab_id, ui.ctx()),
             SeriesOverviewAction::Rescan => self.rescan_series_overview_for_tab(tab_id, ui.ctx()),
             SeriesOverviewAction::OpenRegistration {

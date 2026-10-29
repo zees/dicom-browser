@@ -254,6 +254,7 @@ pub fn show_patient_overview(
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 let mut rescan_requested = false;
+                let mut selected = None;
                 show_rt_bundles(
                     ui,
                     tab.rt_bundles.as_mut(),
@@ -261,9 +262,13 @@ pub fn show_patient_overview(
                     ctx.pi,
                     &mut out.tree_actions,
                     &mut rescan_requested,
+                    &mut selected,
                 );
                 if rescan_requested {
                     out.actions.push(PatientOverviewAction::RescanRtBundles);
+                }
+                if let (Some(key), Some(rt)) = (selected, tab.rt_bundles.as_mut()) {
+                    rt.highlight = Some(key);
                 }
             },
         );
@@ -272,6 +277,15 @@ pub fn show_patient_overview(
 
     for action in series_actions {
         out.actions.push(match action {
+            // A marker in the timeline selects its bundle in the other half —
+            // both halves live in this tab, so the app never hears of it.
+            SeriesOverviewAction::SelectRtBundle(key) => {
+                if let Some(rt) = tab.rt_bundles.as_mut() {
+                    rt.highlight = Some(key);
+                    rt.scroll_to_highlight = true;
+                }
+                continue;
+            }
             SeriesOverviewAction::Select {
                 study_uid,
                 series_uid,

@@ -64,6 +64,10 @@ const GRAY: Color32 = Color32::from_gray(140);
 /// `rescan_requested`: set to `true` when the user pressed Rescan; the caller
 /// re-runs the query with `ignore_cache: true` over this tab's own stored
 /// scope.
+///
+/// `selected`: set to a bundle's [`RtBundle::key`] when its card or row was
+/// clicked; the caller stores it as `state.highlight` (deferred, like every
+/// other mutation here).
 pub fn show_rt_bundles(
     ui: &mut Ui,
     state: Option<&mut RtBundleState>,
@@ -71,6 +75,7 @@ pub fn show_rt_bundles(
     pi: Option<usize>,
     actions: &mut Vec<TreeAction>,
     rescan_requested: &mut bool,
+    selected: &mut Option<String>,
 ) {
     let Some(state) = state else {
         // Not yet initialised.
@@ -111,8 +116,17 @@ pub fn show_rt_bundles(
 
     ui.separator();
 
+    // One-shot: consumed whether or not the bundle is on screen this frame
+    // (it may be filtered out), so it can never scroll the panel later.
+    let scroll = std::mem::take(&mut state.scroll_to_highlight);
+
     // Everything below only reads the state.
     let state = &*state;
+    let mut sel = Selection {
+        key: state.highlight.as_deref(),
+        scroll,
+        clicked: selected,
+    };
 
     // ── Loading / error states ───────────────────────────────────────────────
     //
@@ -281,6 +295,7 @@ pub fn show_rt_bundles(
                                         textures,
                                     },
                                     actions,
+                                    &mut sel,
                                 );
                             }
                         });
@@ -297,6 +312,7 @@ pub fn show_rt_bundles(
                             pi,
                             &state.image_locations,
                             actions,
+                            &mut sel,
                         );
                         ui.add_space(4.0);
                     }
@@ -812,6 +828,44 @@ impl Pending {
     }
 }
 
+/// The selected bundle as the entries see it: which one to outline, whether to
+/// scroll it into view, and where a click on an entry is reported.
+struct Selection<'a> {
+    key: Option<&'a str>,
+    scroll: bool,
+    clicked: &'a mut Option<String>,
+}
+
+impl Selection<'_> {
+    fn is(&self, bundle: &RtBundle) -> bool {
+        self.key.is_some() && bundle.key() == self.key
+    }
+
+    /// Scroll `rect` into view if it is the selected entry and a scroll was
+    /// asked for. Called before the off-screen early return, which is exactly
+    /// the case it is for.
+    fn scroll_to(&mut self, ui: &Ui, rect: Rect, bundle: &RtBundle) {
+        if self.scroll && self.is(bundle) {
+            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+            self.scroll = false;
+        }
+    }
+
+    fn click(&mut self, bundle: &RtBundle) {
+        *self.clicked = bundle.key().map(str::to_owned);
+    }
+}
+
+/// The outline of the selected entry, in the selection colour.
+fn paint_selected(ui: &Ui, rect: Rect) {
+    ui.painter().rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
+        egui::StrokeKind::Inside,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_bundle_card(
     ui: &mut Ui,
@@ -822,14 +876,22 @@ fn show_bundle_card(
     images: &Arc<RtImageLocations>,
     previews: &mut Previews<'_>,
     actions: &mut Vec<TreeAction>,
+    sel: &mut Selection<'_>,
 ) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), Sense::click());
+    sel.scroll_to(ui, rect, bundle);
     if !ui.is_rect_visible(rect) {
         return;
     }
     let hovered = resp.hovered();
     let c = card_colors(ui, hovered);
     paint_card_bg(ui, rect, hovered, &c);
+    if sel.is(bundle) {
+        paint_selected(ui, rect);
+    }
+    if resp.clicked() {
+        sel.click(bundle);
+    }
 
     let box_rect = card_box_rect(rect);
     match previews.lookup(bundle) {
@@ -957,6 +1019,7 @@ fn finish_bundle_entry(
 // Detailed row
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn show_bundle_row(
     ui: &mut Ui,
     bundle: &RtBundle,
@@ -965,6 +1028,7 @@ fn show_bundle_row(
     pi: Option<usize>,
     images: &Arc<RtImageLocations>,
     actions: &mut Vec<TreeAction>,
+    sel: &mut Selection<'_>,
 ) {
     let has_all_three = bundle.is_complete();
 
@@ -982,7 +1046,7 @@ fn show_bundle_row(
     let id = ui.make_persistent_id(("rt_bundle", idx));
     let state =
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
-    state
+    let (_, header, body) = state
         .show_header(ui, |ui| {
             ui.strong(title_rich);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1151,6 +1215,17 @@ fn show_bundle_row(
                 }
             }
         });
+
+    // The whole entry — header plus open body — is what is outlined and
+    // scrolled to. A row is not itself a way to select: a click area over the
+    // header would sit on top of its View button and the collapse toggle.
+    let rect = body.map_or(header.response.rect, |b| {
+        header.response.rect.union(b.response.rect)
+    });
+    sel.scroll_to(ui, rect, bundle);
+    if sel.is(bundle) {
+        paint_selected(ui, rect.expand(2.0));
+    }
 }
 
 /// "3 Tx beams": the beams the fraction groups deliver. `None` when the plan

@@ -242,6 +242,18 @@ impl RtBundle {
         self.plan.is_some() && self.structure_set.is_some() && !self.doses.is_empty()
     }
 
+    /// A stable identity for selecting the bundle across frames and views: the
+    /// SOP Instance UID of its plan, else its structure set, else its first
+    /// dose. `bundles` is index-addressed, but an index does not survive a
+    /// rescan; a SOP UID names the same object for good.
+    pub fn key(&self) -> Option<&str> {
+        self.plan
+            .as_ref()
+            .map(|p| p.sop_uid.as_str())
+            .or_else(|| self.structure_set.as_ref().map(|s| s.sop_uid.as_str()))
+            .or_else(|| self.doses.first().map(|d| d.sop_uid.as_str()))
+    }
+
     /// Sortable `(date, time)` for "sort by date".
     ///
     /// RT Plan Date/Time is the bundle's own date; a bundle without a plan
@@ -590,6 +602,14 @@ pub struct RtBundleState {
     /// Display only: `bundles` is never reordered or filtered in place — the
     /// collapsing rows' persistent ids are keyed by position in it.
     pub view: OverviewViewOptions,
+    /// The selected bundle, by [`RtBundle::key`] — set by clicking its card or
+    /// its marker in the Series Overview's timeline (plan-71), and outlined in
+    /// both places.
+    pub highlight: Option<String>,
+    /// Scroll the highlighted bundle into view on the next frame (one-shot):
+    /// set when the selection came from the timeline, where the card may be
+    /// far down the other half.
+    pub scroll_to_highlight: bool,
 }
 
 impl RtBundleState {
@@ -608,6 +628,8 @@ impl RtBundleState {
             preview_pass: None,
             image_locations: Arc::default(),
             view: OverviewViewOptions::default(),
+            highlight: None,
+            scroll_to_highlight: false,
         }
     }
 }

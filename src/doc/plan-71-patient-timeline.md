@@ -227,6 +227,14 @@ study date, RT plan and structure set dates) is already queried.
 - **The mini thumbnails** in a collapsed strip support click and double-click
   but have no ⋮ menu. A "+k" slot expands the study.
 - **`TimelineScale` is `Auto | Fixed(Density)`.**
+- **A marker and its bundle are selected together.** Clicking a marker sets
+  `RtBundleState::highlight` (by `RtBundle::key`: the plan's SOP UID, else
+  the structure set's, else the first dose's) and a one-shot
+  `scroll_to_highlight`. The RT half outlines that card or row and scrolls to
+  it. Clicking a card selects it too, and its marker is outlined. Rows are
+  not a way to select, because a click area over the header would cover the
+  View button. `SeriesOverviewAction::SelectRtBundle` is handled inside
+  `ui::patient_overview` and never reaches the app.
 - **Folding a study yourself always goes down to the header line.** The density
   only sets how an untouched study starts: Detailed starts with rows, Normal
   with the strip, Compact with the line. Folding from rows back to the strip
