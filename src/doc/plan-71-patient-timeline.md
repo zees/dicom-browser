@@ -200,6 +200,34 @@ study date, RT plan and structure set dates) is already queried.
 5. The scale override combo works, and collapse/expand toggles survive
    re-scaling.
 
+## Implementation notes (deviations from the design above)
+
+- **There are no leader lines; the axis stretches instead.** An event that has
+  to be pushed down moves the axis with it: each step between two consecutive
+  entries is linear, but a crowded step gets more pixels. As a result every
+  entry's dot sits exactly at its date. A burst of studies therefore no longer
+  pulls later cards away from their dates. Tick positions are interpolated per
+  step, so uneven tick spacing shows where the axis was stretched.
+- **Scale target:** a typical gap spans **2×** (not 1.5×) a collapsed event's
+  height, which leaves room under each card for the interval label.
+- **Break rule:** a gap becomes a break when it is ≥ max(6 × typical gap,
+  14 d) **and** would leave more than max(3 × reference height, 120 px) of
+  empty space. A fixed 180-day floor would have left whole screens empty on a
+  dense axis.
+- **The tick unit is taken from the studies' span**, and from the markers' span
+  only when there are no dated studies.
+- **Markers are entries in the card column** (a single coloured line: kind ·
+  label · date), each with a ◆ on the axis. They are not labels squeezed into
+  the axis column. Their menu offers only "Open" (double-click). The full
+  bundle menu stays in the RT Bundles panel.
+- **Name sort is ignored** by the timeline, which is always ordered by date;
+  the direction arrow still applies. The shared sort control is not disabled
+  because the RT half still uses it, so the scale combo's tooltip explains
+  this instead.
+- **The mini thumbnails** in a collapsed strip support click and double-click
+  but have no ⋮ menu. A "+k" slot expands the study.
+- **`TimelineScale` is `Auto | Fixed(Density)`.**
+
 ## Not in scope
 
 - Registration arcs on the timeline (🔗 covers them).

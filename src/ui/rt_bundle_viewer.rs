@@ -260,8 +260,10 @@ pub fn show_rt_bundles(
         .id_salt("rt_bundle_scroll")
         .show(ui, |ui| {
             match state.view.view {
-                // This panel never offers the registration view.
-                OverviewViewMode::Grid | OverviewViewMode::Registrations => {
+                // This panel never offers the registration or timeline view.
+                OverviewViewMode::Grid
+                | OverviewViewMode::Registrations
+                | OverviewViewMode::Timeline => {
                     let cols = grid_columns(ui);
                     for chunk in shown.chunks(cols) {
                         ui.horizontal(|ui| {
@@ -393,6 +395,24 @@ fn visible_bundles(state: &RtBundleState) -> Vec<usize> {
 // Shared per-bundle bits
 // ---------------------------------------------------------------------------
 
+/// What double-clicking bundle `idx` opens, for views outside this panel (the
+/// Series Overview's timeline markers, plan-71) — the same action, and the same
+/// "not while the sweep is still assembling it" rule, as a card's double-click.
+pub(crate) fn bundle_open_action(
+    state: &RtBundleState,
+    idx: usize,
+    pi: Option<usize>,
+) -> Option<TreeAction> {
+    let busy = matches!(
+        state.phase,
+        RtBundlePhase::Phase1InProgress | RtBundlePhase::Phase2InProgress
+    );
+    if busy {
+        return None;
+    }
+    view_action(state.bundles.get(idx)?, pi?, &state.image_locations)
+}
+
 /// The view action for a bundle, following DICOM reference priority:
 /// RT Dose → RT Plan → RT Structure Set.
 fn view_action(bundle: &RtBundle, pi: usize, images: &Arc<RtImageLocations>) -> Option<TreeAction> {
@@ -465,7 +485,7 @@ fn open_attributes(
 }
 
 /// The bundle's date, formatted — plan date, else structure set date.
-fn bundle_date(bundle: &RtBundle) -> String {
+pub(crate) fn bundle_date(bundle: &RtBundle) -> String {
     if let Some(p) = &bundle.plan
         && !p.plan_date.trim().is_empty()
     {

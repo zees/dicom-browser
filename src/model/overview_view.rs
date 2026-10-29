@@ -48,6 +48,9 @@ pub enum OverviewViewMode {
     /// Series joined by Spatial Registrations, as a tree per connected group
     /// (plan-44). Only the Series Overview offers it.
     Registrations,
+    /// Studies on a vertical time axis, newest on top, with the RT bundles as
+    /// markers (plan-71). Only the Series Overview offers it.
+    Timeline,
 }
 
 /// The display state both overview panels carry.

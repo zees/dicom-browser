@@ -224,6 +224,7 @@ pub fn show_patient_overview(
                     has_delete_backend: ctx.has_delete_backend,
                     thumbs_running: ctx.thumbs_running,
                     pi: ctx.pi,
+                    rt_bundles: tab.rt_bundles.as_ref(),
                 };
                 show_series_overview(ui, &mut panel);
             },

@@ -25,6 +25,7 @@ pub mod rt_plan;
 pub mod series_overview;
 pub mod slice_lattice;
 pub mod structures;
+pub mod timeline;
 pub mod windowing;
 
 // Convenient re-exports used throughout the crate.

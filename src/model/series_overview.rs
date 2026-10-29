@@ -7,10 +7,12 @@
 //! sorts and filters them, so an index into `rows` is not a stable identity;
 //! every side-map (texture cache, in-flight set, cache writes) keys on the UID.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::model::overview_view::{OverviewViewOptions, sort_key};
 use crate::model::registration_graph::RegistrationState;
+use crate::model::timeline::TimelineScale;
 
 /// A decoded thumbnail, ready to be uploaded as a texture.
 ///
@@ -177,6 +179,12 @@ pub struct SeriesOverviewState {
     /// only on a tab's first run, and dropped once the series query is done or
     /// the user picks a layout themselves — a re-open or rescan keeps theirs.
     pub prefer_registrations: bool,
+    /// Density of the timeline view (plan-71); `Auto` lets the data decide.
+    pub timeline_scale: TimelineScale,
+    /// The user's own expand/collapse toggles in the timeline, by study UID.
+    /// A study without an entry follows the density's default, so a re-scale
+    /// never overrides an explicit choice.
+    pub timeline_expanded: HashMap<String, bool>,
 }
 
 impl SeriesOverviewState {
@@ -192,6 +200,8 @@ impl SeriesOverviewState {
             error: None,
             registrations: RegistrationState::default(),
             prefer_registrations: false,
+            timeline_scale: TimelineScale::default(),
+            timeline_expanded: HashMap::new(),
         }
     }
 
