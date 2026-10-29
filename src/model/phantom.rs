@@ -285,16 +285,6 @@ impl ExportGrid {
             ratio > 0.5 && (ratio - ratio.round()).abs() < 1e-6
         })
     }
-
-    /// The export preset an old recipe's grid became when the scanner-like
-    /// grids moved out of the recipe (plan-58 P9 step 9.2).
-    fn from_legacy_grid(name: &str) -> Option<Self> {
-        match name {
-            "HeadCt" => Some(ExportGrid::Ct0625),
-            "Thick" => Some(ExportGrid::Ct5),
-            _ => None,
-        }
-    }
 }
 
 /// How the export grid lies in patient space, relative to the internal grid
@@ -513,42 +503,40 @@ impl KindTag {
 }
 
 /// Everything that reproduces a phantom exactly: kind and its parameters,
-/// grid and CT settings. Saved and loaded as JSON.
+/// grid and CT settings. Saved as part of a [`PhantomDefinition`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(from = "RecipeFile")]
 pub struct PhantomRecipe {
     /// What the user calls this phantom; empty: none. A label only: it is
     /// not part of the [`fingerprint`](Self::fingerprint).
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     pub kind: PhantomKind,
     pub grid: GridPreset,
     pub ct: CtParams,
 }
 
-/// A recipe as saved: today's layout, or one saved before phantom kinds
-/// existed, whose head parameters sit in `anatomy` (plan-61 §4.2).
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct RecipeFile {
-    name: String,
-    kind: Option<PhantomKind>,
-    anatomy: Option<PhantomParams>,
-    grid: GridPreset,
-    ct: CtParams,
+/// A recipe file: the phantom and how it is exported, saved and loaded as
+/// JSON. The export settings stay out of the recipe's fingerprints: they
+/// change the files written, not the phantom.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PhantomDefinition {
+    #[serde(flatten)]
+    pub recipe: PhantomRecipe,
+    pub export: PhantomExportSettings,
 }
 
-impl From<RecipeFile> for PhantomRecipe {
-    fn from(f: RecipeFile) -> Self {
-        Self {
-            name: f.name,
-            kind: f
-                .kind
-                .or(f.anatomy.map(PhantomKind::Cranial))
-                .unwrap_or_default(),
-            grid: f.grid,
-            ct: f.ct,
+impl PhantomDefinition {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let mut def: Self =
+            serde_json::from_str(text).map_err(|e| format!("not a phantom recipe: {e}"))?;
+        if let Some(p) = def.recipe.cranial_mut() {
+            p.metastases.clamp();
         }
+        Ok(def)
     }
 }
 
@@ -880,32 +868,6 @@ impl PhantomRecipe {
                 PhantomKind::Geometric(_) => "phantom_geometric".to_owned(),
             },
         }
-    }
-
-    pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap_or_default()
-    }
-
-    /// Parse a saved recipe, in today's layout or one saved before phantom
-    /// kinds (a cranial recipe). A recipe saved before the export grid
-    /// existed may name a scanner-like grid (`HeadCt`, `Thick`); it loads
-    /// with the *Preview* internal grid, and that grid comes back as the
-    /// export preset to use.
-    pub fn from_json(text: &str) -> Result<(Self, Option<ExportGrid>), String> {
-        let bad = |e: serde_json::Error| format!("not a phantom recipe: {e}");
-        let mut value: serde_json::Value = serde_json::from_str(text).map_err(bad)?;
-        let legacy = value
-            .get("grid")
-            .and_then(|g| g.as_str())
-            .and_then(ExportGrid::from_legacy_grid);
-        if legacy.is_some() {
-            value["grid"] = serde_json::to_value(GridPreset::Preview).map_err(bad)?;
-        }
-        let mut recipe: Self = serde_json::from_value(value).map_err(bad)?;
-        if let Some(p) = recipe.cranial_mut() {
-            p.metastases.clamp();
-        }
-        Ok((recipe, legacy))
     }
 
     /// Mark a recipe from an older model of its kind as rendered by this
@@ -1597,33 +1559,76 @@ mod tests {
         assert_eq!(s.geometry_label(), "");
     }
 
-    #[test]
-    fn old_scanner_grids_load_as_preview_plus_export_preset() {
-        let r = PhantomRecipe::from_seed(5);
-        for (old, export) in [("HeadCt", ExportGrid::Ct0625), ("Thick", ExportGrid::Ct5)] {
-            let json = r.to_json().replace("\"Preview\"", &format!("\"{old}\""));
-            assert!(json.contains(old));
-            let (loaded, legacy) = PhantomRecipe::from_json(&json).unwrap();
-            assert_eq!(loaded, r);
-            assert_eq!(legacy, Some(export));
+    /// A definition with its export settings, saved and loaded.
+    fn round_trip(def: &PhantomDefinition) -> PhantomDefinition {
+        PhantomDefinition::from_json(&def.to_json()).unwrap()
+    }
+
+    /// `r` with its default export settings.
+    fn with_export(r: &PhantomRecipe) -> PhantomDefinition {
+        PhantomDefinition {
+            recipe: r.clone(),
+            export: PhantomExportSettings::for_recipe(r),
         }
-        let quick = PhantomRecipe {
-            grid: GridPreset::Quick,
-            ..r
-        };
-        assert_eq!(
-            PhantomRecipe::from_json(&quick.to_json()).unwrap(),
-            (quick, None)
-        );
+    }
+
+    /// `r` saved with its default export settings and loaded again.
+    fn round_trip_recipe(r: &PhantomRecipe) -> PhantomRecipe {
+        round_trip(&with_export(r)).recipe
     }
 
     #[test]
-    fn recipe_round_trips_and_fingerprints() {
+    fn definition_round_trips_with_its_export_settings() {
+        let recipe = PhantomRecipe {
+            grid: GridPreset::Custom {
+                xy_mm: 0.5,
+                z_mm: 1.5,
+            },
+            ..PhantomRecipe::from_seed(17)
+        };
+        let def = PhantomDefinition {
+            export: PhantomExportSettings {
+                patient_name: "TEST^PHANTOM".to_owned(),
+                export_grid: ExportGrid::Custom {
+                    pixel_mm: 0.7,
+                    slice_mm: 3.0,
+                    length_mm: 150.0,
+                },
+                geometry: ExportGeometry::Tilted,
+                tilt_deg: [10.0, -5.0, 0.0],
+                include_seg: true,
+                include_rt_dose: true,
+                rtstruct_profile: StructureSetProfile::Hdss,
+                deterministic_uids: true,
+                ..PhantomExportSettings::for_recipe(&recipe)
+            },
+            recipe,
+        };
+        assert_eq!(round_trip(&def), def);
+        let geometric = PhantomRecipe::geometric(GeometricPhantom::default());
+        let def = PhantomDefinition {
+            export: PhantomExportSettings::for_recipe(&geometric),
+            recipe: geometric,
+        };
+        assert_eq!(round_trip(&def), def);
+        assert!(PhantomDefinition::from_json("{ nope").is_err());
+    }
+
+    #[test]
+    fn export_settings_leave_the_fingerprints_alone() {
         let r = PhantomRecipe::from_seed(17);
-        assert_eq!(PhantomRecipe::from_json(&r.to_json()).unwrap().0, r);
         assert_eq!(r.fingerprint(), r.clone().fingerprint());
         assert_ne!(r.fingerprint(), PhantomRecipe::from_seed(18).fingerprint());
-        assert!(PhantomRecipe::from_json("{ nope").is_err());
+        let def = PhantomDefinition {
+            export: PhantomExportSettings {
+                include_seg: true,
+                ..PhantomExportSettings::for_recipe(&r)
+            },
+            recipe: r.clone(),
+        };
+        let loaded = round_trip(&def).recipe;
+        assert_eq!(loaded.fingerprint(), r.fingerprint());
+        assert_eq!(loaded.phantom_fingerprint(), r.phantom_fingerprint());
     }
 
     #[test]
@@ -1631,7 +1636,7 @@ mod tests {
         let unnamed = PhantomRecipe::from_seed(17);
         // An unnamed recipe writes no name: its JSON and fingerprint are
         // what they were before names existed.
-        assert!(!unnamed.to_json().contains("\"name\""));
+        assert!(!with_export(&unnamed).to_json().contains("\"name\""));
         assert_eq!(unnamed.title(), "Phantom seed 17");
         assert_eq!(unnamed.file_stem(), "phantom_seed_17");
         assert_eq!(unnamed.dicom_name(), None);
@@ -1641,7 +1646,7 @@ mod tests {
             ..unnamed.clone()
         };
         assert_eq!(named.fingerprint(), unnamed.fingerprint());
-        assert_eq!(PhantomRecipe::from_json(&named.to_json()).unwrap().0, named);
+        assert_eq!(round_trip_recipe(&named), named);
         assert_eq!(named.title(), "Brain mets  test/1");
         assert_eq!(named.file_stem(), "Brain_mets__test_1");
         let long = PhantomRecipe {
@@ -1656,7 +1661,7 @@ mod tests {
         let mut r = PhantomRecipe::from_seed(3);
         assert_eq!(r.upgrade_model(), None);
         r.cranial_mut().unwrap().version = 1;
-        let mut loaded = PhantomRecipe::from_json(&r.to_json()).unwrap().0;
+        let mut loaded = round_trip_recipe(&r);
         assert_eq!(loaded.upgrade_model(), Some(1));
         assert_eq!(
             loaded.cranial().unwrap().version,
@@ -1675,8 +1680,8 @@ mod tests {
         assert_eq!(r.ct.kernel, Kernel::None);
         assert_eq!(r.ct.noise_sigma_hu, 0.0);
         assert_eq!(r.ct.supersample, Supersample::Regular(4));
-        assert_eq!(PhantomRecipe::from_json(&r.to_json()).unwrap().0, r);
-        assert!(r.to_json().contains("\"Geometric\""));
+        assert_eq!(round_trip_recipe(&r), r);
+        assert!(with_export(&r).to_json().contains("\"Geometric\""));
         assert_eq!(r.title(), "Geometric phantom");
         assert_eq!(r.tab_label(), "Geometric phantom");
         assert_eq!(r.window(), (50.0, 220.0));
@@ -1701,18 +1706,11 @@ mod tests {
         assert_eq!(other.build().structures().len(), 5);
     }
 
-    /// Plan-61 G0: a recipe saved before phantom kinds (its head in
-    /// `anatomy`) loads as a cranial recipe with the fingerprints it had,
-    /// so its preview tab and deterministic UIDs stay. Saved again, it uses
-    /// the `kind` layout and still loads to the same recipe.
+    /// Plan-61 G0: a cranial head keeps the fingerprints it had before
+    /// phantom kinds, so its preview tab and deterministic UIDs stay.
     #[test]
-    fn recipes_saved_before_kinds_load_as_cranial() {
-        let old = include_str!("testdata/phantom_recipe_cranial_v1.json");
-        assert!(old.contains("\"anatomy\"") && !old.contains("\"kind\""));
-        let (r, legacy) = PhantomRecipe::from_json(old).unwrap();
-        assert_eq!(legacy, None);
-        assert_eq!(r, PhantomRecipe::from_seed(17));
-        assert!(matches!(r.kind, PhantomKind::Cranial(_)));
+    fn cranial_fingerprints_are_stable() {
+        let r = PhantomRecipe::from_seed(17);
         // Recorded before the refactor.
         assert_eq!(r.fingerprint(), "35a782a5410104a1");
         assert_eq!(r.phantom_fingerprint(), "0bf758aae7e13264");
@@ -1720,10 +1718,10 @@ mod tests {
             PhantomRecipe::from_seed(0).fingerprint(),
             "d7c7592330a788d1"
         );
-        let json = r.to_json();
+        let json = with_export(&r).to_json();
         assert!(json.contains("\"kind\"") && json.contains("\"Cranial\""));
-        assert!(!json.contains("\"anatomy\""));
+        assert!(json.contains("\"export\""));
         assert!(!json.contains("supersample"), "Auto is not written");
-        assert_eq!(PhantomRecipe::from_json(&json).unwrap().0, r);
+        assert_eq!(round_trip_recipe(&r), r);
     }
 }

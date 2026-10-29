@@ -1,0 +1,368 @@
+# Plan 70 — IHE ATNA: audit trail and node authentication
+
+Status: **proposed** (2026-10-27).
+
+## Goal
+
+Claim the IHE ITI **ATNA** profile as a **Secure Application**:
+
+- **ITI-19 Authenticate Node**: every connection that carries PHI, in either
+  direction, is mutually authenticated TLS.
+- **ITI-20 Record Audit Event**: security- and PHI-relevant events are sent as
+  DICOM PS3.15 Annex A.5 audit messages to an Audit Record Repository (ARR)
+  over TLS syslog (RFC 5424 + RFC 5425).
+- **Consistent Time** (ITI-1), which ATNA requires as a grouped profile, is
+  delegated to the operating system's NTP client and stated as such.
+
+**Not Secure Node.** Secure Node also covers the host: local user
+authentication, access control, protecting stored data. The configuration
+directory is unencrypted and access control is left to the OS account
+([08_security.md](../../doc/dcs/08_security.md) §8.7.3). A desktop application
+cannot claim that on its own, and the Secure Application actor exists for
+exactly this case.
+
+## Context — current state
+
+What is already in place (plan 23, plan 24):
+
+- Outbound TLS 1.2/1.3 via rustls for DIMSE ([assoc.rs](../backend/dimse/assoc.rs)),
+  DICOMweb and FHIR ([http.rs](../backend/dicomweb/http.rs)). The default suites
+  are AEAD + ECDHE only, which fits the BCP195 "STX: TLS 1.2 floor" that ITI-19
+  now references.
+- Per-connection client identity, so mutual TLS works on the outbound side
+  ([identity.rs](../backend/tls/identity.rs), plus the Windows store from plan 24).
+- Trust is a combination of the OS roots and pinned certificates
+  ([verifier.rs](../backend/tls/verifier.rs), [store.rs](../backend/tls/store.rs)).
+- The OS user and the host name are already read for the de-identification report
+  ([os_identity.rs](../os_identity.rs): `operator_name`, `workstation_name`).
+
+What is missing:
+
+1. **No audit trail.** Logging goes to `simplelog` text files only
+   ([06_configuration.md](../../doc/dcs/06_configuration.md) §6.6,
+   [08_security.md](../../doc/dcs/08_security.md) §8.4.6).
+2. **Plain connections are allowed.** `use_tls` is a per-connection choice, and
+   a client certificate is optional.
+3. **The incoming listeners are plain and accept anyone.** These are the
+   transient C-MOVE SCP ([dimse/mod.rs](../backend/dimse/mod.rs) `DimseBackend::new`,
+   [cmove.rs](../backend/dimse/cmove.rs) `run_shared_cmove_scp`) and the FHIR
+   rest-hook listener ([fhir/updates/server.rs](../backend/fhir/updates/server.rs),
+   `tiny_http`).
+4. **Pinned certificates skip every check.** `PinnedThenWebPkiVerifier` accepts a
+   pinned chain "with no further checks", so it does not check expiry either.
+
+## Decisions (defaults chosen, flag if you disagree)
+
+1. **One switch: ATNA mode** (`AppSettings.atna.enabled`). When it is off, the
+   application behaves exactly as today. When it is on:
+   - audit messages are sent;
+   - connections without TLS or without a client identity are refused at connect
+     time, with an error that names the setting;
+   - the C-MOVE SCP accepts only mutual-TLS associations;
+   - the FHIR webhook listener is not opened.
+
+   Splitting audit from enforcement is possible later. For now, one switch keeps
+   the claim simple: "ATNA mode on" is the configuration the Integration
+   Statement describes.
+2. **Audit format: DICOM PS3.15 A.5 XML**, not FHIR AuditEvent. Every ARR on the
+   market accepts it. The RESTful ATNA FHIR feed is a follow-up.
+3. **Transport: TLS syslog (RFC 5425), port 6514 by default.** UDP (RFC 5426) is
+   offered for ARRs that only listen on UDP and is labelled as unprotected. The
+   TLS client reuses `build_rustls_client_config_owned` with the identity set in
+   the audit settings, so the ARR link is authenticated the same way as every
+   other node.
+4. **Store and forward.** Every message is written to a SQLite queue
+   (`audit_queue.db` in the config directory) **before** any send is attempted.
+   A sender thread drains the queue and deletes a row only after the write
+   succeeded. The queue survives an unreachable ARR and a restart. It is bounded
+   (default 100 000 messages). When it is full, the oldest rows are dropped, the
+   UI shows a persistent banner, and an *Audit Recording Stopped* alert is
+   queued once the ARR is reachable again.
+5. **One message per study per transfer, not per instance.** Retrieves are
+   aggregated per (peer, direction, study) and flushed after 5 s with no new
+   activity, or at 1 000 instances. Each message's study object lists its SOP
+   classes and instance counts, as A.5.3 intends. This keeps messages well below
+   ARR size limits and keeps a 2 000-slice CT from becoming 2 000 syslog lines.
+6. **Network transfers only, below the instance cache.** The audit decorator sits
+   inside `build_backend`, under `CachingBackend`. An instance served from the
+   local cache was not transferred and is not reported as *Instances
+   Transferred*.
+7. **Viewing is not audited by default.** *DICOM Instances Accessed* when a
+   viewer tab opens is behind `atna.audit_viewing` (default off). The RAD
+   transactions this application implements do not require it, and some sites
+   want it anyway.
+8. **The audit names the original patient, including for de-identification.**
+   The de-identification run report deliberately names no original UID (8.4.4.11).
+   The audit message is a different channel: it goes to a protected repository
+   whose purpose is to record whose data was accessed. The *Export* event for an
+   anonymizer run therefore carries the **source** Patient ID and Study UIDs. Its
+   ParticipantObjectDetail says that the output was de-identified.
+9. **The user is the OS account.** `operator_name()` is the UserID, with
+   `UserIsRequestor = true`. The application has no login of its own, so no
+   *User Authentication* events are produced (Secure Application does not
+   require them).
+10. **Pinned certificates still have to be valid at the current time.** The
+    trust-list model (a pinned certificate in place of a CA) stays, because
+    ITI-19 allows directly configured peer certificates. A pinned leaf that is
+    expired or not yet valid is rejected in every mode, not only in ATNA mode.
+    This is a correctness fix, not just a matter of policy.
+
+## Changes
+
+### 1. New module `src/audit/`
+
+UI-independent. It must not depend on egui; it uses dicom-rs only for reading
+attributes off objects.
+
+- `event.rs` holds the typed `AuditEvent`, one variant per event this
+  application emits (table in §5), with an `EventOutcome` (0 / 4 / 8 / 12) and
+  typed participants: `User`, `LocalApp { aet, pid }`,
+  `Peer { host, aet, role }`, `Patient { id, name }`,
+  `Study { uid, sop_classes: Vec<(String, usize)> }`,
+  `Query { sop_class, payload: Vec<u8> }` and `Media { kind, id }`.
+- `xml.rs` contains `fn to_xml(&AuditEvent, &AuditSource) -> String`. It is a
+  hand-written writer with a single escaping function, because the schema is
+  small and fixed and a serializer dependency would not pay for itself. Code
+  values (EventID, EventTypeCode, RoleIDCode, ParticipantObjectIDTypeCode) are
+  `const`s with the PS3.15 A.5.3 / PS3.16 CID 400–405 meaning in a comment.
+  Each one is checked against the current standard while implementing; none is
+  copied from this plan. EventDateTime is UTC with the `Z` suffix and millisecond
+  precision. NetworkAccessPointID is the peer host as configured, with TypeCode 1
+  (machine name) or 2 (IP address) depending on the form.
+- `syslog.rs` covers RFC 5424 framing: PRI `<85>` (facility 10, severity 5, per
+  ITI TF-2 §3.20.6), HOSTNAME = `workstation_name()`,
+  APP-NAME = `dicom_browser`, PROCID = the process ID, a UTF-8 BOM before the
+  message, and RFC 5425 octet-counting (`LEN SP MSG`). MSGID is
+  `IHE+RFC-3881` by default and can be configured, because the current ITI text
+  and some older ARRs disagree on the value. Check the current TF-2 edition
+  before choosing the default.
+- `queue.rs` is the SQLite store and forward from decision 4: `push(xml)`,
+  `peek_batch(n)`, `ack(ids)`, a cap, and a `dropped` counter.
+- `sender.rs` runs one background thread with one long-lived TLS connection,
+  reconnecting with backoff (1 s up to 60 s). It never blocks the UI thread. It
+  reports `Connected` / `Backlog(n)` / `Failing(reason)` to the UI through a
+  shared status value.
+- `mod.rs` provides the global sink `audit::emit(AuditEvent)`. It works like the
+  `ArchiveActivity` registry: a `OnceLock` set up at startup from `AppSettings`
+  and a no-op while ATNA mode is off. Call sites in the workers and the wire
+  layer therefore need no new plumbing. `emit` serialises and pushes to the
+  queue, which is a single local SQLite insert and cheap enough for the worker
+  thread that calls it.
+
+### 2. Settings: [settings.rs](../config/settings.rs)
+
+A new `[atna]` table in `settings.toml`. It uses `#[serde(default)]`, so old
+files load unchanged.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | ATNA mode (decision 1) |
+| `arr_host`, `arr_port` | —, `6514` | Audit Record Repository |
+| `transport` | `tls` | `tls` or `udp` |
+| `tls_client_cert`, `tls_client_key` | — | Identity toward the ARR (the same PEM rules as plan 23; the Windows store as in plan 24) |
+| `audit_source_id` | `workstation_name()` | AuditSourceIdentification `AuditSourceID` |
+| `enterprise_site_id` | — | `AuditEnterpriseSiteID` |
+| `msgid` | `IHE+RFC-3881` | syslog MSGID |
+| `audit_viewing` | `false` | decision 7 |
+| `queue_cap` | `100000` | decision 4 |
+
+The UI is a new *ATNA / Audit* page in the settings dialog. It holds the fields
+above, a **Test** button that sends one *Application Activity* test message and
+shows the TLS result through the existing certificate diagnostics, and a status
+line showing connected / backlog / failing.
+
+### 3. Node authentication (ITI-19)
+
+- **Outbound gate.** One check, `fn atna_connection_policy(&Connection) -> Result<(), String>`
+  in [connections.rs](../config/connections.rs), is called from `build_backend`
+  and `echo_connection`. With ATNA on, it refuses:
+  - DIMSE without `use_tls`;
+  - an `http://` DICOMweb or FHIR URL;
+  - any connection without a client identity.
+
+  The connection settings dialog shows the same check inline, so an operator
+  sees why a connection will not open before trying it. Filesystem connections
+  are not network nodes and pass.
+- **Expiry check on pinned certificates** (decision 10): in
+  `PinnedThenWebPkiVerifier::verify_server_cert`, parse the pinned leaf's
+  validity, which `parse_cert_info` already extracts, and compare it with `now`.
+  A failure goes through the existing certificate prompt, labelled as expired.
+- **C-MOVE SCP over TLS.**
+  - The SCP presents the identity of the connection that owns it (`tls_client_cert`)
+    as its server certificate, since one site certificate is normally issued for
+    both roles. It verifies the moving SCU's certificate with a rustls
+    `WebPkiClientVerifier` built over the same roots plus the pinned set.
+  - With ATNA on, client authentication is **required**. With ATNA off and
+    `use_tls` set, TLS is offered and a client certificate is optional.
+  - Before starting, check the server side of `dicom-ul` 0.10 `sync-tls`
+    (`ServerAssociationOptions` with a rustls `ServerConfig`). If it is missing,
+    wrap the accepted `TcpStream` in `rustls::StreamOwned` and hand that to
+    `establish`. If `establish` takes only a `TcpStream`, that is a dicom-ul
+    change and blocks this step: C-MOVE stays unavailable in ATNA mode and the
+    plan ships with C-GET / WADO only.
+  - A rejected handshake is audited as a *Security Alert / Node Authentication*
+    event (§5).
+- **FHIR webhook.** It is not opened in ATNA mode. `tiny_http`'s rustls support
+  presents a server certificate but cannot verify a client certificate, so the
+  FHIR server would stay unauthenticated. Subscriptions fall back to whatever the
+  updates panel does without a listener; check that this degrades cleanly
+  rather than surfacing errors.
+
+### 4. Audit decorator: `src/backend/auditing_backend.rs`
+
+`AuditingBackend` is a `DicomBackend` decorator. It follows the
+`RecordingBackend` pattern: every method is delegated verbatim, and the
+retrieve and store paths observe their results.
+
+- It is installed in [backend/mod.rs](../backend/mod.rs) `build_backend` around
+  the DIMSE, DICOMweb and FHIR backends, not around the filesystem one. Every
+  path that builds a backend therefore inherits it: browser tabs (through
+  `build_recording_backend`, under the cache, decision 6), Trans-Move, Download,
+  the trace worker's re-send, and the background RT bundle and dose fetches. The
+  background fetches still move PHI over the network and are audited like any
+  other transfer.
+- **Retrieve** (`get_instance*`, `get_series_objects*`, `get_instance_files`)
+  feeds the aggregator from decision 5 with *DICOM Instances Transferred*,
+  action `C`, with the peer in the Source role and the local application in the
+  Destination role. Patient and study come from the returned objects through
+  `PatientAttrs::from_object`. For `get_instance_files`, they come from the same
+  stop-tag read `RecordingBackend` already performs; factor that read out rather
+  than copying it.
+- **Store** (`store_instance*`, `store_shard`, Send-RS through
+  `as_send_rs_capable`) emits *DICOM Instances Transferred*, action `R`, with the
+  local application as Source and the peer as Destination. A failed store is
+  reported with outcome 4 or 8 instead of being dropped.
+- The aggregator is shared per backend and flushes on `Drop`, so closing a tab
+  does not lose a pending message.
+
+**Queries** are audited at the wire layer, not in the decorator. The exact
+identifier sent only exists there, and queries also run through paths that never
+touch `DicomBackend` (`DeltaProbe`, `ChangeFeed`). The query events are emitted
+at these points:
+
+- DIMSE: the C-FIND identifier dataset, encoded Explicit VR LE and base64'd into
+  `ParticipantObjectQuery`, with ParticipantObjectID = the FIND SOP Class UID,
+  from [cfind.rs](../backend/dimse/cfind.rs);
+- QIDO-RS: the request URL with its query string, from
+  [qido.rs](../backend/dicomweb/qido.rs);
+- FHIR searches, from [fhir/client.rs](../backend/fhir/client.rs).
+
+Background tree refreshes and delta probes query just as much as a user does,
+so they are audited the same way. A sweep of hundreds of studies is still a
+single query each time.
+
+### 5. Events and where they come from
+
+| Event (PS3.15 A.5.3) | Trigger | Emitted in |
+|---|---|---|
+| Application Activity: Start / Stop | Process start, orderly exit | [main.rs](../main.rs) before `run_native`; eframe `on_exit` in `shell/` (a crash produces no Stop, and ARRs expect that) |
+| Query | C-FIND, QIDO-RS, FHIR search | wire layer (§4) |
+| DICOM Instances Transferred | Retrieve, store, Send-RS, Trans-Move | `AuditingBackend` |
+| Export | Download to a folder, ZIP, `.dwz` workspace export, anonymizer output | the workers: `download_*`, [zip_writer.rs](../backend/zip_writer.rs) caller, [workspace_export.rs](../app/workspace_export.rs), [anonymize_worker.rs](../app/anonymize_worker.rs); Destination Media = folder or archive name, with decision 8 for the anonymizer |
+| DICOM Study Deleted / Instances Accessed (D) | Delete on an archive or local files | [delete_worker.rs](../app/delete_worker.rs) after the outcome is known: a whole study → Study Deleted, otherwise Instances Accessed with action D |
+| DICOM Instances Accessed (U) | Attribute editing, bulk modify (plans 55 and 56) | the `EditableStore` call sites |
+| DICOM Instances Accessed (R) | A viewer tab opens a series | `push_tab` call sites, only with `audit_viewing` (decision 7) |
+| Security Alert: Node Authentication | Outbound TLS failure with a certificate cause; inbound mutual-TLS rejection | `establish_dimse_assoc`, `build_http_client` error paths (use `looks_like_certificate_error`); the C-MOVE SCP |
+| Security Alert: Security Configuration | Certificate pinned or the pin list cleared; ATNA settings changed | [store.rs](../backend/tls/store.rs) `import_pem_file` / `clear_trusted_certs` callers in [tls_prompt.rs](../app/tls_prompt.rs); settings apply |
+| Security Alert: Network Configuration | Connection added, changed or removed | `connections.toml` save ([config/mod.rs](../config/mod.rs)) |
+| Security Alert: Audit Recording Started / Stopped | ATNA mode toggled; queue overflow (decision 4) | settings apply; `queue.rs` |
+
+Not emitted, with the reason:
+
+- *Begin Transferring DICOM Instances*: optional, and meant for the sending side
+  of a transfer.
+- *Import*: the filesystem backend reads files in place, so nothing is imported
+  into another system.
+- *User Authentication*: the application has no login (decision 9).
+- *Audit Log Used*: the application never reads the ARR.
+
+### 6. Documentation
+
+- [08_security.md](../../doc/dcs/08_security.md):
+  - §8.4.6 states the Audit Trail Message Format and Transmission profiles as
+    supported.
+  - §8.3 / §8.6 describe the listener behaviour in ATNA mode.
+  - §8.7.3 gets a row for `audit_queue.db` (contains PHI) and one for
+    `settings.toml` (no credentials).
+  - §8.2 states the NTP requirement.
+- [06_configuration.md](../../doc/dcs/06_configuration.md) §6.6 documents the
+  `[atna]` table.
+- **New `doc/ihe-integration-statement.md`:**
+  - the ATNA actor claimed (Secure Application);
+  - the options (STX: TLS 1.2 floor using BCP195, STX: TLS 1.3 floor using
+    BCP195, Syslog TLS, Syslog UDP);
+  - the event table from §5;
+  - the known limitation: the legacy `TLS_RSA_WITH_AES_128_CBC_SHA` suite is not
+    offered, because rustls does not implement it, so ATNA peers that only offer
+    that suite cannot connect.
+- User documentation for the settings page and the banner.
+
+## Out of scope (explicitly)
+
+- **Secure Node** (see Goal).
+- **A tamper-proof policy.** A user can switch ATNA mode off in their own
+  `settings.toml`. Switching it off through the UI is audited (*Audit Recording
+  Stopped*), but editing the file is not. A machine-wide, read-only policy file
+  (`%ProgramData%\dicom_browser\policy.toml` / `/etc/dicom_browser/`) that pins
+  `[atna]` is the natural follow-up when a site requires it.
+- **The FHIR AuditEvent feed** (RESTful ATNA, ITI-20 FHIR option).
+- **Encrypting the data at rest** (`audit_queue.db`, caches).
+- **Webhook over mutual TLS**: this would need an HTTP server other than `tiny_http`.
+- **The legacy non-BCP195 cipher suite.**
+
+## Testing
+
+All of the following are machine-independent.
+
+- **`xml.rs`**: one golden test per event type (stable participants, fixed
+  clock). Add `quick-xml` as a dev-dependency to check that every message is
+  well-formed and that escaping holds. Patient names with `<&"'`, umlauts and
+  ideographic PN components must round-trip.
+- **`syslog.rs`**: PRI, BOM, octet-count prefix, and a multi-byte message whose
+  length is counted in octets, not chars.
+- **`queue.rs`** (temp directory):
+  - push, peek, ack;
+  - restart persistence (reopen the DB);
+  - cap overflow drops the oldest rows and counts them;
+  - an unacked row is re-sent after a simulated mid-batch connection drop.
+- **`sender.rs`**: an in-test rustls TLS server on `127.0.0.1:0` with an
+  rcgen CA, a server identity and a client identity (the plan 23 pattern). Cases:
+  - messages arrive framed correctly and in order;
+  - a server requiring a client certificate rejects a sender without one;
+  - the backlog drains after the server comes up late.
+- **`AuditingBackend`** (the fake backend from `caching_backend/tests.rs`):
+  - 1 200 single-instance retrieves of one study give two messages (decision 5);
+  - two studies give two study objects;
+  - `Drop` flushes;
+  - a cache hit through `CachingBackend` over the decorator emits nothing.
+- **`atna_connection_policy`**: the matrix of connection kind × TLS × identity.
+- **Pinned expiry**: an rcgen certificate with `not_after` in the past is
+  rejected even though it is pinned.
+- **C-MOVE SCP over TLS** (only if §3 lands): `#[ignore]`d against dcmtk
+  `movescu +tls`, with the same rcgen material.
+
+**Manual (user):**
+
+- **Settings page**: Test button against a TLS syslog ARR. Any `syslog-ng`
+  with a `network(transport("tls"))` source and `peer-verify(required-trusted)`
+  will do. A Gazelle ATNA simulator is closer to Connectathon.
+- **Backlog banner**: stop the ARR, browse, query and retrieve, restart the ARR,
+  and check that the backlog drains and Stop/Start appear.
+- **ATNA mode**: a plain DIMSE connection is refused with the message naming the
+  setting; mutual TLS still works; the webhook is not opened; the C-MOVE SCP
+  rejects a non-TLS `movescu`.
+- **Export**: run an anonymizer export and check in the ARR that the source
+  Patient ID appears there and nowhere in the run report.
+- **Validation**: send a sample of every event type through the Gazelle EVS
+  validator ("DICOM audit messages") before claiming conformance.
+
+## Suggested order
+
+1. `src/audit/` (event, XML, syslog, queue, sender) plus settings and the Test
+   button. This is useful on its own and testable end to end.
+2. Application Activity, Security Alerts and Export, which are few call sites.
+3. `AuditingBackend` and the wire-level query events.
+4. The ITI-19 tightening: the outbound gate, the pinned-certificate expiry
+   check, and the webhook off in ATNA mode.
+5. The C-MOVE SCP over TLS, gated on the dicom-ul check.
+6. Documentation and the Integration Statement.

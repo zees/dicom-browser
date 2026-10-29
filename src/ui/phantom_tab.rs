@@ -12,8 +12,8 @@ use phantom::{Grid, Kernel, Supersample};
 
 use crate::model::phantom::{
     ExportGeometry, ExportGrid, GridLayout, GridPreset, KindTag, MAX_CUSTOM_LENGTH_MM,
-    MAX_NAME_FORM_CHARS, MIN_CUSTOM_SPACING_MM, PhantomExportSettings, PhantomRecipe,
-    StructureSetProfile,
+    MAX_NAME_FORM_CHARS, MIN_CUSTOM_SPACING_MM, PhantomDefinition, PhantomExportSettings,
+    PhantomRecipe, StructureSetProfile,
 };
 
 mod cranial;
@@ -225,39 +225,34 @@ impl PhantomTab {
                 });
                 ui.add_space(4.0);
 
-                self.kind_row(ui);
-                self.name_row(ui);
-                let mut new_seed = None;
-                if let Some(p) = self.recipe.cranial_mut() {
-                    new_seed = self.cranial.show(ui, p);
-                }
-                if let Some(g) = self.recipe.geometric_mut() {
-                    self.geometric.show(ui, g);
-                }
-                if let Some(seed) = new_seed {
-                    self.set_seed(seed);
-                    self.status = None;
-                }
-                ui.add_space(4.0);
-                self.acquisition_grid(ui);
+                // Three sections, each saying what it is for: what the volume
+                // holds, how it is rendered, and what an export writes.
+                egui::CollapsingHeader::new(section_title(ui, "Phantom", ""))
+                    .id_salt("phantom_section_phantom")
+                    .default_open(true)
+                    .show(ui, |ui| self.phantom_section(ui));
+                let ct = section_title(ui, "CT rendering", &self.ct_summary());
+                egui::CollapsingHeader::new(ct)
+                    .id_salt("phantom_section_ct")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.weak(
+                            "How the phantom becomes CT voxels: the reference grid, \
+                             sharpness, noise and partial volume. Preview and export \
+                             both render this way.",
+                        );
+                        self.acquisition_grid(ui);
+                    });
 
                 ui.separator();
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(RichText::new("▶ Preview").strong())
-                        .on_hover_text("Render the phantom and open it in a new viewer tab")
-                        .clicked()
-                    {
-                        request = Some(PhantomRequest::Preview(self.recipe.clone()));
-                    }
-                    ui.separator();
-                    if ui.button("Load recipe…").clicked() {
-                        self.load_recipe();
-                    }
-                    if ui.button("Save recipe…").clicked() {
-                        self.save_recipe();
-                    }
-                });
+                if ui
+                    .button(RichText::new("▶ Preview").strong())
+                    .on_hover_text("Render the phantom and open it in a new viewer tab")
+                    .clicked()
+                {
+                    request = Some(PhantomRequest::Preview(self.recipe.clone()));
+                }
+                // The outcome of *Tools → Phantom Definition → Load/Save Recipe…*.
                 match &self.status {
                     Some(Ok(msg)) => {
                         ui.weak(msg);
@@ -268,10 +263,14 @@ impl PhantomTab {
                     None => {}
                 }
                 ui.add_space(6.0);
-                egui::CollapsingHeader::new("Export DICOM")
+                egui::CollapsingHeader::new(section_title(ui, "Export DICOM", ""))
                     .id_salt("phantom_export")
                     .default_open(true)
                     .show(ui, |ui| {
+                        ui.weak(
+                            "What an export writes and where: the patient, the CT \
+                             series and the objects that go with it.",
+                        );
                         if let Some(r) = self.export_section(ui) {
                             request = Some(r);
                         }
@@ -284,6 +283,56 @@ impl PhantomTab {
                 ));
             });
         request
+    }
+
+    /// *Phantom*: kind, name and the kind's own form.
+    fn phantom_section(&mut self, ui: &mut egui::Ui) {
+        ui.weak(match self.recipe.kind.tag() {
+            KindTag::Geometric => {
+                "What the volume contains: a body and shapes you place, each with \
+                 its CT value."
+            }
+            _ => {
+                "What the volume contains: an anatomy drawn from the seed, which \
+                 every parameter below can override."
+            }
+        });
+        self.kind_row(ui);
+        self.name_row(ui);
+        let mut new_seed = None;
+        if let Some(p) = self.recipe.cranial_mut() {
+            new_seed = self.cranial.show(ui, p);
+        }
+        if let Some(g) = self.recipe.geometric_mut() {
+            self.geometric.show(ui, g);
+        }
+        if let Some(seed) = new_seed {
+            self.set_seed(seed);
+            self.status = None;
+        }
+    }
+
+    /// The *CT rendering* settings in a line, for the collapsed header:
+    /// "1 mm isotropic, Standard kernel, noise 4 HU σ, adaptive".
+    fn ct_summary(&self) -> String {
+        let ct = &self.recipe.ct;
+        let kernel = kernel_label(ct.kernel)
+            .split(' ')
+            .next()
+            .unwrap_or_default();
+        let noise = if ct.noise_sigma_hu > 0.0 {
+            format!("noise {} HU σ", ct.noise_sigma_hu)
+        } else {
+            "no noise".to_owned()
+        };
+        let partial = match ct.supersample {
+            Supersample::Auto => "adaptive".to_owned(),
+            Supersample::Regular(n) => format!("regular {n}³"),
+        };
+        format!(
+            "{}, {kernel} kernel, {noise}, {partial}",
+            self.recipe.grid.spacing_label()
+        )
     }
 
     /// *Kind*: what to generate. A kind this build cannot make yet is shown
@@ -335,119 +384,117 @@ impl PhantomTab {
     }
 
     fn acquisition_grid(&mut self, ui: &mut egui::Ui) {
-        egui::Grid::new("phantom_acquisition")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Internal grid");
-                ui.horizontal(|ui| {
-                    let grid = &mut self.recipe.grid;
-                    let custom = matches!(grid, GridPreset::Custom { .. });
-                    egui::ComboBox::from_id_salt("phantom_grid")
-                        .selected_text(if custom {
-                            "Custom".to_owned()
-                        } else {
-                            grid.label()
-                        })
-                        .show_ui(ui, |ui| {
-                            for p in GridPreset::ALL {
-                                ui.selectable_value(grid, p, p.label());
-                            }
-                            if ui.selectable_label(custom, "Custom").clicked() && !custom {
-                                *grid = GridPreset::Custom {
-                                    xy_mm: grid.pixel_mm(),
-                                    z_mm: grid.slice_mm(),
-                                };
-                            }
-                        })
-                        .response
-                        .on_hover_text(
-                            "Where the preview renders: the reference that exports \
+        form_grid("phantom_acquisition").show(ui, |ui| {
+            ui.label("Internal grid");
+            ui.horizontal(|ui| {
+                let grid = &mut self.recipe.grid;
+                let custom = matches!(grid, GridPreset::Custom { .. });
+                egui::ComboBox::from_id_salt("phantom_grid")
+                    .selected_text(if custom {
+                        "Custom".to_owned()
+                    } else {
+                        grid.label()
+                    })
+                    .show_ui(ui, |ui| {
+                        for p in GridPreset::ALL {
+                            ui.selectable_value(grid, p, p.label());
+                        }
+                        if ui.selectable_label(custom, "Custom").clicked() && !custom {
+                            *grid = GridPreset::Custom {
+                                xy_mm: grid.pixel_mm(),
+                                z_mm: grid.slice_mm(),
+                            };
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Where the preview renders: the reference that exports \
                              are compared against. The exported CT has its own image \
                              grid (Export DICOM).",
-                        );
-                    if let GridPreset::Custom { xy_mm, z_mm } = grid {
-                        for (label, v) in [("pixel", xy_mm), ("slice", z_mm)] {
-                            ui.label(label);
-                            ui.add(
-                                egui::DragValue::new(v)
-                                    .range(MIN_CUSTOM_SPACING_MM..=10.0)
-                                    .speed(0.05)
-                                    .max_decimals(3)
-                                    .suffix(" mm"),
-                            );
-                        }
-                    }
-                });
-                ui.end_row();
-
-                ui.label("Kernel");
-                egui::ComboBox::from_id_salt("phantom_kernel")
-                    .selected_text(kernel_label(self.recipe.ct.kernel))
-                    .show_ui(ui, |ui| {
-                        for k in Kernel::ALL {
-                            ui.selectable_value(&mut self.recipe.ct.kernel, k, kernel_label(k));
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Image noise");
-                ui.horizontal(|ui| {
-                    let sigma = &mut self.recipe.ct.noise_sigma_hu;
-                    let mut on = *sigma > 0.0;
-                    if ui.checkbox(&mut on, "").changed() {
-                        if on {
-                            *sigma = self.noise_sigma_when_on;
-                        } else {
-                            self.noise_sigma_when_on = *sigma;
-                            *sigma = 0.0;
-                        }
-                    }
-                    ui.add_enabled(
-                        on,
-                        egui::DragValue::new(sigma)
-                            .range(0.5..=50.0)
-                            .speed(0.1)
-                            .suffix(" HU σ"),
                     );
-                });
-                ui.end_row();
-
-                ui.label("Partial volume");
-                ui.horizontal(|ui| {
-                    let ss = &mut self.recipe.ct.supersample;
-                    ui.radio_value(ss, Supersample::Auto, "Adaptive")
-                        .on_hover_text(
-                            "2 × 2 samples in-plane and as many through the slice as \
-                             keep them about as dense, slightly jittered",
-                        );
-                    let regular = matches!(ss, Supersample::Regular(_));
-                    if ui
-                        .radio(regular, "Regular")
-                        .on_hover_text(
-                            "n³ samples on a regular lattice without jitter, as \
-                             virtual-ct samples",
-                        )
-                        .clicked()
-                        && !regular
-                    {
-                        *ss = Supersample::Regular(4);
-                    }
-                    if let Supersample::Regular(n) = ss {
+                if let GridPreset::Custom { xy_mm, z_mm } = grid {
+                    for (label, v) in [("pixel", xy_mm), ("slice", z_mm)] {
+                        ui.label(label);
                         ui.add(
-                            egui::DragValue::new(n)
-                                .range(1..=8)
-                                .prefix("n = ")
-                                .suffix("³"),
+                            egui::DragValue::new(v)
+                                .range(MIN_CUSTOM_SPACING_MM..=10.0)
+                                .speed(0.05)
+                                .max_decimals(3)
+                                .suffix(" mm"),
                         );
                     }
-                });
-                ui.end_row();
+                }
             });
+            ui.end_row();
+
+            ui.label("Kernel");
+            egui::ComboBox::from_id_salt("phantom_kernel")
+                .selected_text(kernel_label(self.recipe.ct.kernel))
+                .show_ui(ui, |ui| {
+                    for k in Kernel::ALL {
+                        ui.selectable_value(&mut self.recipe.ct.kernel, k, kernel_label(k));
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Image noise");
+            ui.horizontal(|ui| {
+                let sigma = &mut self.recipe.ct.noise_sigma_hu;
+                let mut on = *sigma > 0.0;
+                if ui.checkbox(&mut on, "").changed() {
+                    if on {
+                        *sigma = self.noise_sigma_when_on;
+                    } else {
+                        self.noise_sigma_when_on = *sigma;
+                        *sigma = 0.0;
+                    }
+                }
+                ui.add_enabled(
+                    on,
+                    egui::DragValue::new(sigma)
+                        .range(0.5..=50.0)
+                        .speed(0.1)
+                        .suffix(" HU σ"),
+                );
+            });
+            ui.end_row();
+
+            ui.label("Partial volume");
+            ui.horizontal(|ui| {
+                let ss = &mut self.recipe.ct.supersample;
+                ui.radio_value(ss, Supersample::Auto, "Adaptive")
+                    .on_hover_text(
+                        "2 × 2 samples in-plane and as many through the slice as \
+                             keep them about as dense, slightly jittered",
+                    );
+                let regular = matches!(ss, Supersample::Regular(_));
+                if ui
+                    .radio(regular, "Regular")
+                    .on_hover_text(
+                        "n³ samples on a regular lattice without jitter, as \
+                             virtual-ct samples",
+                    )
+                    .clicked()
+                    && !regular
+                {
+                    *ss = Supersample::Regular(4);
+                }
+                if let Supersample::Regular(n) = ss {
+                    ui.add(
+                        egui::DragValue::new(n)
+                            .range(1..=8)
+                            .prefix("n = ")
+                            .suffix("³"),
+                    );
+                }
+            });
+            ui.end_row();
+        });
     }
 
-    /// *Load recipe…*: a recipe of any kind.
-    fn load_recipe(&mut self) {
+    /// *Tools → Phantom Definition → Load Recipe…*: a recipe of any kind,
+    /// with its export settings.
+    pub fn load_recipe(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Phantom recipe", &["json"])
             .pick_file()
@@ -461,29 +508,20 @@ impl PhantomTab {
                 return;
             }
         };
-        self.status = Some(
-            PhantomRecipe::from_json(&text).map(|(mut recipe, legacy_grid)| {
-                let upgraded = recipe.upgrade_model();
-                let now = recipe.model_version();
-                self.adopt(recipe);
-                let mut msg = format!("Loaded {}.", path.display());
-                if let Some(grid) = legacy_grid {
-                    self.export.export_grid = grid;
-                    msg += &format!(
-                        " Its grid is now the export image grid ({}); the \
-                         internal grid is Preview.",
-                        grid.label()
-                    );
-                }
-                if let Some(old) = upgraded {
-                    msg += &format!(
-                        " It was made with v{old}; this version ({now}) \
+        self.status = Some(PhantomDefinition::from_json(&text).map(|mut def| {
+            let upgraded = def.recipe.upgrade_model();
+            let now = def.recipe.model_version();
+            self.adopt(def.recipe);
+            self.export = def.export;
+            let mut msg = format!("Loaded {}.", path.display());
+            if let Some(old) = upgraded {
+                msg += &format!(
+                    " It was made with v{old}; this version ({now}) \
                          builds a different phantom from it."
-                    );
-                }
-                msg
-            }),
-        );
+                );
+            }
+            msg
+        }));
     }
 
     /// Show a loaded recipe; the current one goes to the stash when it is
@@ -498,7 +536,9 @@ impl PhantomTab {
         self.replace_recipe(recipe);
     }
 
-    fn save_recipe(&mut self) {
+    /// *Tools → Phantom Definition → Save Recipe…*: the phantom and its
+    /// export settings.
+    pub fn save_recipe(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(format!("{}.json", self.recipe.file_stem()))
             .add_filter("Phantom recipe", &["json"])
@@ -506,12 +546,55 @@ impl PhantomTab {
         else {
             return;
         };
+        let def = PhantomDefinition {
+            recipe: self.recipe.clone(),
+            export: self.export.clone(),
+        };
         self.status = Some(
-            std::fs::write(&path, self.recipe.to_json())
+            std::fs::write(&path, def.to_json())
                 .map(|_| format!("Saved {}", path.display()))
                 .map_err(|e| format!("Writing {}: {e}", path.display())),
         );
     }
+}
+
+/// Width of the form's label column, so the separate grids line up.
+const LABEL_COLUMN_WIDTH: f32 = 110.0;
+
+/// A label–control grid of the form.
+fn form_grid(id_salt: &str) -> egui::Grid {
+    egui::Grid::new(id_salt)
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .min_col_width(LABEL_COLUMN_WIDTH)
+}
+
+/// A section's header text: its name in bold, then what it is set to.
+fn section_title(ui: &egui::Ui, name: &str, summary: &str) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let (style, font, align) = (
+        ui.style(),
+        egui::FontSelection::Default,
+        egui::Align::Center,
+    );
+    RichText::new(name)
+        .strong()
+        .append_to(&mut job, style, font.clone(), align);
+    if !summary.is_empty() {
+        RichText::new(format!("   {summary}"))
+            .weak()
+            .append_to(&mut job, style, font, align);
+    }
+    job
+}
+
+/// A group heading inside a section, with what the group is for.
+fn subsection(ui: &mut egui::Ui, name: &str, purpose: &str) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.strong(name);
+        ui.weak(format!("— {purpose}"));
+    });
 }
 
 /// "anatomy v6" → "Anatomy v6".
@@ -525,285 +608,298 @@ fn capitalized(s: &str) -> String {
 impl PhantomTab {
     fn export_section(&mut self, ui: &mut egui::Ui) -> Option<PhantomRequest> {
         let running = matches!(self.export_state, ExportState::Running { .. });
-        egui::Grid::new("phantom_export_grid")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Patient name");
-                ui.text_edit_singleline(&mut self.export.patient_name);
-                ui.end_row();
-                ui.label("Patient ID");
-                ui.text_edit_singleline(&mut self.export.patient_id);
-                ui.end_row();
-                ui.label("Patient sex");
-                ui.horizontal(|ui| {
-                    for (value, label) in [("", "none"), ("M", "M"), ("F", "F"), ("O", "O")] {
-                        if ui
-                            .selectable_label(self.export.patient_sex == value, label)
-                            .clicked()
-                        {
-                            self.export.patient_sex = value.to_owned();
-                        }
+        subsection(ui, "Patient", "Who the export is filed under");
+        form_grid("phantom_export_patient").show(ui, |ui| {
+            ui.label("Patient name");
+            ui.text_edit_singleline(&mut self.export.patient_name);
+            ui.end_row();
+            ui.label("Patient ID");
+            ui.text_edit_singleline(&mut self.export.patient_id);
+            ui.end_row();
+            ui.label("Patient sex");
+            ui.horizontal(|ui| {
+                for (value, label) in [("", "none"), ("M", "M"), ("F", "F"), ("O", "O")] {
+                    if ui
+                        .selectable_label(self.export.patient_sex == value, label)
+                        .clicked()
+                    {
+                        self.export.patient_sex = value.to_owned();
                     }
-                });
-                ui.end_row();
+                }
+            });
+            ui.end_row();
+        });
 
-                ui.label("Image grid");
-                ui.horizontal(|ui| {
-                    let current = self.export_grid_now().clone();
-                    let custom = matches!(self.export.export_grid, ExportGrid::Custom { .. });
-                    let hover = match self.recipe.grid_layout() {
-                        GridLayout::Anchored { fov_mm } => format!(
-                            "The grid the exported CT is rendered on. The 512² presets \
+        subsection(
+            ui,
+            "CT series",
+            "The image grid and orientation of the exported slices; the phantom stays put",
+        );
+        form_grid("phantom_export_series").show(ui, |ui| {
+            ui.label("Image grid");
+            ui.horizontal(|ui| {
+                let current = self.export_grid_now().clone();
+                let custom = matches!(self.export.export_grid, ExportGrid::Custom { .. });
+                let hover = match self.recipe.grid_layout() {
+                    GridLayout::Anchored { fov_mm } => format!(
+                        "The grid the exported CT is rendered on. The 512² presets \
                              cover a {fov_mm} mm field of view; their first slice lies on \
                              the internal grid's first plane."
-                        ),
-                        GridLayout::Centred => "The grid the exported CT is rendered on, \
+                    ),
+                    GridLayout::Centred => "The grid the exported CT is rendered on, \
                              centred on the body. The 512² presets have the internal \
                              grid's pixel spacing."
-                            .to_owned(),
-                    };
-                    egui::ComboBox::from_id_salt("phantom_export_grid")
-                        .selected_text(if custom {
-                            "Custom".to_owned()
-                        } else {
-                            self.export_grid_label(self.export.export_grid)
-                        })
-                        .show_ui(ui, |ui| {
-                            for g in ExportGrid::ALL {
-                                let label = self.export_grid_label(g);
-                                ui.selectable_value(&mut self.export.export_grid, g, label);
-                            }
-                            if ui
-                                .selectable_label(custom, "Custom — 512², any spacing")
-                                .clicked()
-                                && !custom
-                            {
-                                // Start from the grid in use.
-                                self.export.export_grid = ExportGrid::Custom {
-                                    pixel_mm: current.spacing[0],
-                                    slice_mm: current.spacing[2],
-                                    length_mm: current.nz() as f64 * current.spacing[2],
-                                };
-                            }
-                        })
-                        .response
-                        .on_hover_text(hover);
-                    if let ExportGrid::Custom {
-                        pixel_mm,
-                        slice_mm,
-                        length_mm,
-                    } = &mut self.export.export_grid
-                    {
-                        for (label, v, max, hint) in [
-                            ("pixel", pixel_mm, 10.0, "Pixel spacing; the matrix is 512²"),
-                            ("slice", slice_mm, 20.0, "Slice spacing = slice thickness"),
-                        ] {
-                            ui.label(label);
-                            ui.add(
-                                egui::DragValue::new(v)
-                                    .range(MIN_CUSTOM_SPACING_MM..=max)
-                                    .speed(0.05)
-                                    .max_decimals(3)
-                                    .suffix(" mm"),
-                            )
-                            .on_hover_text(hint);
+                        .to_owned(),
+                };
+                egui::ComboBox::from_id_salt("phantom_export_grid")
+                    .selected_text(if custom {
+                        "Custom".to_owned()
+                    } else {
+                        self.export_grid_label(self.export.export_grid)
+                    })
+                    .show_ui(ui, |ui| {
+                        for g in ExportGrid::ALL {
+                            let label = self.export_grid_label(g);
+                            ui.selectable_value(&mut self.export.export_grid, g, label);
                         }
-                        ui.label("length");
+                        if ui
+                            .selectable_label(custom, "Custom — 512², any spacing")
+                            .clicked()
+                            && !custom
+                        {
+                            // Start from the grid in use.
+                            self.export.export_grid = ExportGrid::Custom {
+                                pixel_mm: current.spacing[0],
+                                slice_mm: current.spacing[2],
+                                length_mm: current.nz() as f64 * current.spacing[2],
+                            };
+                        }
+                    })
+                    .response
+                    .on_hover_text(hover);
+                if let ExportGrid::Custom {
+                    pixel_mm,
+                    slice_mm,
+                    length_mm,
+                } = &mut self.export.export_grid
+                {
+                    for (label, v, max, hint) in [
+                        ("pixel", pixel_mm, 10.0, "Pixel spacing; the matrix is 512²"),
+                        ("slice", slice_mm, 20.0, "Slice spacing = slice thickness"),
+                    ] {
+                        ui.label(label);
                         ui.add(
-                            egui::DragValue::new(length_mm)
-                                .range(1.0..=MAX_CUSTOM_LENGTH_MM)
-                                .speed(1.0)
-                                .max_decimals(1)
+                            egui::DragValue::new(v)
+                                .range(MIN_CUSTOM_SPACING_MM..=max)
+                                .speed(0.05)
+                                .max_decimals(3)
                                 .suffix(" mm"),
                         )
-                        .on_hover_text(
-                            "Length of the stack along S–I: the slice count is \
+                        .on_hover_text(hint);
+                    }
+                    ui.label("length");
+                    ui.add(
+                        egui::DragValue::new(length_mm)
+                            .range(1.0..=MAX_CUSTOM_LENGTH_MM)
+                            .speed(1.0)
+                            .max_decimals(1)
+                            .suffix(" mm"),
+                    )
+                    .on_hover_text(
+                        "Length of the stack along S–I: the slice count is \
                              length / slice, rounded. Ignored when tilted or \
                              sheared, which cover the phantom.",
-                        );
-                    }
-                    let internal_mm = self.recipe.grid.slice_mm();
-                    // A tilted stack crosses the internal planes on purpose.
-                    if self.export.turn().is_none()
-                        && !self
-                            .export
-                            .export_grid
-                            .slices_on_internal_planes(internal_mm)
-                    {
-                        ui.colored_label(
-                            ui.visuals().warn_fg_color,
-                            format!(
-                                "⚠ slice spacing is not a multiple of the internal \
+                    );
+                }
+                let internal_mm = self.recipe.grid.slice_mm();
+                // A tilted stack crosses the internal planes on purpose.
+                if self.export.turn().is_none()
+                    && !self
+                        .export
+                        .export_grid
+                        .slices_on_internal_planes(internal_mm)
+                {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!(
+                            "⚠ slice spacing is not a multiple of the internal \
                                  {internal_mm} mm: slice centres miss the internal planes"
-                            ),
-                        );
-                    }
-                });
-                ui.end_row();
+                        ),
+                    );
+                }
+            });
+            ui.end_row();
 
-                ui.label("Geometry");
-                ui.horizontal(|ui| {
-                    let geometry = &mut self.export.geometry;
-                    ui.radio_value(geometry, ExportGeometry::Axial, "Axial")
-                        .on_hover_text("Axis-aligned slices");
-                    ui.radio_value(geometry, ExportGeometry::Tilted, "Tilted")
-                        .on_hover_text(
-                            "An orthogonal stack in a rotated orientation (oblique \
+            ui.label("Geometry");
+            ui.horizontal(|ui| {
+                let geometry = &mut self.export.geometry;
+                ui.radio_value(geometry, ExportGeometry::Axial, "Axial")
+                    .on_hover_text("Axis-aligned slices");
+                ui.radio_value(geometry, ExportGeometry::Tilted, "Tilted")
+                    .on_hover_text(
+                        "An orthogonal stack in a rotated orientation (oblique \
                              IOP), turned about the head's centre. Rotation about the \
                              patient L–R, A–P and S–I axes, applied in that order. A \
                              512² preset keeps its 250 mm field of view, so a large \
                              angle can cut off part of the head.",
-                        );
-                    ui.radio_value(geometry, ExportGeometry::Sheared, "Sheared (gantry tilt)")
-                        .on_hover_text(
-                            "A gantry-tilted CT: the image planes tilt about L–R, but \
+                    );
+                ui.radio_value(geometry, ExportGeometry::Sheared, "Sheared (gantry tilt)")
+                    .on_hover_text(
+                        "A gantry-tilted CT: the image planes tilt about L–R, but \
                              the slices advance along S–I (the table feed), so the stack \
                              is sheared and not along the plane normal. \
                              GantryDetectorTilt is written. The viewer stacks slices \
                              along the normal and does not show such a stack correctly \
                              yet.",
-                        );
-                    if self.export.geometry == ExportGeometry::Sheared {
+                    );
+                if self.export.geometry == ExportGeometry::Sheared {
+                    ui.add(
+                        egui::DragValue::new(&mut self.export.gantry_tilt_deg)
+                            .range(-30.0..=30.0)
+                            .speed(0.5)
+                            .max_decimals(2)
+                            .suffix("°"),
+                    );
+                }
+                if self.export.geometry == ExportGeometry::Tilted {
+                    for (axis, deg) in ["L–R", "A–P", "S–I"]
+                        .into_iter()
+                        .zip(self.export.tilt_deg.iter_mut())
+                    {
+                        ui.label(axis);
                         ui.add(
-                            egui::DragValue::new(&mut self.export.gantry_tilt_deg)
-                                .range(-30.0..=30.0)
+                            egui::DragValue::new(deg)
+                                .range(-90.0..=90.0)
                                 .speed(0.5)
                                 .max_decimals(2)
                                 .suffix("°"),
                         );
                     }
-                    if self.export.geometry == ExportGeometry::Tilted {
-                        for (axis, deg) in ["L–R", "A–P", "S–I"]
-                            .into_iter()
-                            .zip(self.export.tilt_deg.iter_mut())
-                        {
-                            ui.label(axis);
-                            ui.add(
-                                egui::DragValue::new(deg)
-                                    .range(-90.0..=90.0)
-                                    .speed(0.5)
-                                    .max_decimals(2)
-                                    .suffix("°"),
-                            );
-                        }
-                    }
-                });
-                ui.end_row();
+                }
+            });
+            ui.end_row();
+        });
 
-                ui.label("Destination");
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.destination, DestinationKind::Folder, "Folder…");
-                    ui.radio_value(&mut self.destination, DestinationKind::Zip, "Zip file…");
-                    ui.radio_value(
-                        &mut self.destination,
-                        DestinationKind::ActiveConnection,
-                        "Active connection",
-                    )
-                    .on_hover_text(
-                        "Store into the connection of the active browser tab \
-                         (folder, C-STORE or STOW-RS)",
-                    );
-                });
-                ui.end_row();
-
-                ui.label("Also write");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.export.include_seg, "Segmentation (SEG)")
-                        .on_hover_text("One segment per ROI, in the CT's geometry");
-                    ui.checkbox(&mut self.export.include_rtstruct, "RT Structure Set")
-                        .on_hover_text("Contours for every ROI (profile below)");
-                    let has_targets = self.recipe.has_targets();
-                    ui.add_enabled(
-                        has_targets && self.export.include_rtstruct,
-                        egui::Checkbox::new(&mut self.export.include_rt_dose, "RT Plan + RT Dose"),
-                    )
-                    .on_hover_text(
-                        "A plan without beams that prescribes its dose to every target \
+        subsection(
+            ui,
+            "Objects",
+            "What goes with the CT, in its frame of reference",
+        );
+        form_grid("phantom_export_objects").show(ui, |ui| {
+            ui.label("Also write");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.export.include_seg, "Segmentation (SEG)")
+                    .on_hover_text("One segment per ROI, in the CT's geometry");
+                ui.checkbox(&mut self.export.include_rtstruct, "RT Structure Set")
+                    .on_hover_text("Contours for every ROI (profile below)");
+                let has_targets = self.recipe.has_targets();
+                ui.add_enabled(
+                    has_targets && self.export.include_rtstruct,
+                    egui::Checkbox::new(&mut self.export.include_rt_dose, "RT Plan + RT Dose"),
+                )
+                .on_hover_text(
+                    "A plan without beams that prescribes its dose to every target \
                          (typed PTV), referencing the structure set, and an RT Dose on the \
                          internal grid holding that dose inside each target, 0 elsewhere",
-                    )
-                    .on_disabled_hover_text(if has_targets {
-                        "Needs the RT Structure Set, which the plan references"
-                    } else {
-                        "No target: give a shape a dose, or add metastases"
-                    });
+                )
+                .on_disabled_hover_text(if has_targets {
+                    "Needs the RT Structure Set, which the plan references"
+                } else {
+                    "No target: give a shape a dose, or add metastases"
                 });
-                ui.end_row();
+            });
+            ui.end_row();
 
-                ui.label("RT Structure Set");
-                ui.add_enabled_ui(self.export.include_rtstruct, |ui| {
-                    ui.horizontal(|ui| {
-                        let profile = &mut self.export.rtstruct_profile;
-                        ui.radio_value(profile, StructureSetProfile::Brto, "BRTO")
-                            .on_hover_text("Contours on the CT slices, each referencing its image");
-                        ui.radio_value(profile, StructureSetProfile::Hdss, "HDSS")
-                            .on_hover_text(
-                                "High-definition: contours on the internal grid's planes \
+            ui.label("RT Structure Set");
+            ui.add_enabled_ui(self.export.include_rtstruct, |ui| {
+                ui.horizontal(|ui| {
+                    let profile = &mut self.export.rtstruct_profile;
+                    ui.radio_value(profile, StructureSetProfile::Brto, "BRTO")
+                        .on_hover_text("Contours on the CT slices, each referencing its image");
+                    ui.radio_value(profile, StructureSetProfile::Hdss, "HDSS")
+                        .on_hover_text(
+                            "High-definition: contours on the internal grid's planes \
                                  (the structures the preview shows), described by Source \
                                  Pixel Planes, without image references. A coarse CT then \
                                  carries fine contours.",
-                            );
-                        if *profile == StructureSetProfile::Hdss {
-                            ui.weak(format!("contours every {} mm", self.recipe.grid.slice_mm()));
-                        }
-                    });
+                        );
+                    if *profile == StructureSetProfile::Hdss {
+                        ui.weak(format!("contours every {} mm", self.recipe.grid.slice_mm()));
+                    }
                 });
-                ui.end_row();
+            });
+            ui.end_row();
 
-                ui.label("Holes");
-                ui.add_enabled(
-                    self.export.include_rtstruct,
-                    egui::Checkbox::new(
-                        &mut self.export.flag_xor_holes,
-                        "Type contours of ROIs with holes CLOSEDPLANAR_XOR",
-                    ),
-                )
-                .on_hover_text(
-                    "Off (recommended): holes are nested CLOSED_PLANAR contours, \
+            ui.label("Holes");
+            ui.add_enabled(
+                self.export.include_rtstruct,
+                egui::Checkbox::new(
+                    &mut self.export.flag_xor_holes,
+                    "Type contours of ROIs with holes CLOSEDPLANAR_XOR",
+                ),
+            )
+            .on_hover_text(
+                "Off (recommended): holes are nested CLOSED_PLANAR contours, \
                      which every consumer reads. CLOSEDPLANAR_XOR is a late addition \
                      to the standard that most consumers do not support yet.",
-                );
-                ui.end_row();
+            );
+            ui.end_row();
+        });
 
-                ui.label("Pixel data");
-                ui.horizontal(|ui| {
-                    ui.radio_value(
-                        &mut self.export.signed_pixels,
-                        false,
-                        "Unsigned, intercept −1024",
+        egui::CollapsingHeader::new("Encoding")
+            .id_salt("phantom_export_encoding")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.weak("How the files are written; the defaults suit most readers.");
+                form_grid("phantom_export_encoding_grid").show(ui, |ui| {
+                    ui.label("Pixel data");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(
+                            &mut self.export.signed_pixels,
+                            false,
+                            "Unsigned, intercept −1024",
+                        )
+                        .on_hover_text("The most common CT encoding");
+                        ui.radio_value(&mut self.export.signed_pixels, true, "Signed, intercept 0");
+                    });
+                    ui.end_row();
+
+                    ui.label("UIDs");
+                    ui.checkbox(
+                        &mut self.export.deterministic_uids,
+                        "Same UIDs on every export of this recipe",
                     )
-                    .on_hover_text("The most common CT encoding");
-                    ui.radio_value(&mut self.export.signed_pixels, true, "Signed, intercept 0");
-                });
-                ui.end_row();
-
-                ui.label("UIDs");
-                ui.checkbox(
-                    &mut self.export.deterministic_uids,
-                    "Same UIDs on every export of this recipe",
-                )
-                .on_hover_text(
-                    "For test fixtures: the same settings always write the same \
+                    .on_hover_text(
+                        "For test fixtures: the same settings always write the same \
                      series and instance UIDs. Off: every export adds new series. \
                      Study and frame of reference are the same for every export \
                      of this phantom either way.",
-                );
-                ui.end_row();
+                    );
+                    ui.end_row();
+                });
             });
-        let g = self.export_grid_now();
-        let [nx, ny, nz] = g.dims;
-        let [dx, dy, dz] = g.spacing;
-        let mm = |v: f64| (v * 1000.0).round() / 1000.0;
+
+        ui.add_space(4.0);
+        form_grid("phantom_export_destination").show(ui, |ui| {
+            ui.strong("Destination");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut self.destination, DestinationKind::Folder, "Folder…");
+                ui.radio_value(&mut self.destination, DestinationKind::Zip, "Zip file…");
+                ui.radio_value(
+                    &mut self.destination,
+                    DestinationKind::ActiveConnection,
+                    "Active connection",
+                )
+                .on_hover_text(
+                    "Store into the connection of the active browser tab \
+                     (folder, C-STORE or STOW-RS)",
+                );
+            });
+            ui.end_row();
+        });
         ui.weak(format!(
-            "Image grid: {nx} × {ny} × {nz} voxels of {} × {} × {} mm, \
-             {} × {} × {} mm — marked SyntheticData = YES, manufacturer IHERO",
-            mm(dx),
-            mm(dy),
-            mm(dz),
-            mm(nx as f64 * dx),
-            mm(ny as f64 * dy),
-            mm(nz as f64 * dz),
+            "Image grid: {} — marked SyntheticData = YES, manufacturer IHERO",
+            grid_summary(self.export_grid_now())
         ));
 
         let mut request = None;
@@ -866,6 +962,20 @@ impl PhantomTab {
             self.export_grid_cache = Some((key, grid));
         }
         &self.export_grid_cache.as_ref().expect("just filled").1
+    }
+
+    /// The recipe's fingerprint, the grid its export would be rendered on
+    /// now and a summary of that grid: what a preview of this recipe
+    /// outlines.
+    pub fn preview_export_grid(&mut self) -> (String, Grid, String) {
+        let fingerprint = self.recipe.fingerprint();
+        let grid = self.export_grid_now().clone();
+        let mut summary = grid_summary(&grid);
+        let geometry = self.export.geometry_label();
+        if !geometry.is_empty() {
+            summary += &format!(",{geometry}");
+        }
+        (fingerprint, grid, summary)
     }
 
     /// An export grid's label; the internal one names its spacing.
@@ -955,6 +1065,22 @@ impl PhantomTab {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
+}
+
+/// "512 × 512 × 120 voxels of 0.488 × 0.488 × 1 mm, 250 × 250 × 120 mm".
+fn grid_summary(g: &Grid) -> String {
+    let [nx, ny, nz] = g.dims;
+    let [dx, dy, dz] = g.spacing;
+    let mm = |v: f64| (v * 1000.0).round() / 1000.0;
+    format!(
+        "{nx} × {ny} × {nz} voxels of {} × {} × {} mm, {} × {} × {} mm",
+        mm(dx),
+        mm(dy),
+        mm(dz),
+        mm(nx as f64 * dx),
+        mm(ny as f64 * dy),
+        mm(nz as f64 * dz),
+    )
 }
 
 fn kernel_label(k: Kernel) -> &'static str {

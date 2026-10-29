@@ -19,7 +19,7 @@ use super::tree_actions::patient_info_from_tag;
 use super::types::{PatientTag, TabContent, TabGroup, TabId, TaskResult, ViewerTabInit};
 use crate::model::phantom::{PhantomRecipe, to_image_volume, to_structures};
 use crate::model::structures::StructureSource;
-use crate::ui::mpr_viewer::MprViewer;
+use crate::ui::mpr_viewer::{ImageGrid, MprViewer};
 use crate::ui::phantom_tab::PhantomTab;
 
 /// Progress resolution: the tab's progress bar moves in steps of 0.5 %.
@@ -29,7 +29,38 @@ const PROGRESS_STEPS: usize = 200;
 pub(super) const PHANTOM_TAB_PREFIX: &str = "phantom:";
 
 impl DicomBrowserApp {
-    /// *Tools → Generate Phantom…*: focus the phantom form, or open one.
+    /// *Tools → Phantom Definition → Load Recipe…*: into the phantom form,
+    /// opened first if there is none.
+    pub(super) fn load_phantom_recipe(&mut self) {
+        self.open_phantom_tab();
+        if let Some(form) = self.phantom_form() {
+            form.load_recipe();
+        }
+    }
+
+    /// *Tools → Phantom Definition → Save Recipe…*: the phantom form's
+    /// definition, focusing the form so its outcome shows.
+    pub(super) fn save_phantom_recipe(&mut self) {
+        if self.phantom_form().is_some() {
+            self.open_phantom_tab();
+        }
+        if let Some(form) = self.phantom_form() {
+            form.save_recipe();
+        }
+    }
+
+    /// The phantom form, if a tab holds one.
+    pub(super) fn phantom_form(&mut self) -> Option<&mut PhantomTab> {
+        self.instance_tabs
+            .iter_mut()
+            .find_map(|t| match &mut t.content {
+                TabContent::Phantom { viewer } => Some(viewer.as_mut()),
+                _ => None,
+            })
+    }
+
+    /// *Tools → Phantom Definition → Generate Phantom…*: focus the phantom
+    /// form, or open one.
     pub(super) fn open_phantom_tab(&mut self) {
         let existing = self
             .instance_tabs
@@ -106,6 +137,41 @@ impl DicomBrowserApp {
 }
 
 impl DicomBrowserApp {
+    /// Keep the shown phantom preview outlining the grid its export would be
+    /// rendered on now, so the form's export settings can be tried against
+    /// the preview. Only the preview of the form's current recipe follows the
+    /// form; a preview of an earlier recipe keeps the grid it last had.
+    pub(super) fn sync_phantom_export_grid(&mut self) {
+        let shown = match self.instance_tabs.get(self.active_tab).map(|t| &t.content) {
+            Some(TabContent::Mpr { series_uid, .. }) => series_uid.strip_prefix(PHANTOM_TAB_PREFIX),
+            _ => None,
+        };
+        let Some(shown) = shown.map(str::to_owned) else {
+            return;
+        };
+        let Some(form) = self
+            .instance_tabs
+            .iter_mut()
+            .find_map(|t| match &mut t.content {
+                TabContent::Phantom { viewer } => Some(viewer),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        let (fingerprint, grid, label) = form.preview_export_grid();
+        if fingerprint != shown {
+            return;
+        }
+        if let Some(TabContent::Mpr { viewer, .. }) = self
+            .instance_tabs
+            .get_mut(self.active_tab)
+            .map(|t| &mut t.content)
+        {
+            viewer.set_image_grid(Some(image_grid(&grid, label)));
+        }
+    }
+
     /// Start a phantom export. The active connection is resolved now, so an
     /// export keeps its target even if the user switches browser tabs.
     pub(super) fn start_phantom_export(
@@ -121,6 +187,22 @@ impl DicomBrowserApp {
         let ctx = ctx.clone();
         std::thread::spawn(move || super::phantom_export::run_export(request, connection, ctx));
         self.status = "Exporting phantom…".to_owned();
+    }
+}
+
+/// `grid` as the MPR viewer outlines it.
+fn image_grid(grid: &phantom::Grid, label: String) -> ImageGrid {
+    let step = |v: phantom::glam::DVec3| v.to_array();
+    let [dx, dy, _] = grid.spacing;
+    ImageGrid {
+        origin: grid.origin.to_array(),
+        steps: [
+            step(grid.direction.x_axis * dx),
+            step(grid.direction.y_axis * dy),
+            step(grid.slice_step()),
+        ],
+        dims: grid.dims,
+        label,
     }
 }
 

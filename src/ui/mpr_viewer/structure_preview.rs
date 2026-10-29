@@ -7,7 +7,7 @@
 // the attribute editor's ROI 3D dialog, where only the RTSTRUCT file is loaded.
 // ---------------------------------------------------------------------------
 
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use egui::{Color32, RichText, Sense, Ui};
 
@@ -45,7 +45,7 @@ pub struct StructurePreview {
 
     // Background build → CPU surface mesh.
     pending: Option<mpsc::Receiver<Option<SurfaceMesh>>>,
-    surface: Option<SurfaceMesh>,
+    surface: Option<Arc<SurfaceMesh>>,
     build_failed: bool,
     camera_initialized: bool,
 }
@@ -101,7 +101,7 @@ impl StructurePreview {
             match rx.try_recv() {
                 Ok(Some(surface)) => {
                     self.init_camera(&surface);
-                    self.surface = Some(surface);
+                    self.surface = Some(Arc::new(surface));
                 }
                 Ok(None) => self.build_failed = true,
                 Err(mpsc::TryRecvError::Empty) => {
