@@ -210,10 +210,19 @@ study date, RT plan and structure set dates) is already queried.
   step, so uneven tick spacing shows where the axis was stretched.
 - **Scale target:** a typical gap spans **2×** (not 1.5×) a collapsed event's
   height, which leaves room under each card for the interval label.
-- **Break rule:** a gap becomes a break when it is ≥ max(6 × typical gap,
-  14 d) **and** would leave more than max(3 × reference height, 120 px) of
-  empty space. A fixed 180-day floor would have left whole screens empty on a
-  dense axis.
+- **Break rule:** a gap becomes a break when it is at least 60 days and at
+  least 4× the median of the *other* gaps between studies (or there is no
+  other gap), **and** it would leave more than max(3 × reference height,
+  120 px) of empty space. The axis scale comes from the median of the gaps
+  that do *not* stand out.
+
+  The first version used 6 × the median of all gaps. With only a few studies
+  (e.g. 2018, 2022, 2023) the long pause dominates that median, so it was
+  never cut. It also dragged the scale down to the 0.5 px/day floor, which
+  turned 3.8 years into about 700 px of empty axis. Measuring each gap
+  against the *others* fixes that. The 60-day floor keeps 2–3 studies within
+  a month, where "the other gaps" are just one or two numbers, on a plain
+  axis.
 - **The tick unit is taken from the studies' span**, and from the markers' span
   only when there are no dated studies.
 - **Markers are entries in the card column** (a single coloured line: kind ·

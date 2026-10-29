@@ -403,36 +403,78 @@ pub fn ticks(lo: i32, hi: i32, unit: TickUnit) -> Vec<Tick> {
     out
 }
 
-/// Median of the non-zero gaps between consecutive distinct days. The median,
-/// not the mean, so a single multi-year pause does not set the scale.
-pub fn typical_gap(days: &[i32]) -> Option<f32> {
+/// The non-zero gaps between consecutive distinct days, ascending.
+fn gaps_between(days: &[i32]) -> Vec<i32> {
     let mut d: Vec<i32> = days.to_vec();
     d.sort_unstable();
     d.dedup();
     let mut gaps: Vec<i32> = d.windows(2).map(|w| w[1] - w[0]).collect();
-    if gaps.is_empty() {
-        return None;
-    }
     gaps.sort_unstable();
-    let mid = gaps.len() / 2;
-    Some(if gaps.len().is_multiple_of(2) {
-        (gaps[mid - 1] + gaps[mid]) as f32 / 2.0
-    } else {
-        gaps[mid] as f32
-    })
+    gaps
+}
+
+/// Median of sorted values; `None` when empty.
+fn median(sorted: &[i32]) -> Option<f32> {
+    let mid = sorted.len() / 2;
+    match sorted.len() {
+        0 => None,
+        n if n.is_multiple_of(2) => Some((sorted[mid - 1] + sorted[mid]) as f32 / 2.0),
+        _ => Some(sorted[mid] as f32),
+    }
+}
+
+/// A gap stands out from the patient's rhythm — and may be cut — when it is at
+/// least this many times the median of the *other* gaps.
+const BREAK_RATIO: f32 = 4.0;
+/// No gap shorter than this is ever cut, however tight the rhythm: a few weeks
+/// between studies is not a pause. It also keeps two or three studies within a
+/// month — where the "other gaps" are one or two numbers — on a plain axis.
+const MIN_BREAK_DAYS: i32 = 60;
+
+/// Whether a gap of `days` stands out against `gaps` (sorted).
+///
+/// It is compared with the median of the gaps *other than itself*. With only a
+/// few studies the long pause is itself a large share of the gaps — of two, it
+/// is half — and a median that includes it rises with it, so the pause could
+/// never stand out. With no other gap to compare with, it stands out.
+fn stands_out(gaps: &[i32], days: i32) -> bool {
+    if days < MIN_BREAK_DAYS {
+        return false;
+    }
+    let mut others = gaps.to_vec();
+    if let Some(at) = others.iter().position(|&g| g == days) {
+        others.remove(at);
+    }
+    median(&others).is_none_or(|m| days as f32 >= BREAK_RATIO * m)
+}
+
+/// The patient's rhythm: the median gap between consecutive study days, over
+/// the gaps that do not [`stand_out`](stands_out). The median, and without
+/// the outliers, so a multi-year pause sets neither the scale nor — when there
+/// are only a few studies — the measure it is itself compared with.
+pub fn typical_gap(days: &[i32]) -> Option<f32> {
+    let gaps = gaps_between(days);
+    let regular: Vec<i32> = gaps
+        .iter()
+        .copied()
+        .filter(|&g| !stands_out(&gaps, g))
+        .collect();
+    median(&regular).or_else(|| median(&gaps))
 }
 
 /// Parameters of [`layout`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LayoutParams {
     pub px_per_day: f32,
     /// Minimum space between two items.
     pub gap: f32,
     /// Height an axis break takes.
     pub break_height: f32,
-    /// A gap is only cut when it is at least this many days…
-    pub break_min_days: i32,
-    /// …and would leave more than this much empty space.
+    /// The gaps between the studies' days, sorted — what a gap is measured
+    /// against to decide whether it may be cut…
+    pub event_gaps: Vec<i32>,
+    /// …and it is only cut when it would also leave more than this much empty
+    /// space.
     pub max_empty: f32,
 }
 
@@ -444,17 +486,21 @@ impl LayoutParams {
     /// collapsed event's height (`ref_height`): enough room under each card for
     /// an interval label, without stretching a quarterly rhythm across screens.
     pub fn new(event_days: &[i32], ref_height: f32) -> Self {
-        let typical = typical_gap(event_days);
-        let px_per_day = typical.map_or(MAX_PX_PER_DAY, |g| {
+        let px_per_day = typical_gap(event_days).map_or(MAX_PX_PER_DAY, |g| {
             (2.0 * ref_height / g).clamp(MIN_PX_PER_DAY, MAX_PX_PER_DAY)
         });
         Self {
             px_per_day,
             gap: 6.0,
             break_height: 30.0,
-            break_min_days: typical.map_or(14, |g| ((6.0 * g).ceil() as i32).max(14)),
+            event_gaps: gaps_between(event_days),
             max_empty: (3.0 * ref_height).max(120.0),
         }
+    }
+
+    /// Whether a gap of `days` between two neighbouring entries may be cut.
+    pub fn may_break(&self, days: i32) -> bool {
+        stands_out(&self.event_gaps, days)
     }
 }
 
@@ -485,9 +531,9 @@ impl AxisLayout {
 /// Place `(day, height)` items, already in display order, down the axis.
 ///
 /// Each item sits `|Δdays| × px_per_day` below the one before it, but never
-/// closer than `gap` below its bottom (the axis stretches there), and a gap of
-/// `break_min_days` or more that would leave more than `max_empty` of nothing
-/// becomes a fixed-height break.
+/// closer than `gap` below its bottom (the axis stretches there), and a gap
+/// that stands out from the rhythm ([`LayoutParams::may_break`]) and would
+/// leave more than `max_empty` of nothing becomes a fixed-height break.
 pub fn layout(items: &[(i32, f32)], p: &LayoutParams) -> AxisLayout {
     let mut out = AxisLayout::default();
     for (i, &(day, _)) in items.iter().enumerate() {
@@ -499,7 +545,7 @@ pub fn layout(items: &[(i32, f32)], p: &LayoutParams) -> AxisLayout {
             let prev_bottom = prev_top + prev_h;
             let days = (day - prev_day).abs();
             let proportional = prev_top + days as f32 * p.px_per_day;
-            if days >= p.break_min_days && proportional - prev_bottom > p.max_empty {
+            if proportional - prev_bottom > p.max_empty && p.may_break(days) {
                 let bottom = prev_bottom + p.break_height;
                 out.breaks.push(AxisBreak {
                     after: i - 1,
@@ -550,6 +596,15 @@ mod tests {
     /// `n` event days, `every` days apart, ending today-ish.
     fn every(n: i32, every: i32) -> Vec<i32> {
         (0..n).map(|i| 20_000 + i * every).collect()
+    }
+
+    /// The UI's collapsed heights per density (`ui::series_overview::timeline`).
+    fn ref_for(d: Density) -> f32 {
+        match d {
+            Density::Detailed => 148.0,
+            Density::Normal => 78.0,
+            Density::Compact => 22.0,
+        }
     }
 
     fn lay(days: &[i32], h: f32) -> AxisLayout {
@@ -634,6 +689,57 @@ mod tests {
         assert_eq!(b.after, 4, "between the oldest follow-up and the old study");
         assert_eq!(b.days, 4 * 365);
         assert!(l.height < 2000.0, "the pause costs no screens: {}", l.height);
+    }
+
+    /// A real history: two planning CTs in 2018, then 3.8 years of nothing
+    /// before a dense run of follow-ups (16 studies, images only).
+    #[test]
+    fn a_retreatment_after_years_gets_a_break() {
+        let dates = [
+            20240526, 20240416, 20240119, 20240119, 20231201, 20231128, 20230906, 20230905,
+            20230622, 20230313, 20230313, 20230210, 20220923, 20220923, 20181212, 20181212,
+        ];
+        let days: Vec<i32> = dates.iter().map(|&d| day(d)).collect();
+        let density = auto_density(&days);
+        assert_eq!(density, Density::Compact);
+        let l = lay(&days, 22.0);
+        assert_eq!(l.breaks.len(), 1, "{l:?}");
+        assert_eq!(l.breaks[0].after, 13);
+    }
+
+    /// The same pause with only a few studies on screen. The old rule measured
+    /// it against a median that the pause itself dominated, so it was never cut
+    /// and became ~700 px of empty axis.
+    #[test]
+    fn a_long_pause_is_cut_even_among_few_studies() {
+        for dates in [
+            &[20230313, 20220923, 20181212][..],
+            &[20240526, 20230313, 20220923, 20181212][..],
+            &[20220923, 20181212][..],
+        ] {
+            let days: Vec<i32> = dates.iter().map(|&d| day(d)).collect();
+            let h = ref_for(auto_density(&days));
+            let l = lay(&days, h);
+            assert_eq!(l.breaks.len(), 1, "{dates:?}: {l:?}");
+            assert_eq!(l.breaks[0].days, day(20220923) - day(20181212));
+        }
+    }
+
+    #[test]
+    fn a_steady_rhythm_is_never_cut_at_any_pace() {
+        for step in [7, 30, 91, 365, 730] {
+            for n in [2, 3, 6, 25] {
+                let days = every(n, step);
+                let h = ref_for(auto_density(&days));
+                assert!(lay(&days, h).breaks.is_empty(), "step {step}, n {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_pause_does_not_set_the_scale() {
+        let days = [day(20230313), day(20220923), day(20181212)];
+        assert_eq!(typical_gap(&days), Some(171.0), "the 3.8 y pause is left out");
     }
 
     #[test]
