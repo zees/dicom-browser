@@ -300,107 +300,19 @@ pub fn resolve_density(scale: TimelineScale, days: &[i32]) -> Density {
     }
 }
 
-/// Spacing of the axis ticks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TickUnit {
-    Day,
-    Week,
-    Month,
-    Quarter,
-    Year,
-}
-
-impl TickUnit {
-    pub fn label(self) -> &'static str {
-        match self {
-            TickUnit::Day => "days",
-            TickUnit::Week => "weeks",
-            TickUnit::Month => "months",
-            TickUnit::Quarter => "quarters",
-            TickUnit::Year => "years",
-        }
-    }
-}
-
-pub fn tick_unit(days: &[i32]) -> TickUnit {
-    match span(days) {
-        s if s <= 21 => TickUnit::Day,
-        s if s <= 122 => TickUnit::Week,
-        s if s <= 2 * DAYS_PER_YEAR + 1 => TickUnit::Month,
-        s if s <= 6 * DAYS_PER_YEAR + 2 => TickUnit::Quarter,
-        _ => TickUnit::Year,
-    }
-}
-
-/// One axis tick.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Tick {
-    pub day: i32,
-    pub label: String,
-    /// 1 January: labelled with the year and drawn heavier, whatever the unit.
-    pub year_start: bool,
-}
-
-/// The ticks of `unit` on `lo..=hi` (days), ascending. 1 January is always a
-/// tick, labelled with the year.
-pub fn ticks(lo: i32, hi: i32, unit: TickUnit) -> Vec<Tick> {
-    let (lo, hi) = (lo.min(hi), lo.max(hi));
-    let mut out = Vec::new();
-    let mut push = |date: NaiveDate| {
-        let day = (date - epoch()).num_days() as i32;
-        if day < lo || day > hi {
-            return;
-        }
-        let year_start = date.month() == 1 && date.day() == 1;
-        let label = if year_start {
-            date.year().to_string()
-        } else {
-            match unit {
-                TickUnit::Day | TickUnit::Week => date.format("%d.%m.").to_string(),
-                _ => date.format("%b").to_string(),
-            }
-        };
-        if out.last().is_none_or(|t: &Tick| t.day != day) {
-            out.push(Tick {
-                day,
-                label,
-                year_start,
-            });
-        }
-    };
-    let (start, end) = (date_of(lo), date_of(hi));
-    match unit {
-        TickUnit::Day | TickUnit::Week => {
-            let mut d = start;
-            while d <= end {
-                let on_grid = unit == TickUnit::Day || d.weekday() == chrono::Weekday::Mon;
-                if on_grid || (d.month() == 1 && d.day() == 1) {
-                    push(d);
-                }
-                d += Duration::days(1);
-            }
-        }
-        TickUnit::Month | TickUnit::Quarter | TickUnit::Year => {
-            let step = match unit {
-                TickUnit::Month => 1,
-                TickUnit::Quarter => 3,
-                _ => 12,
-            };
-            let (mut y, mut m) = (start.year(), 1);
-            while let Some(d) = NaiveDate::from_ymd_opt(y, m, 1) {
-                if d > end {
-                    break;
-                }
-                push(d);
-                m += step;
-                if m > 12 {
-                    m -= 12;
-                    y += 1;
-                }
-            }
-        }
-    }
-    out
+/// The New Years strictly between `a` and `b` (days, either order), as
+/// `(day, year)`, ascending — the only ticks the axis draws. Every entry
+/// carries its own date and every gap is labelled with its length, so day,
+/// week or month ticks would only label empty axis; a year change is what the
+/// entries' dates do not make obvious at a glance.
+pub fn year_starts(a: i32, b: i32) -> Vec<(i32, i32)> {
+    let (lo, hi) = (a.min(b), a.max(b));
+    (date_of(lo).year() + 1..=date_of(hi).year())
+        .filter_map(|y| {
+            NaiveDate::from_ymd_opt(y, 1, 1).map(|d| ((d - epoch()).num_days() as i32, y))
+        })
+        .filter(|&(day, _)| day > lo && day < hi)
+        .collect()
 }
 
 /// The non-zero gaps between consecutive distinct days, ascending.
@@ -663,7 +575,6 @@ mod tests {
     fn a_few_recent_studies_get_the_detailed_scale_without_breaks() {
         let days = vec![day(20261001), day(20261006), day(20261026)];
         assert_eq!(auto_density(&days), Density::Detailed);
-        assert_eq!(tick_unit(&days), TickUnit::Week);
         assert!(lay(&days, 146.0).breaks.is_empty());
     }
 
@@ -671,7 +582,6 @@ mod tests {
     fn years_of_quarterly_follow_ups_get_the_compact_scale() {
         let days = every(24, 91);
         assert_eq!(auto_density(&days), Density::Compact);
-        assert_eq!(tick_unit(&days), TickUnit::Quarter);
         let l = lay(&days, 22.0);
         assert!(l.breaks.is_empty(), "a steady rhythm is never cut");
         // Proportional: every step is the same.
@@ -855,19 +765,19 @@ mod tests {
     }
 
     #[test]
-    fn ticks_follow_the_unit_and_always_mark_new_year() {
-        let t = ticks(day(20251215), day(20260215), TickUnit::Month);
-        let labels: Vec<&str> = t.iter().map(|t| t.label.as_str()).collect();
-        assert_eq!(labels, ["2026", "Feb"]);
-        assert!(t[0].year_start);
-
-        let t = ticks(day(20251229), day(20260112), TickUnit::Week);
-        let labels: Vec<&str> = t.iter().map(|t| t.label.as_str()).collect();
-        // Mondays plus 1 January.
-        assert_eq!(labels, ["29.12.", "2026", "05.01.", "12.01."]);
-
-        let t = ticks(day(20200301), day(20240301), TickUnit::Year);
-        assert_eq!(t.len(), 4);
-        assert!(t.iter().all(|t| t.year_start));
+    fn only_new_year_is_ticked() {
+        // Weeks apart within one year: nothing between the two entries.
+        assert!(year_starts(day(20261006), day(20260814)).is_empty());
+        assert_eq!(
+            year_starts(day(20260215), day(20251215)),
+            [(day(20260101), 2026)]
+        );
+        let years: Vec<i32> = year_starts(day(20200301), day(20240301))
+            .iter()
+            .map(|t| t.1)
+            .collect();
+        assert_eq!(years, [2021, 2022, 2023, 2024]);
+        // An entry on 1 January carries the date itself.
+        assert!(year_starts(day(20260101), day(20251201)).is_empty());
     }
 }

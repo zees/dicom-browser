@@ -2,17 +2,18 @@
 //! vertical time axis, newest on top, with the patient's RT bundles as markers.
 //!
 //! The layout is `model::timeline`; this module only paints it. The scale is
-//! the data's own: few studies close together are drawn expanded on a day or
-//! week axis, years of follow-ups as one line each on a quarter or year axis,
-//! and a long pause is cut short by an axis break. An expanded study is the ☰
+//! the data's own: few studies close together are drawn expanded on a roomy
+//! axis, years of follow-ups as one line each on a dense one, and a long pause
+//! is cut short by an axis break. Only New Year is ticked: every entry shows
+//! its date and every gap its length. An expanded study is the ☰
 //! list's rows, so its series click, double-click and ⋮ exactly like a row.
 
 use egui::{Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use crate::model::timeline::{
-    AxisLayout, Density, ItemKind, LayoutParams, TickUnit, TimelineEvent, TimelineItem,
-    TimelineMarker, auto_density, build_events, build_markers, format_day, format_gap, layout,
-    merge_items, resolve_density, tick_unit, ticks,
+    AxisLayout, Density, ItemKind, LayoutParams, TimelineEvent, TimelineItem, TimelineMarker,
+    auto_density, build_events, build_markers, format_day, format_gap, layout, merge_items,
+    resolve_density, year_starts,
 };
 use crate::model::{RtBundle, RtBundleState, SeriesOverviewState, SeriesPreviewRow};
 use crate::ui::overview_common::{
@@ -84,15 +85,10 @@ fn event_days(events: &[TimelineEvent]) -> Vec<i32> {
     events.iter().filter_map(|e| e.when.map(|w| w.0)).collect()
 }
 
-/// What Auto would choose for the rows on screen: `Normal · months`.
+/// What Auto would choose for the rows on screen: `Normal`.
 pub(super) fn scale_summary(state: &SeriesOverviewState) -> String {
     let events = build_events(&state.rows, &visible_rows(state));
-    let days = event_days(&events);
-    format!(
-        "{} · {}",
-        auto_density(&days).label(),
-        tick_unit(&days).label()
-    )
+    auto_density(&event_days(&events)).label().to_owned()
 }
 
 pub(super) fn show_timeline_view(
@@ -114,7 +110,6 @@ pub(super) fn show_timeline_view(
         days = markers.iter().map(|m| m.day).collect();
     }
     let density = resolve_density(state.timeline_scale, &days);
-    let unit = tick_unit(&days);
     let items = merge_items(&events, &markers, state.view.descending);
 
     let shape = |ev: &TimelineEvent| {
@@ -147,7 +142,7 @@ pub(super) fn show_timeline_view(
     if !items.is_empty() {
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, lay.height + 4.0), Sense::hover());
-        paint_axis(ui, rect, &items, &sizes, &lay, unit);
+        paint_axis(ui, rect, &items, &sizes, &lay);
         for (i, item) in items.iter().enumerate() {
             let r = Rect::from_min_size(
                 Pos2::new(rect.left() + AXIS_W, rect.top() + lay.tops[i]),
@@ -218,7 +213,6 @@ fn paint_axis(
     items: &[TimelineItem],
     sizes: &[(i32, f32)],
     lay: &AxisLayout,
-    unit: TickUnit,
 ) {
     let painter = ui.painter();
     let weak = ui.visuals().weak_text_color();
@@ -227,9 +221,9 @@ fn paint_axis(
     let x = rect.left() + AXIS_X;
     let cards_x = rect.left() + AXIS_W + 6.0;
 
-    // Ticks are collected first, so year labels can claim their place before
-    // the ordinary ones are thinned around them.
-    let mut tick_ys: Vec<(f32, String, bool)> = Vec::new();
+    // Only New Year is ticked (see `year_starts`); labels too close to the
+    // one before are dropped.
+    let mut tick_ys: Vec<(f32, i32)> = Vec::new();
 
     for i in 0..items.len().saturating_sub(1) {
         let (a, b) = (anchor(rect, lay, i), anchor(rect, lay, i + 1));
@@ -262,12 +256,9 @@ fn paint_axis(
             // `model::timeline::layout`), never alongside an entry.
             let free_top = rect.top() + lay.tops[i] + sizes[i].1;
             let free = rect.top() + lay.tops[i + 1] - free_top;
-            for t in ticks(da, db, unit) {
-                if t.day == da || t.day == db {
-                    continue;
-                }
-                let f = (t.day - da) as f32 / (db - da) as f32;
-                tick_ys.push((free_top + free * f, t.label, t.year_start));
+            for (day, year) in year_starts(da, db) {
+                let f = (day - da) as f32 / (db - da) as f32;
+                tick_ys.push((free_top + free * f, year));
             }
             // The interval itself, in the same free space.
             if free >= GAP_LABEL_MIN {
@@ -283,31 +274,20 @@ fn paint_axis(
     }
 
     let mut taken: Vec<f32> = Vec::new();
-    let free = |taken: &[f32], y: f32| taken.iter().all(|t| (t - y).abs() >= 13.0);
-    for pass_years in [true, false] {
-        for (y, label, year) in &tick_ys {
-            if *year != pass_years {
-                continue;
-            }
-            let len = if *year { 8.0 } else { 4.0 };
-            painter.line_segment(
-                [Pos2::new(x - len, *y), Pos2::new(x, *y)],
-                Stroke::new(1.0, if *year { strong } else { weak }),
+    for (y, year) in tick_ys {
+        painter.line_segment(
+            [Pos2::new(x - 8.0, y), Pos2::new(x, y)],
+            Stroke::new(1.0, strong),
+        );
+        if taken.iter().all(|t| (t - y).abs() >= 13.0) {
+            taken.push(y);
+            painter.text(
+                Pos2::new(x - 11.0, y),
+                Align2::RIGHT_CENTER,
+                year.to_string(),
+                FontId::proportional(12.0),
+                strong,
             );
-            if free(&taken, *y) {
-                taken.push(*y);
-                painter.text(
-                    Pos2::new(x - len - 3.0, *y),
-                    Align2::RIGHT_CENTER,
-                    label,
-                    if *year {
-                        FontId::proportional(12.0)
-                    } else {
-                        FontId::proportional(10.5)
-                    },
-                    if *year { strong } else { weak },
-                );
-            }
         }
     }
 

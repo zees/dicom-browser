@@ -229,8 +229,13 @@ study date, RT plan and structure set dates) is already queried.
   against the *others* fixes that. The 60-day floor keeps 2–3 studies within
   a month, where "the other gaps" are just one or two numbers, on a plain
   axis.
-- **The tick unit is taken from the studies' span**, and from the markers' span
-  only when there are no dated studies.
+- **Only New Year is ticked; there is no tick unit.** Day, week, month and
+  quarter ticks labelled nothing but empty axis: every entry shows its own date,
+  and every gap is labelled with its length. Weekly ticks 17.08. … 05.10.
+  between two studies seven weeks apart were pure noise. `TickUnit`/`tick_unit`
+  are gone, and the Auto label shows only the density. The scale still comes
+  from the studies' span, and from the markers' span only when there are no
+  dated studies.
 - **Markers are entries in the card column** (a single coloured line: kind ·
   label · date), each with a ◆ on the axis. They are not labels squeezed into
   the axis column. Their menu offers only "Open" (double-click). The full
