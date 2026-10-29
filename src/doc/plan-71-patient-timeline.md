@@ -202,14 +202,20 @@ study date, RT plan and structure set dates) is already queried.
 
 ## Implementation notes (deviations from the design above)
 
-- **There are no leader lines; the axis stretches instead.** An event that has
-  to be pushed down moves the axis with it: each step between two consecutive
-  entries is linear, but a crowded step gets more pixels. As a result every
-  entry's dot sits exactly at its date. A burst of studies therefore no longer
-  pulls later cards away from their dates. Tick positions are interpolated per
-  step, so uneven tick spacing shows where the axis was stretched.
-- **Scale target:** a typical gap spans **2×** (not 1.5×) a collapsed event's
-  height, which leaves room under each card for the interval label.
+- **There are no leader lines, and time runs only between entries.** An entry
+  stands for one moment, so its height is not time: each gap is
+  `Δdays × px_per_day` measured from the upper entry's *bottom* to the next
+  entry's top (at least `gap`), and ticks are interpolated in that free space
+  only. The first version measured top to top and only kept entries from
+  overlapping. A study expanded to 15 series then had the weeks to the next
+  study (e.g. Monday ticks for all of September) painted beside its own rows,
+  and the next study sat just 6 px below it.
+- **Scale target:** a typical gap leaves about **one** collapsed event's height
+  of free space (top to top about 2×), room for the interval label and ticks.
+- **Entries draw with `item_spacing.y = 0`, clipped to their slot.** egui's
+  default 3 px item spacing after the header and every row made an expanded
+  study 3·n + 1 px taller than `shape_height`, so a long one overlapped the
+  entry below it.
 - **Break rule:** a gap becomes a break when it is at least 60 days and at
   least 4× the median of the *other* gaps between studies (or there is no
   other gap), **and** it would leave more than max(3 × reference height,

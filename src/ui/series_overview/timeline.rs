@@ -258,16 +258,18 @@ fn paint_axis(
         }
         painter.line_segment([Pos2::new(x, a), Pos2::new(x, b)], line);
         if da != db {
+            // Time runs only in the free space between the two entries (see
+            // `model::timeline::layout`), never alongside an entry.
+            let free_top = rect.top() + lay.tops[i] + sizes[i].1;
+            let free = rect.top() + lay.tops[i + 1] - free_top;
             for t in ticks(da, db, unit) {
                 if t.day == da || t.day == db {
                     continue;
                 }
                 let f = (t.day - da) as f32 / (db - da) as f32;
-                tick_ys.push((a + (b - a) * f, t.label, t.year_start));
+                tick_ys.push((free_top + free * f, t.label, t.year_start));
             }
-            // The interval itself, in the free space under the upper entry.
-            let free_top = rect.top() + lay.tops[i] + sizes[i].1;
-            let free = rect.top() + lay.tops[i + 1] - free_top;
+            // The interval itself, in the same free space.
             if free >= GAP_LABEL_MIN {
                 painter.text(
                     Pos2::new(cards_x, free_top + free / 2.0),
@@ -380,6 +382,11 @@ fn show_event(
             .id_salt(("series_timeline_event", &ev.study_uid)),
     );
     let ui = &mut child;
+    // `shape_height` counts every pixel itself: egui's item spacing would add
+    // 3 px per row and push a long study into the entry below it. The clip
+    // keeps any remaining mismatch inside the entry's own slot.
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ui.set_clip_rect(r.intersect(ui.clip_rect()));
     let rows: Vec<&SeriesPreviewRow> = ev.rows.iter().map(|&i| &state.rows[i]).collect();
     let expanded = shape == Shape::Rows;
 

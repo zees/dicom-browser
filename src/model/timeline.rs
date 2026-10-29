@@ -11,10 +11,10 @@
 //! `SeriesOverviewState::rows` built from the frame's `shown` list, and markers
 //! indices into `RtBundleState::bundles`; neither model is reordered.
 //!
-//! The axis is piecewise linear: between two consecutive items time runs
-//! proportionally, but an item never overlaps the one before it, so where cards
-//! crowd the axis stretches locally instead of the cards drifting away from
-//! their dates. Every item's top therefore sits exactly at its date.
+//! An item stands for one moment, so time does not run alongside it: it runs
+//! only in the free space *between* items, proportionally to the days there.
+//! A tall expanded study therefore never has other dates painted beside it,
+//! and every gap gets room in proportion to its length.
 
 use chrono::{Datelike, Duration, NaiveDate};
 
@@ -482,12 +482,13 @@ pub const MIN_PX_PER_DAY: f32 = 0.5;
 pub const MAX_PX_PER_DAY: f32 = 40.0;
 
 impl LayoutParams {
-    /// Scale the axis so a typical gap between events spans about twice a
-    /// collapsed event's height (`ref_height`): enough room under each card for
-    /// an interval label, without stretching a quarterly rhythm across screens.
+    /// Scale the axis so a typical gap between events leaves about a collapsed
+    /// event's height (`ref_height`) of free space under it: enough room for an
+    /// interval label and ticks, without stretching a quarterly rhythm across
+    /// screens.
     pub fn new(event_days: &[i32], ref_height: f32) -> Self {
         let px_per_day = typical_gap(event_days).map_or(MAX_PX_PER_DAY, |g| {
-            (2.0 * ref_height / g).clamp(MIN_PX_PER_DAY, MAX_PX_PER_DAY)
+            (ref_height / g).clamp(MIN_PX_PER_DAY, MAX_PX_PER_DAY)
         });
         Self {
             px_per_day,
@@ -530,8 +531,8 @@ impl AxisLayout {
 
 /// Place `(day, height)` items, already in display order, down the axis.
 ///
-/// Each item sits `|Δdays| × px_per_day` below the one before it, but never
-/// closer than `gap` below its bottom (the axis stretches there), and a gap
+/// Each item sits `|Δdays| × px_per_day` below the *bottom* of the one before
+/// it — time runs only between items — but never closer than `gap`, and a gap
 /// that stands out from the rhythm ([`LayoutParams::may_break`]) and would
 /// leave more than `max_empty` of nothing becomes a fixed-height break.
 pub fn layout(items: &[(i32, f32)], p: &LayoutParams) -> AxisLayout {
@@ -541,11 +542,10 @@ pub fn layout(items: &[(i32, f32)], p: &LayoutParams) -> AxisLayout {
             0.0
         } else {
             let (prev_day, prev_h) = items[i - 1];
-            let prev_top = out.tops[i - 1];
-            let prev_bottom = prev_top + prev_h;
+            let prev_bottom = out.tops[i - 1] + prev_h;
             let days = (day - prev_day).abs();
-            let proportional = prev_top + days as f32 * p.px_per_day;
-            if proportional - prev_bottom > p.max_empty && p.may_break(days) {
+            let empty = days as f32 * p.px_per_day;
+            if empty > p.max_empty && p.may_break(days) {
                 let bottom = prev_bottom + p.break_height;
                 out.breaks.push(AxisBreak {
                     after: i - 1,
@@ -555,7 +555,7 @@ pub fn layout(items: &[(i32, f32)], p: &LayoutParams) -> AxisLayout {
                 });
                 bottom
             } else {
-                proportional.max(prev_bottom + p.gap)
+                prev_bottom + empty.max(p.gap)
             }
         };
         out.tops.push(top);
@@ -748,6 +748,25 @@ mod tests {
         let l = layout(&[(100, 50.0), (0, 50.0), (0, 50.0)], &p);
         assert!(l.tops[2] >= l.tops[1] + 50.0 + p.gap);
         assert!(l.tops.windows(2).all(|w| w[1] > w[0]));
+    }
+
+    /// A study expanded to many series must not eat the gap below it: the
+    /// weeks to the next study run after its bottom, not alongside it.
+    #[test]
+    fn a_tall_entry_does_not_swallow_the_gap_below_it() {
+        let days = [day(20261006), day(20250814)];
+        let p = LayoutParams::new(&days, 148.0);
+        let tall = 22.0 + 15.0 * 62.0;
+        let l = layout(&[(days[0], tall), (days[1], 148.0)], &p);
+        let free = l.tops[1] - tall;
+        let want = (days[0] - days[1]) as f32 * p.px_per_day;
+        assert!((free - want).abs() < 0.01, "free {free}, want {want}");
+
+        let days = [day(20261006), day(20260814)];
+        let p = LayoutParams::new(&days, 148.0);
+        let l = layout(&[(days[0], tall), (days[1], 148.0)], &p);
+        assert!(l.breaks.is_empty());
+        assert!(l.tops[1] - tall >= 140.0, "room for ticks: {l:?}");
     }
 
     #[test]
