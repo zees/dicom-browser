@@ -227,6 +227,11 @@ study date, RT plan and structure set dates) is already queried.
 - **The mini thumbnails** in a collapsed strip support click and double-click
   but have no ⋮ menu. A "+k" slot expands the study.
 - **`TimelineScale` is `Auto | Fixed(Density)`.**
+- **Folding a study yourself always goes down to the header line.** The density
+  only sets how an untouched study starts: Detailed starts with rows, Normal
+  with the strip, Compact with the line. Folding from rows back to the strip
+  kept the thumbnails and most of the height, so the click barely seemed to do
+  anything.
 
 ## Not in scope
 

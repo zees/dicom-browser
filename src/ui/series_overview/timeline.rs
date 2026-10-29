@@ -51,12 +51,15 @@ enum Shape {
     Rows,
 }
 
+/// The density decides how an untouched study starts out; the user's own
+/// toggle is two-state, unfolded rows or the bare header line. Collapsing to
+/// the thumbnail strip would keep most of the entry's height, so the click
+/// would barely seem to do anything.
 fn shape_of(density: Density, toggled: Option<bool>) -> Shape {
-    let expanded = toggled.unwrap_or(density == Density::Detailed);
-    match (expanded, density) {
-        (true, _) => Shape::Rows,
-        (false, Density::Compact) => Shape::Line,
-        (false, _) => Shape::Strip,
+    match (toggled, density) {
+        (Some(true), _) | (None, Density::Detailed) => Shape::Rows,
+        (Some(false), _) | (None, Density::Compact) => Shape::Line,
+        (None, Density::Normal) => Shape::Strip,
     }
 }
 
@@ -589,9 +592,11 @@ mod tests {
     #[test]
     fn detailed_events_start_expanded_and_a_toggle_wins() {
         assert!(shape_of(Density::Detailed, None) == Shape::Rows);
-        assert!(shape_of(Density::Detailed, Some(false)) == Shape::Strip);
+        assert!(shape_of(Density::Detailed, Some(false)) == Shape::Line);
         assert!(shape_of(Density::Compact, None) == Shape::Line);
         assert!(shape_of(Density::Compact, Some(true)) == Shape::Rows);
         assert!(shape_of(Density::Normal, None) == Shape::Strip);
+        // Collapsing really collapses, whatever the density started with.
+        assert!(shape_of(Density::Normal, Some(false)) == Shape::Line);
     }
 }
