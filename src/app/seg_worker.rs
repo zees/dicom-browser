@@ -39,6 +39,8 @@ const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
 const TAG_BITS_ALLOCATED: Tag = Tag(0x0028, 0x0100);
 const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
 
+const TS_RLE_LOSSLESS: &str = "1.2.840.10008.1.2.5";
+
 const TAG_SEGMENTATION_TYPE: Tag = Tag(0x0062, 0x0001);
 const TAG_SEGMENT_SEQ: Tag = Tag(0x0062, 0x0002);
 const TAG_SEGMENT_NUMBER: Tag = Tag(0x0062, 0x0004);
@@ -262,16 +264,8 @@ pub(super) fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegIn
     }
 
     // Pixel data (bit-packed binary, or 1 byte/pixel fractional).
-    let px = obj
-        .element_opt(TAG_PIXEL_DATA)
-        .ok()
-        .flatten()
-        .ok_or("missing PixelData")?
-        .to_bytes()
-        .map_err(|e| format!("read PixelData: {e}"))?
-        .to_vec();
-
     let frame_len = rows * cols;
+    let px = seg_pixel_bytes(obj, frame_len, nframes, fractional)?;
 
     // Collect per-frame geometry + segment assignment.
     struct FrameInfo {
@@ -399,6 +393,104 @@ pub(super) fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegIn
         series_description: prim_str(obj, TAG_SERIES_DESCRIPTION),
         frame_of_reference_uid: prim_str(obj, TAG_FRAME_OF_REFERENCE_UID),
     })
+}
+
+// ── Pixel data ───────────────────────────────────────────────────────────────
+
+/// The SEG's Pixel Data in native layout: BINARY frames bit-packed back to
+/// back (LSB first, a frame need not start on a byte boundary), FRACTIONAL one
+/// byte per pixel. Encapsulated data is decoded: RLE Lossless here, since its
+/// frames are each padded to whole bytes, anything else by dicom-pixeldata.
+fn seg_pixel_bytes(
+    obj: &DefaultDicomObject,
+    frame_len: usize,
+    nframes: usize,
+    fractional: bool,
+) -> Result<Vec<u8>, String> {
+    let elem = obj
+        .element_opt(TAG_PIXEL_DATA)
+        .ok()
+        .flatten()
+        .ok_or("missing PixelData")?;
+    let Some(fragments) = elem.value().fragments() else {
+        return elem
+            .to_bytes()
+            .map(|b| b.into_owned())
+            .map_err(|e| format!("read PixelData: {e}"));
+    };
+    let ts = obj.meta().transfer_syntax().trim_end_matches('\0').trim();
+    if ts != TS_RLE_LOSSLESS {
+        use dicom_pixeldata::PixelDecoder as _;
+        return obj
+            .decode_pixel_data()
+            .map(|d| d.data().to_vec())
+            .map_err(|e| format!("decode PixelData ({ts}): {e}"));
+    }
+    if fragments.len() < nframes {
+        warn!(
+            "SEG: {} RLE fragments for {nframes} frames — missing frames stay empty",
+            fragments.len()
+        );
+    }
+    let frame_bytes = if fractional {
+        frame_len
+    } else {
+        frame_len.div_ceil(8)
+    };
+    let mut out = vec![
+        0u8;
+        if fractional {
+            frame_len * nframes
+        } else {
+            (frame_len * nframes).div_ceil(8)
+        }
+    ];
+    for (f, frag) in fragments.iter().take(nframes).enumerate() {
+        let frame = decode_rle_frame(frag, frame_bytes).map_err(|e| format!("frame {f}: {e}"))?;
+        if fractional || frame_len.is_multiple_of(8) {
+            out[f * frame_bytes..][..frame_bytes].copy_from_slice(&frame);
+        } else {
+            for p in 0..frame_len {
+                if (frame[p >> 3] >> (p & 7)) & 1 == 1 {
+                    let bit = f * frame_len + p;
+                    out[bit >> 3] |= 1 << (bit & 7);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Decode one RLE Lossless frame (PS3.5 Annex G) holding a single segment —
+/// the case for 1- and 8-bit single-sample SEG frames — to exactly `len`
+/// bytes (a short segment is zero-padded, an overlong one truncated).
+fn decode_rle_frame(frag: &[u8], len: usize) -> Result<Vec<u8>, String> {
+    let u32_at = |o: usize| {
+        frag.get(o..o + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+    let segments = u32_at(0).ok_or("RLE header truncated")?;
+    if segments != 1 {
+        return Err(format!("RLE frame has {segments} segments, expected 1"));
+    }
+    let mut i = u32_at(4).ok_or("RLE header truncated")?;
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len && i < frag.len() {
+        let n = frag[i] as i8;
+        i += 1;
+        if n >= 0 {
+            let end = (i + n as usize + 1).min(frag.len());
+            out.extend_from_slice(&frag[i..end]);
+            i = end;
+        } else if n != -128 {
+            if let Some(&b) = frag.get(i) {
+                out.extend(std::iter::repeat_n(b, (1 - n as isize) as usize));
+            }
+            i += 1;
+        }
+    }
+    out.resize(len, 0);
+    Ok(out)
 }
 
 // ── Patient-axis-aligned voxel placement ─────────────────────────────────────
@@ -598,18 +690,26 @@ fn parse_source_series(obj: &DefaultDicomObject, seg_study_uid: &str) -> Vec<Sou
 }
 
 /// True for standard image storage SOP classes (CT/MR/PT/…), false for RT
-/// objects (RTSTRUCT/RTPLAN/RTDOSE), SEG, SR, etc.
+/// objects (RTSTRUCT/RTPLAN/RTDOSE), SEG, Raw Data, registrations, SR/KOS,
+/// presentation states, etc.
 pub(super) fn is_image_sop_class(uid: &str) -> bool {
-    const NON_IMAGE: [&str; 7] = [
-        "1.2.840.10008.5.1.4.1.1.481.3", // RT Structure Set
-        "1.2.840.10008.5.1.4.1.1.481.5", // RT Plan
-        "1.2.840.10008.5.1.4.1.1.481.8", // RT Ion Plan
-        "1.2.840.10008.5.1.4.1.1.481.2", // RT Dose
-        "1.2.840.10008.5.1.4.1.1.481.1", // RT Image
-        "1.2.840.10008.5.1.4.1.1.66.4",  // Segmentation
-        "1.2.840.10008.5.1.4.1.1.11.1",  // Grayscale Softcopy Presentation State
+    const NON_IMAGE: [&str; 6] = [
+        "1.2.840.10008.5.1.4.1.1.66",   // Raw Data (vendor payloads, no pixels)
+        "1.2.840.10008.5.1.4.1.1.66.1", // Spatial Registration
+        "1.2.840.10008.5.1.4.1.1.66.2", // Spatial Fiducials
+        "1.2.840.10008.5.1.4.1.1.66.3", // Deformable Spatial Registration
+        "1.2.840.10008.5.1.4.1.1.66.4", // Segmentation
+        "1.2.840.10008.5.1.4.1.1.67",   // Real World Value Mapping
     ];
-    uid.starts_with("1.2.840.10008.5.1.4.1.1.") && !NON_IMAGE.contains(&uid)
+    const NON_IMAGE_FAMILIES: [&str; 4] = [
+        "1.2.840.10008.5.1.4.1.1.11.",  // Presentation States
+        "1.2.840.10008.5.1.4.1.1.88.",  // Structured Reports, KOS
+        "1.2.840.10008.5.1.4.1.1.104.", // Encapsulated documents
+        "1.2.840.10008.5.1.4.1.1.481.", // RT objects (RT Image included: not a stack)
+    ];
+    uid.starts_with("1.2.840.10008.5.1.4.1.1.")
+        && !NON_IMAGE.contains(&uid)
+        && !NON_IMAGE_FAMILIES.iter().any(|f| uid.starts_with(f))
 }
 
 // ── Source volume resolution ─────────────────────────────────────────────────────
@@ -951,6 +1051,34 @@ fn cielab_to_rgb(l16: u16, a16: u16, b16: u16) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A one-segment RLE frame: 64-byte header, then `body`.
+    fn rle_frame(body: &[u8]) -> Vec<u8> {
+        let mut f = vec![0u8; 64];
+        f[0..4].copy_from_slice(&1u32.to_le_bytes());
+        f[4..8].copy_from_slice(&64u32.to_le_bytes());
+        f.extend_from_slice(body);
+        f
+    }
+
+    #[test]
+    fn rle_frame_decodes_literal_and_replicate_runs() {
+        // 2 literal bytes, then 0xAA ×4, then a no-op (-128), then 1 literal.
+        let frag = rle_frame(&[1, 0x01, 0x02, (-3i8) as u8, 0xAA, 0x80, 0, 0x07]);
+        assert_eq!(
+            decode_rle_frame(&frag, 7).unwrap(),
+            vec![0x01, 0x02, 0xAA, 0xAA, 0xAA, 0xAA, 0x07]
+        );
+        // Short data is zero-padded to the frame length.
+        assert_eq!(decode_rle_frame(&frag, 9).unwrap()[7..], [0, 0]);
+    }
+
+    #[test]
+    fn rle_frame_rejects_multi_segment_frames() {
+        let mut frag = rle_frame(&[]);
+        frag[0..4].copy_from_slice(&2u32.to_le_bytes());
+        assert!(decode_rle_frame(&frag, 4).is_err());
+    }
 
     #[test]
     fn cielab_white_is_white() {

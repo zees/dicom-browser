@@ -101,8 +101,7 @@ fn classify(sop_class_uid: &str) -> RefKind {
         // Deformable registration cannot be expressed as a single 4×4 matrix — skip.
         SOP_REG_DEFORMABLE => RefKind::Skip,
         // A nested KOS is expanded during reference collection, never loaded
-        // directly; guard here too since `is_image_sop_class` would otherwise
-        // treat the KOS storage class as an image.
+        // directly.
         SOP_KOS => RefKind::Skip,
         other if is_image_sop_class(other) => RefKind::Image,
         _ => RefKind::Skip,
@@ -1151,9 +1150,30 @@ mod tests {
 
     #[test]
     fn nested_kos_is_not_classified_as_image() {
-        // Regression: the KOS storage class matches `is_image_sop_class`, so it
-        // must be special-cased to Skip rather than decoded as an image.
         assert!(matches!(classify(SOP_KOS), RefKind::Skip));
+    }
+
+    /// Regression: vendor Raw Data objects (no pixels, often sharing the
+    /// dose's frame of reference) became one-instance image sets and could be
+    /// picked as a baseline's canvas.
+    #[test]
+    fn raw_data_and_presentation_states_are_not_images() {
+        assert!(matches!(
+            classify("1.2.840.10008.5.1.4.1.1.66"),
+            RefKind::Skip
+        ));
+        assert!(matches!(
+            classify("1.2.840.10008.5.1.4.1.1.11.2"),
+            RefKind::Skip
+        ));
+        assert!(matches!(
+            classify("1.2.840.10008.5.1.4.1.1.88.33"),
+            RefKind::Skip
+        ));
+        assert!(matches!(
+            classify("1.2.840.10008.5.1.4.1.1.4"),
+            RefKind::Image
+        ));
     }
 
     /// Plan-73: a Parametric Map is never an image set — a dose series with
