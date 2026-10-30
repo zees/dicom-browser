@@ -20,6 +20,7 @@ pub(crate) mod folder_watch;
 mod for_graph;
 mod frame_decode;
 mod instance_title;
+mod kos_refs;
 mod kos_worker;
 mod local_files;
 mod navigation;

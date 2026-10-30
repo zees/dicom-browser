@@ -90,6 +90,9 @@ impl MprViewer {
     /// Modal-style dialog for choosing which RT Dose(s) to display. One
     /// selection is shown directly; several are shown as a voxel-wise sum.
     pub(super) fn show_dose_selection_dialog(&mut self, ctx: &egui::Context) {
+        // A dose-baseline tab (plan-73) places doses from other frames of
+        // reference through its registrations; one none reaches cannot be shown.
+        let placement = self.dose_placement.clone();
         let Some(sel) = self.rt_dose_selection.as_mut() else {
             return;
         };
@@ -165,7 +168,25 @@ impl MprViewer {
                     .max_height(260.0)
                     .show(ui, |ui| {
                         for &i in &order {
-                            let label = sel.available[i].selection_label();
+                            let dose = &sel.available[i];
+                            let frame = placement
+                                .as_deref()
+                                .map(|p| p.frame_of(&dose.frame_of_reference_uid));
+                            let mut label = dose.selection_label();
+                            match frame {
+                                Some(crate::model::DoseFrame::Registered(_)) => {
+                                    label.push_str(" (registered)");
+                                }
+                                Some(crate::model::DoseFrame::Unregistered) => {
+                                    staged[i] = false;
+                                    ui.add_enabled(false, egui::Checkbox::new(&mut staged[i], label))
+                                        .on_disabled_hover_text(
+                                            "Its frame of reference is not registered to the                                              image, so it cannot be placed on it.",
+                                        );
+                                    continue;
+                                }
+                                _ => {}
+                            }
                             ui.checkbox(&mut staged[i], label);
                         }
                     });

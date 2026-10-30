@@ -6,8 +6,8 @@ use crate::backend::RetrieveRef;
 use std::sync::Arc;
 
 use crate::model::{
-    DoseGrid, RoiSummary, RtDoseInfo, RtImageRef, RtObjectDetail, RtPlanInfo, RtStructDetail,
-    RtStructInfo,
+    DoseEncoding, DoseGrid, KosInfo, KosRefInfo, RoiSummary, RtDoseInfo, RtImageRef,
+    RtObjectDetail, RtPlanInfo, RtStructDetail, RtStructInfo,
 };
 
 use super::{DetailRow, PreviewBlob, QueryVerdict, RtBundleCache, RtKind};
@@ -90,6 +90,8 @@ fn dose(sop: &str, extent: Option<([f32; 3], [f32; 3])>, beam: Option<i32>) -> R
         extent_mm: extent,
         grid: None,
         dose_units: String::new(),
+        encoding: crate::model::DoseEncoding::RtDose,
+        content_label: String::new(),
     }
 }
 
@@ -308,6 +310,105 @@ fn dose_grid_and_units_round_trip() {
     assert_eq!(scope.doses["D1"].grid, d.grid);
     assert_eq!(scope.doses["D1"].dose_units, "GY");
     assert_eq!(scope.doses["D2"].grid, None, "unknown grid stays unknown");
+}
+
+/// A dose Parametric Map keeps its encoding and Content Label (plan-73).
+#[test]
+fn dose_map_encoding_and_label_round_trip() {
+    let t = tmp_cache("dosemap");
+    let mut d = dose("PM1", None, None);
+    d.encoding = DoseEncoding::ParametricMap;
+    d.content_label = "RTPLAN_DOSE".to_owned();
+    t.cache.put_doses("k", &[d, dose("D2", None, None)]);
+    let scope = t.cache.scope_rows("k", &studies());
+    assert_eq!(scope.doses["PM1"].encoding, DoseEncoding::ParametricMap);
+    assert_eq!(scope.doses["PM1"].content_label, "RTPLAN_DOSE");
+    assert_eq!(scope.doses["D2"].encoding, DoseEncoding::RtDose);
+}
+
+/// A current-generation `rt_dose` row written before the plan-73 columns
+/// existed gains them on open and reads back as the RT Dose it is — no rescan.
+#[test]
+fn an_rt_dose_row_from_before_dose_maps_reads_back_as_rt_dose() {
+    let t = tmp_cache("migrate_dose_maps");
+    let path = t.dir.join("rt_bundle_cache.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE rt_dose (
+                archive_key TEXT NOT NULL, sop_uid TEXT NOT NULL,
+                study_uid TEXT NOT NULL DEFAULT '', series_uid TEXT NOT NULL DEFAULT '',
+                sop_class_uid TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'ok',
+                fetch_error TEXT NOT NULL DEFAULT '', scan_gen INTEGER NOT NULL,
+                built_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL,
+                last_seen_at INTEGER NOT NULL,
+                dose_comment TEXT NOT NULL DEFAULT '', dose_type TEXT NOT NULL DEFAULT '',
+                dose_summation_type TEXT NOT NULL DEFAULT '',
+                ref_plan_uid TEXT NOT NULL DEFAULT '', ref_rtstruct_uid TEXT NOT NULL DEFAULT '',
+                ref_beam_number INTEGER, frame_of_reference_uid TEXT NOT NULL DEFAULT '',
+                ext_min_x REAL, ext_min_y REAL, ext_min_z REAL,
+                ext_max_x REAL, ext_max_y REAL, ext_max_z REAL,
+                grid TEXT NOT NULL DEFAULT '', dose_units TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (archive_key, sop_uid)
+            );
+            INSERT INTO rt_dose (archive_key, sop_uid, study_uid, scan_gen, built_at,
+                                 last_used_at, last_seen_at, dose_summation_type)
+            VALUES ('k', 'OLD', 'ST1', {}, 0, 0, 0, 'PLAN');",
+            super::RT_SCAN_GEN
+        ))
+        .unwrap();
+    }
+    let scope = t.cache.scope_rows("k", &studies());
+    let old = scope.doses.get("OLD").expect("the row is still served");
+    assert_eq!(old.encoding, DoseEncoding::RtDose);
+    assert_eq!(old.content_label, "");
+    assert_eq!(old.dose_summation_type, "PLAN");
+}
+
+fn kos(sop: &str) -> KosInfo {
+    KosInfo {
+        sop_uid: sop.to_owned(),
+        study_uid: "ST1".to_owned(),
+        series_uid: "SE_KO".to_owned(),
+        sop_class_uid: "1.2.840.10008.5.1.4.1.1.88.59".to_owned(),
+        title: "Clinical Baseline".to_owned(),
+        series_description: "ClinicalBaselines".to_owned(),
+        content_date: "20260512".to_owned(),
+        content_time: "104812".to_owned(),
+        instance_number: Some(2),
+        refs: vec![
+            KosRefInfo {
+                sop_uid: "PM1".to_owned(),
+                sop_class_uid: "1.2.840.10008.5.1.4.1.1.30".to_owned(),
+                study_uid: "ST1".to_owned(),
+                series_uid: "SE_RT".to_owned(),
+            },
+            KosRefInfo {
+                sop_uid: "NESTED".to_owned(),
+                sop_class_uid: "1.2.840.10008.5.1.4.1.1.88.59".to_owned(),
+                study_uid: String::new(),
+                series_uid: String::new(),
+            },
+        ],
+    }
+}
+
+/// A Key Object Selection round-trips with its references, counts as known,
+/// and goes with its study on Rescan (plan-73).
+#[test]
+fn kos_round_trip_and_rescan() {
+    let t = tmp_cache("kos");
+    let mut bare = kos("K2");
+    bare.instance_number = None;
+    bare.refs.clear();
+    t.cache.put_kos("k", &[kos("K1"), bare.clone()]);
+    let scope = t.cache.scope_rows("k", &studies());
+    assert_eq!(scope.kos["K1"], kos("K1"));
+    assert_eq!(scope.kos["K2"], bare);
+    assert!(scope.knows("K1"));
+    assert_eq!(scope.series_of("K1"), Some("SE_KO"));
+    t.cache.forget_studies("k", &studies());
+    assert!(t.cache.scope_rows("k", &studies()).kos.is_empty());
 }
 
 /// Unknown geometry is six NULLs, and must not read back as a zero box.

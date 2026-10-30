@@ -283,6 +283,9 @@ pub(super) struct ParsedRtStruct {
     /// SOP Instance UID (0008,0018) of the RTSTRUCT object — the grouping key
     /// for structures originating from this structure set.
     pub(super) sop_uid: String,
+    /// Frame of Reference UID of the first Referenced Frame of Reference
+    /// (3006,0010) item — the frame the contours are in. Empty when absent.
+    pub(super) frame_of_reference_uid: String,
 }
 
 /// Where an RT Structure Set lives in the archive.
@@ -829,12 +832,17 @@ pub(super) fn parse_rtstruct(obj: &DefaultDicomObject) -> ParsedRtStruct {
         .unwrap_or_default();
 
     let sop_uid = prim_str(obj, TAG_SOP_INSTANCE_UID);
+    let frame_of_reference_uid = sequence(obj, TAG_REF_FRAME_OF_REF_SEQ)
+        .first()
+        .map(|item| prim_str(item, Tag(0x0020, 0x0052)))
+        .unwrap_or_default();
 
     ParsedRtStruct {
         referenced_images,
         structures,
         ss_label,
         sop_uid,
+        frame_of_reference_uid,
     }
 }
 
@@ -981,10 +989,13 @@ fn parse_sampling_geometry_from_item(item_with_seq: &InMemDicomObject) -> Option
             ))
         });
 
+    // A magnitude: some scanners write a negative spacing.
     let slice_spacing = item
         .element(TAG_SPACING_BETWEEN_SLICES)
         .ok()
         .and_then(|e| e.to_float32().ok())
+        .map(f32::abs)
+        .filter(|v| v.is_finite() && *v > 0.0)
         .or_else(|| {
             item.element(TAG_SLICE_THICKNESS)
                 .ok()

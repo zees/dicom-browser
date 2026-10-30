@@ -1,6 +1,7 @@
 //! Schema creation and connection setup for the RT bundle cache.
 //!
-//! Three tables, one per info type, so every column is typed rather than a
+//! Four tables, one per info type (`rt_kos` holds the Key Object Selections a
+//! dose baseline is built from, plan-73), so every column is typed rather than a
 //! union table of mostly-NULL columns. They share an identity/bookkeeping
 //! prefix:
 //!
@@ -92,6 +93,18 @@ fn init_sql() -> String {
             ext_max_x REAL, ext_max_y REAL, ext_max_z REAL,
             grid       TEXT NOT NULL DEFAULT '',
             dose_units TEXT NOT NULL DEFAULT '',
+            encoding      TEXT NOT NULL DEFAULT '',
+            content_label TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (archive_key, sop_uid)
+        );
+        CREATE TABLE IF NOT EXISTS rt_kos (
+            {COMMON_COLS},
+            title              TEXT NOT NULL DEFAULT '',
+            series_description TEXT NOT NULL DEFAULT '',
+            content_date       TEXT NOT NULL DEFAULT '',
+            content_time       TEXT NOT NULL DEFAULT '',
+            instance_number    INTEGER,
+            refs_json          TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (archive_key, sop_uid)
         );
         CREATE TABLE IF NOT EXISTS rt_preview (
@@ -128,6 +141,8 @@ fn init_sql() -> String {
         CREATE INDEX IF NOT EXISTS idx_rt_plan_study   ON rt_plan(archive_key, study_uid);
         CREATE INDEX IF NOT EXISTS idx_rt_struct_study ON rt_struct(archive_key, study_uid);
         CREATE INDEX IF NOT EXISTS idx_rt_dose_study   ON rt_dose(archive_key, study_uid);
+        CREATE INDEX IF NOT EXISTS idx_rt_kos_study    ON rt_kos(archive_key, study_uid);
+        CREATE INDEX IF NOT EXISTS idx_rt_kos_lru      ON rt_kos(last_used_at);
         CREATE INDEX IF NOT EXISTS idx_rt_plan_lru     ON rt_plan(last_used_at);
         CREATE INDEX IF NOT EXISTS idx_rt_struct_lru   ON rt_struct(last_used_at);
         CREATE INDEX IF NOT EXISTS idx_rt_dose_lru     ON rt_dose(last_used_at);
@@ -155,6 +170,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("rt_plan", "num_tx_beams", "INTEGER"),
     ("rt_dose", "grid", "TEXT NOT NULL DEFAULT ''"),
     ("rt_dose", "dose_units", "TEXT NOT NULL DEFAULT ''"),
+    // Plan-73: rows written before these read back as RT Doses, which every
+    // one of them is — Parametric Maps were not scanned then.
+    ("rt_dose", "encoding", "TEXT NOT NULL DEFAULT ''"),
+    ("rt_dose", "content_label", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 fn add_missing_columns(conn: &Connection) {
@@ -181,11 +200,11 @@ fn add_missing_columns(conn: &Connection) {
     }
 }
 
-/// The three metadata tables, in the order [`super::read`] pairs them with its
+/// The metadata tables, in the order [`super::read`] pairs them with its
 /// column lists. `rt_preview` is deliberately **not** here: it holds blobs, has
 /// its own generation and its own row cap, and the sweeps that iterate this
 /// array would pair it with the wrong columns.
-pub(super) const TABLES: [&str; 3] = ["rt_plan", "rt_struct", "rt_dose"];
+pub(super) const TABLES: [&str; 4] = ["rt_plan", "rt_struct", "rt_dose", "rt_kos"];
 
 /// The preview table, handled explicitly wherever it needs to be.
 pub(super) const PREVIEW_TABLE: &str = "rt_preview";

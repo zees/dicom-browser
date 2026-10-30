@@ -18,8 +18,9 @@ use dicom_core::value::DataSetSequence;
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR, value::Value as DicomValue};
 use dicom_object::InMemDicomObject;
 
+use crate::app::dose_worker::{DosePmRole, dose_pm_role, pm_geometry, rwvm};
 use crate::backend::RetrieveRef;
-use crate::model::{DoseGrid, RtDoseInfo, RtPlanInfo, RtStructInfo};
+use crate::model::{DoseEncoding, DoseGrid, KosInfo, RtDoseInfo, RtPlanInfo, RtStructInfo};
 use crate::rt_bundle_cache::RtKind;
 
 // ---------------------------------------------------------------------------
@@ -63,6 +64,13 @@ const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
 const TAG_COLS: Tag = Tag(0x0028, 0x0011);
 const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
 const TAG_GRID_FRAME_OFFSET_VEC: Tag = Tag(0x3004, 0x000C);
+// Key Object Selection header (plan-73):
+const TAG_CONCEPT_NAME_CODE_SEQ: Tag = Tag(0x0040, 0xA043);
+const TAG_CODE_MEANING: Tag = Tag(0x0008, 0x0104);
+const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
+const TAG_CONTENT_DATE: Tag = Tag(0x0008, 0x0023);
+const TAG_CONTENT_TIME: Tag = Tag(0x0008, 0x0033);
+const TAG_INSTANCE_NUMBER: Tag = Tag(0x0020, 0x0013);
 
 // ---------------------------------------------------------------------------
 // Partial-read stop tags
@@ -118,6 +126,15 @@ pub(super) const TAG_STOP_RTDOSE: Tag = Tag(0x7FE0, 0x0011);
 /// the grid is then fetched later, in the background, only for the doses a
 /// card shows.
 pub(super) const TAG_STOP_RTDOSE_HEADER: Tag = Tag(0x7FE0, 0x0010);
+
+/// Parametric Map header (plan-73): through the Per-frame Functional Groups
+/// (5200,9230), which hold every frame's position — the extent. Everything
+/// else `dose_pm_info` reads comes before; the float pixels (7FE0,0008) after.
+pub(super) const TAG_STOP_PM_HEADER: Tag = Tag(0x5200, 0x9231);
+
+/// Key Object Selection: the whole document — it is small, and its references
+/// (0040,A375 / 0040,A730) are what it is read for.
+pub(super) const TAG_STOP_KOS: Tag = Tag(0x7FE0, 0x0000);
 
 // ---------------------------------------------------------------------------
 // Query keys
@@ -191,6 +208,9 @@ pub(super) fn query_keys(kind: RtKind) -> InMemDicomObject {
                 )],
             ),
         ],
+        // Key Object Selections are always retrieved: their references are
+        // too deep a tree to ask an archive for.
+        RtKind::Kos => Vec::new(),
         RtKind::Dose => vec![
             key(TAG_DOSE_COMMENT, VR::LO),
             key(TAG_DOSE_TYPE, VR::CS),
@@ -539,6 +559,129 @@ pub(in crate::app) fn dose_info(item: &RetrieveRef, obj: &InMemDicomObject) -> R
         extent_mm,
         grid: dose_grid(obj),
         dose_units: prim_str(obj, TAG_DOSE_UNITS),
+        encoding: DoseEncoding::RtDose,
+        content_label: String::new(),
+    }
+}
+
+/// Bundle-level metadata of a Parametric Map, from its header (plan-73).
+///
+/// Every map the sweep reads is kept, the ones that are no dose too — their
+/// `dose_units` and `dose_type` say so ([`RtDoseInfo::is_bundle_dose`]) — so
+/// none is read again on the next open. A DVH cutout keeps its Content Label.
+pub(in crate::app) fn dose_pm_info(item: &RetrieveRef, obj: &InMemDicomObject) -> RtDoseInfo {
+    let role = dose_pm_role(obj);
+    let content_label = match &role {
+        Some(DosePmRole::Dose { content_label }) => content_label.clone(),
+        Some(DosePmRole::DvhCutout) => crate::model::rt_bundle::PM_LABEL_DVH_CUTOUT.to_owned(),
+        None => prim_str(obj, Tag(0x0070, 0x0080)),
+    };
+    let nframes = usize_at(obj, TAG_NUMBER_OF_FRAMES).unwrap_or(1).max(1);
+    let geometry = pm_geometry(obj, nframes)
+        .map_err(|e| warn!("[rt_bundle_worker] Parametric Map {}: {e}", item.sop_uid))
+        .ok();
+    let rows = usize_at(obj, TAG_ROWS);
+    let cols = usize_at(obj, TAG_COLS);
+    let extent_mm = geometry
+        .as_ref()
+        .zip(rows.zip(cols))
+        .and_then(|(g, (rows, cols))| pm_extent_mm(g, rows, cols));
+    let grid = rows.zip(cols).map(|(rows, cols)| DoseGrid {
+        cols: cols as u32,
+        rows: rows as u32,
+        frames: nframes as u32,
+        pixel_spacing_mm: geometry
+            .as_ref()
+            .map(|g| [g.pixel_spacing.0, g.pixel_spacing.1]),
+        slice_step_mm: geometry.as_ref().and_then(|g| {
+            let o = g.frame_offsets();
+            (o.len() >= 2).then(|| (o[1] - o[0]).abs())
+        }),
+    });
+    RtDoseInfo {
+        sop_uid: item.sop_uid.clone(),
+        study_uid: item.study_uid.clone(),
+        series_uid: item.series_uid.clone(),
+        sop_class_uid: item.sop_class_uid.clone(),
+        dose_comment: String::new(),
+        dose_type: prim_str(obj, TAG_DOSE_TYPE),
+        dose_summation_type: String::new(),
+        referenced_plan_uid: None,
+        referenced_rtstruct_uid: None,
+        referenced_beam_number: None,
+        frame_of_reference_uid: prim_str(obj, TAG_FRAME_OF_REFERENCE),
+        extent_mm,
+        grid,
+        dose_units: if rwvm(obj).is_some_and(|m| m.unit_is_gy) {
+            "GY".to_owned()
+        } else {
+            String::new()
+        },
+        encoding: DoseEncoding::ParametricMap,
+        content_label,
+    }
+}
+
+/// Patient-space AABB of a Parametric Map's grid, padded by half a voxel, from
+/// every frame's position.
+fn pm_extent_mm(
+    g: &crate::app::dose_worker::PmGeometry,
+    rows: usize,
+    cols: usize,
+) -> Option<([f32; 3], [f32; 3])> {
+    if rows == 0 || cols == 0 || g.positions.is_empty() {
+        return None;
+    }
+    let (row_sp, col_sp) = g.pixel_spacing;
+    let col = [g.iop[0], g.iop[1], g.iop[2]];
+    let row = [g.iop[3], g.iop[4], g.iop[5]];
+    let normal = [
+        col[1] * row[2] - col[2] * row[1],
+        col[2] * row[0] - col[0] * row[2],
+        col[0] * row[1] - col[1] * row[0],
+    ];
+    let offsets = g.frame_offsets();
+    let slice_sp = match offsets.as_slice() {
+        [a, b, ..] => (b - a).abs().max(f32::EPSILON),
+        _ => 1.0,
+    };
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for p in &g.positions {
+        for c in [-0.5, cols as f32 - 0.5] {
+            for r in [-0.5, rows as f32 - 0.5] {
+                for k in [-0.5 * slice_sp, 0.5 * slice_sp] {
+                    for a in 0..3 {
+                        let v = p[a] + col[a] * c * col_sp + row[a] * r * row_sp + normal[a] * k;
+                        min[a] = min[a].min(v);
+                        max[a] = max[a].max(v);
+                    }
+                }
+            }
+        }
+    }
+    (min.iter().chain(&max).all(|v| v.is_finite())).then_some((min, max))
+}
+
+/// Bundle-level metadata of a Key Object Selection (plan-73): its title and
+/// date, and its own references (nested KOS are expanded at assembly, over the
+/// KOS the sweep knows).
+pub(in crate::app) fn kos_info(item: &RetrieveRef, obj: &InMemDicomObject) -> KosInfo {
+    let title = seq_items(obj, TAG_CONCEPT_NAME_CODE_SEQ)
+        .and_then(<[_]>::first)
+        .map(|c| prim_str(c, TAG_CODE_MEANING))
+        .unwrap_or_default();
+    KosInfo {
+        sop_uid: item.sop_uid.clone(),
+        study_uid: item.study_uid.clone(),
+        series_uid: item.series_uid.clone(),
+        sop_class_uid: item.sop_class_uid.clone(),
+        title,
+        series_description: prim_str(obj, TAG_SERIES_DESCRIPTION),
+        content_date: prim_str(obj, TAG_CONTENT_DATE),
+        content_time: prim_str(obj, TAG_CONTENT_TIME),
+        instance_number: prim_str(obj, TAG_INSTANCE_NUMBER).parse().ok(),
+        refs: crate::app::kos_refs::extract_references(obj, &item.sop_uid, None),
     }
 }
 
@@ -992,6 +1135,79 @@ pub(super) mod tests {
         assert_eq!(g.pixel_spacing_mm, Some([2.0, 1.0]));
         assert_eq!(g.slice_step_mm, Some(3.0));
         assert_eq!(info.dose_units, "GY");
+    }
+
+    // -- Parametric Maps and Key Object Selections (plan-73) --
+
+    #[test]
+    fn a_dose_map_header_gives_a_parametric_map_dose() {
+        use crate::app::dose_worker::pm_tests::{PmSpec, dose_pm};
+        let pm = dose_pm(&PmSpec::default());
+        let info = dose_pm_info(&item(), &pm);
+        assert_eq!(info.encoding, DoseEncoding::ParametricMap);
+        assert_eq!(info.content_label, "RTPLAN_DOSE");
+        assert_eq!(info.dose_units, "GY");
+        assert_eq!(info.dose_type, "PHYSICAL");
+        assert_eq!(info.frame_of_reference_uid, "1.2.3.for");
+        assert!(info.is_bundle_dose() && info.is_plan_family());
+        let g = info.grid.expect("grid");
+        assert_eq!((g.cols, g.rows, g.frames), (2, 1, 2));
+        assert_eq!(g.pixel_spacing_mm, Some([2.0, 1.0]));
+        assert_eq!(g.slice_step_mm, Some(2.0));
+        // Two frames at z 0 and 2, 2 columns of 1 mm, 1 row of 2 mm, padded
+        // by half a voxel.
+        let (min, max) = info.extent_mm.expect("extent");
+        assert_eq!(min, [-0.5, -1.0, -1.0]);
+        assert_eq!(max, [1.5, 1.0, 3.0]);
+    }
+
+    #[test]
+    fn cutouts_and_other_maps_are_kept_but_are_no_bundle_dose() {
+        use crate::app::dose_worker::pm_tests::{PmSpec, dose_pm};
+        let cutout = dose_pm_info(
+            &item(),
+            &dose_pm(&PmSpec {
+                label: "DVH_DOSEVOLUME",
+                ..Default::default()
+            }),
+        );
+        assert!(cutout.is_dvh_cutout() && !cutout.is_bundle_dose());
+        let adc = dose_pm_info(
+            &item(),
+            &dose_pm(&PmSpec {
+                unit: "um2/s",
+                ..Default::default()
+            }),
+        );
+        assert!(!adc.is_bundle_dose());
+    }
+
+    #[test]
+    fn a_kos_gives_its_title_date_and_own_references() {
+        use crate::app::kos_refs::tests::evidence;
+        let mut kos = evidence(
+            "ST",
+            "SE.PM",
+            &[
+                ("1.2.840.10008.5.1.4.1.1.30", "PM1"),
+                ("1.2.840.10008.5.1.4.1.1.66.4", "SEG1"),
+            ],
+        );
+        kos.put(sq(
+            TAG_CONCEPT_NAME_CODE_SEQ,
+            vec![obj(vec![el(TAG_CODE_MEANING, VR::LO, "Clinical Baseline")])],
+        ));
+        kos.put(el(TAG_SERIES_DESCRIPTION, VR::LO, "ClinicalBaselines"));
+        kos.put(el(TAG_CONTENT_DATE, VR::DA, "20260512"));
+        kos.put(el(TAG_CONTENT_TIME, VR::TM, "104812"));
+        kos.put(el(TAG_INSTANCE_NUMBER, VR::IS, "3"));
+        let info = kos_info(&item(), &kos);
+        assert_eq!(info.title, "Clinical Baseline");
+        assert_eq!(info.display_label(), "Clinical Baseline 2026-05-12 10:48");
+        assert_eq!(info.instance_number, Some(3));
+        let refs: Vec<&str> = info.refs.iter().map(|r| r.sop_uid.as_str()).collect();
+        assert_eq!(refs, ["PM1", "SEG1"]);
+        assert_eq!(info.refs[0].series_uid, "SE.PM");
     }
 
     /// Missing Image Position → extent unknown.

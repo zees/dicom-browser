@@ -6,56 +6,61 @@
 // composites them into a *single* MPR tab:
 //   * the referenced image series becomes the background volume,
 //   * referenced SEG segments and RTSTRUCT contours overlay as 3D structures,
-//   * referenced RTDOSE instances overlay as dose washes.
+//   * referenced RTDOSE instances and dose Parametric Maps overlay as dose
+//     washes,
+//   * the other referenced image series become alternate backgrounds, placed
+//     through the referenced Spatial Registrations.
 //
-// REG references are ignored for now (we do not yet apply spatial registration
-// in the MPR viewer); RTPLAN/RTIMAGE are out of scope.
+// Everything is placed in the canvas's frame of reference (plan-73 §2): a SEG
+// or dose in another frame is moved there through the referenced REGs, and
+// one no registration reaches is not shown — never drawn in the wrong frame.
+// RTPLAN/RTIMAGE are out of scope.
 //
-// Reference hierarchy is read primarily from CurrentRequestedProcedureEvidence-
-// Sequence (0040,A375), which carries full Study/Series/SOP context inside the
-// KOS object. A minimal KOS lacking that sequence falls back to the SR content
-// tree (0040,A730 → ReferencedSOPSequence), whose SOP UIDs are then resolved to
-// Study/Series via the local reference index.
+// `load_baseline_into_mpr` opens a dose-baseline RT bundle (plan-73 §7) from
+// the same machinery: the canvas is the image set in the primary dose's frame
+// of reference, the doses come from the bundle's dose selection, and the
+// KOS's references to standard RT objects are ignored.
 //
-// A KOS may reference *other* KOS instances, so not everything referenced is
-// directly loadable — nested KOS documents are expanded transitively (with a
-// cycle guard) down to their concrete image / SEG / RT leaves.
+// The reference hierarchy is read by `kos_refs`. A KOS may reference *other*
+// KOS instances, so not everything referenced is directly loadable — nested KOS
+// documents are expanded transitively (with a cycle guard) down to their
+// concrete image / SEG / RT leaves.
 // ---------------------------------------------------------------------------
 
 use crate::app::types::TabId;
 use log::{debug, warn};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
 
-use dicom_core::{Tag, value::Value as DicomValue};
-use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
+use dicom_core::Tag;
+use dicom_object::DefaultDicomObject;
 
 use crate::backend::references::ReferenceQueryable;
 use crate::backend::{DicomBackend, RetrieveRef};
-use crate::model::{Structure3D, StructureSource};
+use crate::model::matrix4::identity4;
+use crate::model::{
+    DoseFrame, DosePlacement, KosRefInfo, RtDoseInfo, Structure3D, StructureSource,
+};
 
-use super::dose_worker::{load_dose_as_primary, load_dose_overlay};
+use super::dose_worker::{
+    DosePmRole, FirstImageGate, SOP_PARAMETRIC_MAP, dose_pm_role, load_dose_as_primary,
+    load_dose_overlay, load_dose_selection, pm_volume_origin,
+};
 use super::for_graph::{ForGraph, RegItem, parse_registration_items};
+use super::kos_refs::extract_references;
 use super::reg_worker::build_series_volume;
 use super::rtstruct_worker::{
     ReferenceOrigin, ReferencedImage, decode_reference_images, materialize_structures,
     parse_rtstruct,
 };
 use super::seg_worker::{
-    is_image_sop_class, load_source_volume, materialize_segments, parse_seg_instance,
+    is_image_sop_class, load_source_volume, materialize_segments_placed, parse_seg_instance,
     synthesize_empty_volume,
 };
 use super::types::{BaseImageSetMsg, TaskResult};
-use crate::model::matrix4::identity4;
 
-// ── DICOM tags ────────────────────────────────────────────────────────────────
-const TAG_EVIDENCE_SEQ: Tag = Tag(0x0040, 0xA375); // CurrentRequestedProcedureEvidenceSequence
-const TAG_CONTENT_SEQ: Tag = Tag(0x0040, 0xA730); // ContentSequence (recursive)
-const TAG_REF_SERIES_SEQ: Tag = Tag(0x0008, 0x1115); // ReferencedSeriesSequence
-const TAG_REF_SOP_SEQ: Tag = Tag(0x0008, 0x1199); // ReferencedSOPSequence
-const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
-const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
-const TAG_REF_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
-const TAG_REF_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
+/// A reference as the KOS gives it.
+type KosRef = KosRefInfo;
 
 // ── SOP Class UIDs used for classification ─────────────────────────────────────
 const SOP_SEG: &str = "1.2.840.10008.5.1.4.1.1.66.4";
@@ -65,16 +70,12 @@ const SOP_REG_SPATIAL: &str = "1.2.840.10008.5.1.4.1.1.66.1";
 const SOP_REG_DEFORMABLE: &str = "1.2.840.10008.5.1.4.1.1.66.3";
 const SOP_KOS: &str = "1.2.840.10008.5.1.4.1.1.88.59"; // Key Object Selection Document
 
-/// One SOP instance referenced by the KOS, with as much hierarchy context as we
-/// could resolve. `study_uid`/`series_uid` may be empty when only the content
-/// tree was available and the local index could not resolve them.
-#[derive(Clone)]
-struct KosRef {
-    sop_uid: String,
-    sop_class_uid: String,
-    study_uid: String,
-    series_uid: String,
-}
+/// A Parametric Map's header: everything up to the functional groups, which
+/// is all [`dose_pm_role`] and the volume origin need — never the pixels.
+const TAG_STOP_PM_HEADER: Tag = Tag(0x5200, 0x9231);
+/// An image's header up to and including its Frame of Reference UID.
+const TAG_STOP_AFTER_FOR: Tag = Tag(0x0020, 0x0053);
+const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
 
 enum RefKind {
     Image,
@@ -84,6 +85,9 @@ enum RefKind {
     /// Spatial Registration — used to place image sets relative to the overlays,
     /// not rendered directly.
     Reg,
+    /// A Parametric Map: a dose when its header says so (plan-73), never an
+    /// image — routed after a header read.
+    ParametricMap,
     Skip,
 }
 
@@ -93,18 +97,41 @@ fn classify(sop_class_uid: &str) -> RefKind {
         SOP_RTSTRUCT => RefKind::RtStruct,
         SOP_RTDOSE => RefKind::RtDose,
         SOP_REG_SPATIAL => RefKind::Reg,
+        SOP_PARAMETRIC_MAP => RefKind::ParametricMap,
         // Deformable registration cannot be expressed as a single 4×4 matrix — skip.
         SOP_REG_DEFORMABLE => RefKind::Skip,
         // A nested KOS is expanded during reference collection, never loaded
-        // directly; guard here too since `is_image_sop_class` would otherwise
-        // treat the KOS storage class as an image.
+        // directly.
         SOP_KOS => RefKind::Skip,
         other if is_image_sop_class(other) => RefKind::Image,
         _ => RefKind::Skip,
     }
 }
 
-// ── Public entry point ─────────────────────────────────────────────────────────
+/// A dose to overlay, with its frame of reference when a header told it.
+struct DoseRef {
+    r: KosRef,
+    /// Empty when not known before the dose is decoded (an RT Dose).
+    for_uid: String,
+    /// A Parametric Map's header, kept for the volume origin when the dose
+    /// becomes the primary volume.
+    header: Option<DefaultDicomObject>,
+}
+
+/// How a KOS is opened.
+enum Mode {
+    /// The generic KOS viewer: everything the KOS references.
+    Viewer,
+    /// A dose-baseline bundle (plan-73): `doses` is the bundle's list, the
+    /// primary first, `initial` the one shown first. They load through the
+    /// dose selection, not as overlays.
+    Baseline {
+        doses: Vec<RtDoseInfo>,
+        initial: usize,
+    },
+}
+
+// ── Public entry points ────────────────────────────────────────────────────────
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_kos_into_mpr(
@@ -118,29 +145,90 @@ pub(super) fn load_kos_into_mpr(
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
+    let kos = RetrieveRef::new(study_uid, series_uid, sop_uid, sop_class_uid);
+    load(
+        &backend,
+        reference_backend.as_deref(),
+        &kos,
+        Mode::Viewer,
+        tab_id,
+        &tx,
+        &ctx,
+    );
+    ctx.request_repaint();
+}
+
+/// Open a dose-baseline RT bundle (plan-73 §7): the KOS's image set in the
+/// primary dose's frame of reference is the canvas (the dose itself when
+/// there is none), its SEGs are placed on it through its REGs, and the
+/// primary dose loads through the bundle's dose selection. Tells the tab how
+/// to place the bundle's other doses (`DosePlacementReady`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_baseline_into_mpr(
+    backend: Arc<dyn DicomBackend>,
+    reference_backend: Option<Arc<dyn ReferenceQueryable>>,
+    kos: RetrieveRef,
+    doses: Vec<RtDoseInfo>,
+    initial: usize,
+    tab_id: TabId,
+    tx: mpsc::Sender<TaskResult>,
+    ctx: egui::Context,
+) {
+    if doses.is_empty() {
+        fail(&tx, &ctx, tab_id, "The baseline has no dose.".to_owned());
+        return;
+    }
+    load(
+        &backend,
+        reference_backend.as_deref(),
+        &kos,
+        Mode::Baseline { doses, initial },
+        tab_id,
+        &tx,
+        &ctx,
+    );
+    ctx.request_repaint();
+}
+
+fn load(
+    backend: &Arc<dyn DicomBackend>,
+    reference_backend: Option<&dyn ReferenceQueryable>,
+    kos: &RetrieveRef,
+    mode: Mode,
+    tab_id: TabId,
+    tx: &mpsc::Sender<TaskResult>,
+    ctx: &egui::Context,
+) {
+    let study_uid = kos.study_uid.as_str();
+    let baseline = matches!(mode, Mode::Baseline { .. });
+
     // ── 1. Retrieve the KOS object ─────────────────────────────────────────
-    let kos_obj =
-        match backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid) {
-            Ok(o) => o,
-            Err(e) => {
-                fail(&tx, &ctx, tab_id, format!("Could not retrieve KOS: {e}"));
-                return;
-            }
-        };
+    let kos_obj = match backend.get_instance_object(
+        &kos.study_uid,
+        &kos.series_uid,
+        &kos.sop_uid,
+        &kos.sop_class_uid,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            fail(tx, ctx, tab_id, format!("Could not retrieve KOS: {e}"));
+            return;
+        }
+    };
 
     // ── 2. Extract & classify the referenced instances ─────────────────────
     // Nested KOS references are expanded transitively down to their leaves.
     let refs = collect_references(
-        &backend,
-        reference_backend.as_deref(),
+        backend,
+        reference_backend,
         &kos_obj,
-        &sop_uid,
-        &study_uid,
+        &kos.sop_uid,
+        study_uid,
     );
     if refs.is_empty() {
         fail(
-            &tx,
-            &ctx,
+            tx,
+            ctx,
             tab_id,
             "KOS contains no resolvable references.".to_owned(),
         );
@@ -150,8 +238,9 @@ pub(super) fn load_kos_into_mpr(
     let mut images: Vec<ReferencedImage> = Vec::new();
     let mut seg_refs: Vec<KosRef> = Vec::new();
     let mut struct_refs: Vec<KosRef> = Vec::new();
-    let mut dose_refs: Vec<KosRef> = Vec::new();
+    let mut dose_refs: Vec<DoseRef> = Vec::new();
     let mut reg_refs: Vec<KosRef> = Vec::new();
+    let mut pm_refs: Vec<KosRef> = Vec::new();
     for r in refs {
         match classify(&r.sop_class_uid) {
             RefKind::Image => {
@@ -169,9 +258,22 @@ pub(super) fn load_kos_into_mpr(
                 });
             }
             RefKind::Seg => seg_refs.push(r),
+            // A baseline and the standard RT objects it also references are
+            // two representations of one treatment, never mixed (plan-73):
+            // those form a bundle of their own.
+            RefKind::RtStruct | RefKind::RtDose if baseline => {
+                debug!("KOS: baseline ignores standard RT object {}", r.sop_uid)
+            }
             RefKind::RtStruct => struct_refs.push(r),
-            RefKind::RtDose => dose_refs.push(r),
+            RefKind::RtDose => dose_refs.push(DoseRef {
+                r,
+                for_uid: String::new(),
+                header: None,
+            }),
             RefKind::Reg => reg_refs.push(r),
+            // The bundle's doses come with the bundle.
+            RefKind::ParametricMap if baseline => {}
+            RefKind::ParametricMap => pm_refs.push(r),
             RefKind::Skip => debug!(
                 "KOS: ignoring reference {} ({})",
                 r.sop_uid, r.sop_class_uid
@@ -179,11 +281,12 @@ pub(super) fn load_kos_into_mpr(
         }
     }
 
-    // ── 3. Fetch & parse the SEG / RTSTRUCT objects up-front ───────────────
-    // (needed both to decode structures and, in the fallback, to resolve a
-    // background volume from their own referenced images.)
+    // ── 3. Parametric Maps: doses after a header read, never images ────────
+    dose_refs.extend(route_parametric_maps(backend, &pm_refs, study_uid));
+
+    // ── 4. Fetch & parse the SEG / RTSTRUCT / REG objects up-front ─────────
     let seg_parsed: Vec<super::seg_worker::ParsedSegInstance> =
-        fetch_objects(&backend, &seg_refs, &study_uid)
+        fetch_objects(backend, &seg_refs, study_uid, None)
             .into_iter()
             .filter_map(|obj| match parse_seg_instance(&obj) {
                 Ok(p) => Some(p),
@@ -195,47 +298,130 @@ pub(super) fn load_kos_into_mpr(
             .collect();
 
     let struct_parsed: Vec<super::rtstruct_worker::ParsedRtStruct> =
-        fetch_objects(&backend, &struct_refs, &study_uid)
+        fetch_objects(backend, &struct_refs, study_uid, None)
             .into_iter()
             .map(|obj| parse_rtstruct(&obj))
             .collect();
 
-    // ── 4. Group images by series & pick the canvas (overlay-frame) set ─────
-    // A KOS can reference several image sets in different frames of reference;
-    // the canvas is the one the overlays were defined on (an RTSTRUCT/SEG source
-    // series), else the set with the most images. Only its images become the
-    // background volume; the others are offered as swappable alternates.
+    // One graph of the referenced registrations, for the overlays and the
+    // alternate image sets alike.
+    let regs: Vec<Vec<RegItem>> = fetch_objects(backend, &reg_refs, study_uid, None)
+        .into_iter()
+        .map(|obj| parse_registration_items(&obj))
+        .filter(|items| !items.is_empty())
+        .collect();
+    let graph = ForGraph::from_regs(&regs);
+
+    // ── 5. Group images by series & pick the canvas (overlay-frame) set ─────
+    // A KOS can reference several image sets in different frames of reference.
+    // The viewer's canvas is the set the overlays were defined on (an
+    // RTSTRUCT/SEG source series), else the set with the most images; a
+    // baseline's is the set in its primary dose's frame. Only its images become
+    // the background volume; the others are offered as swappable alternates.
     let image_groups = group_images_by_series(&images);
-    let ref_group_idx = choose_reference_group(&image_groups, &struct_parsed, &seg_parsed);
+    let ref_group_idx = match &mode {
+        Mode::Viewer => choose_reference_group(&image_groups, &struct_parsed, &seg_parsed),
+        Mode::Baseline { doses, .. } => {
+            let fors = group_frames_of_reference(backend, &image_groups, study_uid);
+            let anchor = doses[0].frame_of_reference_uid.as_str();
+            fors.iter()
+                .position(|f| !anchor.is_empty() && f.as_deref() == Some(anchor))
+        }
+    };
     let reference_images: Vec<ReferencedImage> = ref_group_idx
         .map(|i| image_groups[i].refs.clone())
         .unwrap_or_default();
 
-    // ── 5. Build the background (canvas) volume ────────────────────────────
-    let background = build_background(
-        &backend,
-        &study_uid,
-        &ReferenceOrigin::new("KO", "", &sop_uid),
-        &reference_images,
-        &struct_parsed,
-        &seg_parsed,
-        &dose_refs,
-        tab_id,
-        &tx,
-        &ctx,
-    );
+    // ── 6. Build the background (canvas) volume ────────────────────────────
+    let kos_origin = ReferenceOrigin::new("KO", "", &kos.sop_uid);
+    let background = match &mode {
+        Mode::Viewer => build_background(
+            backend,
+            study_uid,
+            &kos_origin,
+            &reference_images,
+            &struct_parsed,
+            &seg_parsed,
+            &dose_refs,
+            tab_id,
+            tx,
+            ctx,
+        ),
+        Mode::Baseline { doses, .. } => build_baseline_background(
+            backend,
+            study_uid,
+            &kos_origin,
+            &reference_images,
+            &doses[0],
+            tab_id,
+            tx,
+            ctx,
+        ),
+    };
     let Some(bg) = background else {
-        // build_background already reported the error.
+        // The builder already reported the error.
         return;
     };
 
-    // ── 6. Materialize overlaid structures (SEG + RTSTRUCT) ─────────────────
+    // How everything in another frame reaches the canvas's.
+    let mut frames: Vec<&str> = Vec::new();
+    frames.extend(seg_parsed.iter().map(|p| p.frame_of_reference_uid.as_str()));
+    frames.extend(
+        struct_parsed
+            .iter()
+            .map(|p| p.frame_of_reference_uid.as_str()),
+    );
+    frames.extend(dose_refs.iter().map(|d| d.for_uid.as_str()));
+    if let Mode::Baseline { doses, .. } = &mode {
+        frames.extend(doses.iter().map(|d| d.frame_of_reference_uid.as_str()));
+    }
+    let placement = placement_for(bg.reference_for_uid.as_deref(), frames, &graph);
+
+    // ── 7. The baseline's primary dose, through the bundle's selection ─────
+    if let Mode::Baseline { doses, initial } = &mode {
+        let as_primary = ref_group_idx.is_none();
+        // A dose that is the volume is the primary one: the canvas is its grid.
+        let initial = if as_primary {
+            0
+        } else {
+            (*initial).min(doses.len() - 1)
+        };
+        let _ = tx.send(TaskResult::DosePlacementReady {
+            tab_id,
+            placement: placement.clone(),
+            as_primary,
+        });
+        let placement = Some(Arc::new(placement.clone()));
+        let backend = Arc::clone(backend);
+        let selection = vec![(initial, doses[initial].clone())];
+        let (tx, ctx) = (tx.clone(), ctx.clone());
+        // In parallel with the structures and images below; when the dose is
+        // the canvas it is the image, and nothing else comes first.
+        std::thread::spawn(move || {
+            load_dose_selection(
+                backend,
+                selection,
+                HashMap::new(),
+                as_primary,
+                placement,
+                FirstImageGate::open(),
+                tab_id,
+                tx,
+                ctx,
+            );
+        });
+    }
+
+    // ── 8. Materialize overlaid structures (SEG + RTSTRUCT) ─────────────────
     // Each parsed object stamps its structures with a source descriptor so the
     // ROI table can group them per origin. Grouping keys: SEG series UID (so
     // several instances of one SEG series merge), RTSTRUCT SOP UID (each
     // structure set is its own group). A synthetic per-loop key stands in for
     // an unresolved UID so distinct sources never accidentally merge.
+    // Structures are appended in reference order; ones that cannot be placed
+    // are never appended, so nothing downstream is renumbered.
     let mut structures: Vec<Structure3D> = Vec::new();
+    let mut not_shown: Vec<String> = Vec::new();
     for (i, parsed) in seg_parsed.into_iter().enumerate() {
         let source = StructureSource {
             modality: "SEG".to_owned(),
@@ -246,9 +432,36 @@ pub(super) fn load_kos_into_mpr(
                 parsed.series_uid.clone()
             },
         };
-        structures.extend(materialize_segments(parsed.segments, bg.origin_mm, &source));
+        let to_canvas = match placement.frame_of(&parsed.frame_of_reference_uid) {
+            DoseFrame::Canvas => None,
+            DoseFrame::Registered(m) => Some(m),
+            DoseFrame::Unregistered => {
+                not_shown.push(format!(
+                    "{} segment(s) of SEG \"{}\"",
+                    parsed.segments.len(),
+                    parsed.series_description
+                ));
+                continue;
+            }
+        };
+        structures.extend(materialize_segments_placed(
+            parsed.segments,
+            bg.origin_mm,
+            &source,
+            to_canvas.as_ref(),
+        ));
     }
     for (i, parsed) in struct_parsed.into_iter().enumerate() {
+        // Contours are not transformed yet (plan-73 follow-up): a structure
+        // set in another frame is not shown rather than misplaced.
+        if placement.frame_of(&parsed.frame_of_reference_uid) != DoseFrame::Canvas {
+            not_shown.push(format!(
+                "{} structure(s) of RTSTRUCT \"{}\"",
+                parsed.structures.len(),
+                parsed.ss_label
+            ));
+            continue;
+        }
         let source = StructureSource {
             modality: "RTSTRUCT".to_owned(),
             label: parsed.ss_label.clone(),
@@ -266,15 +479,25 @@ pub(super) fn load_kos_into_mpr(
         ));
     }
     if !structures.is_empty() {
-        // Empty label: keep the "KOS" tab label set when the tab was opened.
+        // Empty label: keep the tab label set when the tab was opened.
         let _ = tx.send(TaskResult::Structures3DReady {
             tab_id,
             structures,
             label: String::new(),
         });
     }
+    if !not_shown.is_empty() {
+        let _ = tx.send(TaskResult::SeriesViewerWarning {
+            tab_id,
+            message: format!(
+                "Some structures are not shown: their frame of reference is not registered \
+                 to the image.\n{}",
+                not_shown.join("\n")
+            ),
+        });
+    }
 
-    // ── 7. Finalize the streamed volume (if any) ───────────────────────────
+    // ── 9. Finalize the streamed volume (if any) ───────────────────────────
     if bg.streamed {
         let _ = tx.send(TaskResult::SeriesViewerTotal {
             tab_id,
@@ -283,46 +506,101 @@ pub(super) fn load_kos_into_mpr(
         let _ = tx.send(TaskResult::SeriesViewerDone { tab_id });
     }
 
-    // ── 8. Dose overlays ───────────────────────────────────────────────────
+    // ── 10. Dose overlays (the viewer only) ────────────────────────────────
     // Skip the dose already consumed as the primary volume, if any.
-    for r in &dose_refs {
-        if bg.primary_dose_sop.as_deref() == Some(r.sop_uid.as_str()) {
+    for d in &dose_refs {
+        if bg.primary_dose_sop.as_deref() == Some(d.r.sop_uid.as_str()) {
             continue;
         }
-        let ru = ref_uids(r, &study_uid);
+        let ru = ref_uids(&d.r, study_uid);
         load_dose_overlay(
-            Arc::clone(&backend),
+            Arc::clone(backend),
             ru.0,
             ru.1,
             ru.2,
             ru.3,
+            Some(&placement),
             tab_id,
             tx.clone(),
             ctx.clone(),
         );
     }
 
-    // ── 9. Alternate background image sets (registration swap) ─────────────
+    // ── 11. Alternate background image sets (registration swap) ────────────
     // Build the other referenced image series as swappable bases, placed under
     // the fixed overlays via the referenced REG objects. Done last: the canvas
     // is already on screen, so this progressively enriches the tab.
-    if let Some(ri) = ref_group_idx
-        && image_groups.len() > 1
-    {
+    let alt_skip = ref_group_idx.unwrap_or(usize::MAX);
+    if image_groups.len() > usize::from(ref_group_idx.is_some()) {
         let alt = build_alt_bases(
-            &backend,
-            &study_uid,
+            backend,
+            study_uid,
             &image_groups,
-            ri,
+            alt_skip,
             bg.reference_for_uid.as_deref(),
-            &reg_refs,
+            &graph,
         );
         if !alt.is_empty() {
             let _ = tx.send(TaskResult::BaseImageSetsReady { tab_id, sets: alt });
         }
     }
+}
 
-    ctx.request_repaint();
+/// Read each Parametric Map's header and keep the doses: a dose map becomes
+/// a dose reference (its frame of reference known), a DVH cutout or any other
+/// map is skipped.
+fn route_parametric_maps(
+    backend: &Arc<dyn DicomBackend>,
+    pm_refs: &[KosRef],
+    fallback_study: &str,
+) -> Vec<DoseRef> {
+    let mut out = Vec::new();
+    let headers = fetch_slots(backend, pm_refs, fallback_study, Some(TAG_STOP_PM_HEADER));
+    for (r, header) in pm_refs.iter().zip(headers) {
+        let Some(header) = header else { continue };
+        match dose_pm_role(&header) {
+            Some(DosePmRole::Dose { content_label }) => {
+                debug!("KOS: dose Parametric Map {} ({content_label})", r.sop_uid);
+                out.push(DoseRef {
+                    r: r.clone(),
+                    for_uid: prim_str(&header, TAG_FRAME_OF_REFERENCE_UID),
+                    header: Some(header),
+                });
+            }
+            Some(DosePmRole::DvhCutout) => {
+                debug!("KOS: skipping DVH cutout {}", r.sop_uid)
+            }
+            None => debug!("KOS: skipping Parametric Map {}: not a dose", r.sop_uid),
+        }
+    }
+    out
+}
+
+/// The transforms from every frame in `frames` that is not the canvas's into
+/// the canvas's, as far as the registrations reach. Without a known canvas
+/// frame the placement is empty and everything counts as in the canvas frame
+/// (the lenient behaviour from before frames were checked).
+fn placement_for<'a>(
+    canvas_for: Option<&str>,
+    frames: impl IntoIterator<Item = &'a str>,
+    graph: &ForGraph,
+) -> DosePlacement {
+    let Some(canvas) = canvas_for.filter(|c| !c.is_empty()) else {
+        return DosePlacement::default();
+    };
+    let mut to_canvas = HashMap::new();
+    for f in frames {
+        if f.is_empty() || f == canvas || to_canvas.contains_key(f) {
+            continue;
+        }
+        if let Some(m) = graph.transform_between(f, canvas) {
+            to_canvas.insert(f.to_owned(), m);
+        }
+    }
+    DosePlacement {
+        canvas_for: canvas.to_owned(),
+        to_canvas,
+    }
 }
 
 // ── Background volume resolution ────────────────────────────────────────────────
@@ -341,8 +619,8 @@ struct Background {
     /// SOP UID of a dose instance already loaded as the primary volume, so the
     /// dose-overlay pass skips it.
     primary_dose_sop: Option<String>,
-    /// Frame of Reference UID of the canvas volume, used to place alternate image
-    /// sets relative to it. `None` when unknown (e.g. synthesized fallback).
+    /// Frame of Reference UID of the canvas volume: overlays and alternate
+    /// image sets are placed relative to it. `None` when unknown.
     reference_for_uid: Option<String>,
 }
 
@@ -354,12 +632,13 @@ fn build_background(
     images: &[ReferencedImage],
     struct_parsed: &[super::rtstruct_worker::ParsedRtStruct],
     seg_parsed: &[super::seg_worker::ParsedSegInstance],
-    dose_refs: &[KosRef],
+    dose_refs: &[DoseRef],
     tab_id: TabId,
     tx: &mpsc::Sender<TaskResult>,
     ctx: &egui::Context,
 ) -> Option<Background> {
     let empty_geom = std::collections::HashMap::new();
+    let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_owned());
 
     // (a) KOS references images directly — the common case.
     if !images.is_empty() {
@@ -398,12 +677,15 @@ fn build_background(
             streamed: true,
             total_frames: decoded.total_frames,
             primary_dose_sop: None,
-            reference_for_uid: decoded.frame_of_reference_uid,
+            reference_for_uid: decoded
+                .frame_of_reference_uid
+                .or_else(|| non_empty(&parsed.frame_of_reference_uid)),
         });
     }
 
     // (c) No images, but a SEG carries its own source-image references, or (as a
     //     last resort) its self-contained geometry to synthesize an empty volume.
+    //     The SEG's source images share its frame of reference.
     if !seg_parsed.is_empty() {
         for parsed in seg_parsed {
             if let Some((origin, volume, window)) =
@@ -418,13 +700,16 @@ fn build_background(
                     streamed: false,
                     total_frames: 0,
                     primary_dose_sop: None,
-                    reference_for_uid: None,
+                    reference_for_uid: non_empty(&parsed.frame_of_reference_uid),
                 });
             }
         }
-        // Synthesize an empty volume spanning every segment's extent.
+        // Synthesize an empty volume spanning the segments of the first SEG's
+        // frame of reference; the others are placed into it like any overlay.
+        let canvas_for = seg_parsed[0].frame_of_reference_uid.clone();
         let all_segments: Vec<_> = seg_parsed
             .iter()
+            .filter(|p| p.frame_of_reference_uid == canvas_for)
             .flat_map(|p| p.segments.iter().cloned())
             .collect();
         if !all_segments.is_empty() {
@@ -437,14 +722,14 @@ fn build_background(
                 streamed: false,
                 total_frames: 0,
                 primary_dose_sop: None,
-                reference_for_uid: None,
+                reference_for_uid: non_empty(&canvas_for),
             });
         }
     }
 
     // (d) Dose-only KOS: load the first dose as the primary volume.
     if let Some(first) = dose_refs.first() {
-        let ru = ref_uids(first, kos_study_uid);
+        let ru = ref_uids(&first.r, kos_study_uid);
         load_dose_as_primary(
             Arc::clone(backend),
             ru.0,
@@ -456,12 +741,16 @@ fn build_background(
             ctx.clone(),
         );
         return Some(Background {
-            origin_mm: [0.0, 0.0, 0.0],
+            origin_mm: first
+                .header
+                .as_ref()
+                .and_then(|h| pm_volume_origin(h))
+                .unwrap_or([0.0, 0.0, 0.0]),
             ref_image_geometry: empty_geom,
             streamed: false,
             total_frames: 0,
-            primary_dose_sop: Some(first.sop_uid.clone()),
-            reference_for_uid: None,
+            primary_dose_sop: Some(first.r.sop_uid.clone()),
+            reference_for_uid: non_empty(&first.for_uid),
         });
     }
 
@@ -472,6 +761,66 @@ fn build_background(
         "KOS references no viewable image, segmentation, structure set, or dose.".to_owned(),
     );
     None
+}
+
+/// A baseline's canvas: the image set in the primary dose's frame of
+/// reference when the KOS has one, else the dose itself — whose volume the
+/// dose selection delivers; only its origin is needed here, read from its
+/// header.
+#[allow(clippy::too_many_arguments)]
+fn build_baseline_background(
+    backend: &Arc<dyn DicomBackend>,
+    kos_study_uid: &str,
+    kos_origin: &ReferenceOrigin,
+    images: &[ReferencedImage],
+    primary: &RtDoseInfo,
+    tab_id: TabId,
+    tx: &mpsc::Sender<TaskResult>,
+    ctx: &egui::Context,
+) -> Option<Background> {
+    let dose_for = (!primary.frame_of_reference_uid.is_empty())
+        .then(|| primary.frame_of_reference_uid.clone());
+    if !images.is_empty() {
+        let decoded =
+            decode_reference_images(backend, images, kos_study_uid, kos_origin, tab_id, tx, ctx)?;
+        return Some(Background {
+            origin_mm: decoded.origin_mm,
+            ref_image_geometry: decoded.ref_image_geometry,
+            streamed: true,
+            total_frames: decoded.total_frames,
+            primary_dose_sop: None,
+            reference_for_uid: decoded.frame_of_reference_uid.or(dose_for),
+        });
+    }
+    let header = backend
+        .get_instance_object_until(
+            &primary.study_uid,
+            &primary.series_uid,
+            &primary.sop_uid,
+            &primary.sop_class_uid,
+            TAG_STOP_PM_HEADER,
+        )
+        .map_err(|e| warn!("KOS: primary dose header unavailable: {e}"))
+        .ok();
+    let Some(origin_mm) = header.as_ref().and_then(|h| pm_volume_origin(h)) else {
+        fail(
+            tx,
+            ctx,
+            tab_id,
+            "The baseline's dose has no usable geometry and no image set shares its frame \
+             of reference."
+                .to_owned(),
+        );
+        return None;
+    };
+    Some(Background {
+        origin_mm,
+        ref_image_geometry: std::collections::HashMap::new(),
+        streamed: false,
+        total_frames: 0,
+        primary_dose_sop: Some(primary.sop_uid.clone()),
+        reference_for_uid: dose_for,
+    })
 }
 
 // ── Alternate image sets (registration swap) ────────────────────────────────────
@@ -514,7 +863,7 @@ fn choose_reference_group(
     if groups.is_empty() {
         return None;
     }
-    let mut overlay_series: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut overlay_series: HashSet<&str> = HashSet::new();
     for p in struct_parsed {
         for ri in &p.referenced_images {
             overlay_series.insert(ri.series_instance_uid.as_str());
@@ -539,6 +888,32 @@ fn choose_reference_group(
         .map(|(i, _)| i)
 }
 
+/// The frame of reference of each image group, read from one header per group
+/// (up to the Frame of Reference UID only). `None` where it could not be read.
+fn group_frames_of_reference(
+    backend: &Arc<dyn DicomBackend>,
+    groups: &[ImageGroup],
+    fallback_study: &str,
+) -> Vec<Option<String>> {
+    let firsts: Vec<KosRef> = groups
+        .iter()
+        .filter_map(|g| g.refs.first())
+        .map(|img| KosRef {
+            sop_uid: img.sop_instance_uid.clone(),
+            sop_class_uid: img.sop_class_uid.clone(),
+            study_uid: img.study_instance_uid.clone(),
+            series_uid: img.series_instance_uid.clone(),
+        })
+        .collect();
+    fetch_slots(backend, &firsts, fallback_study, Some(TAG_STOP_AFTER_FOR))
+        .into_iter()
+        .map(|h| {
+            h.map(|h| prim_str(&h, TAG_FRAME_OF_REFERENCE_UID))
+                .filter(|f: &String| !f.is_empty())
+        })
+        .collect()
+}
+
 /// Build the non-canvas image series into swappable base sets, each placed under
 /// the fixed overlays via the registration graph. Sets whose frame of reference
 /// has no path to the canvas are still returned but flagged `placeable = false`
@@ -549,16 +924,8 @@ fn build_alt_bases(
     groups: &[ImageGroup],
     ref_idx: usize,
     ref_for_uid: Option<&str>,
-    reg_refs: &[KosRef],
+    graph: &ForGraph,
 ) -> Vec<BaseImageSetMsg> {
-    // Parse all referenced REG objects into a frame-of-reference graph.
-    let regs: Vec<Vec<RegItem>> = fetch_objects(backend, reg_refs, fallback_study_uid)
-        .into_iter()
-        .map(|obj| parse_registration_items(&obj))
-        .filter(|items| !items.is_empty())
-        .collect();
-    let graph = ForGraph::from_regs(&regs);
-
     let mut out = Vec::new();
     for (i, g) in groups.iter().enumerate() {
         if i == ref_idx {
@@ -629,13 +996,28 @@ fn ref_uids(r: &KosRef, fallback_study: &str) -> (String, String, String, String
 /// Retrieve every referenced object in one batch (plan-32 §4), so a KOS that
 /// cites a dozen SEG/RTSTRUCT/REG objects pays the backend's parallel retrieval
 /// rather than one association each. Objects come back in **reference order**
-/// regardless of completion order; unavailable ones are logged and dropped,
-/// exactly as the per-object path did.
+/// regardless of completion order; unavailable ones are logged and dropped.
+/// `stop_tag` reads headers only.
 fn fetch_objects(
     backend: &Arc<dyn DicomBackend>,
     refs: &[KosRef],
     fallback_study: &str,
+    stop_tag: Option<Tag>,
 ) -> Vec<DefaultDicomObject> {
+    fetch_slots(backend, refs, fallback_study, stop_tag)
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// [`fetch_objects`], keeping one slot per reference (`None` where the object
+/// was unavailable) so results stay paired with their references.
+fn fetch_slots(
+    backend: &Arc<dyn DicomBackend>,
+    refs: &[KosRef],
+    fallback_study: &str,
+    stop_tag: Option<Tag>,
+) -> Vec<Option<DefaultDicomObject>> {
     let items: Vec<RetrieveRef> = refs
         .iter()
         .map(|r| {
@@ -645,7 +1027,10 @@ fn fetch_objects(
         .collect();
     let mut slots: Vec<Option<DefaultDicomObject>> =
         std::iter::repeat_with(|| None).take(items.len()).collect();
-    if let Err(e) = backend.get_instance_objects(&items, None, &mut |out| match out.object {
+    if items.is_empty() {
+        return slots;
+    }
+    if let Err(e) = backend.get_instance_objects(&items, stop_tag, &mut |out| match out.object {
         Ok(obj) => slots[out.index] = Some(obj),
         Err(e) => warn!(
             "KOS: referenced instance {} unavailable: {e}",
@@ -654,12 +1039,21 @@ fn fetch_objects(
     }) {
         warn!("KOS: batch retrieval failed: {e}");
     }
-    slots.into_iter().flatten().collect()
+    slots
 }
 
 fn fail(tx: &mpsc::Sender<TaskResult>, ctx: &egui::Context, tab_id: TabId, error: String) {
     let _ = tx.send(TaskResult::SeriesViewerError { tab_id, error });
     ctx.request_repaint();
+}
+
+fn prim_str(obj: &DefaultDicomObject, tag: Tag) -> String {
+    obj.element_opt(tag)
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_str().ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
 }
 
 // ── Reference extraction ────────────────────────────────────────────────────────
@@ -678,8 +1072,8 @@ fn collect_references(
     fallback_study_uid: &str,
 ) -> Vec<KosRef> {
     let mut result: Vec<KosRef> = Vec::new();
-    let mut seen_sop: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut visited_kos: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_sop: HashSet<String> = HashSet::new();
+    let mut visited_kos: HashSet<String> = HashSet::new();
     visited_kos.insert(root_sop_uid.to_owned());
 
     // Nested KOS references still to be expanded.
@@ -723,8 +1117,8 @@ fn collect_references(
 fn ingest(
     refs: Vec<KosRef>,
     result: &mut Vec<KosRef>,
-    seen_sop: &mut std::collections::HashSet<String>,
-    visited_kos: &mut std::collections::HashSet<String>,
+    seen_sop: &mut HashSet<String>,
+    visited_kos: &mut HashSet<String>,
     pending: &mut Vec<KosRef>,
 ) {
     for r in refs {
@@ -738,203 +1132,16 @@ fn ingest(
     }
 }
 
-/// Resolve a single object's referenced instances. Prefers the self-contained
-/// hierarchy in CurrentRequestedProcedureEvidenceSequence (0040,A375); falls back
-/// to the content-tree SOP references resolved against the local index.
-fn extract_references(
-    obj: &DefaultDicomObject,
-    kos_sop_uid: &str,
-    ref_backend: Option<&dyn ReferenceQueryable>,
-) -> Vec<KosRef> {
-    let mut refs = extract_evidence_refs(obj);
-    if !refs.is_empty() {
-        return refs;
-    }
-
-    // Fallback: content tree gives only SOP UID + class; resolve study/series
-    // from the local index (drop references we can't resolve).
-    refs = extract_content_refs(obj);
-    if let Some(rb) = ref_backend {
-        for r in &mut refs {
-            if r.study_uid.is_empty() || r.series_uid.is_empty() {
-                match rb.study_series_for_sop(&r.sop_uid) {
-                    Ok(Some((study, series))) => {
-                        r.study_uid = study;
-                        r.series_uid = series;
-                    }
-                    Ok(None) => {}
-                    Err(e) => warn!("KOS: study/series lookup failed for {}: {e}", r.sop_uid),
-                }
-            }
-        }
-    }
-    // The KOS never references itself; guard against a degenerate self-loop.
-    refs.retain(|r| r.sop_uid != kos_sop_uid);
-    refs
-}
-
-/// Parse CurrentRequestedProcedureEvidenceSequence (0040,A375):
-/// study → ReferencedSeriesSequence → series → ReferencedSOPSequence → SOP.
-fn extract_evidence_refs(obj: &DefaultDicomObject) -> Vec<KosRef> {
-    let mut out: Vec<KosRef> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-
-    let Some(study_items) = sequence_items(obj, TAG_EVIDENCE_SEQ) else {
-        return out;
-    };
-    for study_item in study_items {
-        let study_uid = prim_str(study_item, TAG_STUDY_INSTANCE_UID);
-        let Some(series_items) = sequence_items(study_item, TAG_REF_SERIES_SEQ) else {
-            continue;
-        };
-        for series_item in series_items {
-            let series_uid = prim_str(series_item, TAG_SERIES_INSTANCE_UID);
-            let Some(sop_items) = sequence_items(series_item, TAG_REF_SOP_SEQ) else {
-                continue;
-            };
-            for sop_item in sop_items {
-                let sop_uid = prim_str(sop_item, TAG_REF_SOP_INSTANCE_UID);
-                if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
-                    continue;
-                }
-                out.push(KosRef {
-                    sop_class_uid: prim_str(sop_item, TAG_REF_SOP_CLASS_UID),
-                    sop_uid,
-                    study_uid: study_uid.clone(),
-                    series_uid: series_uid.clone(),
-                });
-            }
-        }
-    }
-    out
-}
-
-/// Walk the SR ContentSequence (0040,A730) recursively, collecting the SOP
-/// references in each item's ReferencedSOPSequence (0008,1199). Study/series
-/// context is not present in the content tree and is left empty.
-fn extract_content_refs(obj: &DefaultDicomObject) -> Vec<KosRef> {
-    let mut out: Vec<KosRef> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-
-    fn walk(
-        items: &[InMemDicomObject],
-        seen: &mut std::collections::HashSet<String>,
-        out: &mut Vec<KosRef>,
-    ) {
-        for item in items {
-            if let Some(sop_items) = sequence_items(item, TAG_REF_SOP_SEQ) {
-                for sop_item in sop_items {
-                    let sop_uid = prim_str(sop_item, TAG_REF_SOP_INSTANCE_UID);
-                    if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
-                        continue;
-                    }
-                    out.push(KosRef {
-                        sop_class_uid: prim_str(sop_item, TAG_REF_SOP_CLASS_UID),
-                        sop_uid,
-                        study_uid: String::new(),
-                        series_uid: String::new(),
-                    });
-                }
-            }
-            if let Some(children) = sequence_items(item, TAG_CONTENT_SEQ) {
-                walk(children, seen, out);
-            }
-        }
-    }
-
-    if let Some(root) = sequence_items(obj, TAG_CONTENT_SEQ) {
-        walk(root, &mut seen, &mut out);
-    }
-    out
-}
-
-// ── Small DICOM accessors ───────────────────────────────────────────────────────
-
-fn sequence_items(item: &InMemDicomObject, tag: Tag) -> Option<&[InMemDicomObject]> {
-    match item.element(tag).ok()?.value() {
-        DicomValue::Sequence(seq) => Some(seq.items()),
-        _ => None,
-    }
-}
-
-fn prim_str(item: &InMemDicomObject, tag: Tag) -> String {
-    item.element(tag)
-        .ok()
-        .and_then(|e| match e.value() {
-            DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
-            _ => None,
-        })
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dicom_core::value::DataSetSequence;
-    use dicom_core::{DataElement, VR};
-    use dicom_object::FileMetaTableBuilder;
+    use crate::app::for_graph::RegItem;
 
     const SOP_CT: &str = "1.2.840.10008.5.1.4.1.1.2";
 
-    fn ui(tag: Tag, val: &str) -> DataElement<InMemDicomObject> {
-        DataElement::new(tag, VR::UI, val)
-    }
-
-    fn seq(tag: Tag, items: Vec<InMemDicomObject>) -> DataElement<InMemDicomObject> {
-        DataElement::new(
-            tag,
-            VR::SQ,
-            DicomValue::Sequence(DataSetSequence::from(items)),
-        )
-    }
-
-    fn ref_sop(class_uid: &str, inst_uid: &str) -> InMemDicomObject {
-        InMemDicomObject::from_element_iter(vec![
-            ui(TAG_REF_SOP_CLASS_UID, class_uid),
-            ui(TAG_REF_SOP_INSTANCE_UID, inst_uid),
-        ])
-    }
-
-    fn as_kos(inner: InMemDicomObject) -> DefaultDicomObject {
-        let meta = FileMetaTableBuilder::new()
-            .media_storage_sop_class_uid(SOP_KOS)
-            .media_storage_sop_instance_uid("1.0.ko")
-            .transfer_syntax("1.2.840.10008.1.2.1")
-            .build()
-            .unwrap();
-        inner.with_exact_meta(meta)
-    }
-
     #[test]
-    fn evidence_refs_carry_study_series_and_are_classified() {
-        // A375: one study → one series → three referenced SOPs (image, RTSTRUCT, REG).
-        let series_item = InMemDicomObject::from_element_iter(vec![
-            ui(TAG_SERIES_INSTANCE_UID, "1.series.ct"),
-            seq(
-                TAG_REF_SOP_SEQ,
-                vec![
-                    ref_sop(SOP_CT, "1.img.1"),
-                    ref_sop(SOP_RTSTRUCT, "1.rtss.1"),
-                    ref_sop(SOP_REG_SPATIAL, "1.reg.1"),
-                ],
-            ),
-        ]);
-        let study_item = InMemDicomObject::from_element_iter(vec![
-            ui(TAG_STUDY_INSTANCE_UID, "1.study"),
-            seq(TAG_REF_SERIES_SEQ, vec![series_item]),
-        ]);
-        let obj = as_kos(InMemDicomObject::from_element_iter(vec![seq(
-            TAG_EVIDENCE_SEQ,
-            vec![study_item],
-        )]));
-
-        let refs = extract_references(&obj, "1.0.ko", None);
-        assert_eq!(refs.len(), 3);
-
-        let img = refs.iter().find(|r| r.sop_uid == "1.img.1").unwrap();
-        assert_eq!(img.study_uid, "1.study");
-        assert_eq!(img.series_uid, "1.series.ct");
-        assert!(matches!(classify(&img.sop_class_uid), RefKind::Image));
+    fn references_are_classified() {
+        assert!(matches!(classify(SOP_CT), RefKind::Image));
         assert!(matches!(classify(SOP_RTSTRUCT), RefKind::RtStruct));
         // Spatial REG is used to place image sets; deformable REG is skipped.
         assert!(matches!(classify(SOP_REG_SPATIAL), RefKind::Reg));
@@ -942,30 +1149,41 @@ mod tests {
     }
 
     #[test]
-    fn content_tree_used_when_no_evidence_sequence() {
-        // No A375; a single content item carries a ReferencedSOPSequence.
-        let content_item = InMemDicomObject::from_element_iter(vec![seq(
-            TAG_REF_SOP_SEQ,
-            vec![ref_sop(SOP_CT, "1.img.2")],
-        )]);
-        let obj = as_kos(InMemDicomObject::from_element_iter(vec![seq(
-            TAG_CONTENT_SEQ,
-            vec![content_item],
-        )]));
-
-        // No reference backend: the ref is still found, study/series stay empty.
-        let refs = extract_references(&obj, "1.0.ko", None);
-        assert_eq!(refs.len(), 1);
-        assert_eq!(refs[0].sop_uid, "1.img.2");
-        assert!(refs[0].study_uid.is_empty());
-        assert!(refs[0].series_uid.is_empty());
+    fn nested_kos_is_not_classified_as_image() {
+        assert!(matches!(classify(SOP_KOS), RefKind::Skip));
     }
 
+    /// Regression: vendor Raw Data objects (no pixels, often sharing the
+    /// dose's frame of reference) became one-instance image sets and could be
+    /// picked as a baseline's canvas.
     #[test]
-    fn nested_kos_is_not_classified_as_image() {
-        // Regression: the KOS storage class matches `is_image_sop_class`, so it
-        // must be special-cased to Skip rather than decoded as an image.
-        assert!(matches!(classify(SOP_KOS), RefKind::Skip));
+    fn raw_data_and_presentation_states_are_not_images() {
+        assert!(matches!(
+            classify("1.2.840.10008.5.1.4.1.1.66"),
+            RefKind::Skip
+        ));
+        assert!(matches!(
+            classify("1.2.840.10008.5.1.4.1.1.11.2"),
+            RefKind::Skip
+        ));
+        assert!(matches!(
+            classify("1.2.840.10008.5.1.4.1.1.88.33"),
+            RefKind::Skip
+        ));
+        assert!(matches!(
+            classify("1.2.840.10008.5.1.4.1.1.4"),
+            RefKind::Image
+        ));
+    }
+
+    /// Plan-73: a Parametric Map is never an image set — a dose series with
+    /// cutouts in several frames would otherwise become a background.
+    #[test]
+    fn a_parametric_map_is_not_an_image() {
+        assert!(matches!(
+            classify(SOP_PARAMETRIC_MAP),
+            RefKind::ParametricMap
+        ));
     }
 
     #[test]
@@ -985,8 +1203,8 @@ mod tests {
             },
         ];
         let mut result = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut visited = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
+        let mut visited = HashSet::new();
         let mut pending = Vec::new();
         ingest(batch, &mut result, &mut seen, &mut visited, &mut pending);
 
@@ -997,17 +1215,43 @@ mod tests {
         assert_eq!(pending[0].sop_uid, "1.nested.ko");
     }
 
+    fn translation(x: f32) -> [[f32; 4]; 4] {
+        let mut m = identity4();
+        m[0][3] = x;
+        m
+    }
+
+    /// One REG relating the MR to the CT (its RCS); the PET is in no REG.
+    fn graph() -> ForGraph {
+        ForGraph::from_regs(&[vec![
+            RegItem {
+                for_uid: "CT".to_owned(),
+                matrix: identity4(),
+            },
+            RegItem {
+                for_uid: "MR".to_owned(),
+                matrix: translation(7.0),
+            },
+        ]])
+    }
+
+    /// KOS frame routing (plan-73 §2): an object in the canvas frame stays, one
+    /// in a registered frame is moved, one in an unconnected frame is refused.
     #[test]
-    fn self_reference_is_dropped() {
-        let content_item = InMemDicomObject::from_element_iter(vec![seq(
-            TAG_REF_SOP_SEQ,
-            vec![ref_sop(SOP_KOS, "1.0.ko")],
-        )]);
-        let obj = as_kos(InMemDicomObject::from_element_iter(vec![seq(
-            TAG_CONTENT_SEQ,
-            vec![content_item],
-        )]));
-        let refs = extract_references(&obj, "1.0.ko", None);
-        assert!(refs.is_empty());
+    fn objects_are_routed_by_their_frame_of_reference() {
+        let p = placement_for(Some("CT"), ["CT", "MR", "PET", ""], &graph());
+        assert_eq!(p.frame_of("CT"), DoseFrame::Canvas);
+        assert_eq!(p.frame_of("MR"), DoseFrame::Registered(translation(7.0)));
+        assert_eq!(p.frame_of("PET"), DoseFrame::Unregistered);
+        // An object without a frame is shown as it is.
+        assert_eq!(p.frame_of(""), DoseFrame::Canvas);
+    }
+
+    /// Without a known canvas frame nothing can be checked: everything is
+    /// placed as before.
+    #[test]
+    fn an_unknown_canvas_frame_places_everything_as_is() {
+        let p = placement_for(None, ["MR", "PET"], &graph());
+        assert_eq!(p.frame_of("PET"), DoseFrame::Canvas);
     }
 }

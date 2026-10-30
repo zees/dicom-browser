@@ -53,7 +53,7 @@ view entry at all.
 | **View RT Structure Set** | RTSTRUCT | Opens the MPR viewer with the contour structures over the referenced image set. |
 | **View Dose** | RTDOSE | Opens the MPR viewer with the dose grid as the primary volume (no CT background — for that, open the dose from its [RT bundle](viewers.md)). |
 | **View Registration** | REG | Opens the MPR viewer and overlays the registration-transformed secondary volume. |
-| **View** | KO | Composites the objects referenced by the Key Object Selection into one MPR tab. |
+| **View** | KO | Composites the objects referenced by the Key Object Selection into one MPR tab: images, SEG and RTSTRUCT structures, and RT Doses and dose Parametric Maps as dose washes (DVH cutout maps are skipped). Structures and doses in another frame of reference are placed through the referenced registrations, or not shown (with a banner saying so) when no registration reaches them. |
 | **View MLC Leaves**, **View Dose References** | RTPLAN | Open the [MLC viewer](viewers.md#mlc-viewer) / [Dose Reference viewer](viewers.md#dose-reference-viewer) for the plan. |
 
 The modality-specific entries above address a *single* instance. When the series

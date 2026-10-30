@@ -258,6 +258,9 @@ pub struct MprViewer {
     pub rt_dose_selection: Option<RtDoseSelection>,
     /// Decoded dose grids by SOP UID so re-selecting doses never re-downloads.
     pub dose_grid_cache: std::collections::HashMap<String, crate::model::DecodedDose>,
+    /// How doses from other frames of reference are placed on this tab's
+    /// canvas (a dose-baseline bundle, plan-73); `None` everywhere else.
+    pub dose_placement: Option<std::sync::Arc<crate::model::DosePlacement>>,
 
     /// Series Description of the loaded image series. Shown as a "Series" row
     /// in the sidebar when no RT bundle info is present.
@@ -515,6 +518,7 @@ impl MprViewer {
             rt_bundle_info: None,
             rt_dose_selection: None,
             dose_grid_cache: std::collections::HashMap::new(),
+            dose_placement: None,
             series_description: None,
             series_date: String::new(),
             series_time: String::new(),

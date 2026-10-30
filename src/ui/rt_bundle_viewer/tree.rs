@@ -12,6 +12,10 @@
 //!   ROIs by type, marked with the dose references that name them
 //! ```
 //!
+//! A dose baseline (plan-73) shows its Parametric Map doses (and how many DVH
+//! cutouts it ignores), its segmentations, its image sets and a greyed line
+//! for the vendor plan it does not interpret.
+//!
 //! Every top-level node is the object kind alone and unfolds to what the
 //! bundle holds of it. The dose line comes from the sweep and is always there.
 //! The plan and structure set nodes also show what is *inside* those objects,
@@ -34,9 +38,9 @@ use crate::model::rt_bundle_detail::{
     beam_for_dose, energy_text, gantry_text, plan_line, refs_by_roi, roi_for, rois_display_order,
 };
 use crate::model::{
-    BeamSummary, DoseRefSummary, PlanDoseTopology, RoiGroup, RoiLink, RoiSummary, RtBundle,
-    RtDoseInfo, RtImageLocations, RtObjectDetail, RtPlanDetail, RtPlanInfo, RtStructDetail,
-    RtStructInfo, classify_plan_doses,
+    BaselineInfo, BeamSummary, DoseEncoding, DoseRefSummary, PlanDoseTopology, RoiGroup, RoiLink,
+    RoiSummary, RtBundle, RtDoseInfo, RtImageLocations, RtObjectDetail, RtPlanDetail, RtPlanInfo,
+    RtStructDetail, RtStructInfo, classify_plan_doses,
 };
 use crate::ui::overview_common::ACCENT;
 use crate::ui::tree_view::TreeAction;
@@ -112,6 +116,10 @@ pub(super) fn show_bundle_body(
 ) {
     let ids = Ids::new(bundle);
     dose_section(ui, bundle, cx, ids, actions);
+    if let Some(b) = &bundle.baseline {
+        baseline_sections(ui, b, ids);
+        return;
+    }
     if let Some(plan) = &bundle.plan {
         plan_branch(ui, bundle, plan, cx, ids, actions);
     }
@@ -199,9 +207,106 @@ fn dose_section(
     actions: &mut Vec<TreeAction>,
 ) {
     let retrieving = bundle.doses.is_empty() && cx.pending.doses;
-    top_branch(ui, ids.node("dose", ""), true, "RT Dose", retrieving, |ui| {
+    let kind = if bundle.baseline.is_some() {
+        "Dose"
+    } else {
+        "RT Dose"
+    };
+    top_branch(ui, ids.node("dose", ""), true, kind, retrieving, |ui| {
         dose_body(ui, bundle, cx, actions);
+        if let Some(b) = &bundle.baseline
+            && b.cutouts > 0
+        {
+            ui.label(weak(format!("DVH dose volumes: {} (not used)", b.cutouts)))
+                .on_hover_text(
+                    "Small per-structure dose cutouts the planning system computes for its \
+                     own DVHs. The viewer computes DVHs from the plan dose instead.",
+                );
+        }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Dose baseline (plan-73)
+// ---------------------------------------------------------------------------
+
+/// What a dose baseline holds besides its doses: its segmentations, the image
+/// sets it references and the vendor's plan, which is not interpreted.
+fn baseline_sections(ui: &mut Ui, b: &BaselineInfo, ids: Ids) {
+    let mut seg_series: Vec<&str> = b.segs.iter().map(|s| s.series_uid.as_str()).collect();
+    seg_series.sort_unstable();
+    seg_series.dedup();
+    top_branch(
+        ui,
+        ids.node("baseline_segs", ""),
+        false,
+        "Structures",
+        false,
+        |ui| {
+            if b.segs.is_empty() {
+                ui.label(weak("No segmentation").italics());
+                return;
+            }
+            ui.label(format!(
+                "{} SEG instance{} in {} series",
+                b.segs.len(),
+                if b.segs.len() == 1 { "" } else { "s" },
+                seg_series.len()
+            ))
+            .on_hover_text(
+                "Segments in another frame of reference than the dose are placed through the \
+             baseline's registrations when it is viewed; ones no registration reaches are \
+             not shown.",
+            );
+            if !b.regs.is_empty() {
+                ui.label(weak(format!("{} registration(s)", b.regs.len())));
+            }
+        },
+    );
+    top_branch(
+        ui,
+        ids.node("baseline_images", ""),
+        false,
+        "Images",
+        false,
+        |ui| {
+            if b.image_series.is_empty() {
+                ui.label(weak("No image set").italics());
+                return;
+            }
+            for s in &b.image_series {
+                ui.label(format!(
+                    "{} · {} image{}",
+                    modality_of_class(&s.sop_class_uid),
+                    s.instances,
+                    if s.instances == 1 { "" } else { "s" }
+                ))
+                .on_hover_text(RichText::new(&s.series_uid).monospace().small());
+            }
+            ui.label(weak(
+                "The set in the dose's frame of reference is the canvas; the others are \
+             alternate backgrounds.",
+            ));
+        },
+    );
+    ui.horizontal(|ui| {
+        kind_label(ui, "Plan");
+        let mut text = "vendor-private, not shown".to_owned();
+        if b.private_objects > 0 {
+            text.push_str(&format!(" · {} object(s)", b.private_objects));
+        }
+        ui.label(weak(text));
+    });
+}
+
+/// A short modality for an image storage class, for the Images branch.
+fn modality_of_class(sop_class_uid: &str) -> &'static str {
+    match sop_class_uid {
+        "1.2.840.10008.5.1.4.1.1.2" | "1.2.840.10008.5.1.4.1.1.2.1" => "CT",
+        "1.2.840.10008.5.1.4.1.1.4" | "1.2.840.10008.5.1.4.1.1.4.1" => "MR",
+        "1.2.840.10008.5.1.4.1.1.128" | "1.2.840.10008.5.1.4.1.1.130" => "PT",
+        _ => "Image",
+    }
 }
 
 fn dose_body(ui: &mut Ui, bundle: &RtBundle, cx: &TreeCx<'_>, actions: &mut Vec<TreeAction>) {
@@ -315,6 +420,19 @@ fn dose_line(
 /// `BEAM · Beam 3 "G181" · PHYSICAL`.
 fn dose_title(dose: &RtDoseInfo, plan: Option<&RtPlanDetail>) -> String {
     let mut parts: Vec<String> = Vec::new();
+    if dose.encoding == DoseEncoding::ParametricMap {
+        // `RTPLAN_DOSE · PHYSICAL · Parametric Map` (plan-73).
+        parts.push(if dose.content_label.is_empty() {
+            "DOSE".to_owned()
+        } else {
+            dose.content_label.clone()
+        });
+        if !dose.dose_type.is_empty() {
+            parts.push(dose.dose_type.clone());
+        }
+        parts.push("Parametric Map".to_owned());
+        return parts.join(" · ");
+    }
     parts.push(if dose.dose_summation_type.is_empty() {
         "DOSE".to_owned()
     } else {
@@ -371,16 +489,22 @@ fn dose_menu(
         .on_disabled_hover_text("Wait for the RT query to finish")
         .clicked()
     {
-        actions.push(super::view_dose_action(bundle, dose, pi, cx.images));
+        if let Some(action) = super::view_dose_action(bundle, dose, pi, cx.images) {
+            actions.push(action);
+        }
         ui.close();
     }
-    if ui.button("Open RT Dose attributes").clicked() {
+    let (label, modality) = match dose.encoding {
+        DoseEncoding::RtDose => ("Open RT Dose attributes", "RTDOSE"),
+        DoseEncoding::ParametricMap => ("Open Parametric Map attributes", "RT"),
+    };
+    if ui.button(label).clicked() {
         actions.push(open_attributes(
             &dose.study_uid,
             &dose.series_uid,
             &dose.sop_uid,
             &dose.sop_class_uid,
-            "RTDOSE",
+            modality,
             pi,
         ));
         ui.close();
@@ -541,7 +665,10 @@ fn dose_ref_line(
                 let text = if roi.interpreted_type.is_empty() {
                     format!("ROI {} - {}", roi.number, roi.name)
                 } else {
-                    format!("ROI {} - {} [{}]", roi.number, roi.name, roi.interpreted_type)
+                    format!(
+                        "ROI {} - {} [{}]",
+                        roi.number, roi.name, roi.interpreted_type
+                    )
                 };
                 if ui.link(text).on_hover_text("Show in Structures").clicked() {
                     focus_roi(ui, bundle, ss, roi, ids);
@@ -969,6 +1096,8 @@ mod tests {
             extent_mm: None,
             grid: None,
             dose_units: String::new(),
+            encoding: crate::model::DoseEncoding::RtDose,
+            content_label: String::new(),
         }
     }
 

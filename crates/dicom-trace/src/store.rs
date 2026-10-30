@@ -945,7 +945,7 @@ impl TraceStore {
         self.study_info.get(uid)
     }
 
-    /// `Halcyon^Schulung (HAL1) · CT, RTSTRUCT`, the study UID when no body
+    /// `Doe^Jane (P7) · CT, RTSTRUCT`, the study UID when no body
     /// named the patient, or *Searches and other requests*.
     pub fn web_study_label(&self, i: usize) -> String {
         let Some(s) = self.web_studies.get(i) else {

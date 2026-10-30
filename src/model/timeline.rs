@@ -732,6 +732,7 @@ mod tests {
             }),
             structure_set: None,
             doses: Vec::new(),
+            baseline: None,
         };
         let dose_only = RtBundle {
             label: "dose".to_owned(),
@@ -752,7 +753,10 @@ mod tests {
                 extent_mm: None,
                 grid: None,
                 dose_units: String::new(),
+                encoding: crate::model::DoseEncoding::RtDose,
+                content_label: String::new(),
             }],
+            baseline: None,
         };
         let bundles = vec![plan("Brain", "20250101"), dose_only, plan("Lung", "20260101")];
         let (m, undated) = build_markers(&bundles, "");

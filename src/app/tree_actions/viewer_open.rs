@@ -4,7 +4,7 @@ use crate::backend;
 use crate::ui::mpr_viewer::{LoadedInstanceRef, MprViewer, PatientInfo, RtBundleDisplayInfo};
 
 use super::super::DicomBrowserApp;
-use super::super::kos_worker::load_kos_into_mpr;
+use super::super::kos_worker::{load_baseline_into_mpr, load_kos_into_mpr};
 use super::super::rtstruct_worker::load_rtstruct_into_mpr;
 use super::super::seg_worker::load_seg_into_mpr;
 use super::super::types::{PatientTag, TabContent, TabGroup, TabId, ViewerTabInit};
@@ -227,6 +227,82 @@ impl DicomBrowserApp {
         });
 
         tab_id
+    }
+
+    /// Open (or focus) the MPR tab of a dose-baseline bundle (plan-73) and spawn
+    /// its load. `doses` is the bundle's list, the primary first; `initial`
+    /// indexes the dose shown first.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_baseline_viewer(
+        &mut self,
+        ui: &mut egui::Ui,
+        pi: usize,
+        label: &str,
+        kos: backend::RetrieveRef,
+        doses: Vec<crate::model::RtDoseInfo>,
+        initial: usize,
+    ) -> (TabId, bool) {
+        let tab_series_uid = format!(
+            "BASELINE:{}",
+            doses.first().map_or("", |d| d.sop_uid.as_str())
+        );
+        let already_open = self.instance_tabs.iter().position(
+            |t| matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid),
+        );
+        if let Some(idx) = already_open {
+            self.active_tab = idx;
+            self.show_viewer = true;
+            return (self.instance_tabs[idx].id, false);
+        }
+
+        let patient = &self.browser_tabs[self.active_browser].patients[pi];
+        let viewer = MprViewer::new(patient_info_of(patient));
+
+        let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
+            origin_address: self.active_origin_address(),
+            group: self.patient_group(pi),
+            label: label.to_owned(),
+            detail: None,
+            content: TabContent::Mpr {
+                series_uid: tab_series_uid,
+                viewer: Box::new(viewer),
+                loading: true,
+                total_frames: 0,
+                retrieved_instances: 0,
+                total_instances: 0,
+                reg_sop_uid: None,
+            },
+        });
+
+        self.active_tab = tab_idx;
+        self.show_viewer = true;
+
+        let tx = self.task_tx.clone();
+        let ctx = ui.ctx().clone();
+        let backend = Arc::clone(
+            self.browser_tabs[self.active_browser]
+                .backend
+                .as_ref()
+                .unwrap(),
+        );
+        let reference_backend = self.browser_tabs[self.active_browser]
+            .reference_backend
+            .as_ref()
+            .map(Arc::clone);
+        std::thread::spawn(move || {
+            load_baseline_into_mpr(
+                backend,
+                reference_backend,
+                kos,
+                doses,
+                initial,
+                tab_id,
+                tx,
+                ctx,
+            );
+        });
+
+        (tab_id, true)
     }
 
     /// Open an RTDOSE-only MPR viewer tab (no RTSTRUCT in bundle). The caller
@@ -486,17 +562,32 @@ impl DicomBrowserApp {
             return;
         };
 
-        let bundle = state.bundles.iter().find(|b| {
-            plan_sop_uid.is_some_and(|u| b.plan.as_ref().is_some_and(|p| p.sop_uid == u))
-                || dose_sop_uid.is_some_and(|u| b.doses.iter().any(|d| d.sop_uid == u))
-                || ss_sop_uid
-                    .is_some_and(|u| b.structure_set.as_ref().is_some_and(|s| s.sop_uid == u))
-        });
+        // The bundle the dose is the key of first: a baseline's earlier-treatment
+        // dose is listed by later baselines too (plan-73).
+        let bundle = state
+            .bundles
+            .iter()
+            .find(|b| dose_sop_uid.is_some() && b.key() == dose_sop_uid)
+            .or_else(|| {
+                state.bundles.iter().find(|b| {
+                    plan_sop_uid.is_some_and(|u| b.plan.as_ref().is_some_and(|p| p.sop_uid == u))
+                        || dose_sop_uid.is_some_and(|u| b.doses.iter().any(|d| d.sop_uid == u))
+                        || ss_sop_uid.is_some_and(|u| {
+                            b.structure_set.as_ref().is_some_and(|s| s.sop_uid == u)
+                        })
+                })
+            });
         let Some(bundle) = bundle else {
             return;
         };
 
-        let info = if let Some(plan) = &bundle.plan {
+        let info = if let Some(b) = &bundle.baseline {
+            RtBundleDisplayInfo {
+                label: bundle.label.clone(),
+                date: b.kos.content_date.clone(),
+                time: b.kos.content_time.clone(),
+            }
+        } else if let Some(plan) = &bundle.plan {
             RtBundleDisplayInfo {
                 label: plan.plan_label.clone(),
                 date: plan.plan_date.clone(),

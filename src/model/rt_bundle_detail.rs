@@ -467,6 +467,8 @@ mod tests {
             extent_mm: None,
             grid: None,
             dose_units: String::new(),
+            encoding: crate::model::DoseEncoding::RtDose,
+            content_label: String::new(),
         };
         assert_eq!(beam_for_dose(&d, &p).map(|b| b.name.as_str()), Some("B2"));
         d.referenced_beam_number = Some(7);

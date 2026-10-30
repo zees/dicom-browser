@@ -17,6 +17,13 @@
 //! meta group (`Never`), and finally a headerless data set whose transfer syntax
 //! is sniffed (Explicit vs Implicit VR Little Endian), with a minimal file meta
 //! group synthesised so callers still receive a normal [`DefaultDicomObject`].
+//!
+//! The headerless tier is the one that sees non-DICOM files — a folder scan
+//! offers it every file that failed the other two. dicom-rs allocates a value's
+//! declared length before reading it, so a file read as a data set by mistake
+//! can demand gigabytes: `SQLite format 3` read as Implicit VR declares a
+//! 1.7 GB first element. [`plausible_first_element`] turns such files away
+//! before dicom-rs sees them.
 
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -87,10 +94,13 @@ fn open_lenient_inner(path: &Path, stop_tag: Option<Tag>) -> Result<DefaultDicom
 /// too short or neither Explicit nor Implicit VR Little Endian yields a non-empty
 /// object.
 fn open_headerless(path: &Path) -> Option<DefaultDicomObject> {
-    let mut head = [0u8; 8];
-    if read_fully(path, &mut head)? < head.len() {
+    let mut head = [0u8; 12];
+    let n = read_fully(path, &mut head)?;
+    if n < 8 {
         return None;
     }
+    let head = &head[..n];
+    let file_len = std::fs::metadata(path).ok()?.len();
 
     // In Explicit VR the first element's bytes [4..6] hold its VR; in Implicit VR
     // they hold the low half of a 32-bit length. Try the sniffed encoding first,
@@ -109,6 +119,10 @@ fn open_headerless(path: &Path) -> Option<DefaultDicomObject> {
     };
 
     for ts in candidates {
+        let explicit = ts.uid() == EXPLICIT_VR_LITTLE_ENDIAN.uid();
+        if !plausible_first_element(head, explicit, file_len) {
+            continue;
+        }
         let Ok(file) = File::open(path) else {
             continue;
         };
@@ -125,6 +139,49 @@ fn open_headerless(path: &Path) -> Option<DefaultDicomObject> {
         }
     }
     None
+}
+
+/// Whether the file's first bytes, read as the first element of a bare data set
+/// in Little Endian (`explicit` VR or not), describe an element that can exist:
+///
+/// - its group is even and at most 0008. A stored data set carries SOP Class
+///   UID (0008,0016), and elements are in tag order, so its first element sits
+///   at or below group 0008 (group 0000 for a dumped command set);
+/// - in Explicit VR, its VR is a real VR code;
+/// - its declared length — unless undefined (FFFFFFFF) — fits in the file.
+///
+/// Only the first element is checked: enough to turn away files that are not
+/// DICOM at all, whose first "element" is arbitrary bytes. `head` holds the
+/// file's first 8 to 12 bytes.
+fn plausible_first_element(head: &[u8], explicit: bool, file_len: u64) -> bool {
+    let u16_at = |i: usize| u16::from_le_bytes([head[i], head[i + 1]]);
+    let u32_at = |i: usize| u32::from_le_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
+    let group = u16_at(0);
+    if group % 2 != 0 || group > 0x0008 {
+        return false;
+    }
+    let (header_len, len) = if explicit {
+        let vr = &head[4..6];
+        if !looks_like_vr(vr) {
+            return false;
+        }
+        // PS3.5 7.1.2: these VRs carry two reserved bytes and a 32-bit length.
+        const LONG: [&[u8; 2]; 13] = [
+            b"OB", b"OD", b"OF", b"OL", b"OV", b"OW", b"SQ", b"SV", b"UC", b"UN", b"UR", b"UT",
+            b"UV",
+        ];
+        if LONG.iter().any(|l| l.as_slice() == vr) {
+            if head.len() < 12 {
+                return false;
+            }
+            (12u64, u32_at(8))
+        } else {
+            (8u64, u32::from(u16_at(6)))
+        }
+    } else {
+        (8u64, u32_at(4))
+    };
+    len == u32::MAX || header_len + u64::from(len) <= file_len
 }
 
 /// Read into `buf` until it is full or EOF; returns the number of bytes read, or
@@ -151,4 +208,95 @@ fn looks_like_vr(bytes: &[u8]) -> bool {
         b"UC", b"UI", b"UL", b"UN", b"UR", b"US", b"UT", b"UV",
     ];
     bytes.len() == 2 && VRS.iter().any(|vr| vr.as_slice() == bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dicom_core::{DataElement, VR};
+    use dicom_transfer_syntax_registry::TransferSyntaxIndex;
+    use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
+
+    fn temp_file(tag: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("dcmb-open-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// A bare data set, as a dump without a file meta group writes it.
+    fn bare_dataset(ts_uid: &str) -> Vec<u8> {
+        let obj = InMemDicomObject::from_element_iter([
+            DataElement::new(Tag(0x0008, 0x0016), VR::UI, "1.2.840.10008.5.1.4.1.1.2"),
+            DataElement::new(Tag(0x0008, 0x0018), VR::UI, "1.2.3.4"),
+            DataElement::new(Tag(0x0010, 0x0020), VR::LO, "PAT001"),
+        ]);
+        let ts = TransferSyntaxRegistry.get(ts_uid).unwrap();
+        let mut out = Vec::new();
+        obj.write_dataset_with_ts(&mut out, ts).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_bare_data_set_is_read_in_either_vr_encoding() {
+        for ts in [
+            EXPLICIT_VR_LITTLE_ENDIAN.uid(),
+            IMPLICIT_VR_LITTLE_ENDIAN.uid(),
+        ] {
+            let path = temp_file("bare", &bare_dataset(ts));
+            let obj = open_lenient(&path).expect("headerless data set");
+            assert_eq!(obj.meta().transfer_syntax(), ts);
+            assert_eq!(
+                obj.element(Tag(0x0010, 0x0020)).unwrap().to_str().unwrap(),
+                "PAT001"
+            );
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// The regression: a SQLite database read as Implicit VR declares a
+    /// 1.7 GB first element, which dicom-rs would allocate before reading.
+    /// It must be turned away up front.
+    #[test]
+    fn a_sqlite_file_is_rejected_before_any_allocation() {
+        let mut bytes = b"SQLite format 3\0".to_vec();
+        bytes.resize(4096, 0);
+        assert!(!plausible_first_element(&bytes[..12], false, 4096));
+        assert!(!plausible_first_element(&bytes[..12], true, 4096));
+        let path = temp_file("sqlite", &bytes);
+        assert!(open_headerless(&path).is_none());
+        assert!(open_lenient(&path).is_err());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn the_first_element_must_fit_in_the_file_and_sit_low() {
+        // (0008,0016) Implicit VR, length 26, in a file long enough for it.
+        let mut ok = vec![0x08, 0x00, 0x16, 0x00, 26, 0, 0, 0];
+        ok.resize(8 + 26, b'1');
+        assert!(plausible_first_element(&ok, false, ok.len() as u64));
+        // The same element claiming more than the file holds.
+        assert!(!plausible_first_element(&ok, false, 20));
+        // An undefined length is always allowed: its end is found by delimiter.
+        let undefined = [0x08, 0x00, 0x16, 0x00, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(plausible_first_element(&undefined, false, 8));
+        // A first element above group 0008, or in an odd group, is not a
+        // stored data set.
+        let high = [0x10, 0x00, 0x10, 0x00, 4, 0, 0, 0];
+        assert!(!plausible_first_element(&high, false, 100));
+        let odd = [0x07, 0x00, 0x10, 0x00, 4, 0, 0, 0];
+        assert!(!plausible_first_element(&odd, false, 100));
+        // Explicit VR: a 16-bit length for UI, a 32-bit one after OB's
+        // reserved bytes, and no VR at all is no element.
+        let ui = [0x08, 0x00, 0x16, 0x00, b'U', b'I', 26, 0];
+        assert!(plausible_first_element(&ui, true, 34));
+        assert!(!plausible_first_element(&ui, true, 33));
+        let ob = [
+            0x08, 0x00, 0x01, 0x00, b'O', b'B', 0, 0, 0x00, 0x00, 0x00, 0x40,
+        ];
+        assert!(!plausible_first_element(&ob, true, 4096));
+        let no_vr = [0x08, 0x00, 0x16, 0x00, b'x', b'y', 26, 0];
+        assert!(!plausible_first_element(&no_vr, true, 100));
+    }
 }

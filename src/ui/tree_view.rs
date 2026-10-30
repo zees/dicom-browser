@@ -493,6 +493,17 @@ pub enum TreeAction {
         /// loaded (plan-57 §7), for the MLC pane.
         rt_image_locations: std::sync::Arc<crate::model::RtImageLocations>,
     },
+    /// User clicked "View" on a dose-baseline bundle (plan-73): its KOS, and
+    /// the bundle's doses looked up by its key, the primary dose.
+    ViewBaselineBundle {
+        pi: usize,
+        kos: crate::backend::RetrieveRef,
+        /// The bundle's key: its primary dose's SOP Instance UID.
+        primary_dose_sop_uid: String,
+        /// The dose to show first — the primary one, or the one whose node in
+        /// the bundle tree was viewed.
+        initial_dose_sop_uid: String,
+    },
     /// User selected "View DICOM attributes" on an instance – always opens the
     /// raw attribute tree, regardless of modality (e.g. for SR instances).
     ViewInstanceAttributes(usize, usize, usize, usize),

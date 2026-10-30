@@ -154,6 +154,9 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
     }
 
     // Prefer SpacingBetweenSlices (0018,0088) over SliceThickness (0018,0050).
+    // Only the magnitude counts: the stack is sorted along the normal, and
+    // some scanners (Philips) write a negative spacing for a descending
+    // acquisition — taken as is, it mirrors the volume.
     let slice_thickness = obj
         .element_opt(Tag(0x0018, 0x0050))
         .ok()
@@ -166,7 +169,8 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
         .ok()
         .flatten()
         .and_then(|e| e.to_float64().ok())
-        .map(|v| v as f32)
+        .map(|v| v.abs() as f32)
+        .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(slice_thickness);
 
     let modality = obj
