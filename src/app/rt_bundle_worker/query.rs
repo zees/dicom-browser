@@ -85,6 +85,7 @@ impl Info {
             RtKind::Plan => Info::Plan(extract::plan_info(item, obj)),
             RtKind::Struct => Info::Struct(extract::rtstruct_info(item, obj)),
             RtKind::Dose => Info::Dose(extract::dose_info(item, obj)),
+            RtKind::Kos => unreachable!("Key Object Selections are never resolved by query"),
         }
     }
 
@@ -142,6 +143,7 @@ fn kind_index(kind: RtKind) -> usize {
         RtKind::Plan => 0,
         RtKind::Struct => 1,
         RtKind::Dose => 2,
+        RtKind::Kos => unreachable!("Key Object Selections are never resolved by query"),
     }
 }
 
@@ -154,6 +156,7 @@ fn header_stop_tag(kind: RtKind, header_only: bool) -> dicom_core::Tag {
         (RtKind::Struct, false) => TAG_STOP_RTSTRUCT,
         (RtKind::Dose, true) => TAG_STOP_RTDOSE_HEADER,
         (RtKind::Dose, false) => TAG_STOP_RTDOSE,
+        (RtKind::Kos, _) => unreachable!("Key Object Selections are never resolved by query"),
     }
 }
 

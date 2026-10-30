@@ -186,6 +186,7 @@ fn show_rt_metadata_query(ui: &mut Ui, buf: &mut EntryEditBuffer) {
                     RtKind::Plan => "plans",
                     RtKind::Struct => "structure sets",
                     RtKind::Dose => "doses",
+                    RtKind::Kos => "key object selections",
                 };
                 let state = match v {
                     Some(QueryVerdict::Verified) => "verified",

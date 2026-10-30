@@ -23,6 +23,7 @@ pub mod rt_bundle_detail;
 pub mod rt_dose_ref;
 pub mod rt_image;
 pub mod rt_plan;
+pub mod seg_mask;
 pub mod series_overview;
 pub mod slice_lattice;
 pub mod structures;
@@ -57,10 +58,11 @@ pub use registration_graph::{
 };
 pub use rigid_transform::{RigidAdjustment, RigidComponents, decompose_rigid};
 pub use rt_bundle::{
-    BundleRtImage, DoseGrid, PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo,
-    RtFetchProgress, RtFetchStage, RtImageLocations, RtImageRef, RtPlanImageRef, RtPlanInfo,
-    RtPreviewPass, RtStructInfo, RtTransferProgress, assemble_bundles, classify_plan_doses,
-    extents_identical, extents_overlap, located_plan_images,
+    BaselineImageSeries, BaselineInfo, BundleRtImage, DoseEncoding, DoseFrame, DoseGrid,
+    DosePlacement, KosInfo, KosRefInfo, PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState,
+    RtDoseInfo, RtFetchProgress, RtFetchStage, RtImageLocations, RtImageRef, RtPlanImageRef,
+    RtPlanInfo, RtPreviewPass, RtStructInfo, RtTransferProgress, assemble_bundles,
+    classify_plan_doses, extents_identical, extents_overlap, located_plan_images,
 };
 pub use rt_bundle_detail::{
     BeamSummary, DoseRefSummary, FractionGroupSummary, RoiGroup, RoiLink, RoiSummary,

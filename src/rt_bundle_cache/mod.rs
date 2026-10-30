@@ -45,7 +45,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::config::config_dir;
-use crate::model::{RtDoseInfo, RtObjectDetail, RtPlanInfo, RtStructInfo};
+use crate::model::{KosInfo, RtDoseInfo, RtObjectDetail, RtPlanInfo, RtStructInfo};
 
 pub use maintenance::RtCacheStats;
 pub use query_caps::QueryVerdict;
@@ -65,6 +65,10 @@ pub use query_caps::QueryVerdict;
 ///    Group Sequence (300C,0020), not (300C,0022) — the Group *Number* — which
 ///    left every beam dose without its beam.
 /// 7: RTDOSE rows carry their grid size (`grid`) and Dose Units (plan-72).
+///
+/// Plan-73 added dose Parametric Maps (`rt_dose.encoding`, `content_label`)
+/// and Key Object Selections (`rt_kos`) without a bump: neither was scanned
+/// before, so every older row is still exactly right.
 pub const RT_SCAN_GEN: i64 = 7;
 
 /// Generation of the preview renderer. Bump whenever
@@ -110,15 +114,21 @@ pub struct DetailRow {
     pub detail: Arc<RtObjectDetail>,
 }
 
-/// Which of the three RT tables a row belongs to.
+/// Which of the RT tables a row belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtKind {
     Plan,
     Struct,
+    /// RT Doses and dose Parametric Maps (plan-73) alike.
     Dose,
+    /// Key Object Selections (plan-73).
+    Kos,
 }
 
 impl RtKind {
+    /// The kinds an archive's instance query may resolve (plan-57), each with
+    /// a verdict. Key Object Selections and Parametric Maps are always
+    /// retrieved.
     pub const ALL: [RtKind; 3] = [RtKind::Plan, RtKind::Struct, RtKind::Dose];
 
     fn table(self) -> &'static str {
@@ -126,6 +136,7 @@ impl RtKind {
             RtKind::Plan => "rt_plan",
             RtKind::Struct => "rt_struct",
             RtKind::Dose => "rt_dose",
+            RtKind::Kos => "rt_kos",
         }
     }
 
@@ -135,6 +146,7 @@ impl RtKind {
             RtKind::Plan => "plan",
             RtKind::Struct => "struct",
             RtKind::Dose => "dose",
+            RtKind::Kos => "kos",
         }
     }
 }
@@ -196,6 +208,7 @@ pub struct CachedRtScope {
     pub plans: HashMap<String, RtPlanInfo>,
     pub structs: HashMap<String, RtStructInfo>,
     pub doses: HashMap<String, RtDoseInfo>,
+    pub kos: HashMap<String, KosInfo>,
     pub failed: HashMap<String, FailedScan>,
 }
 
@@ -205,6 +218,7 @@ impl CachedRtScope {
         self.plans.contains_key(sop_uid)
             || self.structs.contains_key(sop_uid)
             || self.doses.contains_key(sop_uid)
+            || self.kos.contains_key(sop_uid)
             || self.failed.contains_key(sop_uid)
     }
 
@@ -212,6 +226,7 @@ impl CachedRtScope {
         self.plans.is_empty()
             && self.structs.is_empty()
             && self.doses.is_empty()
+            && self.kos.is_empty()
             && self.failed.is_empty()
     }
 
@@ -222,6 +237,7 @@ impl CachedRtScope {
             .map(|p| p.series_uid.as_str())
             .or_else(|| self.structs.get(sop_uid).map(|s| s.series_uid.as_str()))
             .or_else(|| self.doses.get(sop_uid).map(|d| d.series_uid.as_str()))
+            .or_else(|| self.kos.get(sop_uid).map(|k| k.series_uid.as_str()))
             .or_else(|| self.failed.get(sop_uid).map(|f| f.series_uid.as_str()))
     }
 
@@ -232,6 +248,7 @@ impl CachedRtScope {
             .keys()
             .chain(self.structs.keys())
             .chain(self.doses.keys())
+            .chain(self.kos.keys())
             .chain(self.failed.keys())
             .cloned()
             .collect();

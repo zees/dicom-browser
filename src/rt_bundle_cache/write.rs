@@ -3,7 +3,7 @@
 use rusqlite::params;
 
 use crate::backend::RetrieveRef;
-use crate::model::{RtDoseInfo, RtImageRef, RtObjectDetail, RtPlanInfo, RtStructInfo};
+use crate::model::{KosInfo, RtDoseInfo, RtImageRef, RtObjectDetail, RtPlanInfo, RtStructInfo};
 
 use super::schema::{
     DETAIL_TABLE, PREVIEW_TABLE, TABLES, now_secs, open_db, placeholders, soft_fail,
@@ -121,9 +121,9 @@ impl RtBundleCache {
                     dose_comment, dose_type, dose_summation_type, ref_plan_uid,
                     ref_rtstruct_uid, ref_beam_number, frame_of_reference_uid,
                     ext_min_x, ext_min_y, ext_min_z, ext_max_x, ext_max_y, ext_max_z,
-                    grid, dose_units
+                    grid, dose_units, encoding, content_label
                  ) VALUES (?1, ?2, ?3, ?4, ?5, 'ok', '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                           ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                           ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             )?;
             let s = stamps(now);
             for d in infos {
@@ -169,6 +169,45 @@ impl RtBundleCache {
                         .and_then(|g| serde_json::to_string(&g).ok())
                         .unwrap_or_default(),
                     d.dose_units,
+                    d.encoding.as_str(),
+                    d.content_label,
+                ])?;
+            }
+            Ok(())
+        });
+    }
+
+    /// Store Key Object Selection metadata (plan-73); the references as one
+    /// JSON array.
+    pub fn put_kos(&self, archive_key: &str, infos: &[KosInfo]) {
+        self.write_batch("put_kos", infos, |tx, now| {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO rt_kos (
+                    archive_key, sop_uid, study_uid, series_uid, sop_class_uid,
+                    state, fetch_error, scan_gen, built_at, last_used_at, last_seen_at,
+                    title, series_description, content_date, content_time, instance_number,
+                    refs_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'ok', '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                           ?15)",
+            )?;
+            let s = stamps(now);
+            for k in infos {
+                stmt.execute(params![
+                    archive_key,
+                    k.sop_uid,
+                    k.study_uid,
+                    k.series_uid,
+                    k.sop_class_uid,
+                    s[0],
+                    s[1],
+                    s[2],
+                    s[3],
+                    k.title,
+                    k.series_description,
+                    k.content_date,
+                    k.content_time,
+                    k.instance_number.map(i64::from),
+                    serde_json::to_string(&k.refs).unwrap_or_default(),
                 ])?;
             }
             Ok(())

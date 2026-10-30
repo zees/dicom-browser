@@ -59,7 +59,11 @@ Main data root: **ProxyStorage** connection → `C:/PatientData/DICOM/DICOMProxy
 | Multi-source KOS (SEG + RTSTRUCT) | `MMRO22A10BR_1^Brainlab AG` | same shape |
 | Full RT study (CT/RTSTRUCT/RTPLAN/RTDOSE/RTIMAGE + KO) | `kwirIInOpdkjAREB` | |
 | CT + RTSTRUCT + KO | `DEMO_BL_DIBH` | also has a SEG+KO study |
-| MR + SEG + REG + KO | `Multiple Brain Mets SRS_ThreeMetastases` | CT study with RTPLAN/RTDOSE/RTSTRUCT too |
+| MR + SEG + REG + KO | `Multiple Brain Mets SRS_ThreeMetastases` | CT study with RTPLAN/RTDOSE/RTSTRUCT too — **its indexed files are gone** (indexed from a `dicom-browser-zip-*` temp extraction); re-import the zip to use it. Second study: a baseline with a standard `ThreeMetsPlan` trio *and* a dose PM + 14 SEGs |
+| Dose baseline (plan-73): `KO ClinicalBaselines` → dose Parametric Map (`RT`, `RTDoseVolume`, Content Label `RTPLAN_DOSE`) + DVH cutouts + SEGs in another FoR + REG | `DEMO^Multiple Brainmets SRS` | connection `MBMDualLayerWithJaws`; one baseline, 1 `RTPLAN_DOSE` + 21 `DVH_DOSEVOLUME`, 20 SEGs on the MR, dose on the planning CT |
+| Dose baselines, retreatment (`LABEL` doses of earlier treatments, many FoRs) | `Duesseldorf` | `C:\tmp\Duesseldorf_Retreatment`: 34 baselines, 93 dose PMs |
+| Dose baselines | `MMRO22A10BR^Brainlab AG` | OneDrive `HDSSTestData`: 42 dose PMs |
+| Opt-in test file for `PM_DOSE_TEST_FILE` | any `RTPLAN_DOSE` Parametric Map of the patients above | |
 
 ### Linux home machine
 

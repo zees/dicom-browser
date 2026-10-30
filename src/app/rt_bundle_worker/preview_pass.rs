@@ -382,7 +382,13 @@ fn render_dose(
     dose: &RtDoseInfo,
     obj: &DefaultDicomObject,
 ) -> Vec<(String, Arc<ThumbImage>)> {
-    match preview::render_dose_preview(obj, p.work.outlines_for_dose(dose)) {
+    let rendered = match dose.encoding {
+        crate::model::DoseEncoding::RtDose => {
+            preview::render_dose_preview(obj, p.work.outlines_for_dose(dose))
+        }
+        crate::model::DoseEncoding::ParametricMap => preview::render_dose_pm_preview(obj),
+    };
+    match rendered {
         Ok(rendered) => keep_and_cache(p, &dose.sop_uid, &dose.study_uid, rendered),
         Err(e) => {
             debug!(
@@ -493,6 +499,8 @@ mod tests {
             extent_mm: None,
             grid: None,
             dose_units: String::new(),
+            encoding: crate::model::DoseEncoding::RtDose,
+            content_label: String::new(),
         }
     }
 

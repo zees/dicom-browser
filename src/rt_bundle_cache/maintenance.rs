@@ -13,7 +13,7 @@ use super::{
 /// What the Settings dialog reports about the cache.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RtCacheStats {
-    /// Rows across the three metadata tables.
+    /// Rows across the metadata tables.
     pub rows: u64,
     /// Stored preview images.
     pub previews: u64,

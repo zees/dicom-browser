@@ -1,5 +1,8 @@
 //! RT bundle discovery: find every RTPLAN / RTSTRUCT / RTDOSE in a scope,
 //! read the bundle-level metadata out of each, and group them into bundles.
+//! Dose baselines (plan-73) join them: the dose Parametric Maps in `RT` series
+//! and, when there are any, the Key Object Selections that tie each to its
+//! structures and images.
 //!
 //! The expensive step is reading the metadata. Over C-MOVE the stop tags
 //! below bound *parsing*, not *transfer* — the archive sends the whole object,
@@ -24,7 +27,9 @@
 //!   — is resolved without a retrieve. The rest goes on to Phases 1 and 2.
 //! - **Phase 1** retrieves the new RTPLANs, then the new RTSTRUCTs.
 //! - **Phase 2** retrieves the new RTDOSEs — header-only where that bounds
-//!   the transfer.
+//!   the transfer — then the new Parametric Maps (always header-only: the
+//!   pixels sort after the functional groups) and, only when the scope holds
+//!   a Parametric Map, the new Key Object Selections (plan-73).
 //! - **Phase 3** ([`preview_pass`]) fills in, in the background, what the
 //!   sweep did not read in full: each bundle's anchor dose and structure set
 //!   to draw its card (after a header-only Phase 2, or for anything resolved
@@ -68,19 +73,20 @@ use crate::backend::{
     DicomBackend, QueryCancel, RetrieveRef, Series, TransferMeter, is_rtdose, is_rtimage,
     is_rtplan, is_rtstruct,
 };
+use crate::model::rt_bundle::SOP_PARAMETRIC_MAP;
 use crate::model::{
-    RtBundle, RtDoseInfo, RtFetchProgress, RtFetchStage, RtImageLocations, RtObjectDetail,
+    KosInfo, RtBundle, RtDoseInfo, RtFetchProgress, RtFetchStage, RtImageLocations, RtObjectDetail,
     RtPlanInfo, RtStructInfo, RtTransferProgress, ThumbImage, assemble_bundles,
 };
 use crate::rt_bundle_cache::{CachedRtScope, DetailRow, PreviewBlob, RtBundleCache, RtKind};
 
 use self::diff::{RtInstanceLookup, ScopeDiff, diff_scope};
+use self::extract::{
+    TAG_STOP_KOS, TAG_STOP_PM_HEADER, TAG_STOP_RTDOSE, TAG_STOP_RTDOSE_HEADER, TAG_STOP_RTPLAN,
+    TAG_STOP_RTSTRUCT, TAG_STOP_RTSTRUCT_HEADER,
+};
 #[cfg(test)]
 pub(in crate::app) use self::extract::{dose_info, plan_info, rtstruct_info};
-use self::extract::{
-    TAG_STOP_RTDOSE, TAG_STOP_RTDOSE_HEADER, TAG_STOP_RTPLAN, TAG_STOP_RTSTRUCT,
-    TAG_STOP_RTSTRUCT_HEADER,
-};
 
 use super::types::{RtBundleUpdate, TaskResult};
 
@@ -91,6 +97,12 @@ use super::types::{RtBundleUpdate, TaskResult};
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 const TAG_PIXEL_DATA: dicom_core::Tag = dicom_core::Tag(0x7FE0, 0x0010);
+
+/// The modality of the series that hold dose Parametric Maps (beside a
+/// vendor's private plan objects, which are never read), and of Key Object
+/// Selections — as the sweep files them in its live lookup (plan-73).
+const MODALITY_RT: &str = "RT";
+const MODALITY_KO: &str = "KO";
 const TAG_ROI_CONTOUR_SEQ: dicom_core::Tag = dicom_core::Tag(0x3006, 0x0039);
 
 /// Everything one RT bundle run needs. Assembled by `tree_actions`, which is
@@ -144,6 +156,8 @@ struct WorkingSet {
     plans: HashMap<String, RtPlanInfo>,
     structs: HashMap<String, RtStructInfo>,
     doses: HashMap<String, RtDoseInfo>,
+    /// Key Object Selections, nested ones included (plan-73).
+    kos: HashMap<String, KosInfo>,
     /// SOP UID → error for retrievals that failed, live or remembered.
     failed: Vec<(String, String)>,
     /// Rendered card previews, keyed by the SOP UID they were rendered from —
@@ -198,6 +212,12 @@ impl WorkingSet {
                 .collect(),
             doses: cached
                 .doses
+                .iter()
+                .filter(|(uid, _)| keep(uid))
+                .map(|(uid, info)| (uid.clone(), info.clone()))
+                .collect(),
+            kos: cached
+                .kos
                 .iter()
                 .filter(|(uid, _)| keep(uid))
                 .map(|(uid, info)| (uid.clone(), info.clone()))
@@ -258,7 +278,16 @@ impl WorkingSet {
         });
         let struct_uids: Vec<String> = structs.iter().map(|s| s.sop_uid.clone()).collect();
 
-        assemble_bundles(&plans, &self.structs, &doses, &struct_uids)
+        let mut kos: Vec<KosInfo> = self.kos.values().cloned().collect();
+        kos.sort_by(|a, b| {
+            key(&a.study_uid, &a.series_uid, &a.sop_uid).cmp(&key(
+                &b.study_uid,
+                &b.series_uid,
+                &b.sop_uid,
+            ))
+        });
+
+        assemble_bundles(&plans, &self.structs, &doses, &struct_uids, &kos)
     }
 
     fn update(&self, generation: u64) -> RtBundleUpdate {
@@ -421,10 +450,11 @@ fn run(req: RtBundleRequest) {
         seed.load_cached_previews(&cache, &archive_key);
         seed.load_cached_details(&cache, &archive_key);
         debug!(
-            "[rt_bundle_worker] cache hit: {} plan(s), {} struct(s), {} dose(s)",
+            "[rt_bundle_worker] cache hit: {} plan(s), {} struct(s), {} dose(s), {} KOS",
             seed.plans.len(),
             seed.structs.len(),
-            seed.doses.len()
+            seed.doses.len(),
+            seed.kos.len()
         );
         send(TaskResult::RtBundlesCached {
             tab_id,
@@ -469,8 +499,15 @@ fn run(req: RtBundleRequest) {
     // schedule them for retrieval and `mark_seen` would track them. This
     // C-FIND is all the sweep ever does with them.
     let mut image_locations = RtImageLocations::new();
+    // Key Object Selection series, listed only once a Parametric Map shows
+    // there is a dose baseline to find (plan-73).
+    let mut ko_series: Vec<(&String, &Series)> = Vec::new();
     for (study_uid, series) in &series_by_study {
         for s in series {
+            if s.modality.eq_ignore_ascii_case(MODALITY_KO) {
+                ko_series.push((study_uid, s));
+                continue;
+            }
             if is_rtimage(&s.modality) {
                 match backend.query_instances(study_uid, &s.series_instance_uid, "RTIMAGE") {
                     Ok(instances) => {
@@ -496,13 +533,23 @@ fn run(req: RtBundleRequest) {
             // The canonical spelling, not the archive's: some backends pass the
             // modality straight into a C-FIND key, and an archive that reported
             // "rtplan" must not turn into a query that matches nothing.
-            let Some(modality) = canonical_rt_modality(&s.modality) else {
+            let pm_series = s.modality.eq_ignore_ascii_case(MODALITY_RT);
+            let Some(modality) = (if pm_series {
+                Some(MODALITY_RT)
+            } else {
+                canonical_rt_modality(&s.modality)
+            }) else {
                 continue;
             };
             match backend.query_instances(study_uid, &s.series_instance_uid, modality) {
                 Ok(instances) => {
                     queried_series.insert(s.series_instance_uid.clone());
                     for inst in instances {
+                        // An `RT` series also holds a vendor's private plan
+                        // objects: only its Parametric Maps are ever read.
+                        if pm_series && inst.sop_class_uid != SOP_PARAMETRIC_MAP {
+                            continue;
+                        }
                         live.insert(
                             inst.sop_instance_uid.clone(),
                             (
@@ -524,6 +571,41 @@ fn run(req: RtBundleRequest) {
                 }
             }
         }
+    }
+
+    // The gate (plan-73): without a Parametric Map there is no dose baseline,
+    // and an archive without one is not asked for anything more than before.
+    let has_dose_maps = live
+        .values()
+        .any(|(_, _, class, _)| class == SOP_PARAMETRIC_MAP);
+    if has_dose_maps {
+        for (study_uid, s) in ko_series {
+            match backend.query_instances(study_uid, &s.series_instance_uid, MODALITY_KO) {
+                Ok(instances) => {
+                    queried_series.insert(s.series_instance_uid.clone());
+                    for inst in instances {
+                        live.insert(
+                            inst.sop_instance_uid.clone(),
+                            (
+                                study_uid.clone(),
+                                s.series_instance_uid.clone(),
+                                inst.sop_class_uid.clone(),
+                                MODALITY_KO.to_owned(),
+                            ),
+                        );
+                    }
+                }
+                Err(e) => warn!(
+                    "[rt_bundle_worker] query_instances failed for KO series {}: {e}",
+                    s.series_instance_uid
+                ),
+            }
+        }
+    } else if !ko_series.is_empty() {
+        debug!(
+            "[rt_bundle_worker] no Parametric Map in scope: {} KO series not read",
+            ko_series.len()
+        );
     }
 
     let ScopeDiff {
@@ -704,6 +786,24 @@ fn run(req: RtBundleRequest) {
         },
     );
 
+    // Plan-73: dose Parametric Maps, header-only whatever the backend (the
+    // float pixels sort after the functional groups), then the Key Object
+    // Selections that make them baselines — only listed when a map is there.
+    fetch_stage(
+        &mut work,
+        RtFetchStage::Doses,
+        RtKind::Dose,
+        &by_modality(|m| m == MODALITY_RT),
+        TAG_STOP_PM_HEADER,
+    );
+    fetch_stage(
+        &mut work,
+        RtFetchStage::Baselines,
+        RtKind::Kos,
+        &by_modality(|m| m == MODALITY_KO),
+        TAG_STOP_KOS,
+    );
+
     send(TaskResult::RtBundlesPhase2 {
         tab_id,
         update: work.update(generation),
@@ -825,6 +925,7 @@ fn retrieve(
     let mut plans: Vec<RtPlanInfo> = Vec::new();
     let mut structs: Vec<RtStructInfo> = Vec::new();
     let mut doses: Vec<RtDoseInfo> = Vec::new();
+    let mut kos: Vec<KosInfo> = Vec::new();
     let mut previews: Vec<PreviewBlob> = Vec::new();
     let mut details: Vec<DetailRow> = Vec::new();
     let mut done = 0;
@@ -890,6 +991,18 @@ fn retrieve(
                     work.structs.insert(sop_uid, info.clone());
                     structs.push(info);
                 }
+                RtKind::Dose if out.item.sop_class_uid == SOP_PARAMETRIC_MAP => {
+                    // Header only: the card preview comes from the background
+                    // pass, like a header-only RT Dose's.
+                    let info = extract::dose_pm_info(out.item, &obj);
+                    work.doses.insert(sop_uid, info.clone());
+                    doses.push(info);
+                }
+                RtKind::Kos => {
+                    let info = extract::kos_info(out.item, &obj);
+                    work.kos.insert(sop_uid, info.clone());
+                    kos.push(info);
+                }
                 RtKind::Dose => {
                     let info = extract::dose_info(out.item, &obj);
                     // A header-only read has no grid to draw: the preview
@@ -936,5 +1049,6 @@ fn retrieve(
         RtKind::Plan => cache.put_plans(archive_key, &plans),
         RtKind::Struct => cache.put_structs(archive_key, &structs),
         RtKind::Dose => cache.put_doses(archive_key, &doses),
+        RtKind::Kos => cache.put_kos(archive_key, &kos),
     }
 }

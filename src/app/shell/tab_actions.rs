@@ -517,6 +517,7 @@ impl DicomBrowserApp {
                             })
                             .collect();
                     let as_primary = sel.as_primary;
+                    let placement = viewer.dose_placement.clone();
                     let tx = self.task_tx.clone();
                     let ctx2 = ui.ctx().clone();
                     std::thread::spawn(move || {
@@ -525,6 +526,7 @@ impl DicomBrowserApp {
                             selection,
                             cached,
                             as_primary,
+                            placement,
                             // The tab's image is already up.
                             super::super::dose_worker::FirstImageGate::open(),
                             tab_id,

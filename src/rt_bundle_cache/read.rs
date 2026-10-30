@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use rusqlite::Row;
 
-use crate::model::{DoseGrid, RtDoseInfo, RtImageRef, RtObjectDetail, RtPlanInfo, RtStructInfo};
+use crate::model::{
+    DoseEncoding, DoseGrid, KosInfo, RtDoseInfo, RtImageRef, RtObjectDetail, RtPlanInfo,
+    RtStructInfo,
+};
 
 use super::schema::{
     COMMON_SELECT, DETAIL_TABLE, PREVIEW_TABLE, TABLES, open_db, placeholders, soft_fail,
@@ -138,6 +141,35 @@ fn row_to_dose(row: &Row) -> rusqlite::Result<(Common, RtDoseInfo)> {
         extent_mm,
         grid: decode_grid(&row.get::<_, String>("grid")?),
         dose_units: row.get("dose_units")?,
+        encoding: DoseEncoding::parse(&row.get::<_, String>("encoding")?),
+        content_label: row.get("content_label")?,
+    };
+    Ok((c, info))
+}
+
+fn row_to_kos(row: &Row) -> rusqlite::Result<(Common, KosInfo)> {
+    let c = common(row)?;
+    let refs_json: String = row.get("refs_json")?;
+    let refs = if refs_json.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&refs_json)
+            .map_err(|e| soft_fail("decode refs_json", e))
+            .unwrap_or_default()
+    };
+    let info = KosInfo {
+        sop_uid: c.sop_uid.clone(),
+        study_uid: c.study_uid.clone(),
+        series_uid: c.series_uid.clone(),
+        sop_class_uid: c.sop_class_uid.clone(),
+        title: row.get("title")?,
+        series_description: row.get("series_description")?,
+        content_date: row.get("content_date")?,
+        content_time: row.get("content_time")?,
+        instance_number: row
+            .get::<_, Option<i64>>("instance_number")?
+            .map(|n| n as i32),
+        refs,
     };
     Ok((c, info))
 }
@@ -158,7 +190,10 @@ const PLAN_COLS: &str =
 const STRUCT_COLS: &str = "ss_label, ss_date, ss_time, num_rois, ref_images";
 const DOSE_COLS: &str = "dose_comment, dose_type, dose_summation_type, ref_plan_uid, \
      ref_rtstruct_uid, ref_beam_number, frame_of_reference_uid, \
-     ext_min_x, ext_min_y, ext_min_z, ext_max_x, ext_max_y, ext_max_z, grid, dose_units";
+     ext_min_x, ext_min_y, ext_min_z, ext_max_x, ext_max_y, ext_max_z, grid, dose_units, \
+     encoding, content_label";
+const KOS_COLS: &str =
+    "title, series_description, content_date, content_time, instance_number, refs_json";
 
 impl RtBundleCache {
     /// The stored plan / structure set details for these SOP Instance UIDs,
@@ -321,7 +356,7 @@ impl RtBundleCache {
 
         for (table, extra) in TABLES
             .iter()
-            .zip([PLAN_COLS, STRUCT_COLS, DOSE_COLS].iter())
+            .zip([PLAN_COLS, STRUCT_COLS, DOSE_COLS, KOS_COLS].iter())
         {
             let sql = format!(
                 "SELECT {COMMON_SELECT}, {extra} FROM {table}
@@ -348,9 +383,14 @@ impl RtBundleCache {
                             s.structs.insert(info.sop_uid.clone(), info)
                         })
                     }),
-                _ => stmt.query_map(params.as_slice(), row_to_dose).map(|rows| {
+                "rt_dose" => stmt.query_map(params.as_slice(), row_to_dose).map(|rows| {
                     collect(rows, &mut scope, |s, info| {
                         s.doses.insert(info.sop_uid.clone(), info)
+                    })
+                }),
+                _ => stmt.query_map(params.as_slice(), row_to_kos).map(|rows| {
+                    collect(rows, &mut scope, |s, info| {
+                        s.kos.insert(info.sop_uid.clone(), info)
                     })
                 }),
             };

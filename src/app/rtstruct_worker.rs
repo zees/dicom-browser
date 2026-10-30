@@ -283,6 +283,9 @@ pub(super) struct ParsedRtStruct {
     /// SOP Instance UID (0008,0018) of the RTSTRUCT object — the grouping key
     /// for structures originating from this structure set.
     pub(super) sop_uid: String,
+    /// Frame of Reference UID of the first Referenced Frame of Reference
+    /// (3006,0010) item — the frame the contours are in. Empty when absent.
+    pub(super) frame_of_reference_uid: String,
 }
 
 /// Where an RT Structure Set lives in the archive.
@@ -829,12 +832,17 @@ pub(super) fn parse_rtstruct(obj: &DefaultDicomObject) -> ParsedRtStruct {
         .unwrap_or_default();
 
     let sop_uid = prim_str(obj, TAG_SOP_INSTANCE_UID);
+    let frame_of_reference_uid = sequence(obj, TAG_REF_FRAME_OF_REF_SEQ)
+        .first()
+        .map(|item| prim_str(item, Tag(0x0020, 0x0052)))
+        .unwrap_or_default();
 
     ParsedRtStruct {
         referenced_images,
         structures,
         ss_label,
         sop_uid,
+        frame_of_reference_uid,
     }
 }
 

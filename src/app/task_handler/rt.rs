@@ -98,6 +98,25 @@ impl DicomBrowserApp {
         }
     }
 
+    /// A dose-baseline tab's placement (plan-73): kept for every later dose
+    /// re-selection, and the selection learns whether the dose is the primary
+    /// volume.
+    pub(super) fn on_dose_placement_ready(
+        &mut self,
+        tab_id: TabId,
+        placement: crate::model::DosePlacement,
+        as_primary: bool,
+    ) {
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.dose_placement = Some(std::sync::Arc::new(placement));
+            if let Some(sel) = viewer.rt_dose_selection.as_mut() {
+                sel.as_primary = as_primary;
+            }
+        }
+    }
+
     pub(super) fn on_rt_plan_ready(
         &mut self,
         tab_id: TabId,

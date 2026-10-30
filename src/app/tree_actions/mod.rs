@@ -481,6 +481,8 @@ impl DicomBrowserApp {
                         extent_mm: None,
                         grid: None,
                         dose_units: String::new(),
+                        encoding: crate::model::DoseEncoding::RtDose,
+                        content_label: String::new(),
                     };
                     let loaded_instance = LoadedInstanceRef {
                         label: "RTDOSE".to_owned(),
@@ -507,6 +509,7 @@ impl DicomBrowserApp {
                             vec![(0, dose)],
                             std::collections::HashMap::new(),
                             /* as_primary */ true,
+                            None,
                             // The dose is the image; nothing to wait for.
                             FirstImageGate::open(),
                             tab_id,
@@ -675,6 +678,8 @@ impl DicomBrowserApp {
                                 extent_mm: None,
                                 grid: None,
                                 dose_units: String::new(),
+                                encoding: crate::model::DoseEncoding::RtDose,
+                                content_label: String::new(),
                             }]
                         });
                     // Indices + infos of the doses to load initially. Empty =
@@ -789,6 +794,7 @@ impl DicomBrowserApp {
                                 selection,
                                 std::collections::HashMap::new(),
                                 as_primary,
+                                None,
                                 gate,
                                 tab_id,
                                 tx,
@@ -830,6 +836,95 @@ impl DicomBrowserApp {
                             &initial_dose_sop_uids,
                             as_primary,
                         );
+                    }
+                }
+                TreeAction::ViewBaselineBundle {
+                    pi,
+                    kos,
+                    primary_dose_sop_uid,
+                    initial_dose_sop_uid,
+                } => {
+                    if self.browser_tabs[self.active_browser].backend.is_none() {
+                        self.status = "No active backend".to_owned();
+                        continue;
+                    }
+                    let Some(bundle) = self.rt_bundle_state_for_patient(pi).and_then(|st| {
+                        st.bundles
+                            .iter()
+                            .find(|b| b.key() == Some(primary_dose_sop_uid.as_str()))
+                            .cloned()
+                    }) else {
+                        self.status =
+                            "The baseline is no longer listed — rescan the RT bundles.".to_owned();
+                        continue;
+                    };
+                    let Some(baseline) = bundle.baseline.as_deref() else {
+                        continue;
+                    };
+                    let doses = bundle.doses.clone();
+                    let initial = doses
+                        .iter()
+                        .position(|d| d.sop_uid == initial_dose_sop_uid)
+                        .unwrap_or(0);
+                    let initial_sop = doses[initial].sop_uid.clone();
+
+                    // Loaded-instances sidebar: the KOS, the doses' maps, the SEGs.
+                    let instance = |label: &str, modality: &str, r: &crate::model::KosRefInfo| {
+                        LoadedInstanceRef {
+                            label: label.to_owned(),
+                            modality: modality.to_owned(),
+                            study_uid: r.study_uid.clone(),
+                            series_uid: r.series_uid.clone(),
+                            sop_uid: r.sop_uid.clone(),
+                            sop_class_uid: r.sop_class_uid.clone(),
+                        }
+                    };
+                    let mut instances = vec![LoadedInstanceRef {
+                        label: "KO".to_owned(),
+                        modality: "KO".to_owned(),
+                        study_uid: kos.study_uid.clone(),
+                        series_uid: kos.series_uid.clone(),
+                        sop_uid: kos.sop_uid.clone(),
+                        sop_class_uid: kos.sop_class_uid.clone(),
+                    }];
+                    instances.extend(doses.iter().map(|d| LoadedInstanceRef {
+                        label: if d.content_label.is_empty() {
+                            "Dose".to_owned()
+                        } else {
+                            d.content_label.clone()
+                        },
+                        modality: "RT".to_owned(),
+                        study_uid: d.study_uid.clone(),
+                        series_uid: d.series_uid.clone(),
+                        sop_uid: d.sop_uid.clone(),
+                        sop_class_uid: d.sop_class_uid.clone(),
+                    }));
+                    instances.extend(baseline.segs.iter().map(|r| instance("SEG", "SEG", r)));
+
+                    let (tab_id, opened) = self.open_baseline_viewer(
+                        ui,
+                        pi,
+                        &bundle.label,
+                        kos,
+                        doses.clone(),
+                        initial,
+                    );
+                    if !opened {
+                        continue;
+                    }
+                    self.set_loaded_instances(tab_id, instances);
+                    self.set_rt_bundle_display_info(
+                        tab_id,
+                        None,
+                        Some(&primary_dose_sop_uid),
+                        None,
+                    );
+                    // The worker says whether the dose ends up the primary
+                    // volume (`DosePlacementReady`); an overlay until then.
+                    if let Some(tab) = self.tab_by_id_mut(tab_id)
+                        && let TabContent::Mpr { viewer, .. } = &mut tab.content
+                    {
+                        viewer.init_dose_selection(doses, &[initial_sop], false);
                     }
                 }
                 TreeAction::ViewInstanceAttributes(pi, si, ri, ii) => {

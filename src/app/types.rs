@@ -395,6 +395,14 @@ pub(super) enum TaskResult {
         /// Tab / status label: dose comment or "Sum of N doses"; may be empty.
         label: String,
     },
+    /// How a dose-baseline tab (plan-73) places the bundle's doses from other
+    /// frames of reference, and whether its dose is the primary volume (no
+    /// image set shares the dose's frame). Kept for every later re-selection.
+    DosePlacementReady {
+        tab_id: TabId,
+        placement: crate::model::DosePlacement,
+        as_primary: bool,
+    },
     /// Tab label update for viewers that have no dedicated ready-result
     /// (e.g. dose-only primary volumes).
     RtTabLabel {

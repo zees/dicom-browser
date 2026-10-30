@@ -2420,6 +2420,7 @@ mod tests {
                 .collect(),
             &[dose_info],
             std::slice::from_ref(&uids.rtstruct_sop),
+            &[],
         );
         assert_eq!(bundles.len(), 1);
         let b = &bundles[0];

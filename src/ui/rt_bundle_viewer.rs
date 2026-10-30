@@ -170,6 +170,7 @@ pub fn show_rt_bundles(
                             RtFetchStage::Plans => "RT plans",
                             RtFetchStage::Structures => "RT structure sets",
                             RtFetchStage::Doses => "RT doses",
+                            RtFetchStage::Baselines => "key object selections",
                         };
                         let mut text = format!("Retrieving {what}… {} / {}", p.done, p.total);
                         if let Some(t) = state.transfer {
@@ -434,8 +435,14 @@ pub(crate) fn bundle_open_action(
 }
 
 /// The view action for a bundle, following DICOM reference priority:
-/// RT Dose → RT Plan → RT Structure Set.
+/// RT Dose → RT Plan → RT Structure Set. A dose baseline opens through its KOS.
 fn view_action(bundle: &RtBundle, pi: usize, images: &Arc<RtImageLocations>) -> Option<TreeAction> {
+    if bundle.baseline.is_some() {
+        return bundle
+            .doses
+            .first()
+            .and_then(|primary| view_baseline_action(bundle, primary, pi));
+    }
     if !bundle.doses.is_empty() {
         let (anchor, initial_dose_sop_uids) = initial_dose_selection(&bundle.doses);
         Some(view_doses_action(
@@ -467,8 +474,33 @@ fn view_dose_action(
     dose: &RtDoseInfo,
     pi: usize,
     images: &Arc<RtImageLocations>,
-) -> TreeAction {
-    view_doses_action(bundle, dose, vec![dose.sop_uid.clone()], pi, images)
+) -> Option<TreeAction> {
+    if bundle.baseline.is_some() {
+        return view_baseline_action(bundle, dose, pi);
+    }
+    Some(view_doses_action(
+        bundle,
+        dose,
+        vec![dose.sop_uid.clone()],
+        pi,
+        images,
+    ))
+}
+
+/// Open a dose baseline (plan-73) with `initial` shown first.
+fn view_baseline_action(bundle: &RtBundle, initial: &RtDoseInfo, pi: usize) -> Option<TreeAction> {
+    let kos = &bundle.baseline.as_ref()?.kos;
+    Some(TreeAction::ViewBaselineBundle {
+        pi,
+        kos: crate::backend::RetrieveRef::new(
+            &kos.study_uid,
+            &kos.series_uid,
+            &kos.sop_uid,
+            &kos.sop_class_uid,
+        ),
+        primary_dose_sop_uid: bundle.key()?.to_owned(),
+        initial_dose_sop_uid: initial.sop_uid.clone(),
+    })
 }
 
 /// View the bundle's doses with its plan and structure set: `anchor` names the
@@ -542,8 +574,12 @@ fn open_attributes(
     }
 }
 
-/// The bundle's date, formatted — plan date, else structure set date.
+/// The bundle's date, formatted — plan date, else structure set date; a
+/// baseline's is its KOS's content date.
 pub(crate) fn bundle_date(bundle: &RtBundle) -> String {
+    if let Some(b) = &bundle.baseline {
+        return format_dicom_datetime(&b.kos.content_date, &b.kos.content_time);
+    }
     if let Some(p) = &bundle.plan
         && !p.plan_date.trim().is_empty()
     {
@@ -572,6 +608,15 @@ fn bundle_counts(bundle: &RtBundle) -> String {
             if bundle.doses.len() == 1 { "" } else { "s" }
         ));
     }
+    if let Some(b) = &bundle.baseline
+        && !b.segs.is_empty()
+    {
+        parts.push(format!(
+            "{} SEG{}",
+            b.segs.len(),
+            if b.segs.len() == 1 { "" } else { "s" }
+        ));
+    }
     parts.join(" · ")
 }
 
@@ -583,6 +628,9 @@ fn bundle_counts(bundle: &RtBundle) -> String {
 /// `PROST_70/28` against `Prostate`, say. It is shown when it adds something and
 /// dropped when it would only repeat the title.
 fn bundle_plan_line(bundle: &RtBundle) -> String {
+    if bundle.baseline.is_some() {
+        return "Baseline · plan not shown".to_owned();
+    }
     let Some(p) = &bundle.plan else {
         return if bundle.structure_set.is_some() {
             "Structure set only".to_owned()
@@ -637,6 +685,19 @@ fn bundle_menu(
         ui.separator();
     }
     let Some(pi) = pi else { return };
+    if let Some(b) = &bundle.baseline
+        && ui.button("Open Key Object Selection attributes").clicked()
+    {
+        actions.push(open_attributes(
+            &b.kos.study_uid,
+            &b.kos.series_uid,
+            &b.kos.sop_uid,
+            &b.kos.sop_class_uid,
+            "KO",
+            pi,
+        ));
+        ui.close();
+    }
     if let Some(p) = &bundle.plan
         && ui.button("Open RT Plan attributes").clicked()
     {
@@ -669,6 +730,10 @@ fn bundle_menu(
         } else {
             format!("Open RT Dose {} attributes", n + 1)
         };
+        let modality = match dose.encoding {
+            crate::model::DoseEncoding::RtDose => "RTDOSE",
+            crate::model::DoseEncoding::ParametricMap => "RT",
+        };
         if ui
             .button(label)
             .on_hover_text(dose.selection_label())
@@ -679,7 +744,7 @@ fn bundle_menu(
                 &dose.series_uid,
                 &dose.sop_uid,
                 &dose.sop_class_uid,
-                "RTDOSE",
+                modality,
                 pi,
             ));
             ui.close();
@@ -758,13 +823,21 @@ fn paint_badge_strip(ui: &Ui, box_rect: Rect, bundle: &RtBundle) {
 }
 
 /// The P / S / D labels and whether each component is present. A bundle with
-/// several doses says so on the badge itself.
+/// several doses says so on the badge itself. A dose baseline (plan-73) shows
+/// its KOS, its SEGs and its doses instead.
 fn component_badges(bundle: &RtBundle) -> [(String, bool); 3] {
     let dose = if bundle.doses.len() > 1 {
         format!("D×{}", bundle.doses.len())
     } else {
         "D".to_owned()
     };
+    if let Some(b) = &bundle.baseline {
+        return [
+            ("KO".to_owned(), true),
+            ("SEG".to_owned(), !b.segs.is_empty()),
+            (dose, !bundle.doses.is_empty()),
+        ];
+    }
     [
         ("P".to_owned(), bundle.plan.is_some()),
         ("S".to_owned(), bundle.structure_set.is_some()),
@@ -781,11 +854,18 @@ fn paint_status_box(ui: &Ui, box_rect: Rect, bundle: &RtBundle, c: &CardColors) 
     ui.painter().rect_filled(box_rect, 3.0, c.box_bg);
 
     let complete = bundle.is_complete();
+    let (mark, size) = if complete {
+        ("✓", 34.0)
+    } else if bundle.baseline.is_some() {
+        ("Baseline", 18.0)
+    } else {
+        ("RT", 24.0)
+    };
     ui.painter().text(
         egui::pos2(box_rect.center().x, box_rect.top() + 34.0),
         Align2::CENTER_CENTER,
-        if complete { "✓" } else { "RT" },
-        FontId::proportional(if complete { 34.0 } else { 24.0 }),
+        mark,
+        FontId::proportional(size),
         if complete { GREEN_OK } else { c.weak },
     );
 
@@ -1033,6 +1113,12 @@ fn finish_bundle_entry(
 
     let _ = resp.on_hover_ui(|ui| {
         ui.label(RichText::new(&bundle.label).strong());
+        if let Some(b) = &bundle.baseline {
+            ui.label("Dose baseline (Key Object Selection) — the plan itself is not shown");
+            if !b.segs.is_empty() {
+                ui.label(format!("Segmentations: {}", b.segs.len()));
+            }
+        }
         if let Some(p) = &bundle.plan {
             match tx_beams(p) {
                 Some(beams) => ui.label(format!("Plan: {} · {beams}", plan_names(p))),
@@ -1093,6 +1179,18 @@ fn show_bundle_row(
     let (_, header, body) = state
         .show_header(ui, |ui| {
             ui.strong(title_rich);
+            if bundle.baseline.is_some() {
+                ui.label(
+                    RichText::new(" Baseline ")
+                        .small()
+                        .color(Color32::WHITE)
+                        .background_color(ACCENT),
+                )
+                .on_hover_text(
+                    "Built from a Key Object Selection whose dose is a Parametric Map; \
+                     the vendor's plan is not shown",
+                );
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(action) = action
                     && ui
@@ -1158,6 +1256,7 @@ mod tests {
             plan,
             structure_set: None,
             doses: Vec::new(),
+            baseline: None,
         }
     }
 

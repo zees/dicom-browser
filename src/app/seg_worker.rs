@@ -32,6 +32,7 @@ use super::types::TaskResult;
 
 // ── DICOM tags ────────────────────────────────────────────────────────────────
 const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
+const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
 const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
 const TAG_COLS: Tag = Tag(0x0028, 0x0011);
 const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
@@ -215,6 +216,9 @@ pub(super) struct ParsedSegInstance {
     pub(super) series_uid: String,
     /// Series Description (0008,103E) of the SEG instance, if any.
     pub(super) series_description: String,
+    /// Frame of Reference UID (0020,0052) the segments are in; empty when
+    /// absent.
+    pub(super) frame_of_reference_uid: String,
 }
 
 // ── SEG instance parsing ─────────────────────────────────────────────────────────
@@ -393,6 +397,7 @@ pub(super) fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegIn
         source_series_uids,
         series_uid: prim_str(obj, TAG_SERIES_INSTANCE_UID),
         series_description: prim_str(obj, TAG_SERIES_DESCRIPTION),
+        frame_of_reference_uid: prim_str(obj, TAG_FRAME_OF_REFERENCE_UID),
     })
 }
 
@@ -753,28 +758,54 @@ pub(super) fn materialize_segments(
     volume_origin: [f32; 3],
     source: &StructureSource,
 ) -> Vec<Structure3D> {
+    materialize_segments_placed(parsed, volume_origin, source, None)
+}
+
+/// [`materialize_segments`] for segments in another frame of reference than
+/// the volume's: each mask is first moved by `to_canvas` (its frame → the
+/// volume's, patient mm), then shifted to MPR-local mm — the shift still
+/// happens exactly once. A segment whose moved mask would be too large is
+/// dropped with a warning.
+pub(super) fn materialize_segments_placed(
+    parsed: Vec<ParsedSegment>,
+    volume_origin: [f32; 3],
+    source: &StructureSource,
+    to_canvas: Option<&crate::model::matrix4::Mat4>,
+) -> Vec<Structure3D> {
     parsed
         .into_iter()
-        .map(|seg| {
-            let origin_mm = [
-                seg.origin_patient_mm[0] - volume_origin[0],
-                seg.origin_patient_mm[1] - volume_origin[1],
-                seg.origin_patient_mm[2] - volume_origin[2],
-            ];
-            Structure3D {
+        .filter_map(|seg| {
+            let patient = SegMask {
+                origin_mm: seg.origin_patient_mm,
+                spacing: seg.spacing,
+                dims: seg.dims,
+                occupancy: seg.occupancy,
+            };
+            let mut mask = match to_canvas {
+                None => patient,
+                Some(m) => match crate::model::seg_mask::transform_rigid(&patient, m) {
+                    Some(moved) => moved,
+                    None => {
+                        warn!(
+                            "SEG: segment '{}' could not be registered — skipping",
+                            seg.label
+                        );
+                        return None;
+                    }
+                },
+            };
+            for (o, v) in mask.origin_mm.iter_mut().zip(volume_origin) {
+                *o -= v;
+            }
+            Some(Structure3D {
                 name: seg.label,
                 interpreted_type: String::new(),
                 roi_number: None,
                 color: seg.color,
                 visible: true,
-                geometry: StructureGeometry::VoxelMask(SegMask {
-                    origin_mm,
-                    spacing: seg.spacing,
-                    dims: seg.dims,
-                    occupancy: seg.occupancy,
-                }),
+                geometry: StructureGeometry::VoxelMask(mask),
                 source: source.clone(),
-            }
+            })
         })
         .collect()
 }

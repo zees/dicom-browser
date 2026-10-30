@@ -323,6 +323,11 @@ impl DicomBrowserApp {
                     shown_indices,
                     label,
                 } => self.on_dose_selection_ready(tab_id, overlay, decoded, shown_indices, label),
+                TaskResult::DosePlacementReady {
+                    tab_id,
+                    placement,
+                    as_primary,
+                } => self.on_dose_placement_ready(tab_id, placement, as_primary),
                 TaskResult::RtTabLabel { tab_id, label } => self.on_rt_tab_label(tab_id, label),
                 TaskResult::RtPlanReady {
                     tab_id,

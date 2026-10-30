@@ -1,3 +1,12 @@
+mod parametric_map;
+
+#[cfg(test)]
+pub(in crate::app) use parametric_map::tests as pm_tests;
+pub(in crate::app) use parametric_map::{
+    DosePmRole, PmGeometry, SOP_PARAMETRIC_MAP, decode_dose_pm_object, dose_pm_role, pm_geometry,
+    pm_volume_origin, rwvm,
+};
+
 use crate::app::types::TabId;
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
@@ -7,8 +16,10 @@ use log::{info, warn};
 use ndarray::{Array3, Axis, Zip};
 
 use crate::backend::{DicomBackend, RetrieveRef};
+use crate::model::matrix4::{Mat4, invert_4x4, is_identity, transform_point};
 use crate::model::{
-    Colormap, DecodedDose, ImageVolume, OverlayLayer, RtDoseInfo, default_dose_stops,
+    Colormap, DecodedDose, DoseFrame, DosePlacement, ImageVolume, OverlayLayer, RtDoseInfo,
+    default_dose_stops,
 };
 
 use super::object_download::{DownloadReport, retrieve_reporting};
@@ -27,6 +38,7 @@ const TAG_DOSE_GRID_SCALING: Tag = Tag(0x3004, 0x000E);
 const TAG_GRID_FRAME_OFFSET_VEC: Tag = Tag(0x3004, 0x000C);
 const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
 const TAG_DOSE_COMMENT: Tag = Tag(0x3004, 0x0006);
+const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
 
 // ── Public entry points ───────────────────────────────────────────────────────
 
@@ -35,6 +47,10 @@ const TAG_DOSE_COMMENT: Tag = Tag(0x3004, 0x0006);
 ///
 /// Runs entirely on the calling thread; meant to be spawned with
 /// `std::thread::spawn` in parallel with the RTSTRUCT loading thread.
+///
+/// With a `placement`, a dose in another frame of reference is resampled into
+/// the canvas's through its registration, and one no registration reaches is
+/// not shown (a warning says so) — never drawn in the wrong frame.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_dose_overlay(
     backend: Arc<dyn DicomBackend>,
@@ -42,11 +58,12 @@ pub(super) fn load_dose_overlay(
     series_uid: String,
     sop_uid: String,
     sop_class_uid: String,
+    placement: Option<&DosePlacement>,
     tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
-    match decode_dose(
+    let decoded = decode_dose(
         &backend,
         &study_uid,
         &series_uid,
@@ -58,7 +75,13 @@ pub(super) fn load_dose_overlay(
             tx: &tx,
             ctx: &ctx,
         },
-    ) {
+    )
+    .map_err(DoseLoadError::Failed)
+    .and_then(|d| {
+        let placed = place_dose(d.dose, &d.frame_of_reference_uid, placement)?;
+        Ok((placed, d.comment))
+    });
+    match decoded {
         Ok((decoded, dose_comment)) => {
             let label = if dose_comment.is_empty() {
                 "RT Dose".to_owned()
@@ -72,7 +95,16 @@ pub(super) fn load_dose_overlay(
                 dose_comment,
             });
         }
-        Err(e) => {
+        Err(DoseLoadError::Unregistered(for_uid)) => {
+            let _ = tx.send(TaskResult::SeriesViewerWarning {
+                tab_id,
+                message: format!(
+                    "A dose is not shown: its frame of reference is not registered to the \
+                     image.\nDose {sop_uid}, frame of reference {for_uid}"
+                ),
+            });
+        }
+        Err(DoseLoadError::Failed(e)) => {
             let _ = tx.send(TaskResult::SeriesViewerError {
                 tab_id,
                 error: format!("RT Dose load failed: {e}"),
@@ -80,6 +112,40 @@ pub(super) fn load_dose_overlay(
         }
     }
     ctx.request_repaint();
+}
+
+/// Why a dose could not be shown.
+#[derive(Debug)]
+pub(super) enum DoseLoadError {
+    /// Retrieval or decoding failed.
+    Failed(String),
+    /// The dose is in this frame of reference, which no registration relates
+    /// to the canvas's.
+    Unregistered(String),
+}
+
+impl From<String> for DoseLoadError {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
+    }
+}
+
+/// Put a decoded dose into the canvas frame `placement` describes: as it is
+/// when it is already there (or either frame is unknown), resampled through
+/// the registration when it is in a registered frame.
+pub(super) fn place_dose(
+    dose: DecodedDose,
+    for_uid: &str,
+    placement: Option<&DosePlacement>,
+) -> Result<DecodedDose, DoseLoadError> {
+    let Some(placement) = placement else {
+        return Ok(dose);
+    };
+    match placement.frame_of(for_uid) {
+        DoseFrame::Canvas => Ok(dose),
+        DoseFrame::Registered(m) => Ok(resample_rigid(&dose, &m)?),
+        DoseFrame::Unregistered => Err(DoseLoadError::Unregistered(for_uid.to_owned())),
+    }
 }
 
 /// Load an RT Dose instance as the **primary** MPR volume (dose-only bundle,
@@ -110,7 +176,11 @@ pub(super) fn load_dose_as_primary(
             ctx: &ctx,
         },
     ) {
-        Ok((decoded, dose_comment)) => {
+        Ok(DecodedObject {
+            dose: decoded,
+            comment: dose_comment,
+            ..
+        }) => {
             send_dose_as_primary(&tx, tab_id, &decoded);
             if !dose_comment.is_empty() {
                 let _ = tx.send(TaskResult::RtTabLabel {
@@ -188,12 +258,17 @@ fn dose_overlay_layer(decoded: &DecodedDose, label: String) -> OverlayLayer {
 ///
 /// `gate` holds the pixel conversion back until the tab's first image is up;
 /// pass [`FirstImageGate::open`] when there is nothing to wait for.
+///
+/// `placement` (a dose-baseline tab, plan-73) puts each dose into the canvas
+/// frame — see [`place_dose`]; the cached grids are already placed. A dose in
+/// an unregistered frame is skipped like one that failed to load.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_dose_selection(
     backend: Arc<dyn DicomBackend>,
     selection: Vec<(usize, RtDoseInfo)>,
     cached: HashMap<String, DecodedDose>,
     as_primary: bool,
+    placement: Option<Arc<DosePlacement>>,
     mut gate: FirstImageGate,
     tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
@@ -238,14 +313,17 @@ pub(super) fn load_dose_selection(
                     tx: &tx,
                     ctx: &ctx,
                 },
-            ) {
-                Ok((decoded, _comment)) => {
+            )
+            .map_err(DoseLoadError::Failed)
+            .and_then(|d| place_dose(d.dose, &d.frame_of_reference_uid, placement.as_deref()))
+            {
+                Ok(decoded) => {
                     newly_decoded.push((info.sop_uid.clone(), decoded.clone()));
                     decoded
                 }
                 Err(e) => {
                     warn!(
-                        "[dose_worker] skipping dose {} in selection: {e}",
+                        "[dose_worker] skipping dose {} in selection: {e:?}",
                         info.sop_uid
                     );
                     continue;
@@ -556,6 +634,104 @@ fn resample_and_sum(grids: &[DecodedDose]) -> Result<DecodedDose, String> {
     })
 }
 
+/// `g` moved by the rigid transform `m` (its frame → the canvas frame) and
+/// resampled trilinearly onto an axis-aligned grid over the moved extent. Each
+/// axis takes the spacing of the grid direction it lines up with best (capped
+/// at [`MAX_SUM_VOXELS`], like a sum). The identity returns the grid as is.
+pub(super) fn resample_rigid(g: &DecodedDose, m: &Mat4) -> Result<DecodedDose, String> {
+    if is_identity(m) {
+        return Ok(g.clone());
+    }
+    let inv = invert_4x4(m).ok_or("singular registration matrix")?;
+    let v = &g.volume;
+    let (nz, ny, nx) = v.data.dim();
+    let (dz, dy, dx) = v.spacing;
+    let col = [g.iop[0], g.iop[1], g.iop[2]];
+    let row = [g.iop[3], g.iop[4], g.iop[5]];
+    let nrm = normalize3(cross3(col, row));
+
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for &k in &[0.0, (nz.max(1) - 1) as f32] {
+        for &r in &[0.0, (ny.max(1) - 1) as f32] {
+            for &c in &[0.0, (nx.max(1) - 1) as f32] {
+                let p: [f32; 3] = std::array::from_fn(|a| {
+                    v.origin[a] + col[a] * c * dx + row[a] * r * dy + nrm[a] * k * dz
+                });
+                let q = transform_point(m, p);
+                for a in 0..3 {
+                    min[a] = min[a].min(q[a]);
+                    max[a] = max[a].max(q[a]);
+                }
+            }
+        }
+    }
+    if min.iter().chain(&max).any(|x| !x.is_finite()) {
+        return Err("dose grid has degenerate geometry".to_owned());
+    }
+    // The rotated grid directions, and the spacing each target axis takes.
+    let rot = |d: [f32; 3]| -> [f32; 3] {
+        std::array::from_fn(|i| m[i][0] * d[0] + m[i][1] * d[1] + m[i][2] * d[2])
+    };
+    let dirs = [(rot(col), dx), (rot(row), dy), (rot(nrm), dz)];
+    let mut spacing: [f32; 3] = std::array::from_fn(|a| {
+        dirs.iter()
+            .max_by(|x, y| x.0[a].abs().total_cmp(&y.0[a].abs()))
+            .map_or(1.0, |d| d.1)
+    });
+    for sp in &mut spacing {
+        if !sp.is_finite() || *sp <= 0.0 {
+            *sp = 1.0;
+        }
+    }
+    let dims = |sp: [f32; 3]| -> [usize; 3] {
+        std::array::from_fn(|a| ((max[a] - min[a]) / sp[a]).round() as usize + 1)
+    };
+    let mut d = dims(spacing);
+    let total = d[0] * d[1] * d[2];
+    if total > MAX_SUM_VOXELS {
+        let scale = (total as f64 / MAX_SUM_VOXELS as f64).cbrt() as f32;
+        for sp in &mut spacing {
+            *sp *= scale;
+        }
+        d = dims(spacing);
+        warn!(
+            "[dose_worker] registered dose grid too large ({total} voxels); coarsened ×{scale:.2}"
+        );
+    }
+    let [tx, ty, tz] = d;
+    let mut data = Array3::<f32>::zeros([tz, ty, tx]);
+    let mut max_gy = 0.0_f32;
+    for zi in 0..tz {
+        for yi in 0..ty {
+            for xi in 0..tx {
+                let p = [
+                    min[0] + xi as f32 * spacing[0],
+                    min[1] + yi as f32 * spacing[1],
+                    min[2] + zi as f32 * spacing[2],
+                ];
+                let val = sample_dose(g, transform_point(&inv, p));
+                data[[zi, yi, xi]] = val;
+                max_gy = max_gy.max(val);
+            }
+        }
+    }
+    let identity_iop = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    Ok(DecodedDose {
+        volume: Arc::new(ImageVolume {
+            data,
+            spacing: (spacing[2], spacing[1], spacing[0]),
+            origin: min,
+            iop: Some(identity_iop),
+            modality: Some("RTDOSE".to_owned()),
+            slice_source: None,
+            mr: None,
+        }),
+        iop: identity_iop,
+        max_gy,
+    })
+}
+
 // ── Internal decoder ──────────────────────────────────────────────────────────
 
 /// Holds an RT Dose's pixel conversion back until its tab's first image is up.
@@ -601,12 +777,19 @@ impl FirstImageGate {
     }
 }
 
-/// Decode an RT Dose DICOM object into a `DecodedDose` grid.
+/// A decoded dose and what the loaders need to know about it.
+pub(super) struct DecodedObject {
+    pub dose: DecodedDose,
+    /// Dose Comment (RT Dose) or Content Label (Parametric Map).
+    pub comment: String,
+    /// Frame of Reference UID (0020,0052); empty when absent.
+    pub frame_of_reference_uid: String,
+}
+
+/// Decode an RT Dose or a dose Parametric Map into a `DecodedDose` grid.
 ///
 /// The object is retrieved at once; the pixel conversion then waits on `gate`
 /// (see [`FirstImageGate`]).
-///
-/// Returns `(decoded, dose_comment)`.
 fn decode_dose(
     backend: &Arc<dyn DicomBackend>,
     study_uid: &str,
@@ -615,7 +798,7 @@ fn decode_dose(
     sop_class_uid: &str,
     gate: &mut FirstImageGate,
     report: &DownloadReport,
-) -> Result<(DecodedDose, String), String> {
+) -> Result<DecodedObject, String> {
     let t_start = std::time::Instant::now();
     // Shown on the tab while it arrives: a dose can take minutes after the
     // last image over a slow link.
@@ -636,14 +819,29 @@ fn decode_dose(
         );
     }
     let t_pixels = std::time::Instant::now();
-    let decoded = decode_dose_object(&obj)?;
-    let (nframes, rows, cols) = decoded.0.volume.data.dim();
+    let (dose, comment) = if sop_class_uid == SOP_PARAMETRIC_MAP {
+        decode_dose_pm_object(&obj)?
+    } else {
+        decode_dose_object(&obj)?
+    };
+    let (nframes, rows, cols) = dose.volume.data.dim();
     info!(
         "[load-timing] RTDOSE {sop_uid}: retrieve+object parse {retrieve_ms:.0} ms, \
          conversion {:.0} ms ({nframes}×{rows}×{cols})",
         t_pixels.elapsed().as_secs_f64() * 1000.0
     );
-    Ok(decoded)
+    let frame_of_reference_uid = obj
+        .element_opt(TAG_FRAME_OF_REFERENCE_UID)
+        .ok()
+        .flatten()
+        .and_then(|e| e.to_str().ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    Ok(DecodedObject {
+        dose,
+        comment,
+        frame_of_reference_uid,
+    })
 }
 
 /// Decode a retrieved RT Dose object into a `DecodedDose` grid. Returns
@@ -1201,6 +1399,58 @@ mod tests {
         assert!((v.data[[0, 0, 0]] - 1.0).abs() < 1e-4, "A only");
         assert!((v.data[[0, 0, 3]] - 2.0).abs() < 1e-4, "overlap adds");
         assert!((v.data[[0, 0, 5]] - 1.0).abs() < 1e-4, "B only");
+    }
+
+    /// A pure translation moves the dose maximum by exactly that offset.
+    #[test]
+    fn rigid_resample_moves_the_maximum_by_the_translation() {
+        let mut g = grid([0.0; 3], (1.0, 1.0, 1.0), [5, 5, 5], 0.0);
+        Arc::get_mut(&mut g.volume).unwrap().data[[2, 1, 3]] = 7.0;
+        g.max_gy = 7.0;
+        let mut m = crate::model::matrix4::identity4();
+        m[0][3] = 10.0;
+        m[1][3] = -4.0;
+        m[2][3] = 2.0;
+        let moved = resample_rigid(&g, &m).unwrap();
+        let v = &moved.volume;
+        let (z, y, x) = v
+            .data
+            .indexed_iter()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap();
+        let at = [
+            v.origin[0] + x as f32 * v.spacing.2,
+            v.origin[1] + y as f32 * v.spacing.1,
+            v.origin[2] + z as f32 * v.spacing.0,
+        ];
+        assert_eq!(at, [3.0 + 10.0, 1.0 - 4.0, 2.0 + 2.0]);
+        assert!((moved.max_gy - 7.0).abs() < 1e-5);
+        // The identity hands the grid back untouched.
+        let same = resample_rigid(&g, &crate::model::matrix4::identity4()).unwrap();
+        assert_eq!(same.volume.origin, g.volume.origin);
+    }
+
+    /// Placement: same frame as is, registered frame moved, unregistered refused.
+    #[test]
+    fn placement_moves_registered_doses_and_refuses_unregistered_ones() {
+        let mut m = crate::model::matrix4::identity4();
+        m[0][3] = 5.0;
+        let placement = DosePlacement {
+            canvas_for: "CT".to_owned(),
+            to_canvas: [("MR".to_owned(), m)].into_iter().collect(),
+        };
+        let g = || grid([0.0; 3], (1.0, 1.0, 1.0), [2, 2, 2], 1.0);
+        let same = place_dose(g(), "CT", Some(&placement)).unwrap();
+        assert_eq!(same.volume.origin, [0.0; 3]);
+        let moved = place_dose(g(), "MR", Some(&placement)).unwrap();
+        assert_eq!(moved.volume.origin, [5.0, 0.0, 0.0]);
+        assert!(matches!(
+            place_dose(g(), "PET", Some(&placement)),
+            Err(DoseLoadError::Unregistered(f)) if f == "PET"
+        ));
+        // Unknown frames are shown as they are, as before frames were checked.
+        assert!(place_dose(g(), "", Some(&placement)).is_ok());
     }
 
     /// Different resolutions: the union grid uses the finest spacing per axis.

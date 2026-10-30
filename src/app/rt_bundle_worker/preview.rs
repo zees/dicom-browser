@@ -313,6 +313,51 @@ pub fn render_dose_preview(
     encode(rgba, dst_w, dst_h)
 }
 
+/// Render a card preview from a dose Parametric Map (plan-73): the frame
+/// holding the maximum, as a dose wash. Decoded by the viewer's own decoder
+/// (float pixels, functional-group geometry, Real World Value Mapping). The
+/// baseline's structures are SEGs, so no outlines are drawn over it yet.
+pub fn render_dose_pm_preview(obj: &DefaultDicomObject) -> Result<RenderedPreview, String> {
+    let (decoded, _) = crate::app::dose_worker::decode_dose_pm_object(obj)?;
+    if decoded.max_gy <= 0.0 {
+        return Err("dose grid is empty".to_owned());
+    }
+    let data = &decoded.volume.data;
+    let (nz, ny, nx) = data.dim();
+    if nz == 0 || ny == 0 || nx == 0 {
+        return Err("dose grid has a zero dimension".to_owned());
+    }
+    let best = (0..nz)
+        .max_by(|&a, &b| {
+            let m = |k: usize| {
+                data.index_axis(ndarray::Axis(0), k)
+                    .fold(0.0_f32, |m, &v| m.max(v))
+            };
+            m(a).total_cmp(&m(b))
+        })
+        .unwrap_or(0);
+    let slice: Vec<f32> = data
+        .index_axis(ndarray::Axis(0), best)
+        .iter()
+        .copied()
+        .collect();
+    let (_, row_sp, col_sp) = decoded.volume.spacing;
+    let (cols, rows) = (nx as u32, ny as u32);
+    let (dst_w, dst_h) = crate::app::series_overview::thumb::target_size(
+        cols,
+        rows,
+        (row_sp / col_sp.max(1e-6)).clamp(0.1, 10.0),
+        PREVIEW_PX,
+    );
+    let small = box_downsample_f32(&slice, cols, rows, dst_w, dst_h);
+    let stops = default_dose_stops(decoded.max_gy);
+    let mut rgba: Vec<u8> = Vec::with_capacity((dst_w * dst_h * 4) as usize);
+    for v in &small {
+        rgba.extend_from_slice(&wash_color(*v, &stops, decoded.max_gy));
+    }
+    encode(rgba, dst_w, dst_h)
+}
+
 /// Index of the frame holding the largest raw value, and that value.
 ///
 /// The maximum is where the plan is aimed. The geometric middle frame — the
