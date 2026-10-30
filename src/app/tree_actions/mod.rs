@@ -479,6 +479,8 @@ impl DicomBrowserApp {
                         referenced_beam_number: None,
                         frame_of_reference_uid: String::new(),
                         extent_mm: None,
+                        grid: None,
+                        dose_units: String::new(),
                     };
                     let loaded_instance = LoadedInstanceRef {
                         label: "RTDOSE".to_owned(),
@@ -671,6 +673,8 @@ impl DicomBrowserApp {
                                 referenced_beam_number: None,
                                 frame_of_reference_uid: String::new(),
                                 extent_mm: None,
+                                grid: None,
+                                dose_units: String::new(),
                             }]
                         });
                     // Indices + infos of the doses to load initially. Empty =

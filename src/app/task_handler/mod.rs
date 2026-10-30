@@ -404,7 +404,8 @@ impl DicomBrowserApp {
                     generation,
                     pass,
                     previews,
-                } => self.on_rt_bundle_preview_pass(tab_id, generation, pass, previews),
+                    details,
+                } => self.on_rt_bundle_preview_pass(tab_id, generation, pass, previews, details),
                 TaskResult::RtBundlesTransfer {
                     tab_id,
                     generation,

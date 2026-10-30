@@ -42,9 +42,10 @@ mod write;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::config::config_dir;
-use crate::model::{RtDoseInfo, RtPlanInfo, RtStructInfo};
+use crate::model::{RtDoseInfo, RtObjectDetail, RtPlanInfo, RtStructInfo};
 
 pub use maintenance::RtCacheStats;
 pub use query_caps::QueryVerdict;
@@ -63,7 +64,8 @@ pub use query_caps::QueryVerdict;
 /// 6: RTDOSE rows read the Referenced Beam Number through Referenced Fraction
 ///    Group Sequence (300C,0020), not (300C,0022) — the Group *Number* — which
 ///    left every beam dose without its beam.
-pub const RT_SCAN_GEN: i64 = 6;
+/// 7: RTDOSE rows carry their grid size (`grid`) and Dose Units (plan-72).
+pub const RT_SCAN_GEN: i64 = 7;
 
 /// Generation of the preview renderer. Bump whenever
 /// `app::rt_bundle_worker::preview` changes what it draws — stored previews of
@@ -71,6 +73,17 @@ pub const RT_SCAN_GEN: i64 = 6;
 /// [`RtBundleCache::prune`]. Separate from [`RT_SCAN_GEN`] so re-rendering the
 /// previews does not force a re-scan of the metadata, or the other way round.
 pub const RT_PREVIEW_GEN: i64 = 1;
+
+/// Generation of the plan / structure set details (plan-72). Bump whenever
+/// `model::rt_bundle_detail` or its builders change — stored details of
+/// another generation are ignored on read and swept by
+/// [`RtBundleCache::prune`], and the bundle sweep's background pass collects
+/// them again without re-scanning metadata or re-rendering previews.
+pub const RT_DETAIL_GEN: i64 = 1;
+
+/// Upper bound on stored details, evicted least-recently-used first. A few KB
+/// of JSON each.
+pub const DEFAULT_MAX_DETAILS: u64 = 20_000;
 
 /// Upper bound on stored previews, evicted least-recently-used first. Unlike
 /// the metadata rows these are blobs (~5-15 KB each), so the cap is a size
@@ -88,6 +101,14 @@ pub const DEFAULT_MAX_UNSEEN_DAYS: u64 = 30;
 /// (no blobs), so this is generous — it exists to stop unbounded growth, not to
 /// hit a size target the way the thumbnail cache does.
 pub const DEFAULT_MAX_ROWS: u64 = 200_000;
+
+/// The contents of one plan or structure set, as stored for the bundle tree.
+#[derive(Debug, Clone)]
+pub struct DetailRow {
+    pub sop_uid: String,
+    pub study_uid: String,
+    pub detail: Arc<RtObjectDetail>,
+}
 
 /// Which of the three RT tables a row belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

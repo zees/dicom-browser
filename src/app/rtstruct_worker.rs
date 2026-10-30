@@ -9,8 +9,9 @@ use egui::Color32;
 
 use crate::backend::{DicomBackend, RetrieveRef, modality_from_sop_class_uid};
 use crate::model::{
-    ContourGeometricType, ContourGeometry, ContourSamplingMetadata, RtImageRef, RtStructInfo,
-    SamplingGeometry, SamplingGeometrySource, Structure3D, StructureGeometry, StructureSource,
+    ContourGeometricType, ContourGeometry, ContourSamplingMetadata, RoiSummary, RtImageRef,
+    RtStructDetail, RtStructInfo, SamplingGeometry, SamplingGeometrySource, Structure3D,
+    StructureGeometry, StructureSource,
 };
 
 use super::object_download::{DownloadReport, retrieve_reporting};
@@ -44,6 +45,7 @@ const TAG_STRUCTURE_SET_ROI_SEQ: Tag = Tag(0x3006, 0x0020);
 const TAG_ROI_NUMBER: Tag = Tag(0x3006, 0x0022);
 const TAG_ROI_NAME: Tag = Tag(0x3006, 0x0026);
 const TAG_ROI_DISPLAY_COLOR: Tag = Tag(0x3006, 0x002A);
+const TAG_ROI_GENERATION_ALGORITHM: Tag = Tag(0x3006, 0x0036);
 const TAG_ROI_CONTOUR_SEQ: Tag = Tag(0x3006, 0x0039);
 const TAG_RT_ROI_OBSERVATIONS_SEQ: Tag = Tag(0x3006, 0x0080);
 const TAG_CONTOUR_SEQ: Tag = Tag(0x3006, 0x0040);
@@ -1076,7 +1078,48 @@ pub(super) fn parse_referenced_images(obj: &InMemDicomObject) -> Vec<ReferencedI
     out
 }
 
-fn parse_roi_name_map(obj: &DefaultDicomObject) -> HashMap<i32, String> {
+/// What the RT bundle tree shows inside a structure set (plan-72): every ROI
+/// of the Structure Set ROI Sequence, in its order, with its interpreted type
+/// (RT ROI Observations) and display colour (ROI Contour Sequence).
+///
+/// The types sort after the contours, so this needs a read through
+/// (3006,0080) — `TAG_STOP_RTSTRUCT` in the bundle sweep, or the whole object.
+/// An ROI the other sequences do not mention keeps an empty type and no colour.
+pub(super) fn struct_detail(obj: &InMemDicomObject) -> RtStructDetail {
+    let types = parse_roi_type_map(obj);
+    let colors: HashMap<i32, [u8; 3]> = sequence(obj, TAG_ROI_CONTOUR_SEQ)
+        .iter()
+        .filter_map(|item| {
+            let n = prim_str(item, TAG_REF_ROI_NUMBER).parse::<i32>().ok()?;
+            let c = parse_roi_color(item)?;
+            Some((n, [c.r(), c.g(), c.b()]))
+        })
+        .collect();
+    let rois = sequence(obj, TAG_STRUCTURE_SET_ROI_SEQ)
+        .iter()
+        .filter_map(|item| {
+            let number = prim_str(item, TAG_ROI_NUMBER).parse::<i32>().ok()?;
+            Some(RoiSummary {
+                number,
+                name: prim_str(item, TAG_ROI_NAME),
+                interpreted_type: types.get(&number).cloned().unwrap_or_default(),
+                color: colors.get(&number).copied(),
+                generation_algorithm: prim_str(item, TAG_ROI_GENERATION_ALGORITHM),
+            })
+        })
+        .collect();
+    RtStructDetail { rois }
+}
+
+/// The items of a sequence, or none.
+fn sequence(obj: &InMemDicomObject, tag: Tag) -> &[InMemDicomObject] {
+    match obj.element(tag).map(|e| e.value()) {
+        Ok(DicomValue::Sequence(seq)) => seq.items(),
+        _ => &[],
+    }
+}
+
+fn parse_roi_name_map(obj: &InMemDicomObject) -> HashMap<i32, String> {
     let mut map = HashMap::new();
 
     let Ok(roi_elem) = obj.element(TAG_STRUCTURE_SET_ROI_SEQ) else {
@@ -1097,7 +1140,7 @@ fn parse_roi_name_map(obj: &DefaultDicomObject) -> HashMap<i32, String> {
     map
 }
 
-fn parse_roi_type_map(obj: &DefaultDicomObject) -> HashMap<i32, String> {
+fn parse_roi_type_map(obj: &InMemDicomObject) -> HashMap<i32, String> {
     let mut map = HashMap::new();
 
     let Ok(obs_elem) = obj.element(TAG_RT_ROI_OBSERVATIONS_SEQ) else {
@@ -1966,6 +2009,94 @@ mod tests {
                 ContourGeometricType::ClosedPlanar,
                 ContourGeometricType::ClosedPlanar,
             ]
+        );
+    }
+
+    // ── Bundle tree detail (plan-72) ─────────────────────────────────────────
+
+    #[test]
+    fn struct_detail_joins_names_types_and_colours_by_roi_number() {
+        let roi = |n: &str, name: &str, alg: &str| {
+            InMemDicomObject::from_element_iter(vec![
+                elem(TAG_ROI_NUMBER, VR::IS, n),
+                elem(TAG_ROI_NAME, VR::LO, name),
+                elem(TAG_ROI_GENERATION_ALGORITHM, VR::CS, alg),
+            ])
+        };
+        // One value per component, as a file parsed off disk carries an IS
+        // with VM 3.
+        let contour = |n: &str, rgb: [&str; 3]| {
+            let values = rgb.iter().map(|v| (*v).to_owned()).collect();
+            InMemDicomObject::from_element_iter(vec![
+                DataElement::new(
+                    TAG_ROI_DISPLAY_COLOR,
+                    VR::IS,
+                    PrimitiveValue::Strs(dicom_core::value::C::from_vec(values)),
+                ),
+                elem(TAG_REF_ROI_NUMBER, VR::IS, n),
+            ])
+        };
+        let obs = |n: &str, ty: &str| {
+            InMemDicomObject::from_element_iter(vec![
+                elem(TAG_REF_ROI_NUMBER, VR::IS, n),
+                elem(TAG_RT_ROI_INTERPRETED_TYPE, VR::CS, ty),
+            ])
+        };
+        let obj = InMemDicomObject::from_element_iter(vec![
+            sq(
+                TAG_STRUCTURE_SET_ROI_SEQ,
+                vec![
+                    roi("3", "PTV_70", "MANUAL"),
+                    roi("9", "Rectum", ""),
+                    roi("4", "Marker", ""),
+                ],
+            ),
+            sq(
+                TAG_ROI_CONTOUR_SEQ,
+                vec![
+                    contour("9", ["255", "0", "0"]),
+                    contour("3", ["0", "128", "255"]),
+                ],
+            ),
+            sq(
+                TAG_RT_ROI_OBSERVATIONS_SEQ,
+                vec![obs("3", "PTV"), obs("9", "ORGAN")],
+            ),
+        ]);
+        let d = struct_detail(&obj);
+        let got: Vec<(i32, &str, &str, Option<[u8; 3]>)> = d
+            .rois
+            .iter()
+            .map(|r| {
+                (
+                    r.number,
+                    r.name.as_str(),
+                    r.interpreted_type.as_str(),
+                    r.color,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (3, "PTV_70", "PTV", Some([0, 128, 255])),
+                (9, "Rectum", "ORGAN", Some([255, 0, 0])),
+                (4, "Marker", "", None),
+            ]
+        );
+        assert_eq!(d.rois[0].generation_algorithm, "MANUAL");
+
+        // Read only up to the observations' end, as the sweep does, the types
+        // are still there; header-only, they are not.
+        let header_only = InMemDicomObject::from_element_iter(
+            obj.iter()
+                .filter(|e| e.header().tag < TAG_ROI_CONTOUR_SEQ)
+                .cloned(),
+        );
+        assert!(
+            struct_detail(&header_only).rois[0]
+                .interpreted_type
+                .is_empty()
         );
     }
 }

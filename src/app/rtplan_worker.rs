@@ -11,9 +11,10 @@ use log::debug;
 use crate::backend::DicomBackend;
 use crate::dicomhelper::datetime::format_dicom_datetime;
 use crate::model::{
-    BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview, DosimeterUnit, MlcEncoding,
-    PatientPosition, PlanPatient, PlanSite, PlanSiteCode, RtControlPoint, RtDoseRefPoint,
-    RtMlcDefinition, RtMlcLayer, RtPlan, RtPlanBeam, RtPlanImageRef, RtPrescriptionTarget,
+    BeamDoseContribution, BeamSummary, DoseRefSummary, DoseReferenceEntry, DoseReferenceOverview,
+    DosimeterUnit, FractionGroupSummary, MlcEncoding, PatientPosition, PlanPatient, PlanSite,
+    PlanSiteCode, RtControlPoint, RtDoseRefPoint, RtMlcDefinition, RtMlcLayer, RtPlan, RtPlanBeam,
+    RtPlanDetail, RtPlanImageRef, RtPrescriptionTarget,
 };
 
 use super::types::TaskResult;
@@ -61,6 +62,8 @@ const TAG_CUMULATIVE_METERSET_WEIGHT: Tag = Tag(0x300A, 0x0134);
 const TAG_FINAL_CUMULATIVE_METERSET_WEIGHT: Tag = Tag(0x300A, 0x010E);
 const TAG_BEAM_METERSET: Tag = Tag(0x300A, 0x0086);
 const TAG_PRIMARY_DOSIMETER_UNIT: Tag = Tag(0x300A, 0x00B3);
+const TAG_RADIATION_TYPE: Tag = Tag(0x300A, 0x00C6);
+const TAG_NOMINAL_BEAM_ENERGY: Tag = Tag(0x300A, 0x0114);
 
 // ── RT Ion Plan (C.8.8.25) ───────────────────────────────────────────────────
 // An RT Ion Plan renames the beam-level sequences but fills them with the same
@@ -281,7 +284,7 @@ pub(super) fn load_dose_ref_overview_from_path(
 /// reference, the dose contributed by each beam. See the module-level docs on
 /// `crate::model::rt_dose_ref` and the standard sections C.8.8.10 / .13 / .14.
 pub(super) fn parse_dose_reference_overview(
-    obj: &DefaultDicomObject,
+    obj: &InMemDicomObject,
 ) -> Option<DoseReferenceOverview> {
     let plan_label = {
         let label = prim_str(obj, TAG_RT_PLAN_LABEL);
@@ -559,6 +562,96 @@ pub(super) fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
             .map(|item| item_str(&item, TAG_REFERENCED_SOP_INSTANCE_UID))
             .filter(|uid| !uid.is_empty()),
     })
+}
+
+/// What the RT bundle tree shows inside a plan (plan-72): its fraction
+/// groups, dose references and beams.
+///
+/// Reads only what sorts before (300C,0061), so the sweep's partial plan read
+/// (`TAG_STOP_RTPLAN`) gives the same detail as the full object. The dose
+/// references come from [`parse_dose_reference_overview`], the parser the
+/// DoseReference viewer uses. The beams are read here rather than through
+/// [`parse_rtplan`]: the tree wants every beam as written — setup beams and
+/// beams without control points included — and none of the MLC geometry,
+/// whose parsing (and its warnings) would run for every plan in scope.
+pub(super) fn plan_detail(obj: &InMemDicomObject) -> RtPlanDetail {
+    let dose_refs = parse_dose_reference_overview(obj)
+        .map(|o| o.references.iter().map(DoseRefSummary::from).collect())
+        .unwrap_or_default();
+
+    // Beam number → (meterset, Gy per fraction), first group that names it.
+    let mut fraction_groups = Vec::new();
+    let mut beam_use: HashMap<i32, (Option<f32>, Option<f32>)> = HashMap::new();
+    for fg in first_sequence(obj, &[TAG_FRACTION_GROUP_SEQ]).unwrap_or_default() {
+        let mut beam_numbers = Vec::new();
+        for rb in first_sequence(fg, &[TAG_REFERENCED_BEAM_SEQ]).unwrap_or_default() {
+            let Some(n) = item_i32(rb, TAG_REFERENCED_BEAM_NUMBER) else {
+                continue;
+            };
+            beam_numbers.push(n);
+            beam_use
+                .entry(n)
+                .or_insert((item_f32(rb, TAG_BEAM_METERSET), item_f32(rb, TAG_BEAM_DOSE)));
+        }
+        fraction_groups.push(FractionGroupSummary {
+            number: item_i32(fg, TAG_FRACTION_GROUP_NUMBER).unwrap_or_default(),
+            fractions_planned: item_i32(fg, TAG_NUMBER_OF_FRACTIONS_PLANNED),
+            beam_numbers,
+        });
+    }
+
+    let is_ion = first_sequence(obj, &[TAG_BEAM_SEQ]).is_none()
+        && first_sequence(obj, &[TAG_ION_BEAM_SEQ]).is_some();
+    let beam_items = first_sequence(obj, &BEAM_SEQS);
+    let beams = beam_items
+        .unwrap_or_default()
+        .iter()
+        .map(|beam| {
+            let number = item_i32(beam, TAG_BEAM_NUMBER).unwrap_or_default();
+            let cps = first_sequence(beam, &CONTROL_POINT_SEQS).unwrap_or_default();
+            let first = cps.first();
+            let at_first = |tag| first.and_then(|cp| item_f32(cp, tag));
+            // Later control points state only what changes, so the gantry at
+            // the end is the last one stated.
+            let gantry_end = cps
+                .iter()
+                .rev()
+                .find_map(|cp| item_f32(cp, TAG_GANTRY_ANGLE));
+            let (meterset, beam_dose_gy) = beam_use.get(&number).copied().unwrap_or_default();
+            BeamSummary {
+                number,
+                name: item_str(beam, TAG_BEAM_NAME),
+                description: item_str(beam, TAG_BEAM_DESCRIPTION),
+                delivery_type: item_str(beam, TAG_TREATMENT_DELIVERY_TYPE),
+                beam_type: item_str(beam, TAG_BEAM_TYPE),
+                radiation_type: item_str(beam, TAG_RADIATION_TYPE),
+                energy: cps
+                    .iter()
+                    .find_map(|cp| item_f32(cp, TAG_NOMINAL_BEAM_ENERGY)),
+                machine: item_str(beam, TAG_TREATMENT_MACHINE_NAME),
+                gantry_start_deg: at_first(TAG_GANTRY_ANGLE),
+                gantry_end_deg: gantry_end,
+                rotation: first
+                    .map(|cp| item_str(cp, TAG_GANTRY_ROTATION_DIRECTION))
+                    .unwrap_or_default(),
+                collimator_deg: at_first(TAG_BEAM_LIMITING_DEVICE_ANGLE),
+                couch_deg: at_first(TAG_PATIENT_SUPPORT_ANGLE),
+                control_points: cps.len(),
+                meterset,
+                meterset_unit: item_str(beam, TAG_PRIMARY_DOSIMETER_UNIT),
+                beam_dose_gy,
+            }
+        })
+        .collect();
+
+    RtPlanDetail {
+        description: prim_str(obj, TAG_RT_PLAN_DESCRIPTION),
+        fraction_groups,
+        dose_refs,
+        beams,
+        is_ion,
+        has_beam_sequence: beam_items.is_some(),
+    }
 }
 
 /// Every image a beam of the plan names in its Referenced Reference Image
@@ -1525,7 +1618,7 @@ fn attach_patient_positions(obj: &DefaultDicomObject, beams: &mut [RtPlanBeam]) 
     }
 }
 
-fn prim_str(obj: &DefaultDicomObject, tag: Tag) -> String {
+fn prim_str(obj: &InMemDicomObject, tag: Tag) -> String {
     obj.element_opt(tag)
         .ok()
         .flatten()
@@ -2627,5 +2720,194 @@ mod image_ref_tests {
             },
         ];
         assert_eq!(got, expected);
+    }
+}
+
+/// The bundle tree's plan detail (plan-72).
+#[cfg(test)]
+mod detail_tests {
+    use super::*;
+    use dicom_core::value::DataSetSequence;
+    use dicom_core::{DataElement, VR};
+
+    fn dose_ref(number: &str, structure_type: &str, desc: &str) -> InMemDicomObject {
+        item(vec![
+            el(TAG_DOSE_REFERENCE_NUMBER, VR::IS, number),
+            el(TAG_DOSE_REFERENCE_STRUCTURE_TYPE, VR::CS, structure_type),
+            el(TAG_DOSE_REFERENCE_DESCRIPTION, VR::LO, desc),
+        ])
+    }
+
+    fn el(tag: Tag, vr: VR, v: &str) -> DataElement<InMemDicomObject> {
+        DataElement::new(tag, vr, v)
+    }
+
+    fn seq(tag: Tag, items: Vec<InMemDicomObject>) -> DataElement<InMemDicomObject> {
+        DataElement::new(
+            tag,
+            VR::SQ,
+            DicomValue::Sequence(DataSetSequence::from(items)),
+        )
+    }
+
+    fn item(elems: Vec<DataElement<InMemDicomObject>>) -> InMemDicomObject {
+        InMemDicomObject::from_element_iter(elems)
+    }
+
+    /// An arc treatment beam, a static setup beam, two fraction groups, a
+    /// target and an OAR dose reference — and trailing attributes past the
+    /// sweep's plan stop tag (300C,0061).
+    fn tree_plan() -> InMemDicomObject {
+        let cp = |gantry: Option<&str>, extra: Vec<DataElement<InMemDicomObject>>| {
+            let mut e = vec![];
+            if let Some(g) = gantry {
+                e.push(el(TAG_GANTRY_ANGLE, VR::DS, g));
+            }
+            e.extend(extra);
+            item(e)
+        };
+        let arc = item(vec![
+            el(TAG_TREATMENT_MACHINE_NAME, VR::SH, "TrueBeam"),
+            el(TAG_PRIMARY_DOSIMETER_UNIT, VR::CS, "MU"),
+            el(TAG_BEAM_NUMBER, VR::IS, "1"),
+            el(TAG_BEAM_NAME, VR::LO, "ARC1"),
+            el(TAG_BEAM_TYPE, VR::CS, "DYNAMIC"),
+            el(TAG_RADIATION_TYPE, VR::CS, "PHOTON"),
+            el(TAG_TREATMENT_DELIVERY_TYPE, VR::CS, "TREATMENT"),
+            seq(
+                TAG_CONTROL_POINT_SEQ,
+                vec![
+                    cp(
+                        Some("181"),
+                        vec![
+                            el(TAG_NOMINAL_BEAM_ENERGY, VR::DS, "6"),
+                            el(TAG_GANTRY_ROTATION_DIRECTION, VR::CS, "CC"),
+                            el(TAG_BEAM_LIMITING_DEVICE_ANGLE, VR::DS, "30"),
+                            el(TAG_PATIENT_SUPPORT_ANGLE, VR::DS, "0"),
+                        ],
+                    ),
+                    cp(Some("90"), vec![]),
+                    cp(Some("179"), vec![]),
+                    cp(None, vec![]),
+                ],
+            ),
+        ]);
+        let setup = item(vec![
+            el(TAG_BEAM_NUMBER, VR::IS, "9"),
+            el(TAG_BEAM_NAME, VR::LO, "kV-AP"),
+            el(TAG_TREATMENT_DELIVERY_TYPE, VR::CS, "SETUP"),
+        ]);
+        let rb = |n: &str, mu: &str, gy: &str| {
+            item(vec![
+                el(TAG_BEAM_DOSE, VR::DS, gy),
+                el(TAG_BEAM_METERSET, VR::DS, mu),
+                el(TAG_REFERENCED_BEAM_NUMBER, VR::IS, n),
+            ])
+        };
+        let mut target = dose_ref("1", "VOLUME", "PTV 70");
+        target.put(el(TAG_DOSE_REFERENCE_TYPE, VR::CS, "TARGET"));
+        target.put(el(TAG_TARGET_PRESCRIPTION_DOSE, VR::DS, "70"));
+        target.put(el(TAG_REFERENCED_ROI_NUMBER, VR::IS, "3"));
+        let mut oar = dose_ref("2", "VOLUME", "Rectum");
+        oar.put(el(TAG_DOSE_REFERENCE_TYPE, VR::CS, "ORGAN_AT_RISK"));
+        oar.put(el(TAG_REFERENCED_ROI_NUMBER, VR::IS, "9"));
+        item(vec![
+            el(TAG_RT_PLAN_DESCRIPTION, VR::ST, "Prostate VMAT"),
+            seq(TAG_DOSE_REFERENCE_SEQ, vec![target, oar]),
+            seq(
+                TAG_FRACTION_GROUP_SEQ,
+                vec![
+                    item(vec![
+                        el(TAG_FRACTION_GROUP_NUMBER, VR::IS, "1"),
+                        el(TAG_NUMBER_OF_FRACTIONS_PLANNED, VR::IS, "25"),
+                        seq(TAG_REFERENCED_BEAM_SEQ, vec![rb("1", "245.3", "2")]),
+                    ]),
+                    item(vec![
+                        el(TAG_FRACTION_GROUP_NUMBER, VR::IS, "2"),
+                        el(TAG_NUMBER_OF_FRACTIONS_PLANNED, VR::IS, "3"),
+                        seq(TAG_REFERENCED_BEAM_SEQ, vec![rb("1", "999", "9")]),
+                    ]),
+                ],
+            ),
+            seq(TAG_BEAM_SEQ, vec![arc, setup]),
+            seq(
+                TAG_REFERENCED_STRUCTURE_SET_SEQ,
+                vec![item(vec![el(
+                    TAG_REFERENCED_SOP_INSTANCE_UID,
+                    VR::UI,
+                    "SS1",
+                )])],
+            ),
+            // Past the sweep's stop tag: never read by `plan_detail`.
+            el(Tag(0x300E, 0x0002), VR::CS, "APPROVED"),
+        ])
+    }
+
+    #[test]
+    fn plan_detail_reads_beams_fraction_groups_and_dose_references() {
+        let d = plan_detail(&tree_plan());
+        assert_eq!(d.description, "Prostate VMAT");
+        assert!(d.has_beam_sequence && !d.is_ion);
+
+        let fg: Vec<(i32, Option<i32>, Vec<i32>)> = d
+            .fraction_groups
+            .iter()
+            .map(|g| (g.number, g.fractions_planned, g.beam_numbers.clone()))
+            .collect();
+        assert_eq!(fg, [(1, Some(25), vec![1]), (2, Some(3), vec![1])]);
+
+        assert_eq!(d.dose_refs.len(), 2);
+        assert_eq!(d.dose_refs[0].roi_number, Some(3));
+        assert_eq!(d.dose_refs[0].prescription_gy, Some(70.0));
+        assert_eq!(d.dose_refs[1].ref_type, "ORGAN_AT_RISK");
+
+        let arc = &d.beams[0];
+        assert_eq!((arc.number, arc.name.as_str()), (1, "ARC1"));
+        assert_eq!(arc.gantry_start_deg, Some(181.0));
+        assert_eq!(arc.gantry_end_deg, Some(179.0), "last gantry stated");
+        assert_eq!(arc.rotation, "CC");
+        assert_eq!(arc.control_points, 4);
+        assert_eq!(arc.energy, Some(6.0));
+        assert_eq!(arc.collimator_deg, Some(30.0));
+        assert_eq!(arc.meterset, Some(245.3), "first fraction group wins");
+        assert_eq!(arc.beam_dose_gy, Some(2.0));
+        assert_eq!(arc.meterset_unit, "MU");
+        assert!(arc.is_arc());
+
+        // A setup beam without control points is still listed.
+        let setup = &d.beams[1];
+        assert!(setup.is_setup());
+        assert_eq!(setup.control_points, 0);
+        assert_eq!(setup.gantry_start_deg, None);
+    }
+
+    /// The sweep builds the detail from its partial read (stop tag 300C,0061);
+    /// it must equal the one built from the whole plan.
+    #[test]
+    fn the_partial_plan_read_gives_the_same_detail() {
+        let full = tree_plan();
+        let partial = InMemDicomObject::from_element_iter(
+            full.iter()
+                .filter(|e| e.header().tag < Tag(0x300C, 0x0061))
+                .cloned(),
+        );
+        assert!(partial.element(Tag(0x300E, 0x0002)).is_err());
+        assert_eq!(plan_detail(&partial), plan_detail(&full));
+    }
+
+    #[test]
+    fn a_plan_without_dose_references_or_beams_is_still_a_detail() {
+        let d = plan_detail(&item(vec![el(TAG_RT_PLAN_LABEL, VR::SH, "Brachy")]));
+        assert!(d.dose_refs.is_empty());
+        assert!(d.beams.is_empty());
+        assert!(!d.has_beam_sequence);
+
+        let ion = item(vec![seq(
+            TAG_ION_BEAM_SEQ,
+            vec![item(vec![el(TAG_BEAM_NUMBER, VR::IS, "1")])],
+        )]);
+        let d = plan_detail(&ion);
+        assert!(d.is_ion && d.has_beam_sequence);
+        assert_eq!(d.beams.len(), 1);
     }
 }

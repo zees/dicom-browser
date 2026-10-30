@@ -750,6 +750,8 @@ mod tests {
                 referenced_beam_number: None,
                 frame_of_reference_uid: String::new(),
                 extent_mm: None,
+                grid: None,
+                dose_units: String::new(),
             }],
         };
         let bundles = vec![plan("Brain", "20250101"), dose_only, plan("Lung", "20260101")];

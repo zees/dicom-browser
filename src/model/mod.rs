@@ -19,6 +19,7 @@ pub mod raw_frame;
 pub mod registration_graph;
 pub mod rigid_transform;
 pub mod rt_bundle;
+pub mod rt_bundle_detail;
 pub mod rt_dose_ref;
 pub mod rt_image;
 pub mod rt_plan;
@@ -56,10 +57,14 @@ pub use registration_graph::{
 };
 pub use rigid_transform::{RigidAdjustment, RigidComponents, decompose_rigid};
 pub use rt_bundle::{
-    BundleRtImage, PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo,
+    BundleRtImage, DoseGrid, PlanDoseTopology, RtBundle, RtBundlePhase, RtBundleState, RtDoseInfo,
     RtFetchProgress, RtFetchStage, RtImageLocations, RtImageRef, RtPlanImageRef, RtPlanInfo,
     RtPreviewPass, RtStructInfo, RtTransferProgress, assemble_bundles, classify_plan_doses,
     extents_identical, extents_overlap, located_plan_images,
+};
+pub use rt_bundle_detail::{
+    BeamSummary, DoseRefSummary, FractionGroupSummary, RoiGroup, RoiLink, RoiSummary,
+    RtObjectDetail, RtPlanDetail, RtStructDetail,
 };
 pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview};
 pub use rt_image::{

@@ -3,9 +3,14 @@
 use std::path::PathBuf;
 
 use crate::backend::RetrieveRef;
-use crate::model::{RtDoseInfo, RtImageRef, RtPlanInfo, RtStructInfo};
+use std::sync::Arc;
 
-use super::{PreviewBlob, QueryVerdict, RtBundleCache, RtKind};
+use crate::model::{
+    DoseGrid, RoiSummary, RtDoseInfo, RtImageRef, RtObjectDetail, RtPlanInfo, RtStructDetail,
+    RtStructInfo,
+};
+
+use super::{DetailRow, PreviewBlob, QueryVerdict, RtBundleCache, RtKind};
 
 struct TempCache {
     cache: RtBundleCache,
@@ -83,6 +88,8 @@ fn dose(sop: &str, extent: Option<([f32; 3], [f32; 3])>, beam: Option<i32>) -> R
         referenced_beam_number: beam,
         frame_of_reference_uid: "1.2.3.FOR".to_owned(),
         extent_mm: extent,
+        grid: None,
+        dose_units: String::new(),
     }
 }
 
@@ -282,6 +289,25 @@ fn dose_round_trip_with_extent() {
     assert_eq!(got.referenced_plan_uid.as_deref(), Some("P1"));
     assert_eq!(got.referenced_rtstruct_uid, None);
     assert_eq!(got.frame_of_reference_uid, "1.2.3.FOR");
+}
+
+#[test]
+fn dose_grid_and_units_round_trip() {
+    let t = tmp_cache("dosegrid");
+    let mut d = dose("D1", None, None);
+    d.grid = Some(DoseGrid {
+        cols: 120,
+        rows: 98,
+        frames: 75,
+        pixel_spacing_mm: Some([2.5, 2.5]),
+        slice_step_mm: Some(3.0),
+    });
+    d.dose_units = "GY".to_owned();
+    t.cache.put_doses("k", &[d.clone(), dose("D2", None, None)]);
+    let scope = t.cache.scope_rows("k", &studies());
+    assert_eq!(scope.doses["D1"].grid, d.grid);
+    assert_eq!(scope.doses["D1"].dose_units, "GY");
+    assert_eq!(scope.doses["D2"].grid, None, "unknown grid stays unknown");
 }
 
 /// Unknown geometry is six NULLs, and must not read back as a zero box.
@@ -573,4 +599,67 @@ fn stats_count_previews_apart_from_metadata_rows() {
     let stats = t.cache.stats();
     assert_eq!(stats.rows, 1, "the blob table is not a metadata row");
     assert_eq!(stats.previews, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Details (plan-72)
+// ---------------------------------------------------------------------------
+
+fn detail(sop: &str, study: &str, roi: &str) -> DetailRow {
+    DetailRow {
+        sop_uid: sop.to_owned(),
+        study_uid: study.to_owned(),
+        detail: Arc::new(RtObjectDetail::Struct(RtStructDetail {
+            rois: vec![RoiSummary {
+                number: 1,
+                name: roi.to_owned(),
+                interpreted_type: "ORGAN".to_owned(),
+                color: Some([255, 0, 0]),
+                generation_algorithm: String::new(),
+            }],
+        })),
+    }
+}
+
+#[test]
+fn details_round_trip_and_unknown_uids_are_absent() {
+    let t = tmp_cache("detail");
+    let row = detail("SS1", "ST1", "Rectum");
+    t.cache.put_details("k", std::slice::from_ref(&row));
+    let got = t.cache.details("k", &["SS1".to_owned(), "NOPE".to_owned()]);
+    assert_eq!(got.len(), 1);
+    assert_eq!(*got["SS1"], *row.detail);
+    assert!(t.cache.details("other", &["SS1".to_owned()]).is_empty());
+}
+
+#[test]
+fn details_of_another_generation_are_hidden_and_pruned() {
+    let t = tmp_cache("detail_gen");
+    t.cache.put_details("k", &[detail("SS1", "ST1", "Rectum")]);
+    {
+        let conn = super::schema::open_db(t.cache.path()).unwrap();
+        conn.execute("UPDATE rt_detail SET detail_gen = 999", [])
+            .unwrap();
+    }
+    assert!(t.cache.details("k", &["SS1".to_owned()]).is_empty());
+    t.cache
+        .prune(super::DEFAULT_MAX_ROWS, super::DEFAULT_MAX_UNSEEN_DAYS);
+    let conn = super::schema::open_db(t.cache.path()).unwrap();
+    let n: i64 = conn
+        .query_row("SELECT COUNT(*) FROM rt_detail", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[test]
+fn a_rescan_forgets_the_details_of_its_studies() {
+    let t = tmp_cache("detail_forget");
+    t.cache
+        .put_details("k", &[detail("SS1", "ST1", "A"), detail("SS2", "ST2", "B")]);
+    t.cache.forget_studies("k", &["ST1".to_owned()]);
+    let got = t.cache.details("k", &["SS1".to_owned(), "SS2".to_owned()]);
+    assert!(!got.contains_key("SS1"));
+    assert!(got.contains_key("SS2"));
+    t.cache.forget_archive("k");
+    assert!(t.cache.details("k", &["SS2".to_owned()]).is_empty());
 }

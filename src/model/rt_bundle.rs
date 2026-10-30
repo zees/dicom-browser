@@ -116,6 +116,23 @@ pub struct RtDoseInfo {
     /// Patient-space AABB of the dose grid (min, max in mm), derived from the
     /// geometry tags during discovery. None when geometry is missing/degenerate.
     pub extent_mm: Option<([f32; 3], [f32; 3])>,
+    /// Grid size and spacing, read with the geometry. None when Rows/Columns
+    /// are missing.
+    pub grid: Option<DoseGrid>,
+    /// Dose Units (3004,0002): GY or RELATIVE; empty when absent.
+    pub dose_units: String,
+}
+
+/// The size of an RTDOSE grid, for the bundle tree's dose node (plan-72).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DoseGrid {
+    pub cols: u32,
+    pub rows: u32,
+    pub frames: u32,
+    /// Pixel Spacing (0028,0030): row spacing, column spacing, mm.
+    pub pixel_spacing_mm: Option<[f32; 2]>,
+    /// The step between the first two Grid Frame Offset Vector entries, mm.
+    pub slice_step_mm: Option<f32>,
 }
 
 impl RtDoseInfo {
@@ -585,6 +602,11 @@ pub struct RtBundleState {
     /// otherwise the RTSTRUCT. Already decoded to RGBA; the panel only uploads
     /// a texture. A bundle with no entry falls back to its status box.
     pub previews: HashMap<String, Arc<crate::model::ThumbImage>>,
+    /// What the bundle tree shows inside each plan and structure set, keyed by
+    /// its SOP UID — never by bundle index (a rescan reorders bundles; two
+    /// plans share one structure set). Collected by the sweep and its
+    /// background pass (plan-72); a branch unfolds once its entry is here.
+    pub details: HashMap<String, Arc<crate::model::RtObjectDetail>>,
     /// Retrieval progress of the stage under way; `None` before the first
     /// retrieval starts and once the sweep is over.
     pub progress: Option<RtFetchProgress>,
@@ -623,6 +645,7 @@ impl RtBundleState {
             from_cache: false,
             failed_scans: Vec::new(),
             previews: HashMap::new(),
+            details: HashMap::new(),
             progress: None,
             transfer: None,
             preview_pass: None,
@@ -652,6 +675,8 @@ mod tests {
             referenced_beam_number: None,
             frame_of_reference_uid: for_uid.to_owned(),
             extent_mm: extent,
+            grid: None,
+            dose_units: String::new(),
         }
     }
 

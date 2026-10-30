@@ -25,11 +25,12 @@
 //! - **Phase 1** retrieves the new RTPLANs, then the new RTSTRUCTs.
 //! - **Phase 2** retrieves the new RTDOSEs — header-only where that bounds
 //!   the transfer.
-//! - **Phase 3** ([`preview_pass`]), after a header-only Phase 2 or when
-//!   anything was resolved by query — either way objects arrived without
-//!   contours or grid — fetches each bundle's anchor dose in full in the
-//!   background to draw its card, yielding to anything else retrieving from
-//!   the archive.
+//! - **Phase 3** ([`preview_pass`]) fills in, in the background, what the
+//!   sweep did not read in full: each bundle's anchor dose and structure set
+//!   to draw its card (after a header-only Phase 2, or for anything resolved
+//!   by query), and every plan and structure set whose contents the bundle
+//!   tree has not got yet (plan-72). It yields to anything else retrieving
+//!   from the archive, and returns at once when there is nothing to do.
 //!
 //! Phases 1 and 2 re-send the bundles as objects arrive (throttled): on a slow
 //! link a whole phase can take minutes, and the panel would otherwise sit
@@ -39,7 +40,9 @@
 //! Phases 1 and 2 also *render* what they read: a structure set's contours,
 //! and a dose grid when one was read, are in hand by the time `extract` takes
 //! its scalars from them. `preview` turns them into a card image on the way
-//! past, at no retrieval cost — see that module.
+//! past, at no retrieval cost — see that module. Likewise they keep the
+//! contents of every plan, and of every structure set read in full, for the
+//! bundle tree (plan-72).
 //!
 //! Each phase re-derives the whole bundle list with
 //! [`assemble_bundles`](crate::model::assemble_bundles) rather than patching
@@ -66,10 +69,10 @@ use crate::backend::{
     is_rtplan, is_rtstruct,
 };
 use crate::model::{
-    RtBundle, RtDoseInfo, RtFetchProgress, RtFetchStage, RtImageLocations, RtPlanInfo,
-    RtStructInfo, RtTransferProgress, ThumbImage, assemble_bundles,
+    RtBundle, RtDoseInfo, RtFetchProgress, RtFetchStage, RtImageLocations, RtObjectDetail,
+    RtPlanInfo, RtStructInfo, RtTransferProgress, ThumbImage, assemble_bundles,
 };
-use crate::rt_bundle_cache::{CachedRtScope, PreviewBlob, RtBundleCache, RtKind};
+use crate::rt_bundle_cache::{CachedRtScope, DetailRow, PreviewBlob, RtBundleCache, RtKind};
 
 use self::diff::{RtInstanceLookup, ScopeDiff, diff_scope};
 #[cfg(test)]
@@ -158,6 +161,10 @@ struct WorkingSet {
     /// say), remembered in the cache so the preview pass does not fetch them
     /// again on every open. A Rescan forgets them with the other previews.
     unrenderable: HashSet<String>,
+    /// Plan / structure set contents for the bundle tree, by SOP UID
+    /// (plan-72). Loaded from the cache and added to wherever the sweep or the
+    /// background pass holds the full object.
+    details: HashMap<String, Arc<RtObjectDetail>>,
     /// Every RT Image the live query listed, by SOP UID — what lets a viewed
     /// bundle find the images its plan references. Kept apart from the RT
     /// instances the sweep reads: none of these is ever retrieved, diffed or
@@ -200,6 +207,7 @@ impl WorkingSet {
             outlines: HashMap::new(),
             previewed_bundles: HashSet::new(),
             unrenderable: HashSet::new(),
+            details: HashMap::new(),
             image_locations: Arc::default(),
         }
     }
@@ -259,6 +267,7 @@ impl WorkingSet {
             bundles: self.bundles(),
             failed: self.failed.clone(),
             previews: self.previews.clone(),
+            details: self.details.clone(),
             progress: None,
             image_locations: Arc::clone(&self.image_locations),
         }
@@ -296,6 +305,18 @@ impl WorkingSet {
                 Err(e) => debug!("[rt_bundle_worker] cached preview {uid} unreadable: {e}"),
             }
         }
+    }
+
+    /// Fill `details` from the cache for every plan and structure set known.
+    fn load_cached_details(&mut self, cache: &RtBundleCache, archive_key: &str) {
+        let mut uids: Vec<String> = self
+            .plans
+            .keys()
+            .chain(self.structs.keys())
+            .cloned()
+            .collect();
+        uids.sort();
+        self.details.extend(cache.details(archive_key, &uids));
     }
 
     /// Whether this dose is worth rendering a preview for.
@@ -398,6 +419,7 @@ fn run(req: RtBundleRequest) {
         // Cached previews paint with the cached bundles, so a re-open shows the
         // cards complete before any query has run.
         seed.load_cached_previews(&cache, &archive_key);
+        seed.load_cached_details(&cache, &archive_key);
         debug!(
             "[rt_bundle_worker] cache hit: {} plan(s), {} struct(s), {} dose(s)",
             seed.plans.len(),
@@ -519,6 +541,7 @@ fn run(req: RtBundleRequest) {
 
     let mut work = WorkingSet::from_cache(&cached, &usable);
     work.load_cached_previews(&cache, &archive_key);
+    work.load_cached_details(&cache, &archive_key);
     debug!(
         "[rt_bundle_worker] {} RT Image(s) listed (located only, never retrieved)",
         image_locations.len()
@@ -692,26 +715,27 @@ fn run(req: RtBundleRequest) {
     cache.mark_seen(&archive_key, &live_uids);
 
     // ------------------------------------------------------------------
-    // Phase 3: card previews, in the background
+    // Phase 3: card previews and bundle-tree details, in the background
     // ------------------------------------------------------------------
     //
-    // Needed wherever objects arrived without their contours or grid: a
-    // header-only Phase 2, or anything resolved by query. On C-MOVE the latter
-    // replaces "move every dose grid during the sweep" with "move one anchor
-    // dose per card, in the background".
-    if header_only || !by_query.resolved.is_empty() {
-        preview_pass::run(preview_pass::PreviewPass {
-            backend: &*backend,
-            cache: &cache,
-            archive_key: &archive_key,
-            tab_id,
-            generation,
-            tx: &tx,
-            ctx: &ctx,
-            cancel: &cancel,
-            work: &mut work,
-        });
-    }
+    // Previews are needed wherever objects arrived without their contours or
+    // grid: a header-only Phase 2, or anything resolved by query. On C-MOVE
+    // the latter replaces "move every dose grid during the sweep" with "move
+    // one anchor dose per card, in the background". Details are needed for
+    // every plan and structure set none of that read in full — including,
+    // over an existing cache, ones this run never retrieved. So the pass
+    // always runs; it decides what is missing and returns when nothing is.
+    preview_pass::run(preview_pass::PreviewPass {
+        backend: &*backend,
+        cache: &cache,
+        archive_key: &archive_key,
+        tab_id,
+        generation,
+        tx: &tx,
+        ctx: &ctx,
+        cancel: &cancel,
+        work: &mut work,
+    });
 }
 
 /// File a rendered preview twice: as a blob for the cache, and as decoded RGBA
@@ -738,6 +762,24 @@ fn keep_preview(
         png: rendered.png,
         w: rendered.w,
         h: rendered.h,
+    });
+}
+
+/// File a plan / structure set detail twice, like [`keep_preview`]: as a row
+/// for the cache and into the working set the UI is sent.
+fn keep_detail(
+    rows: &mut Vec<DetailRow>,
+    live: &mut HashMap<String, Arc<RtObjectDetail>>,
+    sop_uid: &str,
+    study_uid: &str,
+    detail: RtObjectDetail,
+) {
+    let detail = Arc::new(detail);
+    live.insert(sop_uid.to_owned(), Arc::clone(&detail));
+    rows.push(DetailRow {
+        sop_uid: sop_uid.to_owned(),
+        study_uid: study_uid.to_owned(),
+        detail,
     });
 }
 
@@ -784,7 +826,11 @@ fn retrieve(
     let mut structs: Vec<RtStructInfo> = Vec::new();
     let mut doses: Vec<RtDoseInfo> = Vec::new();
     let mut previews: Vec<PreviewBlob> = Vec::new();
+    let mut details: Vec<DetailRow> = Vec::new();
     let mut done = 0;
+    // The full structure set read reaches past RT ROI Observations; the
+    // header-only one stops before the contours and has no types to offer.
+    let struct_read_in_full = stop_tag == TAG_STOP_RTSTRUCT;
 
     let batch = backend.get_instance_objects_metered(&items, Some(stop_tag), meter, &mut |out| {
         let sop_uid = out.item.sop_uid.clone();
@@ -792,6 +838,16 @@ fn retrieve(
             Ok(obj) => match kind {
                 RtKind::Plan => {
                     let info = extract::plan_info(out.item, &obj);
+                    // `TAG_STOP_RTPLAN` already reads past the dose references,
+                    // fraction groups and beams: the tree's detail is free.
+                    let detail = RtObjectDetail::Plan(crate::app::rtplan_worker::plan_detail(&obj));
+                    keep_detail(
+                        &mut details,
+                        &mut work.details,
+                        &info.sop_uid,
+                        &info.study_uid,
+                        detail,
+                    );
                     work.plans.insert(sop_uid, info.clone());
                     plans.push(info);
                 }
@@ -818,6 +874,18 @@ fn retrieve(
                             );
                         }
                         work.outlines.insert(sop_uid.clone(), outlines);
+                    }
+                    if struct_read_in_full {
+                        let detail = RtObjectDetail::Struct(
+                            crate::app::rtstruct_worker::struct_detail(&obj),
+                        );
+                        keep_detail(
+                            &mut details,
+                            &mut work.details,
+                            &info.sop_uid,
+                            &info.study_uid,
+                            detail,
+                        );
                     }
                     work.structs.insert(sop_uid, info.clone());
                     structs.push(info);
@@ -861,6 +929,7 @@ fn retrieve(
         error!("[rt_bundle_worker] {kind:?} batch failed: {e}");
     }
     cache.put_previews(archive_key, &previews);
+    cache.put_details(archive_key, &details);
 
     // One transaction per modality rather than one per object.
     match kind {

@@ -173,12 +173,22 @@ pub struct RoiSummary {
 ```
 
 Builders (in the workers, next to the parsers they wrap):
-`plan_detail(&InMemDicomObject) -> RtPlanDetail` =
-`parse_rtplan` + `parse_dose_reference_overview` + `impl From` mappings, and
-`struct_detail(&InMemDicomObject) -> RtStructDetail` from the existing ROI
-maps. No DICOM is parsed twice. `RtPlanBeam` gains `radiation_type` /
-`nominal_energy` (the BEV/MLC panes can use them too). A plan without dose
-references gives an empty list, not an error.
+`rtplan_worker::plan_detail(&InMemDicomObject) -> RtPlanDetail` and
+`rtstruct_worker::struct_detail(&InMemDicomObject) -> RtStructDetail`.
+
+- Dose references go through `parse_dose_reference_overview` (the
+  DoseReference viewer's parser, generalised to `&InMemDicomObject`) and
+  `impl From<&DoseReferenceEntry> for DoseRefSummary`.
+- Beams and fraction groups are read directly with the worker's own tag
+  constants and helpers, **not** through `parse_rtplan`. As built: the tree
+  wants every beam as written — `parse_beam` drops beams without control
+  points (setup beams often have none) — and none of the MLC geometry, whose
+  parsing and cross-check warnings would run for every plan in scope.
+  `RtPlanBeam` is unchanged.
+- ROIs reuse `parse_roi_type_map` / `parse_roi_color` (generalised to
+  `&InMemDicomObject`), joined by ROI number.
+
+A plan without dose references gives an empty list, not an error.
 
 Pure helpers in the model file, all unit-tested:
 
@@ -285,8 +295,9 @@ CREATE TABLE IF NOT EXISTS rt_detail (
 
 ### 6. UI — `show_bundle_row` becomes the tree
 
-`rt_bundle_viewer.rs` is 1300 lines already, so it becomes a directory module:
-`mod.rs` keeps the panel and cards, and `tree.rs` holds the row body. Pure
+`rt_bundle_viewer.rs` stays where it is (panel and cards) and gains a child
+module, `src/ui/rt_bundle_viewer/tree.rs`, for the row body — no `mod.rs`
+needed. Pure
 view: it reads `&RtBundleState` and pushes `TreeAction`s, as today. **No new
 outputs**: nothing is requested from the UI.
 
@@ -339,8 +350,10 @@ always shown. Only the unfolding waits.
     machine, beam type and description. A plan without a beam sequence
     (brachy) says so.
 
-  Plan ⋮: *Open attributes*, *Dose references…* (the existing
-  DoseReference viewer tab), *View plan* (`ViewRtPlan`).
+  Plan ⋮: *View plan* (`ViewRtPlan`), *Open attributes*. (*Dose
+  references…* was dropped: `TreeAction::ViewDoseReferences` addresses the
+  plan by its position in the browser tree, which the overview does not have.
+  See Follow-ups.)
 - **Structures**. Header: label · n ROIs · date. Children: one line per ROI,
   ordered by `roi_type_order` (display-only), each with swatch, number, name,
   type and the `◂ Rx 70 Gy (DR 1)` marker from `refs_by_roi`. With more than
@@ -355,8 +368,7 @@ corresponding branch position.
 on how far the background pass has got. Possible later, once details are
 reliably complete (Follow-ups).
 
-**Grid (▦) card:** unchanged, except that the hover card gains the plan's
-fraction count when its detail is in.
+**Grid (▦) card:** unchanged.
 
 ## Steps
 
@@ -371,8 +383,7 @@ fraction count when its detail is in.
 4. **Collection:** `WorkingSet::details` (+ cache load), harvesting in
    `retrieve`, `TAG_STOP_RTSTRUCT` → (3006,0081), `Job::Plan`, new `jobs()`
    rules and order, the pass always runs, messages and `RtBundleState::details`.
-5. **UI:** split `rt_bundle_viewer` into a directory module, `tree.rs`, branch
-   availability. Update `doc/main_window.md` (RT Bundles section).
+5. **UI:** `rt_bundle_viewer/tree.rs`, branch availability. Update `doc/main_window.md` (RT Bundles section).
 
 Steps 1–4 can be tested without the GUI. Step 5 is the GUI change.
 
@@ -425,6 +436,9 @@ Steps 1–4 can be tested without the GUI. Step 5 is the GUI change.
 
 ## Follow-ups (not in scope)
 
+- *Dose references…* in the Plan menu: needs a UID-addressed way to open the
+  DoseReference viewer tab.
+- The plan's fraction count in the grid card's hover.
 - Max dose on the dose node, from the pass's `max_frame` for doses it renders.
 - Filter over ROI and beam names once details are in.
 - RT Images (DRRs) per beam under the beam node, from `located_plan_images`.

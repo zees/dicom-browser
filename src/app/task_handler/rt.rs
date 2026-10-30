@@ -367,14 +367,15 @@ impl DicomBrowserApp {
         state.transfer = Some(transfer);
     }
 
-    /// Progress of the background dose-preview pass, and the previews it
-    /// rendered since the last message.
+    /// Progress of the background pass, and the previews and details it
+    /// collected since the last message.
     pub(super) fn on_rt_bundle_preview_pass(
         &mut self,
         tab_id: TabId,
         generation: u64,
         pass: Option<crate::model::RtPreviewPass>,
         previews: Vec<(String, std::sync::Arc<crate::model::ThumbImage>)>,
+        details: Vec<(String, std::sync::Arc<crate::model::RtObjectDetail>)>,
     ) {
         let Some(state) = self.rt_bundle_state_for(tab_id) else {
             return; // tab closed
@@ -383,6 +384,7 @@ impl DicomBrowserApp {
             return; // a superseded run
         }
         state.previews.extend(previews);
+        state.details.extend(details);
         state.preview_pass = pass;
     }
 
@@ -432,6 +434,7 @@ impl DicomBrowserApp {
         // Merged, not replaced: a preview that arrived with an earlier phase
         // must survive a later update that did not re-send it.
         state.previews.extend(update.previews);
+        state.details.extend(update.details);
         state.progress = update.progress;
         state.image_locations = update.image_locations;
         // Byte counts belong to one stage; a new stage starts from nothing.

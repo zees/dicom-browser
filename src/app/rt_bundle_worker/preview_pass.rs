@@ -1,18 +1,26 @@
-//! Phase 3 of the RT bundle sweep: card previews for the objects Phases 1
-//! and 2 read header-only.
+//! Phase 3 of the RT bundle sweep: what the earlier phases did not read in
+//! full — card previews, and the plan / structure set contents the bundle
+//! tree shows (plan-72).
 //!
-//! Only where the backend stops a transfer at the stop tag
-//! (`DicomBackend::stop_tag_bounds_transfer`) do the earlier phases skip the
-//! structure sets' contours and the doses' grids; this pass then fetches them
-//! for the cards that draw them, and only for cards with no preview cached:
+//! Previews: only where the backend stops a transfer at the stop tag
+//! (`DicomBackend::stop_tag_bounds_transfer`), or for objects resolved by
+//! query, do the earlier phases skip the structure sets' contours and the
+//! doses' grids; this pass then fetches them for the cards that draw them, and
+//! only for cards with no preview cached:
 //!
 //! - a bundle with doses: its anchor dose — the one the card shows and View
 //!   opens — and, first, its structure set, whose contours are drawn over it;
 //! - a bundle without doses: its structure set, drawn as outlines.
 //!
-//! Structure sets go first: they are far smaller than doses, and every card
-//! gets its outline fallback early. One object at a time: it is background
-//! work and must leave the link to whatever the user does next.
+//! Details: every plan and structure set whose contents are neither cached
+//! nor collected by the sweep — one resolved by query, read header-only, or
+//! cached before details existed. A structure set fetched for its preview
+//! yields its detail on the way past.
+//!
+//! Plans go first: they are small and unlock the tree's Plan branches. Then
+//! structure sets, far smaller than doses, so every card gets its outline
+//! fallback early. One object at a time: it is background work and must leave
+//! the link to whatever the user does next.
 //!
 //! It yields to the user. While anything retrieves from the same archive — a
 //! viewer loading, from whichever tab — it waits, and an object already on the
@@ -34,12 +42,14 @@ use log::{debug, info, warn};
 use crate::app::types::TaskResult;
 use crate::backend::activity::{ArchiveActivity, run_in_background};
 use crate::backend::{BackendError, DicomBackend, QueryCancel, RetrieveRef, TransferMeter};
-use crate::model::{RtDoseInfo, RtPreviewPass, RtStructInfo, ThumbImage};
-use crate::rt_bundle_cache::{PreviewBlob, RtBundleCache};
+use crate::model::{
+    RtDoseInfo, RtObjectDetail, RtPlanInfo, RtPreviewPass, RtStructInfo, ThumbImage,
+};
+use crate::rt_bundle_cache::{DetailRow, PreviewBlob, RtBundleCache};
 use crate::ui::rt_bundle_viewer::initial_dose_selection;
 
-use super::extract::{TAG_STOP_RTDOSE, TAG_STOP_RTSTRUCT};
-use super::{WorkingSet, keep_preview, preview};
+use super::extract::{TAG_STOP_RTDOSE, TAG_STOP_RTPLAN, TAG_STOP_RTSTRUCT};
+use super::{WorkingSet, keep_detail, keep_preview, preview};
 
 /// How long the archive must see no foreground retrieve before the pass
 /// (re)starts an object.
@@ -65,8 +75,11 @@ pub(super) struct PreviewPass<'a> {
 /// One object to fetch in full.
 #[derive(Debug, Clone)]
 enum Job {
-    /// For its contours: the card's outline fallback, and the overlay on its
-    /// bundle's dose preview.
+    /// For its contents only: the tree's Plan branch.
+    Plan(RtPlanInfo),
+    /// For its contours — the card's outline fallback, and the overlay on its
+    /// bundle's dose preview — and for its contents, the tree's Structures
+    /// branch.
     Struct(RtStructInfo),
     Dose(RtDoseInfo),
 }
@@ -74,6 +87,9 @@ enum Job {
 impl Job {
     fn item(&self) -> RetrieveRef {
         match self {
+            Job::Plan(p) => {
+                RetrieveRef::new(&p.study_uid, &p.series_uid, &p.sop_uid, &p.sop_class_uid)
+            }
             Job::Struct(s) => {
                 RetrieveRef::new(&s.study_uid, &s.series_uid, &s.sop_uid, &s.sop_class_uid)
             }
@@ -85,6 +101,7 @@ impl Job {
 
     fn stop_tag(&self) -> Tag {
         match self {
+            Job::Plan(_) => TAG_STOP_RTPLAN,
             Job::Struct(_) => TAG_STOP_RTSTRUCT,
             Job::Dose(_) => TAG_STOP_RTDOSE,
         }
@@ -92,6 +109,7 @@ impl Job {
 
     fn describe(&self) -> String {
         match self {
+            Job::Plan(p) => format!("plan {}", p.sop_uid),
             Job::Struct(s) => format!("structure set {}", s.sop_uid),
             Job::Dose(d) => format!("dose {}", d.sop_uid),
         }
@@ -127,22 +145,41 @@ pub(super) fn run(mut p: PreviewPass) {
     };
     let mut queue: VecDeque<Job> = jobs.into();
     let mut done = 0;
-    send(&p, Some(status(done, false)), Vec::new());
+    send(&p, Some(status(done, false)), Vec::new(), Vec::new());
 
     while let Some(job) = queue.pop_front() {
         let resumed = wait_for_quiet(&activity, p.cancel, &mut |paused| {
-            send(&p, Some(status(done, paused)), Vec::new());
+            send(&p, Some(status(done, paused)), Vec::new(), Vec::new());
         });
         if !resumed {
             break;
         }
         let mut rendered = Vec::new();
+        let mut details = Vec::new();
         match fetch(&p, &activity, &job, done, total) {
             Fetch::Done(obj) => {
-                rendered = match &job {
-                    Job::Struct(s) => render_struct(&mut p, s, &obj),
-                    Job::Dose(d) => render_dose(&p, d, &obj),
-                };
+                match &job {
+                    Job::Plan(plan) => {
+                        let detail = crate::app::rtplan_worker::plan_detail(&obj);
+                        details = collect_detail(
+                            &mut p,
+                            &plan.sop_uid,
+                            &plan.study_uid,
+                            RtObjectDetail::Plan(detail),
+                        );
+                    }
+                    Job::Struct(s) => {
+                        rendered = render_struct(&mut p, s, &obj);
+                        let detail = crate::app::rtstruct_worker::struct_detail(&obj);
+                        details = collect_detail(
+                            &mut p,
+                            &s.sop_uid,
+                            &s.study_uid,
+                            RtObjectDetail::Struct(detail),
+                        );
+                    }
+                    Job::Dose(d) => rendered = render_dose(&p, d, &obj),
+                }
                 done += 1;
             }
             Fetch::Yielded => {
@@ -165,7 +202,7 @@ pub(super) fn run(mut p: PreviewPass) {
                 done += 1;
             }
         }
-        send(&p, Some(status(done, false)), rendered);
+        send(&p, Some(status(done, false)), rendered, details);
     }
 
     if p.cancel.is_cancelled() {
@@ -173,48 +210,55 @@ pub(super) fn run(mut p: PreviewPass) {
     } else {
         info!("[rt_bundle_worker] preview pass done: {done}/{total}");
     }
-    send(&p, None, Vec::new());
+    send(&p, None, Vec::new(), Vec::new());
 }
 
-/// What the cards still need, structure sets first; see the module comment.
-/// A card with a preview already — cached, or known to be undrawable — needs
-/// nothing.
+/// What the cards and the tree still need: plans, then structure sets, then
+/// doses; see the module comment. A card with a preview already — cached, or
+/// known to be undrawable — needs no dose; an object whose detail is in hand
+/// needs nothing for the tree. Each object is queued once, whatever needs it.
 fn jobs(work: &WorkingSet) -> Vec<Job> {
     let covered = |sop: &str| work.previews.contains_key(sop) || work.unrenderable.contains(sop);
+    let has_detail = |sop: &str| work.details.contains_key(sop);
     let mut seen = HashSet::new();
+    let mut plans = Vec::new();
     let mut structs = Vec::new();
     let mut doses = Vec::new();
     for b in work.bundles() {
-        let ss = b.structure_set.as_ref();
-        if b.doses.is_empty() {
-            if let Some(ss) = ss
-                && !covered(&ss.sop_uid)
-                && !work.outlines.contains_key(&ss.sop_uid)
-                && seen.insert(ss.sop_uid.clone())
-            {
+        if let Some(plan) = &b.plan
+            && !has_detail(&plan.sop_uid)
+            && seen.insert(plan.sop_uid.clone())
+        {
+            plans.push(Job::Plan(plan.clone()));
+        }
+
+        let card_covered = b.doses.iter().any(|d| covered(&d.sop_uid));
+        if let Some(ss) = &b.structure_set {
+            let for_preview = if b.doses.is_empty() {
+                !covered(&ss.sop_uid) && !work.outlines.contains_key(&ss.sop_uid)
+            } else {
+                // Its contours are drawn over the dose, whether or not its own
+                // outline preview is cached.
+                !card_covered
+                    && !work.unrenderable.contains(&ss.sop_uid)
+                    && !work.outlines.contains_key(&ss.sop_uid)
+            };
+            if (for_preview || !has_detail(&ss.sop_uid)) && seen.insert(ss.sop_uid.clone()) {
                 structs.push(Job::Struct(ss.clone()));
             }
-            continue;
         }
-        if b.doses.iter().any(|d| covered(&d.sop_uid)) {
+
+        if b.doses.is_empty() || card_covered {
             continue;
-        }
-        // Its contours are drawn over the dose, whether or not its own
-        // outline preview is cached.
-        if let Some(ss) = ss
-            && !work.unrenderable.contains(&ss.sop_uid)
-            && !work.outlines.contains_key(&ss.sop_uid)
-            && seen.insert(ss.sop_uid.clone())
-        {
-            structs.push(Job::Struct(ss.clone()));
         }
         let anchor = initial_dose_selection(&b.doses).0;
         if seen.insert(anchor.sop_uid.clone()) {
             doses.push(Job::Dose(anchor.clone()));
         }
     }
-    structs.extend(doses);
-    structs
+    plans.extend(structs);
+    plans.extend(doses);
+    plans
 }
 
 /// Block until the archive has been quiet for [`RESUME_QUIET`]. `on_pause`
@@ -274,6 +318,7 @@ fn fetch(
                 generation,
                 pass: Some(pass),
                 previews: Vec::new(),
+                details: Vec::new(),
             };
             if tx.send(msg).is_ok() {
                 ctx.request_repaint();
@@ -367,12 +412,31 @@ fn keep_and_cache(
     images.into_iter().collect()
 }
 
-fn send(p: &PreviewPass, pass: Option<RtPreviewPass>, previews: Vec<(String, Arc<ThumbImage>)>) {
+/// Keep and cache a plan / structure set detail, returning it for the UI.
+fn collect_detail(
+    p: &mut PreviewPass,
+    sop_uid: &str,
+    study_uid: &str,
+    detail: RtObjectDetail,
+) -> Vec<(String, Arc<RtObjectDetail>)> {
+    let mut rows: Vec<DetailRow> = Vec::new();
+    keep_detail(&mut rows, &mut p.work.details, sop_uid, study_uid, detail);
+    p.cache.put_details(p.archive_key, &rows);
+    rows.into_iter().map(|r| (r.sop_uid, r.detail)).collect()
+}
+
+fn send(
+    p: &PreviewPass,
+    pass: Option<RtPreviewPass>,
+    previews: Vec<(String, Arc<ThumbImage>)>,
+    details: Vec<(String, Arc<RtObjectDetail>)>,
+) {
     let msg = TaskResult::RtBundlePreviewPass {
         tab_id: p.tab_id,
         generation: p.generation,
         pass,
         previews,
+        details,
     };
     if p.tx.send(msg).is_ok() {
         p.ctx.request_repaint();
@@ -427,24 +491,42 @@ mod tests {
             referenced_beam_number: None,
             frame_of_reference_uid: String::new(),
             extent_mm: None,
+            grid: None,
+            dose_units: String::new(),
         }
     }
 
-    /// Plans P1..P3 without a structure set, plus `doses`.
+    /// Plans P1..P3 without a structure set, plus `doses`. The plans' details
+    /// are in hand, so only previews are at stake.
     fn work(doses: &[RtDoseInfo]) -> WorkingSet {
         let mut work = WorkingSet::default();
         for uid in ["P1", "P2", "P3"] {
             work.plans.insert(uid.to_owned(), plan(uid, None));
         }
+        with_details(&mut work, &["P1", "P2", "P3"]);
         for d in doses {
             work.doses.insert(d.sop_uid.clone(), d.clone());
         }
         work
     }
 
+    /// Mark these objects' details as collected (the kind does not matter to
+    /// `jobs`).
+    fn with_details(work: &mut WorkingSet, uids: &[&str]) {
+        for uid in uids {
+            work.details.insert(
+                (*uid).to_owned(),
+                Arc::new(RtObjectDetail::Struct(crate::model::RtStructDetail {
+                    rois: Vec::new(),
+                })),
+            );
+        }
+    }
+
     fn sops(jobs: Vec<Job>) -> Vec<String> {
         jobs.into_iter()
             .map(|j| match j {
+                Job::Plan(p) => format!("plan:{}", p.sop_uid),
                 Job::Struct(s) => format!("ss:{}", s.sop_uid),
                 Job::Dose(d) => d.sop_uid,
             })
@@ -500,9 +582,10 @@ mod tests {
         w.previews.insert("SS1".to_owned(), img());
         assert_eq!(sops(jobs(&w)), ["ss:SS1", "D1"]);
 
-        // Outlines already in hand: only the dose.
+        // Outlines and detail already in hand: only the dose.
         w.outlines
             .insert("SS1".to_owned(), preview::StructOutlines::default());
+        with_details(&mut w, &["SS1"]);
         assert_eq!(sops(jobs(&w)), ["D1"]);
     }
 
@@ -516,6 +599,35 @@ mod tests {
         }
         w.previews.insert("SS2".to_owned(), img());
         w.unrenderable.insert("SS3".to_owned());
+        with_details(&mut w, &["SS1", "SS2", "SS3"]);
         assert_eq!(sops(jobs(&w)), ["ss:SS1"]);
+    }
+
+    /// A fully drawn card still has its plan and structure set fetched for
+    /// the tree when their details are missing — caches written before details
+    /// existed must fill in. Plans come first.
+    #[test]
+    fn missing_details_are_fetched_even_for_a_drawn_card() {
+        let mut w = WorkingSet::default();
+        w.plans.insert("P1".to_owned(), plan("P1", Some("SS1")));
+        w.structs.insert("SS1".to_owned(), ss("SS1"));
+        let d = dose("D1", "P1", "PLAN");
+        w.doses.insert("D1".to_owned(), d);
+        w.previews.insert("D1".to_owned(), img());
+        assert_eq!(sops(jobs(&w)), ["plan:P1", "ss:SS1"]);
+
+        with_details(&mut w, &["P1", "SS1"]);
+        assert!(jobs(&w).is_empty(), "everything in hand: nothing to do");
+    }
+
+    /// Two plans sharing a structure set queue it once.
+    #[test]
+    fn a_shared_structure_set_is_queued_once() {
+        let mut w = WorkingSet::default();
+        w.plans.insert("P1".to_owned(), plan("P1", Some("SS1")));
+        w.plans.insert("P2".to_owned(), plan("P2", Some("SS1")));
+        w.structs.insert("SS1".to_owned(), ss("SS1"));
+        w.previews.insert("SS1".to_owned(), img());
+        assert_eq!(sops(jobs(&w)), ["plan:P1", "plan:P2", "ss:SS1"]);
     }
 }
