@@ -2,8 +2,13 @@
 
 use log::info;
 
-use super::schema::{CAPS_TABLE, PREVIEW_TABLE, TABLES, now_secs, open_db, soft_fail};
-use super::{DEFAULT_MAX_PREVIEWS, RT_PREVIEW_GEN, RT_SCAN_GEN, RtBundleCache};
+use super::schema::{
+    CAPS_TABLE, DETAIL_TABLE, PREVIEW_TABLE, TABLES, now_secs, open_db, soft_fail,
+};
+use super::{
+    DEFAULT_MAX_DETAILS, DEFAULT_MAX_PREVIEWS, RT_DETAIL_GEN, RT_PREVIEW_GEN, RT_SCAN_GEN,
+    RtBundleCache,
+};
 
 /// What the Settings dialog reports about the cache.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -65,7 +70,18 @@ impl RtBundleCache {
     ///
     /// Run once at startup, off the UI thread. Best-effort throughout.
     pub fn prune(&self, max_rows: u64, max_unseen_days: u64) {
-        self.prune_previews(DEFAULT_MAX_PREVIEWS);
+        self.prune_side_table(
+            PREVIEW_TABLE,
+            "preview_gen",
+            RT_PREVIEW_GEN,
+            DEFAULT_MAX_PREVIEWS,
+        );
+        self.prune_side_table(
+            DETAIL_TABLE,
+            "detail_gen",
+            RT_DETAIL_GEN,
+            DEFAULT_MAX_DETAILS,
+        );
         let conn = match open_db(&self.db_path) {
             Ok(c) => c,
             Err(e) => return soft_fail("open", e),
@@ -137,45 +153,47 @@ impl RtBundleCache {
         }
     }
 
-    /// Sweep previews: first any of an older renderer generation, then — beyond
-    /// `max_previews` — the least recently used.
+    /// Sweep a side table — the previews or the details: first any row of
+    /// another generation (`gen_col` ≠ `generation`), then — beyond `max_rows`
+    /// — the least recently used.
     ///
-    /// Kept apart from the metadata sweeps because a preview has no staleness
-    /// of its own (it lives and dies with the object it was rendered from) and
-    /// because it is the only blob in the cache, so its cap is about bytes
-    /// rather than rows.
-    fn prune_previews(&self, max_previews: u64) {
+    /// Kept apart from the metadata sweeps because neither has a staleness of
+    /// its own (each lives and dies with the object it was built from) and
+    /// each has its own generation and its own cap.
+    fn prune_side_table(&self, table: &str, gen_col: &str, generation: i64, max_rows: u64) {
         let conn = match open_db(&self.db_path) {
             Ok(c) => c,
             Err(e) => return soft_fail("open", e),
         };
         match conn.execute(
-            &format!("DELETE FROM {PREVIEW_TABLE} WHERE preview_gen <> ?1"),
-            [RT_PREVIEW_GEN],
+            &format!("DELETE FROM {table} WHERE {gen_col} <> ?1"),
+            [generation],
         ) {
             Ok(n) if n > 0 => {
-                info!("[rt_bundle_cache] dropped {n} preview(s) from an older renderer");
+                info!("[rt_bundle_cache] dropped {n} row(s) of {table} from an older generation");
             }
             Ok(_) => {}
-            Err(e) => soft_fail("sweep stale previews", e),
+            Err(e) => soft_fail(&format!("sweep stale {table}"), e),
         }
         let count = conn
-            .query_row(&format!("SELECT COUNT(*) FROM {PREVIEW_TABLE}"), [], |r| {
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
                 r.get::<_, i64>(0)
             })
             .unwrap_or(0)
             .max(0) as u64;
-        if count > max_previews {
-            let over = count - max_previews;
+        if count > max_rows {
+            let over = count - max_rows;
             match conn.execute(
                 &format!(
-                    "DELETE FROM {PREVIEW_TABLE} WHERE rowid IN (
-                         SELECT rowid FROM {PREVIEW_TABLE} ORDER BY last_used_at ASC LIMIT ?1)"
+                    "DELETE FROM {table} WHERE rowid IN (
+                         SELECT rowid FROM {table} ORDER BY last_used_at ASC LIMIT ?1)"
                 ),
                 [over as i64],
             ) {
-                Ok(_) => info!("[rt_bundle_cache] evicted {over} least-recently-used preview(s)"),
-                Err(e) => soft_fail("evict lru previews", e),
+                Ok(_) => {
+                    info!("[rt_bundle_cache] evicted {over} least-recently-used row(s) of {table}")
+                }
+                Err(e) => soft_fail(&format!("evict lru {table}"), e),
             }
         }
     }
@@ -193,7 +211,11 @@ impl RtBundleCache {
             Err(e) => return soft_fail("open", e),
         };
         let mut dropped = 0usize;
-        for table in TABLES.iter().copied().chain([PREVIEW_TABLE, CAPS_TABLE]) {
+        for table in TABLES
+            .iter()
+            .copied()
+            .chain([PREVIEW_TABLE, DETAIL_TABLE, CAPS_TABLE])
+        {
             match conn.execute(
                 &format!("DELETE FROM {table} WHERE archive_key = ?1"),
                 [archive_key],
@@ -213,7 +235,11 @@ impl RtBundleCache {
             Ok(c) => c,
             Err(e) => return soft_fail("open", e),
         };
-        for table in TABLES.iter().copied().chain([PREVIEW_TABLE, CAPS_TABLE]) {
+        for table in TABLES
+            .iter()
+            .copied()
+            .chain([PREVIEW_TABLE, DETAIL_TABLE, CAPS_TABLE])
+        {
             if let Err(e) = conn.execute(&format!("DELETE FROM {table}"), []) {
                 soft_fail("clear", e);
             }

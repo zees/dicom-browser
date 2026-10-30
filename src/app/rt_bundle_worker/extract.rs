@@ -19,7 +19,7 @@ use dicom_core::{DataElement, PrimitiveValue, Tag, VR, value::Value as DicomValu
 use dicom_object::InMemDicomObject;
 
 use crate::backend::RetrieveRef;
-use crate::model::{RtDoseInfo, RtPlanInfo, RtStructInfo};
+use crate::model::{DoseGrid, RtDoseInfo, RtPlanInfo, RtStructInfo};
 use crate::rt_bundle_cache::RtKind;
 
 // ---------------------------------------------------------------------------
@@ -46,6 +46,7 @@ const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
 const TAG_DOSE_COMMENT: Tag = Tag(0x3004, 0x0006);
 const TAG_DOSE_TYPE: Tag = Tag(0x3004, 0x0004);
 const TAG_DOSE_SUMMATION_TYPE: Tag = Tag(0x3004, 0x000A);
+const TAG_DOSE_UNITS: Tag = Tag(0x3004, 0x0002);
 const TAG_REF_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
 const TAG_REF_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
 const TAG_PLAN_OVERVIEW_SEQ: Tag = Tag(0x300C, 0x0116); // RTDOSE Plan Overview Sequence
@@ -73,16 +74,19 @@ const TAG_GRID_FRAME_OFFSET_VEC: Tag = Tag(0x3004, 0x000C);
 // first root element with tag `>= stop_tag` and exclude it. Each stop tag is chosen to
 // include everything read below while skipping the heavy payload that follows.
 
-/// RTSTRUCT: read through ROI Contour Sequence (3006,0039), stopping before RT ROI
-/// Observations Sequence (3006,0080).
+/// RTSTRUCT: read through RT ROI Observations Sequence (3006,0080).
 ///
-/// The contour data is included deliberately: it buys the ROI outlines drawn on
-/// the bundle preview (`super::preview`). Over C-MOVE it has crossed the wire by
-/// the time this runs anyway — only parsing is bounded there — so the sweep uses
-/// this directly. Where the stop tag bounds the transfer, the sweep reads up to
-/// [`TAG_STOP_RTSTRUCT_HEADER`] instead and the preview pass uses this one, for
-/// only the structure sets a card draws.
-pub(super) const TAG_STOP_RTSTRUCT: Tag = Tag(0x3006, 0x0080);
+/// The contour data (3006,0039) is included deliberately: it buys the ROI
+/// outlines drawn on the bundle preview (`super::preview`). Over C-MOVE it has
+/// crossed the wire by the time this runs anyway — only parsing is bounded
+/// there — so the sweep uses this directly. Where the stop tag bounds the
+/// transfer, the sweep reads up to [`TAG_STOP_RTSTRUCT_HEADER`] instead and the
+/// background pass uses this one.
+///
+/// The observations sort after the contours and carry each ROI's interpreted
+/// type, which the bundle tree shows (plan-72) — a few hundred bytes on top of
+/// the contours.
+pub(super) const TAG_STOP_RTSTRUCT: Tag = Tag(0x3006, 0x0081);
 
 /// RTSTRUCT header only: up to, not including, ROI Contour Sequence
 /// (3006,0039) — the contour payload, megabytes for a clinical structure set.
@@ -191,6 +195,7 @@ pub(super) fn query_keys(kind: RtKind) -> InMemDicomObject {
             key(TAG_DOSE_COMMENT, VR::LO),
             key(TAG_DOSE_TYPE, VR::CS),
             key(TAG_DOSE_SUMMATION_TYPE, VR::CS),
+            key(TAG_DOSE_UNITS, VR::CS),
             seq_key(
                 TAG_REF_RT_PLAN_SEQ,
                 [
@@ -436,6 +441,27 @@ fn dose_extent_mm(obj: &InMemDicomObject) -> Option<([f32; 3], [f32; 3])> {
     Some((min, max))
 }
 
+/// Grid size and spacing of an RTDOSE, from the same header attributes as
+/// [`dose_extent_mm`]. `None` without Rows and Columns.
+fn dose_grid(obj: &InMemDicomObject) -> Option<DoseGrid> {
+    let rows = usize_at(obj, TAG_ROWS)? as u32;
+    let cols = usize_at(obj, TAG_COLS)? as u32;
+    let frames = usize_at(obj, TAG_NUMBER_OF_FRAMES).unwrap_or(1).max(1) as u32;
+    let pixel_spacing_mm = float_list(obj, TAG_PIXEL_SPACING)
+        .filter(|v| v.len() >= 2)
+        .map(|v| [v[0], v[1]]);
+    let slice_step_mm = float_list(obj, TAG_GRID_FRAME_OFFSET_VEC)
+        .filter(|v| v.len() >= 2)
+        .map(|v| (v[1] - v[0]).abs());
+    Some(DoseGrid {
+        cols,
+        rows,
+        frames,
+        pixel_spacing_mm,
+        slice_step_mm,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Info builders
 // ---------------------------------------------------------------------------
@@ -511,6 +537,8 @@ pub(in crate::app) fn dose_info(item: &RetrieveRef, obj: &InMemDicomObject) -> R
         referenced_beam_number: referenced_beam_number(obj),
         frame_of_reference_uid: prim_str(obj, TAG_FRAME_OF_REFERENCE),
         extent_mm,
+        grid: dose_grid(obj),
+        dose_units: prim_str(obj, TAG_DOSE_UNITS),
     }
 }
 
@@ -686,6 +714,7 @@ pub(super) mod tests {
             el(TAG_DOSE_TYPE, VR::CS, "PHYSICAL"),
             el(TAG_DOSE_COMMENT, VR::LO, "Beam 2"),
             el(TAG_DOSE_SUMMATION_TYPE, VR::CS, "BEAM"),
+            el(TAG_DOSE_UNITS, VR::CS, "GY"),
             el(TAG_GRID_FRAME_OFFSET_VEC, VR::DS, "0\\3\\6\\9\\12"),
             sq(TAG_REF_RT_PLAN_SEQ, vec![plan_ref]),
             sq(
@@ -726,6 +755,7 @@ pub(super) mod tests {
             (TAG_REF_BEAM_SEQ, std::REFERENCED_BEAM_SEQUENCE),
             (TAG_REF_BEAM_NUMBER, std::REFERENCED_BEAM_NUMBER),
             (TAG_GRID_FRAME_OFFSET_VEC, std::GRID_FRAME_OFFSET_VECTOR),
+            (TAG_DOSE_UNITS, std::DOSE_UNITS),
         ] {
             assert_eq!(ours, theirs);
         }
@@ -951,6 +981,17 @@ pub(super) mod tests {
         // Columns (1 mm × 20) now run along Y; rows (2 mm × 10) along X.
         assert!((min[1] - -0.5).abs() < 1e-3 && (max[1] - 19.5).abs() < 1e-3);
         assert!((min[0] - -1.0).abs() < 1e-3 && (max[0] - 19.0).abs() < 1e-3);
+    }
+
+    /// The grid size comes from the same header as the extent.
+    #[test]
+    fn dose_info_keeps_grid_size_and_units() {
+        let info = dose_info(&item(), &full_dose());
+        let g = info.grid.expect("grid");
+        assert_eq!((g.cols, g.rows, g.frames), (20, 10, 5));
+        assert_eq!(g.pixel_spacing_mm, Some([2.0, 1.0]));
+        assert_eq!(g.slice_step_mm, Some(3.0));
+        assert_eq!(info.dose_units, "GY");
     }
 
     /// Missing Image Position → extent unknown.

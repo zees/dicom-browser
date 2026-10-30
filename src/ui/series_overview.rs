@@ -27,9 +27,10 @@ use egui::{
 
 use crate::backend::Patient;
 use crate::dicomhelper::datetime::format_dicom_datetime;
+use crate::model::timeline::TimelineScale;
 use crate::model::{
-    OverviewViewMode, SeriesOverviewPhase, SeriesOverviewState, SeriesPreviewRow, ThumbImage,
-    ThumbState,
+    OverviewViewMode, RtBundleState, SeriesOverviewPhase, SeriesOverviewState, SeriesPreviewRow,
+    ThumbImage, ThumbState,
 };
 use crate::ui::overview_common::{
     CARD_GAP, CARD_H, CARD_W, CardColors, LIST_BOX, TextCursor, allocate_list_row, card_box_rect,
@@ -38,6 +39,7 @@ use crate::ui::overview_common::{
 use crate::ui::tree_view::{TreeAction, series_menu, wire_row_menu};
 
 mod registrations;
+mod timeline;
 
 /// What the panel asks the app to do once drawing is finished
 /// (deferred-mutation convention — nothing is mutated inside the closures).
@@ -67,6 +69,10 @@ pub enum SeriesOverviewAction {
     Stop,
     /// Restart the thumbnail queue over what is still pending.
     Resume,
+    /// A timeline marker was clicked: select that RT bundle (by
+    /// `RtBundle::key`) in the RT Bundles half and scroll it into view
+    /// (plan-71). Handled by the combined tab, never by the app.
+    SelectRtBundle(String),
 }
 
 /// Everything the panel needs, assembled by the caller each frame.
@@ -91,6 +97,9 @@ pub struct SeriesOverviewPanel<'a> {
     /// to any one browser tab's tree). `None` when the patient cannot currently
     /// be found there — card actions that need it degrade gracefully.
     pub pi: Option<usize>,
+    /// The other half of the tab, read for the timeline's RT markers
+    /// (plan-71). `None` until its run has started.
+    pub rt_bundles: Option<&'a RtBundleState>,
 }
 
 /// The card renderers' side of the panel, split off from `state` so the two can
@@ -190,9 +199,11 @@ pub fn show_series_overview(ui: &mut Ui, panel: &mut SeriesOverviewPanel<'_>) {
         has_delete_backend,
         thumbs_running,
         pi,
+        rt_bundles,
     } = panel;
     let thumbs_running = *thumbs_running;
     let pi = *pi;
+    let rt_bundles = *rt_bundles;
     let mut sink = CardSink {
         textures,
         visible,
@@ -244,19 +255,23 @@ pub fn show_series_overview(ui: &mut Ui, panel: &mut SeriesOverviewPanel<'_>) {
     }
 
     sink.visible.clear();
-    let state = &*state;
+    // The timeline's expand/collapse clicks, applied once drawing is done.
+    let mut toggles: Vec<(String, bool)> = Vec::new();
+    let view = &*state;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .id_salt("series_overview_scroll")
-        .show(ui, |ui| {
-            if state.view.view == OverviewViewMode::Registrations {
-                registrations::show_registration_view(ui, state, &shown, &mut sink);
-            } else if state.group_by_study {
-                show_grouped(ui, state, &shown, &mut sink);
-            } else {
-                show_entries(ui, state, &shown, &mut sink);
+        .show(ui, |ui| match view.view.view {
+            OverviewViewMode::Registrations => {
+                registrations::show_registration_view(ui, view, &shown, &mut sink);
             }
+            OverviewViewMode::Timeline => {
+                timeline::show_timeline_view(ui, view, &shown, rt_bundles, &mut sink, &mut toggles);
+            }
+            _ if view.group_by_study => show_grouped(ui, view, &shown, &mut sink),
+            _ => show_entries(ui, view, &shown, &mut sink),
         });
+    state.timeline_expanded.extend(toggles);
 }
 
 /// The rows to draw, in display order.
@@ -308,6 +323,9 @@ fn show_header(
     let querying = state.phase == SeriesOverviewPhase::QueryingSeries;
     // The registration scan only matters to the view that shows its result.
     let registration_view = state.view.view == OverviewViewMode::Registrations;
+    let timeline_view = state.view.view == OverviewViewMode::Timeline;
+    // What Auto would pick, so the scale combo can say so.
+    let timeline_auto = timeline_view.then(|| timeline::scale_summary(state));
     let reg = &state.registrations;
     let reg_scanning = registration_view && reg.scanning;
     let reg_problems: Vec<String> = if registration_view {
@@ -322,15 +340,39 @@ fn show_header(
     let view = &mut state.view;
     let image_only = &mut state.image_only;
     let group_by_study = &mut state.group_by_study;
+    let timeline_scale = &mut state.timeline_scale;
     let leading = |ui: &mut Ui| {
         ui.separator();
         ui.checkbox(image_only, "Images only")
             .on_hover_text("Hide series that carry no pixel data (RTSTRUCT, RTPLAN, SR, …)");
         ui.add_enabled(
-            !registration_view,
+            !registration_view && !timeline_view,
             egui::Checkbox::new(group_by_study, "Group by study"),
         )
-        .on_disabled_hover_text("Registration trees can span studies, so they are not grouped");
+        .on_disabled_hover_text(if timeline_view {
+            "The timeline already shows one entry per study"
+        } else {
+            "Registration trees can span studies, so they are not grouped"
+        });
+        if let Some(auto) = &timeline_auto {
+            let text = |s: TimelineScale| match s {
+                TimelineScale::Auto => format!("Auto ({auto})"),
+                TimelineScale::Fixed(d) => d.label().to_owned(),
+            };
+            egui::ComboBox::from_id_salt("series_timeline_scale")
+                .selected_text(text(*timeline_scale))
+                .show_ui(ui, |ui| {
+                    for s in TimelineScale::ALL {
+                        ui.selectable_value(timeline_scale, s, text(s));
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "How much each study shows. Auto decides from how many studies there are \
+                     and how far apart they lie.\nThe timeline is always ordered by date; the \
+                     sort arrow puts the newest or the oldest on top.",
+                );
+        }
     };
     show_panel_header(ui, view, true, leading, |ui| {
         // Right-to-left layout: written in the order they appear from the
@@ -442,9 +484,9 @@ fn show_entries(
     sink: &mut CardSink<'_>,
 ) {
     match state.view.view {
-        // The registration view draws its own layout and calls `show_grid`
-        // for the series outside every tree.
-        OverviewViewMode::Grid | OverviewViewMode::Registrations => {
+        // The registration and timeline views draw their own layouts; the
+        // registration view calls `show_grid` for the series outside every tree.
+        OverviewViewMode::Grid | OverviewViewMode::Registrations | OverviewViewMode::Timeline => {
             show_grid(ui, state, shown, sink)
         }
         OverviewViewMode::List => {
@@ -672,6 +714,25 @@ fn show_list_row(ui: &mut Ui, row: &SeriesPreviewRow, sink: &mut CardSink<'_>) -
     rect
 }
 
+/// A double click on a series: the generic "open this series" action. An image
+/// stack becomes an MPR volume, and every other modality is routed to its own
+/// viewer (or refused) by the same dispatcher the tree uses. Falls back to
+/// selecting it while its study is not in the tree yet.
+fn open_series(sink: &mut CardSink<'_>, row: &SeriesPreviewRow) {
+    match (sink.pi, resolve(sink, row)) {
+        (Some(pi), Some((si, ri))) => sink.tree_actions.push(TreeAction::ViewSeries(pi, si, ri)),
+        _ => select_series(sink, row),
+    }
+}
+
+/// A single click on a series: select it in the browser tree.
+fn select_series(sink: &mut CardSink<'_>, row: &SeriesPreviewRow) {
+    sink.actions.push(SeriesOverviewAction::Select {
+        study_uid: row.study_instance_uid.clone(),
+        series_uid: row.series_instance_uid.clone(),
+    });
+}
+
 /// The ⋮ menu, the click handling and the hover card — identical for a grid
 /// card and a list row, so neither layout can grow its own behaviour.
 fn finish_row(
@@ -714,23 +775,9 @@ fn finish_row(
 
     // ── Interaction ─────────────────────────────────────────────────────────
     if resp.double_clicked() {
-        // The generic "open this series" action: an image stack becomes an MPR
-        // volume, and every other modality is routed to its own viewer (or
-        // refused) by the same dispatcher the tree uses.
-        match (sink.pi, resolved) {
-            (Some(pi), Some((si, ri))) => {
-                sink.tree_actions.push(TreeAction::ViewSeries(pi, si, ri))
-            }
-            _ => sink.actions.push(SeriesOverviewAction::Select {
-                study_uid: row.study_instance_uid.clone(),
-                series_uid: row.series_instance_uid.clone(),
-            }),
-        }
+        open_series(sink, row);
     } else if resp.clicked() && !menu_resp.clicked() {
-        sink.actions.push(SeriesOverviewAction::Select {
-            study_uid: row.study_instance_uid.clone(),
-            series_uid: row.series_instance_uid.clone(),
-        });
+        select_series(sink, row);
     }
 
     let _ = resp.on_hover_ui(|ui| {

@@ -19,7 +19,11 @@
 //! (`RT_PREVIEW_GEN`) and its own row cap rather than sharing the metadata
 //! tables' sweeps.
 //!
-//! A fifth, `rt_query_caps`, holds one verdict per archive and RT kind: whether
+//! `rt_detail` holds what the RT bundle tree shows inside a plan or structure
+//! set (plan-72) as one JSON payload per object. Like the previews it keeps
+//! its own generation (`RT_DETAIL_GEN`) and row cap.
+//!
+//! A sixth, `rt_query_caps`, holds one verdict per archive and RT kind: whether
 //! that archive's instance-level query answers were checked against a real
 //! header read (plan-57 §4). A missing row means "not checked yet".
 //!
@@ -86,6 +90,8 @@ fn init_sql() -> String {
             frame_of_reference_uid TEXT NOT NULL DEFAULT '',
             ext_min_x REAL, ext_min_y REAL, ext_min_z REAL,
             ext_max_x REAL, ext_max_y REAL, ext_max_z REAL,
+            grid       TEXT NOT NULL DEFAULT '',
+            dose_units TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (archive_key, sop_uid)
         );
         CREATE TABLE IF NOT EXISTS rt_preview (
@@ -96,6 +102,17 @@ fn init_sql() -> String {
             w            INTEGER NOT NULL,
             h            INTEGER NOT NULL,
             preview_gen  INTEGER NOT NULL,
+            built_at     INTEGER NOT NULL,
+            last_used_at INTEGER NOT NULL,
+            PRIMARY KEY (archive_key, sop_uid)
+        );
+        CREATE TABLE IF NOT EXISTS rt_detail (
+            archive_key  TEXT NOT NULL,
+            sop_uid      TEXT NOT NULL,
+            study_uid    TEXT NOT NULL DEFAULT '',
+            kind         TEXT NOT NULL,
+            payload      TEXT NOT NULL,
+            detail_gen   INTEGER NOT NULL,
             built_at     INTEGER NOT NULL,
             last_used_at INTEGER NOT NULL,
             PRIMARY KEY (archive_key, sop_uid)
@@ -115,7 +132,9 @@ fn init_sql() -> String {
         CREATE INDEX IF NOT EXISTS idx_rt_struct_lru   ON rt_struct(last_used_at);
         CREATE INDEX IF NOT EXISTS idx_rt_dose_lru     ON rt_dose(last_used_at);
         CREATE INDEX IF NOT EXISTS idx_rt_preview_study ON rt_preview(archive_key, study_uid);
-        CREATE INDEX IF NOT EXISTS idx_rt_preview_lru   ON rt_preview(last_used_at);"
+        CREATE INDEX IF NOT EXISTS idx_rt_preview_lru   ON rt_preview(last_used_at);
+        CREATE INDEX IF NOT EXISTS idx_rt_detail_study  ON rt_detail(archive_key, study_uid);
+        CREATE INDEX IF NOT EXISTS idx_rt_detail_lru    ON rt_detail(last_used_at);"
     )
 }
 
@@ -134,6 +153,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("rt_struct", "ref_images", "TEXT NOT NULL DEFAULT ''"),
     ("rt_plan", "ref_images", "TEXT NOT NULL DEFAULT ''"),
     ("rt_plan", "num_tx_beams", "INTEGER"),
+    ("rt_dose", "grid", "TEXT NOT NULL DEFAULT ''"),
+    ("rt_dose", "dose_units", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 fn add_missing_columns(conn: &Connection) {
@@ -168,6 +189,10 @@ pub(super) const TABLES: [&str; 3] = ["rt_plan", "rt_struct", "rt_dose"];
 
 /// The preview table, handled explicitly wherever it needs to be.
 pub(super) const PREVIEW_TABLE: &str = "rt_preview";
+
+/// The plan / structure set details (plan-72). Handled explicitly, like the
+/// preview table: its own generation and its own row cap.
+pub(super) const DETAIL_TABLE: &str = "rt_detail";
 
 /// The per-archive query verdicts (plan-57 §4). Tiny, keyed by archive and
 /// kind; handled explicitly like the preview table.

@@ -38,6 +38,9 @@ pub struct RtBundleUpdate {
     /// for a bundle that has one, the RTSTRUCT otherwise). Already decoded to
     /// RGBA on the worker thread — the UI only uploads a texture.
     pub previews: std::collections::HashMap<String, std::sync::Arc<crate::model::ThumbImage>>,
+    /// Plan / structure set contents for the bundle tree, by SOP UID
+    /// (plan-72): every one the run holds so far.
+    pub details: std::collections::HashMap<String, std::sync::Arc<crate::model::RtObjectDetail>>,
     /// Retrieval progress: set on every `RtBundlesProgress`, `None` on the
     /// cached and final updates.
     pub progress: Option<crate::model::RtFetchProgress>,
@@ -524,14 +527,16 @@ pub(super) enum TaskResult {
         sop_uid: String,
         download: Option<crate::model::ObjectDownload>,
     },
-    /// The background dose-preview pass after the sweep: `pass` is its status
-    /// (`None` once it is over) and `previews` the cards rendered since the
-    /// last message. Dropped unless `generation` is the tab's current run.
+    /// The background pass after the sweep: `pass` is its status (`None` once
+    /// it is over), `previews` the cards rendered and `details` the plan /
+    /// structure set contents collected since the last message (plan-72).
+    /// Dropped unless `generation` is the tab's current run.
     RtBundlePreviewPass {
         tab_id: TabId,
         generation: u64,
         pass: Option<crate::model::RtPreviewPass>,
         previews: Vec<(String, std::sync::Arc<crate::model::ThumbImage>)>,
+        details: Vec<(String, std::sync::Arc<crate::model::RtObjectDetail>)>,
     },
     /// Phase 2 complete: RT Dose instances sorted into bundles; final state.
     RtBundlesPhase2 {

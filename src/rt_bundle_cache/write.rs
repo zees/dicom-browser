@@ -3,10 +3,14 @@
 use rusqlite::params;
 
 use crate::backend::RetrieveRef;
-use crate::model::{RtDoseInfo, RtImageRef, RtPlanInfo, RtStructInfo};
+use crate::model::{RtDoseInfo, RtImageRef, RtObjectDetail, RtPlanInfo, RtStructInfo};
 
-use super::schema::{PREVIEW_TABLE, TABLES, now_secs, open_db, placeholders, soft_fail};
-use super::{PreviewBlob, RT_PREVIEW_GEN, RT_SCAN_GEN, RtBundleCache, RtKind};
+use super::schema::{
+    DETAIL_TABLE, PREVIEW_TABLE, TABLES, now_secs, open_db, placeholders, soft_fail,
+};
+use super::{
+    DetailRow, PreviewBlob, RT_DETAIL_GEN, RT_PREVIEW_GEN, RT_SCAN_GEN, RtBundleCache, RtKind,
+};
 
 /// Bookkeeping values shared by every insert: `scan_gen`, `built_at`,
 /// `last_used_at`, `last_seen_at`. A row is written at the moment a live query
@@ -116,9 +120,10 @@ impl RtBundleCache {
                     state, fetch_error, scan_gen, built_at, last_used_at, last_seen_at,
                     dose_comment, dose_type, dose_summation_type, ref_plan_uid,
                     ref_rtstruct_uid, ref_beam_number, frame_of_reference_uid,
-                    ext_min_x, ext_min_y, ext_min_z, ext_max_x, ext_max_y, ext_max_z
+                    ext_min_x, ext_min_y, ext_min_z, ext_max_x, ext_max_y, ext_max_z,
+                    grid, dose_units
                  ) VALUES (?1, ?2, ?3, ?4, ?5, 'ok', '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                           ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                           ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             )?;
             let s = stamps(now);
             for d in infos {
@@ -160,6 +165,10 @@ impl RtBundleCache {
                     max[0],
                     max[1],
                     max[2],
+                    d.grid
+                        .and_then(|g| serde_json::to_string(&g).ok())
+                        .unwrap_or_default(),
+                    d.dose_units,
                 ])?;
             }
             Ok(())
@@ -239,15 +248,17 @@ impl RtBundleCache {
                     soft_fail("mark_seen", e);
                 }
             }
-            // Previews have no staleness of their own — they live and die with
-            // the object they were rendered from — but their LRU has to move
-            // with it, or an actively used preview would be evicted first.
-            let sql = format!(
-                "UPDATE {PREVIEW_TABLE} SET last_used_at = ?1
-                 WHERE archive_key = ?2 AND sop_uid IN ({list})"
-            );
-            if let Err(e) = tx.execute(&sql, params.as_slice()) {
-                soft_fail("mark_seen previews", e);
+            // Previews and details have no staleness of their own — they live
+            // and die with the object they were built from — but their LRU has
+            // to move with it, or an actively used one would be evicted first.
+            for table in [PREVIEW_TABLE, DETAIL_TABLE] {
+                let sql = format!(
+                    "UPDATE {table} SET last_used_at = ?1
+                     WHERE archive_key = ?2 AND sop_uid IN ({list})"
+                );
+                if let Err(e) = tx.execute(&sql, params.as_slice()) {
+                    soft_fail(&format!("mark_seen {table}"), e);
+                }
             }
         }
         if let Err(e) = tx.commit() {
@@ -283,6 +294,42 @@ impl RtBundleCache {
         });
     }
 
+    /// Store plan / structure set details (plan-72), collected by the sweep or
+    /// its background pass from objects already in hand.
+    pub fn put_details(&self, archive_key: &str, rows: &[DetailRow]) {
+        self.write_batch("put_details", rows, |tx, now| {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO rt_detail (
+                    archive_key, sop_uid, study_uid, kind, payload,
+                    detail_gen, built_at, last_used_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            )?;
+            for r in rows {
+                let payload = match serde_json::to_string(&*r.detail) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        soft_fail("encode detail", e);
+                        continue;
+                    }
+                };
+                let kind = match &*r.detail {
+                    RtObjectDetail::Plan(_) => "plan",
+                    RtObjectDetail::Struct(_) => "struct",
+                };
+                stmt.execute(params![
+                    archive_key,
+                    r.sop_uid,
+                    r.study_uid,
+                    kind,
+                    payload,
+                    RT_DETAIL_GEN,
+                    now,
+                ])?;
+            }
+            Ok(())
+        });
+    }
+
     /// Drop every row for these studies in this archive — the Rescan path, and
     /// the only place a user action deletes rows outright.
     pub fn forget_studies(&self, archive_key: &str, study_uids: &[String]) {
@@ -302,10 +349,10 @@ impl RtBundleCache {
             for uid in chunk {
                 params.push(uid);
             }
-            // The previews go with them: a rescan re-renders from the objects
-            // it re-reads, and a preview outliving its metadata row would be
-            // shown for a bundle that no longer exists.
-            for table in TABLES.iter().copied().chain([PREVIEW_TABLE]) {
+            // The previews and details go with them: a rescan rebuilds both
+            // from the objects it re-reads, and either outliving its metadata
+            // row would be shown for a bundle that no longer exists.
+            for table in TABLES.iter().copied().chain([PREVIEW_TABLE, DETAIL_TABLE]) {
                 let sql =
                     format!("DELETE FROM {table} WHERE archive_key = ?1 AND study_uid IN ({list})");
                 if let Err(e) = conn.execute(&sql, params.as_slice()) {

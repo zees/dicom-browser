@@ -4,10 +4,15 @@ use std::sync::Arc;
 
 use rusqlite::Row;
 
-use crate::model::{RtDoseInfo, RtImageRef, RtPlanInfo, RtStructInfo};
+use crate::model::{DoseGrid, RtDoseInfo, RtImageRef, RtObjectDetail, RtPlanInfo, RtStructInfo};
 
-use super::schema::{COMMON_SELECT, PREVIEW_TABLE, TABLES, open_db, placeholders, soft_fail};
-use super::{CachedRtScope, FailedScan, PreviewBlob, RT_PREVIEW_GEN, RT_SCAN_GEN, RtBundleCache};
+use super::schema::{
+    COMMON_SELECT, DETAIL_TABLE, PREVIEW_TABLE, TABLES, open_db, placeholders, soft_fail,
+};
+use super::{
+    CachedRtScope, FailedScan, PreviewBlob, RT_DETAIL_GEN, RT_PREVIEW_GEN, RT_SCAN_GEN,
+    RtBundleCache,
+};
 
 /// The identity fields shared by all three row types, plus the failure state.
 struct Common {
@@ -131,8 +136,21 @@ fn row_to_dose(row: &Row) -> rusqlite::Result<(Common, RtDoseInfo)> {
             .map(|n| n as i32),
         frame_of_reference_uid: row.get("frame_of_reference_uid")?,
         extent_mm,
+        grid: decode_grid(&row.get::<_, String>("grid")?),
+        dose_units: row.get("dose_units")?,
     };
     Ok((c, info))
+}
+
+/// The `grid` column: a JSON [`DoseGrid`]. Empty means the grid size was
+/// unknown at scan time; unreadable degrades the same way.
+fn decode_grid(json: &str) -> Option<DoseGrid> {
+    if json.is_empty() {
+        return None;
+    }
+    serde_json::from_str(json)
+        .map_err(|e| soft_fail("decode grid", e))
+        .ok()
 }
 
 const PLAN_COLS: &str =
@@ -140,9 +158,69 @@ const PLAN_COLS: &str =
 const STRUCT_COLS: &str = "ss_label, ss_date, ss_time, num_rois, ref_images";
 const DOSE_COLS: &str = "dose_comment, dose_type, dose_summation_type, ref_plan_uid, \
      ref_rtstruct_uid, ref_beam_number, frame_of_reference_uid, \
-     ext_min_x, ext_min_y, ext_min_z, ext_max_x, ext_max_y, ext_max_z";
+     ext_min_x, ext_min_y, ext_min_z, ext_max_x, ext_max_y, ext_max_z, grid, dose_units";
 
 impl RtBundleCache {
+    /// The stored plan / structure set details for these SOP Instance UIDs,
+    /// keyed by UID (plan-72). Details of another [`RT_DETAIL_GEN`] are
+    /// filtered out, like stale previews; a payload that no longer decodes is
+    /// a miss, which the background pass fills again.
+    pub fn details(
+        &self,
+        archive_key: &str,
+        sop_uids: &[String],
+    ) -> std::collections::HashMap<String, Arc<RtObjectDetail>> {
+        let mut out = std::collections::HashMap::new();
+        if sop_uids.is_empty() {
+            return out;
+        }
+        let conn = match open_db(&self.db_path) {
+            Ok(c) => c,
+            Err(e) => {
+                soft_fail("open", e);
+                return out;
+            }
+        };
+        for chunk in sop_uids.chunks(400) {
+            let list = placeholders(chunk.len(), 2);
+            let mut params: Vec<&dyn rusqlite::ToSql> = vec![&archive_key, &RT_DETAIL_GEN];
+            for uid in chunk {
+                params.push(uid);
+            }
+            let sql = format!(
+                "SELECT sop_uid, payload FROM {DETAIL_TABLE}
+                 WHERE archive_key = ?1 AND detail_gen = ?2 AND sop_uid IN ({list})"
+            );
+            let mut stmt = match conn.prepare(&sql) {
+                Ok(s) => s,
+                Err(e) => {
+                    soft_fail("prepare details", e);
+                    continue;
+                }
+            };
+            let rows = stmt.query_map(params.as_slice(), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            });
+            match rows {
+                Ok(rows) => {
+                    for r in rows {
+                        match r {
+                            Ok((sop, json)) => match serde_json::from_str(&json) {
+                                Ok(d) => {
+                                    out.insert(sop, Arc::new(d));
+                                }
+                                Err(e) => soft_fail("decode detail", e),
+                            },
+                            Err(e) => soft_fail("read detail", e),
+                        }
+                    }
+                }
+                Err(e) => soft_fail("query details", e),
+            }
+        }
+        out
+    }
+
     /// The stored previews for these SOP Instance UIDs, keyed by UID.
     ///
     /// Previews of an older [`RT_PREVIEW_GEN`] are filtered out here rather than

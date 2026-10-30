@@ -5,9 +5,15 @@
 //! card geometry, all from `ui::overview_common` — because both panels answer
 //! the same question about a patient over different objects.
 //!
-//! **`bundles` is never reordered or filtered in place.** The rows' collapsing
-//! state is keyed by position in it, so sorting and filtering build a vector of
-//! indices each frame and address the model through that.
+//! In the ☰ layout each row unfolds into a tree of the bundle's dose, plan and
+//! structure set ([`tree`], plan-72).
+//!
+//! **`bundles` is never reordered or filtered in place.** Sorting and
+//! filtering build a vector of indices each frame and address the model
+//! through that. The rows' collapsing state is keyed by [`RtBundle::key`], so
+//! it follows a bundle across a rescan that reorders the list.
+
+mod tree;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -64,6 +70,10 @@ const GRAY: Color32 = Color32::from_gray(140);
 /// `rescan_requested`: set to `true` when the user pressed Rescan; the caller
 /// re-runs the query with `ignore_cache: true` over this tab's own stored
 /// scope.
+///
+/// `selected`: set to a bundle's [`RtBundle::key`] when its card or row was
+/// clicked; the caller stores it as `state.highlight` (deferred, like every
+/// other mutation here).
 pub fn show_rt_bundles(
     ui: &mut Ui,
     state: Option<&mut RtBundleState>,
@@ -71,6 +81,7 @@ pub fn show_rt_bundles(
     pi: Option<usize>,
     actions: &mut Vec<TreeAction>,
     rescan_requested: &mut bool,
+    selected: &mut Option<String>,
 ) {
     let Some(state) = state else {
         // Not yet initialised.
@@ -111,8 +122,17 @@ pub fn show_rt_bundles(
 
     ui.separator();
 
+    // One-shot: consumed whether or not the bundle is on screen this frame
+    // (it may be filtered out), so it can never scroll the panel later.
+    let scroll = std::mem::take(&mut state.scroll_to_highlight);
+
     // Everything below only reads the state.
     let state = &*state;
+    let mut sel = Selection {
+        key: state.highlight.as_deref(),
+        scroll,
+        clicked: selected,
+    };
 
     // ── Loading / error states ───────────────────────────────────────────────
     //
@@ -174,19 +194,19 @@ pub fn show_rt_bundles(
             ui.ctx().request_repaint();
             ui.add_space(2.0);
         }
-        // The bundles are final; the card previews are still being fetched in
-        // the background, one dose per card.
+        // The bundles are final; the card previews and the tree's details are
+        // still being fetched in the background, one object at a time.
         RtBundlePhase::Complete if state.preview_pass.is_some() => {
             let pass = state.preview_pass.expect("guarded by is_some");
             ui.horizontal(|ui| {
                 let text = if pass.paused {
                     format!(
-                        "Previews paused while a viewer loads… {} / {}",
+                        "Previews and details paused while a viewer loads… {} / {}",
                         pass.done, pass.total
                     )
                 } else {
                     format!(
-                        "Fetching previews… {} / {}{}",
+                        "Fetching previews and details… {} / {}{}",
                         pass.done,
                         pass.total,
                         rate_suffix(pass.bytes, pass.bytes_per_sec)
@@ -260,8 +280,10 @@ pub fn show_rt_bundles(
         .id_salt("rt_bundle_scroll")
         .show(ui, |ui| {
             match state.view.view {
-                // This panel never offers the registration view.
-                OverviewViewMode::Grid | OverviewViewMode::Registrations => {
+                // This panel never offers the registration or timeline view.
+                OverviewViewMode::Grid
+                | OverviewViewMode::Registrations
+                | OverviewViewMode::Timeline => {
                     let cols = grid_columns(ui);
                     for chunk in shown.chunks(cols) {
                         ui.horizontal(|ui| {
@@ -279,6 +301,7 @@ pub fn show_rt_bundles(
                                         textures,
                                     },
                                     actions,
+                                    &mut sel,
                                 );
                             }
                         });
@@ -286,16 +309,15 @@ pub fn show_rt_bundles(
                     }
                 }
                 OverviewViewMode::List => {
+                    let cx = tree::TreeCx {
+                        details: &state.details,
+                        details_pending: busy || state.preview_pass.is_some(),
+                        pending,
+                        pi,
+                        images: &state.image_locations,
+                    };
                     for &idx in &shown {
-                        show_bundle_row(
-                            ui,
-                            &state.bundles[idx],
-                            idx,
-                            pending,
-                            pi,
-                            &state.image_locations,
-                            actions,
-                        );
+                        show_bundle_row(ui, &state.bundles[idx], idx, &cx, actions, &mut sel);
                         ui.add_space(4.0);
                     }
                 }
@@ -393,44 +415,38 @@ fn visible_bundles(state: &RtBundleState) -> Vec<usize> {
 // Shared per-bundle bits
 // ---------------------------------------------------------------------------
 
+/// What double-clicking bundle `idx` opens, for views outside this panel (the
+/// Series Overview's timeline markers, plan-71) — the same action, and the same
+/// "not while the sweep is still assembling it" rule, as a card's double-click.
+pub(crate) fn bundle_open_action(
+    state: &RtBundleState,
+    idx: usize,
+    pi: Option<usize>,
+) -> Option<TreeAction> {
+    let busy = matches!(
+        state.phase,
+        RtBundlePhase::Phase1InProgress | RtBundlePhase::Phase2InProgress
+    );
+    if busy {
+        return None;
+    }
+    view_action(state.bundles.get(idx)?, pi?, &state.image_locations)
+}
+
 /// The view action for a bundle, following DICOM reference priority:
 /// RT Dose → RT Plan → RT Structure Set.
 fn view_action(bundle: &RtBundle, pi: usize, images: &Arc<RtImageLocations>) -> Option<TreeAction> {
     if !bundle.doses.is_empty() {
-        let ss = bundle.structure_set.as_ref();
-        let plan = bundle.plan.as_ref();
         let (anchor, initial_dose_sop_uids) = initial_dose_selection(&bundle.doses);
-        Some(TreeAction::ViewRtDose {
-            pi,
-            study_uid: anchor.study_uid.clone(),
-            series_uid: anchor.series_uid.clone(),
-            sop_uid: anchor.sop_uid.clone(),
-            sop_class_uid: anchor.sop_class_uid.clone(),
+        Some(view_doses_action(
+            bundle,
+            anchor,
             initial_dose_sop_uids,
-            rtplan_study_uid: plan.map(|p| p.study_uid.clone()),
-            rtplan_series_uid: plan.map(|p| p.series_uid.clone()),
-            rtplan_sop_uid: plan.map(|p| p.sop_uid.clone()),
-            rtplan_sop_class_uid: plan.map(|p| p.sop_class_uid.clone()),
-            rtstruct_study_uid: ss.map(|s| s.study_uid.clone()),
-            rtstruct_series_uid: ss.map(|s| s.series_uid.clone()),
-            rtstruct_sop_uid: ss.map(|s| s.sop_uid.clone()),
-            rtstruct_sop_class_uid: ss.map(|s| s.sop_class_uid.clone()),
-            rt_image_locations: Arc::clone(images),
-        })
-    } else if let Some(plan) = &bundle.plan {
-        let ss = bundle.structure_set.as_ref();
-        Some(TreeAction::ViewRtPlan {
             pi,
-            study_uid: plan.study_uid.clone(),
-            series_uid: plan.series_uid.clone(),
-            sop_uid: plan.sop_uid.clone(),
-            sop_class_uid: plan.sop_class_uid.clone(),
-            rtstruct_study_uid: ss.map(|s| s.study_uid.clone()),
-            rtstruct_series_uid: ss.map(|s| s.series_uid.clone()),
-            rtstruct_sop_uid: ss.map(|s| s.sop_uid.clone()),
-            rtstruct_sop_class_uid: ss.map(|s| s.sop_class_uid.clone()),
-            rt_image_locations: Arc::clone(images),
-        })
+            images,
+        ))
+    } else if let Some(plan) = &bundle.plan {
+        Some(view_plan_action(bundle, plan, pi, images))
     } else {
         bundle
             .structure_set
@@ -442,6 +458,68 @@ fn view_action(bundle: &RtBundle, pi: usize, images: &Arc<RtImageLocations>) -> 
                 sop_uid: ss.sop_uid.clone(),
                 sop_class_uid: ss.sop_class_uid.clone(),
             })
+    }
+}
+
+/// View one of the bundle's doses on its own, from its node in the tree.
+fn view_dose_action(
+    bundle: &RtBundle,
+    dose: &RtDoseInfo,
+    pi: usize,
+    images: &Arc<RtImageLocations>,
+) -> TreeAction {
+    view_doses_action(bundle, dose, vec![dose.sop_uid.clone()], pi, images)
+}
+
+/// View the bundle's doses with its plan and structure set: `anchor` names the
+/// tab, `initial_dose_sop_uids` are loaded first.
+fn view_doses_action(
+    bundle: &RtBundle,
+    anchor: &RtDoseInfo,
+    initial_dose_sop_uids: Vec<String>,
+    pi: usize,
+    images: &Arc<RtImageLocations>,
+) -> TreeAction {
+    let ss = bundle.structure_set.as_ref();
+    let plan = bundle.plan.as_ref();
+    TreeAction::ViewRtDose {
+        pi,
+        study_uid: anchor.study_uid.clone(),
+        series_uid: anchor.series_uid.clone(),
+        sop_uid: anchor.sop_uid.clone(),
+        sop_class_uid: anchor.sop_class_uid.clone(),
+        initial_dose_sop_uids,
+        rtplan_study_uid: plan.map(|p| p.study_uid.clone()),
+        rtplan_series_uid: plan.map(|p| p.series_uid.clone()),
+        rtplan_sop_uid: plan.map(|p| p.sop_uid.clone()),
+        rtplan_sop_class_uid: plan.map(|p| p.sop_class_uid.clone()),
+        rtstruct_study_uid: ss.map(|s| s.study_uid.clone()),
+        rtstruct_series_uid: ss.map(|s| s.series_uid.clone()),
+        rtstruct_sop_uid: ss.map(|s| s.sop_uid.clone()),
+        rtstruct_sop_class_uid: ss.map(|s| s.sop_class_uid.clone()),
+        rt_image_locations: Arc::clone(images),
+    }
+}
+
+/// View the plan with the bundle's structure set.
+fn view_plan_action(
+    bundle: &RtBundle,
+    plan: &crate::model::RtPlanInfo,
+    pi: usize,
+    images: &Arc<RtImageLocations>,
+) -> TreeAction {
+    let ss = bundle.structure_set.as_ref();
+    TreeAction::ViewRtPlan {
+        pi,
+        study_uid: plan.study_uid.clone(),
+        series_uid: plan.series_uid.clone(),
+        sop_uid: plan.sop_uid.clone(),
+        sop_class_uid: plan.sop_class_uid.clone(),
+        rtstruct_study_uid: ss.map(|s| s.study_uid.clone()),
+        rtstruct_series_uid: ss.map(|s| s.series_uid.clone()),
+        rtstruct_sop_uid: ss.map(|s| s.sop_uid.clone()),
+        rtstruct_sop_class_uid: ss.map(|s| s.sop_class_uid.clone()),
+        rt_image_locations: Arc::clone(images),
     }
 }
 
@@ -465,7 +543,7 @@ fn open_attributes(
 }
 
 /// The bundle's date, formatted — plan date, else structure set date.
-fn bundle_date(bundle: &RtBundle) -> String {
+pub(crate) fn bundle_date(bundle: &RtBundle) -> String {
     if let Some(p) = &bundle.plan
         && !p.plan_date.trim().is_empty()
     {
@@ -792,6 +870,44 @@ impl Pending {
     }
 }
 
+/// The selected bundle as the entries see it: which one to outline, whether to
+/// scroll it into view, and where a click on an entry is reported.
+struct Selection<'a> {
+    key: Option<&'a str>,
+    scroll: bool,
+    clicked: &'a mut Option<String>,
+}
+
+impl Selection<'_> {
+    fn is(&self, bundle: &RtBundle) -> bool {
+        self.key.is_some() && bundle.key() == self.key
+    }
+
+    /// Scroll `rect` into view if it is the selected entry and a scroll was
+    /// asked for. Called before the off-screen early return, which is exactly
+    /// the case it is for.
+    fn scroll_to(&mut self, ui: &Ui, rect: Rect, bundle: &RtBundle) {
+        if self.scroll && self.is(bundle) {
+            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+            self.scroll = false;
+        }
+    }
+
+    fn click(&mut self, bundle: &RtBundle) {
+        *self.clicked = bundle.key().map(str::to_owned);
+    }
+}
+
+/// The outline of the selected entry, in the selection colour.
+fn paint_selected(ui: &Ui, rect: Rect) {
+    ui.painter().rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
+        egui::StrokeKind::Inside,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_bundle_card(
     ui: &mut Ui,
@@ -802,14 +918,22 @@ fn show_bundle_card(
     images: &Arc<RtImageLocations>,
     previews: &mut Previews<'_>,
     actions: &mut Vec<TreeAction>,
+    sel: &mut Selection<'_>,
 ) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), Sense::click());
+    sel.scroll_to(ui, rect, bundle);
     if !ui.is_rect_visible(rect) {
         return;
     }
     let hovered = resp.hovered();
     let c = card_colors(ui, hovered);
     paint_card_bg(ui, rect, hovered, &c);
+    if sel.is(bundle) {
+        paint_selected(ui, rect);
+    }
+    if resp.clicked() {
+        sel.click(bundle);
+    }
 
     let box_rect = card_box_rect(rect);
     match previews.lookup(bundle) {
@@ -941,10 +1065,9 @@ fn show_bundle_row(
     ui: &mut Ui,
     bundle: &RtBundle,
     idx: usize,
-    pending: Pending,
-    pi: Option<usize>,
-    images: &Arc<RtImageLocations>,
+    cx: &tree::TreeCx<'_>,
     actions: &mut Vec<TreeAction>,
+    sel: &mut Selection<'_>,
 ) {
     let has_all_three = bundle.is_complete();
 
@@ -957,18 +1080,23 @@ fn show_bundle_row(
         RichText::new(bundle.label.clone()).strong()
     };
 
-    let action = pi.and_then(|pi| view_action(bundle, pi, images));
+    let action = cx.pi.and_then(|pi| view_action(bundle, pi, cx.images));
 
-    let id = ui.make_persistent_id(("rt_bundle", idx));
+    // By the bundle's own identity, so its open state survives a rescan that
+    // reorders the list; the position only for a bundle with no key at all.
+    let id = match bundle.key() {
+        Some(key) => ui.make_persistent_id(("rt_bundle", key)),
+        None => ui.make_persistent_id(("rt_bundle_idx", idx)),
+    };
     let state =
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
-    state
+    let (_, header, body) = state
         .show_header(ui, |ui| {
             ui.strong(title_rich);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(action) = action
                     && ui
-                        .add_enabled(!pending.any(), egui::Button::new("View").small())
+                        .add_enabled(!cx.pending.any(), egui::Button::new("View").small())
                         .clicked()
                 {
                     actions.push(action);
@@ -979,158 +1107,18 @@ fn show_bundle_row(
                 }
             });
         })
-        .body(|ui| {
-            // ── RT Plan ───────────────────────────────────────────────────
-            if let Some(plan) = &bundle.plan {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Plan:").strong().color(ACCENT));
-                    ui.label(&plan.plan_label);
-                    if !plan.plan_name.is_empty() && plan.plan_name != plan.plan_label {
-                        ui.label(
-                            RichText::new(format!("({})", plan.plan_name))
-                                .color(GRAY)
-                                .small(),
-                        );
-                    }
-                    if let Some(beams) = tx_beams(plan) {
-                        ui.label(RichText::new(format!(", {beams}")).small().color(GRAY));
-                    }
-                    ui.label(
-                        RichText::new(format!(
-                            ", …{}",
-                            &plan.sop_uid[plan.sop_uid.len().saturating_sub(8)..]
-                        ))
-                        .monospace()
-                        .small()
-                        .color(GRAY),
-                    );
-                    if let Some(pi) = pi
-                        && ui.small_button("Open").clicked()
-                    {
-                        actions.push(open_attributes(
-                            &plan.study_uid,
-                            &plan.series_uid,
-                            &plan.sop_uid,
-                            &plan.sop_class_uid,
-                            "RTPLAN",
-                            pi,
-                        ));
-                    }
-                });
-            }
+        .body(|ui| tree::show_bundle_body(ui, bundle, cx, actions));
 
-            // ── RT Structure Set ─────────────────────────────────────────
-            if let Some(ss) = &bundle.structure_set {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Struct:").strong().color(ACCENT));
-                    ui.label(&ss.ss_label);
-                    ui.label(
-                        RichText::new(format!(", {} ROI(s)", ss.num_rois))
-                            .small()
-                            .color(GRAY),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            ", …{}",
-                            &ss.sop_uid[ss.sop_uid.len().saturating_sub(8)..]
-                        ))
-                        .monospace()
-                        .small()
-                        .color(GRAY),
-                    );
-                    if let Some(pi) = pi
-                        && ui.small_button("Open").clicked()
-                    {
-                        actions.push(open_attributes(
-                            &ss.study_uid,
-                            &ss.series_uid,
-                            &ss.sop_uid,
-                            &ss.sop_class_uid,
-                            "RTSTRUCT",
-                            pi,
-                        ));
-                    }
-                });
-            } else if bundle
-                .plan
-                .as_ref()
-                .and_then(|p| p.referenced_rtstruct_uid.as_ref())
-                .is_some()
-            {
-                if pending.structures {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(12.0));
-                        ui.label(
-                            RichText::new("Retrieving structure set…")
-                                .small()
-                                .color(GRAY),
-                        );
-                    });
-                } else {
-                    // Plan references a RTSTRUCT that wasn't found.
-                    ui.label(
-                        RichText::new("(referenced structure set not available)")
-                            .small()
-                            .italics()
-                            .color(GRAY),
-                    );
-                }
-            }
-
-            // ── RT Doses ─────────────────────────────────────────────────
-            if bundle.doses.is_empty() {
-                if pending.doses {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(12.0));
-                        ui.label(RichText::new("Retrieving doses…").small().color(GRAY));
-                    });
-                } else {
-                    ui.label(RichText::new("No RT Dose").small().italics().color(GRAY));
-                }
-            } else {
-                for dose in &bundle.doses {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Dose:").strong().color(ACCENT));
-                        let display = if !dose.dose_comment.is_empty() {
-                            dose.dose_comment.clone()
-                        } else if !dose.dose_type.is_empty() {
-                            dose.dose_type.clone()
-                        } else {
-                            "—".to_owned()
-                        };
-                        ui.label(display);
-                        if !dose.dose_summation_type.is_empty() {
-                            ui.label(
-                                RichText::new(format!(", {}", dose.dose_summation_type))
-                                    .small()
-                                    .color(GRAY),
-                            );
-                        }
-                        ui.label(
-                            RichText::new(format!(
-                                "│ …{}",
-                                &dose.sop_uid[dose.sop_uid.len().saturating_sub(8)..]
-                            ))
-                            .monospace()
-                            .small()
-                            .color(GRAY),
-                        );
-                        if let Some(pi) = pi
-                            && ui.small_button("Open").clicked()
-                        {
-                            actions.push(open_attributes(
-                                &dose.study_uid,
-                                &dose.series_uid,
-                                &dose.sop_uid,
-                                &dose.sop_class_uid,
-                                "RTDOSE",
-                                pi,
-                            ));
-                        }
-                    });
-                }
-            }
-        });
+    // The whole entry — header plus open body — is what is outlined and
+    // scrolled to. A row is not itself a way to select: a click area over the
+    // header would sit on top of its View button and the collapse toggle.
+    let rect = body.map_or(header.response.rect, |b| {
+        header.response.rect.union(b.response.rect)
+    });
+    sel.scroll_to(ui, rect, bundle);
+    if sel.is(bundle) {
+        paint_selected(ui, rect.expand(2.0));
+    }
 }
 
 /// "3 Tx beams": the beams the fraction groups deliver. `None` when the plan
