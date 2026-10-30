@@ -1,19 +1,23 @@
 //! The body of a ☰ bundle row: the bundle as a tree (plan-72).
 //!
 //! ```text
-//! Dose          summation · type · comment │ grid · units
-//! Plan          label (name) · date · 28 fx · 7 Tx beams
+//! RT Dose
+//!   summation · type · comment │ grid · units
+//! RT Plan
+//!   label (name) · date · 28 fx · 7 Tx beams
 //!   Dose References (n)   → ROI links into the structure set
 //!   Beams (n)
-//! Structures    label · n ROIs · date
+//! RT Structure Set
+//!   label · n ROIs · date
 //!   ROIs by type, marked with the dose references that name them
 //! ```
 //!
-//! The dose node comes from the sweep and is always there. The Plan and
-//! Structures branches show what is *inside* those objects, which the sweep's
-//! background pass collects ([`RtBundleState::details`]); a branch unfolds
-//! only once its detail is in. Pure view: it reads the bundle and pushes
-//! `TreeAction`s; nothing here asks for data.
+//! Every top-level node is the object kind alone and unfolds to what the
+//! bundle holds of it. The dose line comes from the sweep and is always there.
+//! The plan and structure set nodes also show what is *inside* those objects,
+//! which the sweep's background pass collects ([`RtBundleState::details`]);
+//! until it is in, their summary line stands alone. Pure view: it reads the
+//! bundle and pushes `TreeAction`s; nothing here asks for data.
 //!
 //! Every node id is built from the bundle's key and the object's SOP UID, never
 //! from a position, so what is unfolded survives a rescan that reorders the
@@ -107,7 +111,7 @@ pub(super) fn show_bundle_body(
     actions: &mut Vec<TreeAction>,
 ) {
     let ids = Ids::new(bundle);
-    dose_section(ui, bundle, cx, actions);
+    dose_section(ui, bundle, cx, ids, actions);
     if let Some(plan) = &bundle.plan {
         plan_branch(ui, bundle, plan, cx, ids, actions);
     }
@@ -127,42 +131,38 @@ fn weak(text: impl Into<String>) -> RichText {
     RichText::new(text).small().color(GRAY)
 }
 
-/// A branch whose contents may not be in yet. With `ready`, a collapsing node
-/// (closed by default); without, the same header greyed out where the toggle
-/// would be, with a spinner while the detail may still arrive.
-fn detail_branch(
+/// A top-level node: the object kind alone, unfolding to what the bundle holds
+/// of it. `pending` puts a spinner beside the kind while something below may
+/// still arrive.
+fn top_branch(
     ui: &mut Ui,
     id: Id,
-    ready: bool,
+    default_open: bool,
+    kind: &str,
     pending: bool,
-    header: impl FnOnce(&mut Ui),
     body: impl FnOnce(&mut Ui),
 ) {
-    if ready {
-        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
-            .show_header(ui, header)
-            .body(body);
-        return;
-    }
-    let resp = ui
-        .horizontal(|ui| {
-            // Where the toggle sits on a ready branch, so headers line up.
-            ui.add_space(ui.spacing().icon_width + ui.spacing().item_spacing.x);
-            ui.scope(|ui| {
-                ui.disable();
-                header(ui);
-            });
+    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, default_open)
+        .show_header(ui, |ui| {
+            kind_label(ui, kind);
             if pending {
                 ui.add(egui::Spinner::new().size(10.0));
                 ui.ctx().request_repaint();
             }
         })
-        .response;
-    resp.on_hover_text(if pending {
-        "Details are being fetched in the background"
-    } else {
-        "Details could not be read — press ↻ to retry"
-    });
+        .body(body);
+}
+
+/// Where an object's inside would go while its detail is not in.
+fn detail_missing(ui: &mut Ui, pending: bool) {
+    ui.label(
+        weak(if pending {
+            "Details are being fetched in the background…"
+        } else {
+            "Details could not be read — press ↻ to retry"
+        })
+        .italics(),
+    );
 }
 
 /// A sub-branch that is always ready, open by default.
@@ -191,24 +191,33 @@ fn node_menu(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 // Dose
 // ---------------------------------------------------------------------------
 
-fn dose_section(ui: &mut Ui, bundle: &RtBundle, cx: &TreeCx<'_>, actions: &mut Vec<TreeAction>) {
+fn dose_section(
+    ui: &mut Ui,
+    bundle: &RtBundle,
+    cx: &TreeCx<'_>,
+    ids: Ids,
+    actions: &mut Vec<TreeAction>,
+) {
+    let retrieving = bundle.doses.is_empty() && cx.pending.doses;
+    top_branch(ui, ids.node("dose", ""), true, "RT Dose", retrieving, |ui| {
+        dose_body(ui, bundle, cx, actions);
+    });
+}
+
+fn dose_body(ui: &mut Ui, bundle: &RtBundle, cx: &TreeCx<'_>, actions: &mut Vec<TreeAction>) {
     if bundle.doses.is_empty() {
-        ui.horizontal(|ui| {
-            kind_label(ui, "Dose");
-            if cx.pending.doses {
-                ui.add(egui::Spinner::new().size(12.0));
-                ui.label(weak("Retrieving doses…"));
-            } else {
-                ui.label(weak("No RT Dose").italics());
-            }
-        });
+        let text = if cx.pending.doses {
+            "Retrieving doses…"
+        } else {
+            "No RT Dose"
+        };
+        ui.label(weak(text).italics());
         return;
     }
     let plan_detail = bundle
         .plan
         .as_ref()
         .and_then(|p| cx.plan_detail(&p.sop_uid));
-    let anchor = initial_dose_selection(&bundle.doses).0.sop_uid.as_str();
 
     if bundle.doses.len() == 1 {
         dose_line(
@@ -223,32 +232,28 @@ fn dose_section(ui: &mut Ui, bundle: &RtBundle, cx: &TreeCx<'_>, actions: &mut V
         return;
     }
 
-    // PLAN-family doses first, then the rest, each group in assembly order.
-    let mut order: Vec<&RtDoseInfo> = bundle.doses.iter().collect();
-    order.sort_by_key(|d| !d.is_plan_family());
+    let anchor = initial_dose_selection(&bundle.doses).0.sop_uid.as_str();
     let beam_doses = bundle
         .doses
         .iter()
         .filter(|d| d.referenced_beam_number.is_some())
         .count();
-    sub_branch(
-        ui,
-        Ids::new(bundle).node("doses", ""),
-        |ui| {
-            kind_label(ui, &format!("Doses ({})", bundle.doses.len()));
-            if let Some(note) = topology_note(&bundle.doses) {
-                ui.label(weak(note));
-            }
-            if beam_doses > 0 {
-                ui.label(weak(format!("· {beam_doses} beam dose(s)")));
-            }
-        },
-        |ui| {
-            for d in order {
-                dose_line(ui, bundle, d, d.sop_uid == anchor, plan_detail, cx, actions);
-            }
-        },
-    );
+    let mut summary = format!("{} doses", bundle.doses.len());
+    if let Some(note) = topology_note(&bundle.doses) {
+        summary.push(' ');
+        summary.push_str(note);
+    }
+    if beam_doses > 0 {
+        summary.push_str(&format!(" · {beam_doses} beam dose(s)"));
+    }
+    ui.label(weak(summary));
+
+    // PLAN-family doses first, then the rest, each group in assembly order.
+    let mut order: Vec<&RtDoseInfo> = bundle.doses.iter().collect();
+    order.sort_by_key(|d| !d.is_plan_family());
+    for d in order {
+        dose_line(ui, bundle, d, d.sop_uid == anchor, plan_detail, cx, actions);
+    }
 }
 
 /// What the PLAN doses' layout means for viewing them, when there are several.
@@ -271,13 +276,14 @@ fn dose_line(
 ) {
     let resp = ui
         .horizontal_wrapped(|ui| {
-            if bundle.doses.len() == 1 {
-                kind_label(ui, "Dose");
-            } else if is_anchor {
-                ui.label(RichText::new("●").color(ACCENT))
-                    .on_hover_text("Loaded first when the bundle is viewed");
-            } else {
-                ui.label(RichText::new("○").color(GRAY));
+            // With one dose there is no choice to mark.
+            if bundle.doses.len() > 1 {
+                if is_anchor {
+                    ui.label(RichText::new("●").color(ACCENT))
+                        .on_hover_text("Loaded first when the bundle is viewed");
+                } else {
+                    ui.label(RichText::new("○").color(GRAY));
+                }
             }
             ui.label(dose_title(dose, plan));
             let grid = grid_text(dose);
@@ -401,35 +407,39 @@ fn plan_branch(
     // A structure set detail may still arrive: ROI links wait for it.
     let ss_pending = bundle.structure_set.is_some() && ss_detail.is_none() && cx.details_pending;
 
-    detail_branch(
+    let fetching = detail.is_none() && cx.details_pending;
+    top_branch(
         ui,
         ids.node("plan", &plan.sop_uid),
-        detail.is_some(),
-        cx.details_pending,
+        false,
+        "RT Plan",
+        fetching,
         |ui| {
-            kind_label(ui, "Plan");
-            ui.label(super::plan_names(plan));
-            let date = crate::dicomhelper::datetime::format_dicom_datetime(
-                &plan.plan_date,
-                &plan.plan_time,
-            );
-            if !date.is_empty() {
-                ui.label(weak(format!("· {date}")));
-            }
-            match detail {
-                Some(d) => {
-                    ui.label(weak(format!("· {}", plan_line(d))));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(super::plan_names(plan));
+                let date = crate::dicomhelper::datetime::format_dicom_datetime(
+                    &plan.plan_date,
+                    &plan.plan_time,
+                );
+                if !date.is_empty() {
+                    ui.label(weak(format!("· {date}")));
                 }
-                None => {
-                    if let Some(beams) = super::tx_beams(plan) {
-                        ui.label(weak(format!("· {beams}")));
+                match detail {
+                    Some(d) => {
+                        ui.label(weak(format!("· {}", plan_line(d))));
+                    }
+                    None => {
+                        if let Some(beams) = super::tx_beams(plan) {
+                            ui.label(weak(format!("· {beams}")));
+                        }
                     }
                 }
-            }
-            node_menu(ui, |ui| plan_menu(ui, bundle, plan, cx, actions));
-        },
-        |ui| {
-            let Some(d) = detail else { return };
+                node_menu(ui, |ui| plan_menu(ui, bundle, plan, cx, actions));
+            });
+            let Some(d) = detail else {
+                detail_missing(ui, cx.details_pending);
+                return;
+            };
             if !d.description.is_empty() {
                 ui.label(weak(&d.description).italics());
             }
@@ -529,9 +539,9 @@ fn dose_ref_line(
                 ui.label(weak("→"));
                 swatch(ui, roi.color);
                 let text = if roi.interpreted_type.is_empty() {
-                    format!("ROI {} {}", roi.number, roi.name)
+                    format!("ROI {} - {}", roi.number, roi.name)
                 } else {
-                    format!("ROI {} {} [{}]", roi.number, roi.name, roi.interpreted_type)
+                    format!("ROI {} - {} [{}]", roi.number, roi.name, roi.interpreted_type)
                 };
                 if ui.link(text).on_hover_text("Show in Structures").clicked() {
                     focus_roi(ui, bundle, ss, roi, ids);
@@ -627,7 +637,7 @@ fn beam_line(ui: &mut Ui, b: &BeamSummary) {
             if b.is_setup() {
                 ui.disable();
             }
-            ui.label(RichText::new(b.number.to_string()).monospace().color(GRAY));
+            number_label(ui, b.number);
             ui.label(if b.name.is_empty() {
                 "—"
             } else {
@@ -711,15 +721,21 @@ fn structures_section(
             .and_then(|p| p.referenced_rtstruct_uid.as_ref())
             .is_some()
         {
-            ui.horizontal(|ui| {
-                kind_label(ui, "Structures");
-                if cx.pending.structures {
-                    ui.add(egui::Spinner::new().size(12.0));
-                    ui.label(weak("Retrieving structure set…"));
-                } else {
-                    ui.label(weak("(referenced structure set not available)").italics());
-                }
-            });
+            top_branch(
+                ui,
+                ids.node("ss", ""),
+                false,
+                "RT Structure Set",
+                cx.pending.structures,
+                |ui| {
+                    let text = if cx.pending.structures {
+                        "Retrieving structure set…"
+                    } else {
+                        "Referenced structure set not available"
+                    };
+                    ui.label(weak(text).italics());
+                },
+            );
         }
         return;
     };
@@ -729,27 +745,31 @@ fn structures_section(
         .as_ref()
         .and_then(|p| cx.plan_detail(&p.sop_uid));
 
-    detail_branch(
+    let fetching = detail.is_none() && cx.details_pending;
+    top_branch(
         ui,
         ids.node("ss", &ss.sop_uid),
-        detail.is_some(),
-        cx.details_pending,
+        false,
+        "RT Structure Set",
+        fetching,
         |ui| {
-            kind_label(ui, "Structures");
-            if !ss.ss_label.is_empty() {
-                ui.label(&ss.ss_label);
-            }
-            let n = detail.map_or(ss.num_rois, |d| d.rois.len());
-            ui.label(weak(format!("· {n} ROI{}", if n == 1 { "" } else { "s" })));
-            let date =
-                crate::dicomhelper::datetime::format_dicom_datetime(&ss.ss_date, &ss.ss_time);
-            if !date.is_empty() {
-                ui.label(weak(format!("· {date}")));
-            }
-            node_menu(ui, |ui| structures_menu(ui, ss, cx, actions));
-        },
-        |ui| {
-            let Some(d) = detail else { return };
+            ui.horizontal_wrapped(|ui| {
+                if !ss.ss_label.is_empty() {
+                    ui.label(&ss.ss_label);
+                }
+                let n = detail.map_or(ss.num_rois, |d| d.rois.len());
+                ui.label(weak(format!("· {n} ROI{}", if n == 1 { "" } else { "s" })));
+                let date =
+                    crate::dicomhelper::datetime::format_dicom_datetime(&ss.ss_date, &ss.ss_time);
+                if !date.is_empty() {
+                    ui.label(weak(format!("· {date}")));
+                }
+                node_menu(ui, |ui| structures_menu(ui, ss, cx, actions));
+            });
+            let Some(d) = detail else {
+                detail_missing(ui, cx.details_pending);
+                return;
+            };
             roi_list(ui, ss, d, plan_detail, ids);
         },
     );
@@ -846,13 +866,10 @@ fn roi_line(
 ) {
     let inner = ui.horizontal(|ui| {
         swatch(ui, roi.color);
-        ui.label(
-            RichText::new(roi.number.to_string())
-                .monospace()
-                .color(GRAY),
-        );
+        number_label(ui, roi.number);
         ui.label(&roi.name);
         if !roi.interpreted_type.is_empty() {
+            ui.add_space(8.0);
             ui.label(weak(&roi.interpreted_type));
         }
         if let Some(refs) = marks.get(&roi.number) {
@@ -898,6 +915,11 @@ fn roi_mark(refs: &[&DoseRefSummary]) -> String {
         })
         .collect();
     format!("◂ {}", parts.join(", "))
+}
+
+/// A beam's or ROI's number ahead of its name, set off by a dash: `3 -`.
+fn number_label(ui: &mut Ui, number: i32) {
+    ui.label(RichText::new(format!("{number} -")).monospace().color(GRAY));
 }
 
 /// A small square in the ROI's display colour; an outline when it has none.
