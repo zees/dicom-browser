@@ -44,28 +44,14 @@ Useful SOP Class UIDs: RTSTRUCT `…481.3`, RTPLAN `…481.5`, RTDOSE `…481.2`
 RTIMAGE `…481.1`, SEG `…66.4`, spatial REG `…66.1`, deformable REG `…66.3`,
 KOS `…88.59` (all prefixed `1.2.840.10008.5.1.4.1.1.`).
 
-## Per-machine dataset catalogue
+## Per-machine dataset catalogue (local only)
 
-Machine-specific — verify with the queries above before relying on an entry;
-add a section for each machine as datasets are discovered.
+Known datasets per machine — patient names, data roots, connection names —
+live in `datasets.local.md` next to this file. It is **gitignored**
+(`.claude/**/*.local.md`) and must stay that way: this repository is pushed to
+a shared remote, and patient names or local paths of clinical data never go into tracked files
+(skills, plans, docs, code comments). Read it if present; verify entries with
+the queries above before relying on them; add new datasets there.
 
-### Windows work machine (as of 2026-07)
-
-Main data root: **ProxyStorage** connection → `C:/PatientData/DICOM/DICOMProxyStorage/Default`
-
-| Scenario | Patient | Notes |
-|---|---|---|
-| Multi-source KOS (SEG + RTSTRUCT) | `TPPC22A01VA^Varian Aria` | several `KO ClinicalBaselines` instances, each → 1 RTSTRUCT + 1 SEG series ("Objects") |
-| Multi-source KOS (SEG + RTSTRUCT) | `MMRO22A10BR_1^Brainlab AG` | same shape |
-| Full RT study (CT/RTSTRUCT/RTPLAN/RTDOSE/RTIMAGE + KO) | `kwirIInOpdkjAREB` | |
-| CT + RTSTRUCT + KO | `DEMO_BL_DIBH` | also has a SEG+KO study |
-| MR + SEG + REG + KO | `Multiple Brain Mets SRS_ThreeMetastases` | CT study with RTPLAN/RTDOSE/RTSTRUCT too — **its indexed files are gone** (indexed from a `dicom-browser-zip-*` temp extraction); re-import the zip to use it. Second study: a baseline with a standard `ThreeMetsPlan` trio *and* a dose PM + 14 SEGs |
-| Dose baseline (plan-73): `KO ClinicalBaselines` → dose Parametric Map (`RT`, `RTDoseVolume`, Content Label `RTPLAN_DOSE`) + DVH cutouts + SEGs in another FoR + REG | `DEMO^Multiple Brainmets SRS` | connection `MBMDualLayerWithJaws`; one baseline, 1 `RTPLAN_DOSE` + 21 `DVH_DOSEVOLUME`, 20 SEGs on the MR, dose on the planning CT |
-| Dose baselines, retreatment (`LABEL` doses of earlier treatments, many FoRs) | `Duesseldorf` | `C:\tmp\Duesseldorf_Retreatment`: 34 baselines, 93 dose PMs |
-| Dose baselines | `MMRO22A10BR^Brainlab AG` | OneDrive `HDSSTestData`: 42 dose PMs |
-| Opt-in test file for `PM_DOSE_TEST_FILE` | any `RTPLAN_DOSE` Parametric Map of the patients above | |
-
-### Linux home machine
-
-(not yet catalogued — note: `/mnt/data/dcm/` holds the fixtures the
-`ko_ref_tests::ko_real_file_refs` test expects)
+Plans and other tracked docs refer to datasets only by the alias column of
+that file (e.g. "dataset A"), never by patient name or path.

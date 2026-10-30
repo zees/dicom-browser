@@ -27,17 +27,18 @@ Out of scope: interpreting any private object; the `DVH_DOSEVOLUME` cutouts
 
 ### The data
 
-`Multiple Brain Mets SRS_ThreeMetastases` is in the filesystem index, but its
-files are gone: they were indexed from a `dicom-browser-zip-*` temp extraction
-that no longer exists. What the index still holds (references, series) was
-evaluated; headers were read from three datasets with the same shape that are
-on disk:
+Datasets are named by their alias in the local, untracked catalogue
+(`.claude/skills/find-test-data/datasets.local.md`). Dataset D is in the
+filesystem index, but its files are gone: they were indexed from a
+`dicom-browser-zip-*` temp extraction that no longer exists. What the index
+still holds (references, series) was evaluated; headers were read from three
+datasets with the same shape that are on disk:
 
-| Patient (index) | Location | Notes |
-|---|---|---|
-| `DEMO^Multiple Brainmets SRS` | connection `MBMDualLayerWithJaws` | one baseline, 1 `RTPLAN_DOSE` + 21 `DVH_DOSEVOLUME`, 20 SEGs on MR |
-| `Duesseldorf` | `C:\tmp\Duesseldorf_Retreatment` | retreatment: 34 baselines, 93 dose PMs, many FoRs |
-| `MMRO22A10BR^Brainlab AG` | OneDrive `HDSSTestData` | 42 dose PMs |
+| Dataset | Notes |
+|---|---|
+| A | one baseline, 1 `RTPLAN_DOSE` + 21 `DVH_DOSEVOLUME`, 20 SEGs on MR |
+| B | retreatment: 34 baselines, 93 dose PMs, many FoRs |
+| C | 42 dose PMs |
 
 Across the whole index, **only `ClinicalBaselines` KOS reference Parametric
 Maps** (33 KOS, 9 patients). Detection can be content-based (“a KOS that
@@ -68,7 +69,7 @@ Read from the files (all three datasets):
     SEG** (e.g. the MR), i.e. already resampled through the registration. They
     exist for the vendor's DVH accuracy. We resample internally, so they are
     ignored — and must never be taken for the plan dose;
-  - `LABEL` — in the Duesseldorf retreatment the doses of *earlier* treatments
+  - `LABEL` — in the retreatment (dataset B) the doses of *earlier* treatments
     ("Doses of Previous Treatments"), each in its own planning CT's FoR, and
     referenced by later baselines. They are real doses, not cutouts.
 
@@ -80,25 +81,24 @@ Read from the files (all three datasets):
   REGs (`Image Fusions`, spatial), 1–9 nested "3-D Scans" KOS (the image sets),
   sometimes an **earlier** `ClinicalBaselines` KOS (which holds e.g. the CT's
   body SEG — `TissueModels`), and ~10–20 private `RT` objects.
-- Versions: the same baseline may be stored more than once (Brain Mets: two
+- Versions: the same baseline may be stored more than once (dataset D: two
   instances of series 17, identical references); a later plan's baseline may
   reference earlier ones.
-- Mixed case: Brain Mets' second study has a baseline that references a
+- Mixed case: dataset D's second study has a baseline that references a
   **standard** RTPLAN + RTSTRUCT + RTDOSE (`ThreeMetsPlan`) *and* a dose PM
   and 14 SEGs.
 
 ### Frames of reference — the core difficulty
 
-DEMO^Multiple Brainmets SRS:
+Dataset A:
 
 | FoR | Holds |
 |---|---|
-| `…687.294952.2` | planning CT; **the `RTPLAN_DOSE`**; 1 SEG (body, nested baseline) |
-| `…687.652988.2` | MR `tra KM`; **all 20 target/OAR SEGs**; the DVH cutouts; REG |
-| `…688.962119.2` | MR T2 / FLAIR; REG |
+| 1 | planning CT; **the `RTPLAN_DOSE`**; 1 SEG (body, nested baseline) |
+| 2 | contrast MR; **all 20 target/OAR SEGs**; the DVH cutouts; REG |
+| 3 | MR T2 / FLAIR; REG |
 
-Duesseldorf baseline `_390`: dose on `CT_Planung1_1mm` FoR, SEGs on two MR
-FoRs. So **structures and dose are in different frames as the normal case**,
+A dataset B baseline: dose on the planning CT's FoR, SEGs on two MR FoRs. So **structures and dose are in different frames as the normal case**,
 linked by the spatial REG the KOS references.
 
 ### What exists today, and what is wrong
@@ -336,12 +336,11 @@ Synthetic, machine-independent:
 
 ## Manual test checklist (user)
 
-Datasets: connection `MBMDualLayerWithJaws` (`DEMO^Multiple Brainmets SRS`),
-`C:\tmp\Duesseldorf_Retreatment`, `MMRO22A10BR^Brainlab AG`. Re-import the
-`Multiple Brain Mets SRS_ThreeMetastases` zip to test that patient — its
-indexed files no longer exist.
+Datasets A, B, C, D, E of the local catalogue
+(`.claude/skills/find-test-data/datasets.local.md`). Re-import D's zip to
+test it — its indexed files no longer exist.
 
-1. DEMO: Patient Overview → RT Bundles lists one "Clinical Baseline" bundle,
+1. A: Patient Overview → RT Bundles lists one "Clinical Baseline" bundle,
    badge "Baseline", no "✓". The tree shows the dose (RTPLAN_DOSE,
    278×240×269-ish, Gy), 21 DVH volumes greyed, 20+1 structures.
 2. View: canvas is the CT; the dose wash sits on the CT where the targets
@@ -353,15 +352,15 @@ indexed files no longer exist.
    legend is in Gy.
 5. Generic KOS viewer (tree → View on the ClinicalBaselines KO): same
    placement, no PM series offered as background.
-6. Brain Mets (after re-import), second study: the standard `ThreeMetsPlan`
+6. D (after re-import), second study: the standard `ThreeMetsPlan`
    bundle is unchanged (RTSTRUCT + RT Dose, no SEGs, no PM dose), and a
    separate "Clinical Baseline" bundle shows the PM dose and the 14 SEGs.
    First study: its two identical baselines give one bundle.
-7. Duesseldorf: several baselines appear, only the newest of each; a baseline
+7. B: several baselines appear, only the newest of each; a baseline
    whose structures are in an unregistered FoR shows the warning instead of
    misplaced structures. The retreatment baseline lists the previous-treatment
    (`LABEL`) doses in the dose selection.
-8. A patient without PMs (e.g. `kwirIInOpdkjAREB`): bundle list unchanged, no
+8. A patient without PMs (e.g. dataset E): bundle list unchanged, no
    extra retrieval in the log.
 9. Re-open the overview: bundles come from the cache instantly (no PM header
    re-read in the log); Rescan re-reads them.

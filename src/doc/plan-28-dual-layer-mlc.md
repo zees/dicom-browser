@@ -101,9 +101,8 @@ Two encodings must be supported:
 Two real files, one per encoding. Everything in §3 and §5 below is read off these
 rather than inferred from attribute names.
 
-**Vendor encoding** — Varian ARIA, machine `HAL1_2239`, three plans under the
-`Halcyon, Schulung (HAL1_Schulung)` filesystem connection (`RP_Prostata_1.dcm`,
-`RP_Mamma links_2.dcm`, `RP_Test_Test_2I.dcm`). Not in the index at the time of
+**Vendor encoding** — Varian ARIA, three Halcyon plans of local dataset H
+(`.claude/skills/find-test-data/datasets.local.md`). Not in the index at the time of
 writing — the index held 27 RT Plans, none dual-layer.
 
 **Standard encoding** — `HalcyonConverted.dcm`, machine `NUNIT_StackedMLC`, one
@@ -158,7 +157,7 @@ leaf boundaries**, silently. It is worse than a half-pitch offset, because the p
 count is taken from the *definition*: `pairs` computes as 28 from `MLCX1`'s 29
 boundaries, but `MLCX2`'s bank B starts at index 29, so `positions[i + 28]` reads
 bank A's last leaf for `i = 0` and is **off by one leaf for every pair after
-that**. Measured on `RP_Prostata_1.dcm`, beam 1, control point 45:
+that**. Measured on one of dataset H's plans, beam 1, control point 45:
 
 ```text
                 y-extent            bank A   bank B    opening
@@ -685,7 +684,7 @@ Beyond the parsing fixtures, in `fluence.rs`'s existing style:
 
 Per the repo protocol, GUI changes are verified by the user.
 
-**On a dual-layer plan** (`Halcyon, Schulung` for the vendor encoding, or
+**On a dual-layer plan** (local dataset H for the vendor encoding, or
 `HalcyonConverted.dcm` opened directly for the enhanced one) — MLC Viewer:
 
 1. Header row 1 reads `MLC  X1+X2 (vendor)` or `… (enhanced)`; hovering it names
@@ -739,7 +738,7 @@ Per the repo protocol, GUI changes are verified by the user.
 Settled 2026-08-06:
 
 - **Q1 — test data.** Both encodings available; see §0. The vendor files are not
-  in the filesystem index, so phase 1's manual test needs the `Halcyon, Schulung`
+  in the filesystem index, so phase 1's manual test needs dataset H's
   connection added or the files opened directly.
 - **Q2 — enhanced-encoding semantics.** Settled empirically, and both risks came
   out benign: positions are **bank-major** and **already isocentre-projected**, so
