@@ -427,12 +427,14 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
         .and_then(|e| e.to_float64().ok())
         .map(|v| v as f32)
         .unwrap_or(1.0);
+    // A magnitude: some scanners write a negative spacing (see series_worker).
     let dz = obj
         .element_opt(Tag(0x0018, 0x0088))
         .ok()
         .flatten()
         .and_then(|e| e.to_float64().ok())
-        .map(|v| v as f32)
+        .map(|v| v.abs() as f32)
+        .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(slice_thickness);
 
     // Decode pixel data.

@@ -989,10 +989,13 @@ fn parse_sampling_geometry_from_item(item_with_seq: &InMemDicomObject) -> Option
             ))
         });
 
+    // A magnitude: some scanners write a negative spacing.
     let slice_spacing = item
         .element(TAG_SPACING_BETWEEN_SLICES)
         .ok()
         .and_then(|e| e.to_float32().ok())
+        .map(f32::abs)
+        .filter(|v| v.is_finite() && *v > 0.0)
         .or_else(|| {
             item.element(TAG_SLICE_THICKNESS)
                 .ok()

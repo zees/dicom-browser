@@ -48,10 +48,11 @@ pub fn plane_orientation(item: &InMemDicomObject) -> Option<[f32; 6]> {
 pub fn pixel_measures(item: &InMemDicomObject) -> Option<(f32, f32, Option<f32>)> {
     let seq = seq_item0(item, TAG_PIXEL_MEASURES_SEQ)?;
     let v = numbers(seq, TAG_PIXEL_SPACING)?;
+    // A magnitude: some scanners write a negative spacing.
     let slice = numbers(seq, TAG_SPACING_BETWEEN_SLICES)
         .or_else(|| numbers(seq, TAG_SLICE_THICKNESS))
         .and_then(|v| v.first().copied())
-        .map(|v| v as f32);
+        .map(|v| v.abs() as f32);
     Some((*v.first()? as f32, *v.get(1)? as f32, slice))
 }
 
