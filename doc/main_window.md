@@ -277,7 +277,7 @@ Double-clicking any attribute row in the attribute viewer opens a dialog showing
 
 ### Hex Pane
 
-The **🔢 Hex** button at the end of the search bar of an instance view opens a pane below the attribute tree showing the **whole instance** byte by byte: offset, 16 bytes in hex, and their ASCII. It is off by default, per tab, and can be resized by dragging its top edge.
+The **🔢 Hex** button at the end of the search bar of an instance view opens a pane below the attribute tree showing the **whole instance** byte by byte: offset, 16 bytes in hex, and their ASCII. It is off by default, per tab, and can be resized by dragging its top edge. While it is open, an RT Plan's Beam Overview and an RT Structure Set's ROI Overview are hidden; closing the pane brings them back.
 
 - **Tree → hex.** Selecting a row selects that element's bytes and scrolls to its first byte; selecting several rows selects from the first element's start to the last element's end.
 - **Hex → tree.** Clicking a byte selects the row of the element it belongs to, expanding the sequences above it. The byte selection stays as clicked. Bytes of the file meta group, the preamble and `DICM` have no tree row.

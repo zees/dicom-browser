@@ -274,9 +274,14 @@ impl AttributeEditorDialog {
         }
     }
 
+    /// Whether the pane is shown below the tree.
+    pub(super) fn hex_pane_visible(&self) -> bool {
+        self.hex_pane.open && self.hex_pane.has_bytes()
+    }
+
     /// The pane as the bottom-most panel, when open.
     pub(super) fn show_hex_pane(&mut self, ui: &mut egui::Ui) {
-        if !self.hex_pane.open || !self.hex_pane.has_bytes() {
+        if !self.hex_pane_visible() {
             return;
         }
         let default = (ui.available_height() * 0.4).max(160.0);

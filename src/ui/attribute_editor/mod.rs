@@ -219,7 +219,9 @@ impl AttributeEditorDialog {
         // The hex pane is the bottom-most panel: added first, it is outermost.
         self.show_hex_pane(ui);
         let mut open_mlc = None;
-        if self.has_rt_content() {
+        // The Beam / ROI Overview gives way to the hex pane: both below the
+        // tree would leave it too little room.
+        if !self.hex_pane_visible() && self.has_rt_content() {
             egui::Panel::bottom("rt_summary_inline")
                 .resizable(true)
                 .min_size(80.0)
