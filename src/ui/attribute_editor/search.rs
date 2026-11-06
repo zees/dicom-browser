@@ -141,6 +141,7 @@ impl AttributeEditorDialog {
                     );
                 }
             }
+            self.show_hex_toggle(ui);
         });
         if text_changed {
             self.rebuild_search();

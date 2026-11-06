@@ -105,6 +105,12 @@ pub(super) enum WriteJob {
         meta: EntryMeta,
         tmp: PathBuf,
     },
+    /// The bytes an archive delivered, stored exactly as they are.
+    Bytes {
+        archive_key: String,
+        meta: EntryMeta,
+        bytes: bytes::Bytes,
+    },
     /// Answer once every job queued before it is done (tests).
     #[cfg(test)]
     Flush(mpsc::Sender<()>),
@@ -129,6 +135,30 @@ impl InstanceCache {
             archive_key: archive_key.to_owned(),
             meta,
             obj: Box::new(obj.clone()),
+        });
+    }
+
+    /// Queue the bytes a **complete** object arrived as (plan-74), stored as
+    /// they are instead of re-encoding `obj` — byte-exact, and no encode on
+    /// the writer thread. `obj` only checks the identity, as for
+    /// [`store_object`](Self::store_object).
+    pub(crate) fn store_bytes(
+        &self,
+        archive_key: &str,
+        meta: EntryMeta,
+        obj: &DefaultDicomObject,
+        bytes: bytes::Bytes,
+    ) {
+        if !self.accepts(archive_key) {
+            return;
+        }
+        let Some(meta) = meta.reconcile_with(obj) else {
+            return;
+        };
+        self.enqueue(WriteJob::Bytes {
+            archive_key: archive_key.to_owned(),
+            meta,
+            bytes,
         });
     }
 
@@ -196,6 +226,7 @@ impl InstanceCache {
 
     /// Store one job's file and index it. Runs on the writer thread.
     fn commit(&self, conn: &mut Option<Connection>, job: WriteJob) {
+        let mut as_received = false;
         let (archive_key, meta, tmp) = match job {
             WriteJob::Object {
                 archive_key,
@@ -220,13 +251,33 @@ impl InstanceCache {
                 meta,
                 tmp,
             } => (archive_key, meta, tmp),
+            WriteJob::Bytes {
+                archive_key,
+                meta,
+                bytes,
+            } => {
+                if !self.accepts(&archive_key) {
+                    return;
+                }
+                let tmp = self.tmp_dir().join(format!("{}.dcm", uuid::Uuid::new_v4()));
+                if let Err(e) = std::fs::create_dir_all(self.tmp_dir()) {
+                    return soft_fail("create tmp dir", e);
+                }
+                if let Err(e) = std::fs::write(&tmp, &bytes) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return soft_fail("write bytes", e);
+                }
+                as_received = true;
+                (archive_key, meta, tmp)
+            }
             #[cfg(test)]
             WriteJob::Flush(done) => {
                 let _ = done.send(());
                 return;
             }
         };
-        let kept = self.accepts(&archive_key) && self.commit_file(conn, &archive_key, meta, &tmp);
+        let kept = self.accepts(&archive_key)
+            && self.commit_file(conn, &archive_key, meta, &tmp, as_received);
         if !kept {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -240,6 +291,7 @@ impl InstanceCache {
         archive_key: &str,
         meta: EntryMeta,
         tmp: &Path,
+        as_received: bool,
     ) -> bool {
         let meta = if meta.is_complete() {
             meta
@@ -295,8 +347,8 @@ impl InstanceCache {
         let res = db.execute(
             "INSERT OR REPLACE INTO instance (
                 archive_key, sop_uid, study_uid, series_uid, sop_class_uid,
-                blob, bytes, stored_at, last_access, gen
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
+                blob, bytes, stored_at, last_access, gen, as_received
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10)",
             rusqlite::params![
                 archive_key,
                 meta.sop_uid,
@@ -307,6 +359,7 @@ impl InstanceCache {
                 bytes as i64,
                 now,
                 INSTANCE_CACHE_GEN,
+                i64::from(as_received),
             ],
         );
         if let Err(e) = res {

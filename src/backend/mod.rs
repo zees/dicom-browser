@@ -45,6 +45,7 @@ use crate::backend::edit::EditableStore;
 use crate::backend::references::ReferenceQueryable;
 use crate::backend::watch::{ChangeFeed, WatchableRoot};
 use crate::config::Connection;
+use crate::dicomhelper::raw_bytes::RawInstance;
 
 // ---------------------------------------------------------------------------
 // Backend factory
@@ -316,6 +317,33 @@ pub trait DicomBackend: Send + Sync {
             sop_class_uid,
         )?;
         crate::dicomhelper::open::open_lenient(&path).map_err(BackendError)
+    }
+
+    /// [`get_instance_object`](Self::get_instance_object), plus the
+    /// instance's encoded bytes as this backend got them, when it has them
+    /// (plan-74): the file of a folder connection, the Part-10 body of a
+    /// DICOMweb retrieval, the data set a DIMSE retrieval received. `None`
+    /// when there never were DICOM bytes (DICOM JSON).
+    ///
+    /// Received bytes come back whole ([`RawBytes::Full`]); the caller cuts
+    /// them with [`RawInstance::into_kept`] before handing them to the UI.
+    /// Wrappers must forward this: the default silently loses the bytes.
+    ///
+    /// [`RawBytes::Full`]: crate::dicomhelper::raw_bytes::RawBytes::Full
+    fn get_instance_object_raw(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        sop_class_uid: &str,
+    ) -> Result<(DefaultDicomObject, Option<RawInstance>), BackendError> {
+        let obj = self.get_instance_object(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            sop_class_uid,
+        )?;
+        Ok((obj, None))
     }
 
     /// Retrieve a single SOP instance parsed only up to `stop_tag` (exclusive).

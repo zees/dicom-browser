@@ -376,7 +376,13 @@ impl AttributeEditorDialog {
 
     /// The app's next job for this viewer, if any.
     pub fn take_edit_request(&mut self) -> Option<EditRequest> {
-        self.edit.request.take()
+        let request = self.edit.request.take();
+        // A save replaces the file: drop the hex view's mapping first, or
+        // Windows refuses the replace (plan-74). It maps again afterwards.
+        if matches!(request, Some(EditRequest::Save | EditRequest::SaveOverwrite)) {
+            self.release_hex_bytes();
+        }
+        request
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -492,6 +498,15 @@ impl AttributeEditorDialog {
         self.edit.saving = false;
         match result {
             Ok((path, obj)) => {
+                // The pane follows the file as written (or as re-read).
+                self.hex_pane.set_file(
+                    path.clone(),
+                    crate::dicomhelper::raw_bytes::RawOrigin::File,
+                    obj.meta().transfer_syntax(),
+                );
+                for d in &mut self.detail_dialogs {
+                    d.hex = Default::default();
+                }
                 if let Some(f) = &mut self.file {
                     f.replace_saved(path, obj);
                 }

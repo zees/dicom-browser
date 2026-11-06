@@ -11,6 +11,7 @@ use super::pdu::{
     parse_command_field_status, parse_dataset_until, split_command_data,
 };
 use crate::backend::InstanceTransfer;
+use crate::dicomhelper::raw_bytes::part10_with_meta;
 use dicom_core::{DataElement, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
@@ -44,6 +45,33 @@ impl DimseBackend {
         stop_tag: Option<dicom_core::Tag>,
         transfer: Option<&InstanceTransfer>,
     ) -> Result<DefaultDicomObject, BackendError> {
+        self.do_cget_with(
+            study_uid,
+            series_uid,
+            sop_uid,
+            sop_class_uid,
+            stop_tag,
+            transfer,
+            false,
+        )
+        .map(|(obj, _)| obj)
+    }
+
+    /// [`do_cget`](Self::do_cget), keeping the received data set behind a
+    /// locally built file meta group when `keep_bytes` (plan-74). Only a full,
+    /// unmetered read keeps them: a streamed read never holds the whole data
+    /// set.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn do_cget_with(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+        sop_class_uid: &str,
+        stop_tag: Option<dicom_core::Tag>,
+        transfer: Option<&InstanceTransfer>,
+        keep_bytes: bool,
+    ) -> Result<(DefaultDicomObject, Option<bytes::Bytes>), BackendError> {
         // Phase timers (plan-32 §6): separate the round-trip costs (establish,
         // final RSP) from the bytes-on-the-wire cost (transfer) and the CPU
         // cost (parse), so a slow link can be told apart from a slow archive.
@@ -213,7 +241,7 @@ impl DimseBackend {
                                                 t_total.elapsed().as_secs_f64() * 1000.0
                                             );
                                         }
-                                        return parsed;
+                                        return parsed.map(|obj| (obj, None));
                                     }
                                     let rsp = build_cstore_rsp(
                                         &store_sop_class,
@@ -355,6 +383,7 @@ impl DimseBackend {
         // is released and its slot is free for the next retrieval — for a 7.5 MB
         // structure set the parse is ~170 ms none of them has to wait for.
         let mut result: Option<DefaultDicomObject> = None;
+        let mut kept: Option<bytes::Bytes> = None;
         if let Some(parsed) = parsed_early {
             match parsed {
                 Ok(obj) => result = Some(obj),
@@ -370,7 +399,15 @@ impl DimseBackend {
             );
             ms_parse += t_parse.elapsed().as_secs_f64() * 1000.0;
             match parsed {
-                Ok(obj) => result = Some(obj),
+                Ok(obj) => {
+                    if keep_bytes {
+                        match part10_with_meta(obj.meta(), &store_data) {
+                            Ok(file) => kept = Some(bytes::Bytes::from(file)),
+                            Err(e) => warn!("C-GET: received bytes not kept: {e}"),
+                        }
+                    }
+                    result = Some(obj);
+                }
                 Err(e) => {
                     let tail_offset = store_data.len().saturating_sub(32);
                     warn!(
@@ -409,7 +446,9 @@ impl DimseBackend {
             },
         );
 
-        result.ok_or_else(|| BackendError("C-GET: no instance received".to_owned()))
+        result
+            .map(|obj| (obj, kept))
+            .ok_or_else(|| BackendError("C-GET: no instance received".to_owned()))
     }
 
     /// Perform a SERIES-level C-GET, receiving all instances in one association.
@@ -654,6 +693,9 @@ mod tests {
     /// What the fake archive observed from the viewer.
     #[derive(Debug, Default)]
     struct ArchiveSaw {
+        /// The sub-operation's data set as sent, and its transfer syntax.
+        sent: Vec<u8>,
+        sent_ts: String,
         /// Status of the C-STORE-RSP the viewer sent for the sub-operation.
         store_rsp_status: Option<u16>,
         /// The viewer released the association after the C-GET completed.
@@ -722,6 +764,8 @@ mod tests {
                 Payload::Dataset(obj) => encode_dataset(&obj, &ct_pc.transfer_syntax).unwrap(),
                 Payload::Raw(bytes) => bytes,
             };
+            saw.sent = dataset.clone();
+            saw.sent_ts = ct_pc.transfer_syntax.clone();
             // The data goes out in fragments, as a real archive's large
             // dataset would, so a reader can stop part-way through.
             let fragments: Vec<&[u8]> = dataset.chunks(FRAGMENT).collect();
@@ -833,6 +877,59 @@ mod tests {
             .to_str()
             .unwrap();
         assert_eq!(sop.trim_end_matches(['\0', ' ']), "1.2.3.4");
+    }
+
+    /// The bytes kept for the hex view are the data set exactly as it came off
+    /// the wire, behind a locally built file meta group (plan-74).
+    #[test]
+    fn a_full_read_keeps_the_data_set_as_received() {
+        use crate::backend::DicomBackend;
+        let (addr, archive) = fake_archive(Payload::Dataset(ct_dataset("1.2.3.8")), "1.2.3.8");
+        let (obj, raw) = backend_for(addr)
+            .get_instance_object_raw("1.2.3", "1.2.3.1", "1.2.3.8", CT_IMAGE)
+            .expect("the instance");
+        let saw = archive.join().expect("fake archive");
+        assert_eq!(sop_of(&obj), "1.2.3.8");
+
+        let raw = raw.expect("bytes kept").into_kept();
+        assert_eq!(
+            raw.origin,
+            crate::dicomhelper::raw_bytes::RawOrigin::Received {
+                via: crate::dicomhelper::raw_bytes::Transport::DimseCGet
+            }
+        );
+        let layout = raw.layout.clone().unwrap();
+        assert!(layout.error.is_none(), "{:?}", layout.error);
+        let len = raw.bytes.len();
+        assert_eq!(
+            raw.bytes.slice(layout.dataset_offset..len),
+            Some(&saw.sent[..])
+        );
+        assert_eq!(raw.bytes.slice(128..132), Some(&b"DICM"[..]));
+        assert_eq!(
+            raw.transfer_syntax.trim_end_matches('\0'),
+            saw.sent_ts.trim_end_matches('\0')
+        );
+    }
+
+    /// A header-only read never keeps bytes: it never holds the whole data
+    /// set.
+    #[test]
+    fn a_stop_tag_read_keeps_no_bytes() {
+        let (addr, archive) = fake_archive(Payload::Dataset(ct_dataset("1.2.3.9")), "1.2.3.9");
+        let (_, kept) = backend_for(addr)
+            .do_cget_with(
+                "1.2.3",
+                "1.2.3.1",
+                "1.2.3.9",
+                CT_IMAGE,
+                Some(tags::PATIENT_ID),
+                None,
+                true,
+            )
+            .expect("the header");
+        archive.join().expect("fake archive");
+        assert!(kept.is_none());
     }
 
     /// The response never depended on the parse: an instance that does not

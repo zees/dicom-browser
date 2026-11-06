@@ -108,13 +108,22 @@ impl InstanceCache {
         if doomed.is_empty() {
             return 0;
         }
+        // A blob that cannot be removed (mapped by an open hex view on
+        // Windows, plan-74) keeps its row, so the next sweep tries again.
         let blobs = self.blobs_dir();
-        for (_, blob) in &doomed {
-            if let Err(e) = std::fs::remove_file(blobs.join(blob))
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                soft_fail("remove blob", e);
-            }
+        let doomed: Vec<(i64, String)> = doomed
+            .into_iter()
+            .filter(|(_, blob)| match std::fs::remove_file(blobs.join(blob)) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(e) => {
+                    soft_fail("remove blob (kept for the next sweep)", e);
+                    false
+                }
+            })
+            .collect();
+        if doomed.is_empty() {
+            return 0;
         }
         let tx = match conn.transaction() {
             Ok(t) => t,

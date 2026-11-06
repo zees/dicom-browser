@@ -39,12 +39,17 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bytes::Bytes;
+
+use crate::dicomhelper::raw_bytes::part10_with_meta;
+
 /// What reaches a waiting `do_cmove` call while its C-MOVE runs.
 // Nearly every event is an `Instance`; boxing it would only add an allocation.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum MoveEvent {
-    /// One C-STORE sub-operation's dataset, or why it could not be parsed.
-    Instance(Result<DefaultDicomObject, String>),
+    /// One C-STORE sub-operation's dataset — with its bytes when the caller
+    /// asked to keep them — or why it could not be parsed.
+    Instance(Result<(DefaultDicomObject, Option<Bytes>), String>),
     /// Number of sub-operations, from the first Pending C-MOVE-RSP stating it.
     Total(usize),
 }
@@ -54,7 +59,17 @@ pub(super) enum MoveEvent {
 /// `do_cmove` call receives only its own C-STORE sub-operations — however
 /// many associations the archive spreads them over.
 pub(super) struct SharedCmoveScp {
-    pub(super) channels: Mutex<HashMap<u16, Sender<MoveEvent>>>,
+    pub(super) channels: Mutex<HashMap<u16, MoveSink>>,
+}
+
+/// Where one `do_cmove` call's sub-operations go.
+#[derive(Clone)]
+pub(super) struct MoveSink {
+    tx: Sender<MoveEvent>,
+    /// Keep each arrival's bytes as a Part-10 file (plan-74): only the
+    /// single-instance view retrieval asks, so series moves never double
+    /// their memory.
+    keep_bytes: bool,
 }
 
 /// Registration of one `do_cmove` call with the shared SCP. Dropping it removes
@@ -180,16 +195,30 @@ impl DimseBackend {
         series_uid: &str,
         sop_uid: &str,
     ) -> Result<DefaultDicomObject, BackendError> {
+        self.do_cmove_instance_with(study_uid, series_uid, sop_uid, false)
+            .map(|(obj, _)| obj)
+    }
+
+    /// [`do_cmove_instance`](Self::do_cmove_instance), keeping the received
+    /// data set behind a locally built file meta group when `keep_bytes`.
+    pub(super) fn do_cmove_instance_with(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+        keep_bytes: bool,
+    ) -> Result<(DefaultDicomObject, Option<Bytes>), BackendError> {
         let image_level_tried = !self.skips_image_level_move();
         if image_level_tried {
-            let mut result: Option<DefaultDicomObject> = None;
+            let mut result: Option<(DefaultDicomObject, Option<Bytes>)> = None;
             let end = self.do_cmove(
                 study_uid,
                 series_uid,
                 Some(sop_uid),
+                keep_bytes,
                 &mut |_| {},
-                &mut |obj| {
-                    result.get_or_insert(obj);
+                &mut |obj, raw| {
+                    result.get_or_insert((obj, raw));
                 },
             )?;
             if let Some(obj) = result {
@@ -202,12 +231,19 @@ impl DimseBackend {
             );
         }
 
-        let mut result: Option<DefaultDicomObject> = None;
-        let end = self.do_cmove(study_uid, series_uid, None, &mut |_| {}, &mut |obj| {
-            if result.is_none() && received_sop_uid(&obj) == sop_uid {
-                result = Some(obj);
-            }
-        })?;
+        let mut result: Option<(DefaultDicomObject, Option<Bytes>)> = None;
+        let end = self.do_cmove(
+            study_uid,
+            series_uid,
+            None,
+            keep_bytes,
+            &mut |_| {},
+            &mut |obj, raw| {
+                if result.is_none() && received_sop_uid(&obj) == sop_uid {
+                    result = Some((obj, raw));
+                }
+            },
+        )?;
         match result {
             Some(obj) => {
                 if image_level_tried
@@ -250,7 +286,7 @@ impl DimseBackend {
     ) -> Result<(), BackendError> {
         let t_total = std::time::Instant::now();
         let mut received = 0usize;
-        let end = self.do_cmove(study_uid, series_uid, None, on_total, &mut |obj| {
+        let end = self.do_cmove(study_uid, series_uid, None, false, on_total, &mut |obj, _| {
             received += 1;
             on_instance(obj);
         })?;
@@ -386,8 +422,9 @@ impl DimseBackend {
             &first.study_uid,
             &first.series_uid,
             None,
+            false,
             &mut |_| {},
-            &mut |obj| match wanted.remove(received_sop_uid(&obj)) {
+            &mut |obj, _| match wanted.remove(received_sop_uid(&obj)) {
                 Some(indices) => {
                     let (last, rest) = indices.split_last().expect("non-empty");
                     for &index in rest {
@@ -437,8 +474,9 @@ impl DimseBackend {
         study_uid: &str,
         series_uid: &str,
         sop_uid: Option<&str>,
+        keep_bytes: bool,
         on_total: &mut dyn FnMut(usize),
-        on_instance: &mut dyn FnMut(DefaultDicomObject),
+        on_instance: &mut dyn FnMut(DefaultDicomObject, Option<Bytes>),
     ) -> Result<MoveEnd, BackendError> {
         let scp = self.cmove_scp.as_deref().ok_or_else(|| {
             BackendError("C-MOVE SCP not available (port bind failed at startup)".to_owned())
@@ -453,7 +491,13 @@ impl DimseBackend {
             }
         };
         let (tx, rx) = std::sync::mpsc::channel::<MoveEvent>();
-        scp.channels.lock().unwrap().insert(msg_id, tx.clone());
+        scp.channels.lock().unwrap().insert(
+            msg_id,
+            MoveSink {
+                tx: tx.clone(),
+                keep_bytes,
+            },
+        );
         let registration = MoveRegistration { scp, msg_id };
 
         std::thread::scope(|scope| {
@@ -470,7 +514,7 @@ impl DimseBackend {
             let mut total_reported = false;
             for event in rx {
                 match event {
-                    MoveEvent::Instance(Ok(obj)) => on_instance(obj),
+                    MoveEvent::Instance(Ok((obj, raw))) => on_instance(obj, raw),
                     MoveEvent::Instance(Err(e)) => error!("C-MOVE SCP instance error: {e}"),
                     MoveEvent::Total(total) if !total_reported => {
                         total_reported = true;
@@ -941,15 +985,26 @@ fn handle_cmove_scp_connection(
                 let store_ts = find_pc_ts(scp_assoc.presentation_contexts(), cmd_pc_id)
                     .unwrap_or_else(|| IMPLICIT_VR_LE.to_owned());
 
-                let parsed = parse_as_dcm_object(&store_data, &store_ts, &sop_class, &sop_instance)
-                    .map_err(|e| e.0);
-
                 // Route to the waiting do_cmove call by MoveOriginatorMessageID.
-                // Clone the sender while holding the lock, then send without it.
-                let tx_opt = scp.channels.lock().unwrap().get(&move_orig_msg_id).cloned();
-                match tx_opt {
-                    Some(tx) => {
-                        let _ = tx.send(MoveEvent::Instance(parsed));
+                // Clone the sink while holding the lock, then send without it.
+                let sink = scp.channels.lock().unwrap().get(&move_orig_msg_id).cloned();
+                let keep_bytes = sink.as_ref().is_some_and(|s| s.keep_bytes);
+                let parsed = parse_as_dcm_object(&store_data, &store_ts, &sop_class, &sop_instance)
+                    .map_err(|e| e.0)
+                    .map(|obj| {
+                        let raw = keep_bytes
+                            .then(|| part10_with_meta(obj.meta(), &store_data))
+                            .and_then(|r| {
+                                r.map_err(|e| warn!("[C-MOVE SCP] bytes not kept: {e}")).ok()
+                            })
+                            .map(Bytes::from);
+                        (obj, raw)
+                    });
+                drop(store_data);
+
+                match sink {
+                    Some(sink) => {
+                        let _ = sink.tx.send(MoveEvent::Instance(parsed));
                     }
                     None => warn!(
                         "[C-MOVE SCP] no channel for MoveOriginatorMessageID={move_orig_msg_id}"

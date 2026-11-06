@@ -92,6 +92,7 @@ impl DicomBrowserApp {
                 tab_id,
                 result,
                 edit_path: None,
+                raw: None,
             });
             ctx.request_repaint();
         });

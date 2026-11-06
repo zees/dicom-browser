@@ -7,6 +7,7 @@ use uuid::Uuid;
 use dicom_core::Tag;
 use dicom_core::value::Value as DicomValue;
 use dicom_object::DefaultDicomObject;
+use crate::dicomhelper::raw_bytes::{RawInstance, RawOrigin};
 
 use log::{debug, error, info, warn};
 
@@ -271,6 +272,25 @@ impl DicomBackend for FilesystemBackend {
 
             Ok(path)
         })
+    }
+
+    /// The file itself: mapped by the viewer once its hex pane needs it.
+    fn get_instance_object_raw(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        sop_class_uid: &str,
+    ) -> Result<(DefaultDicomObject, Option<RawInstance>), BackendError> {
+        let path = self.get_instance(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            sop_class_uid,
+        )?;
+        let obj = crate::dicomhelper::open::open_lenient(&path).map_err(BackendError)?;
+        let raw = RawInstance::file(path, RawOrigin::File, obj.meta().transfer_syntax());
+        Ok((obj, Some(raw)))
     }
 
     fn get_instance_object_until(

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::backend;
+use crate::dicomhelper::raw_bytes::RawInstance;
 use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::mpr_viewer::{LoadedInstanceRef, MprViewer};
 use crate::ui::sr_viewer::SrViewer;
@@ -11,6 +12,24 @@ use super::super::types::{
     DiffSelection, SpecializedViewAction, TabContent, TaskResult, ViewerTabInit,
 };
 use super::viewer_open::patient_info_of;
+
+/// Retrieve an instance for a viewer tab together with its encoded bytes,
+/// cut for keeping (plan-74). Runs on the worker: the cut scans the bytes.
+pub(in crate::app) fn retrieve_for_view(
+    backend: &dyn backend::DicomBackend,
+    study_uid: &str,
+    series_uid: &str,
+    sop_uid: &str,
+    sop_class_uid: &str,
+) -> (
+    Result<dicom_object::DefaultDicomObject, backend::BackendError>,
+    Option<RawInstance>,
+) {
+    match backend.get_instance_object_raw(study_uid, series_uid, sop_uid, sop_class_uid) {
+        Ok((obj, raw)) => (Ok(obj), raw.map(RawInstance::into_kept)),
+        Err(e) => (Err(e), None),
+    }
+}
 
 impl DicomBrowserApp {
     pub(in crate::app) fn find_instance_indices_by_selection(
@@ -160,8 +179,8 @@ impl DicomBrowserApp {
         // Only an attribute tab is edited; an SR tab ignores the path.
         let edit_store = self.browser_tabs[self.active_browser].edit_backend.clone();
         std::thread::spawn(move || {
-            let result =
-                backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid);
+            let (result, raw) =
+                retrieve_for_view(&*backend, &study_uid, &series_uid, &sop_uid, &sop_class_uid);
             let edit_path = crate::app::attr_edit::locate_for_edit(
                 edit_store.as_ref(),
                 &study_uid,
@@ -174,6 +193,7 @@ impl DicomBrowserApp {
                 tab_id,
                 result,
                 edit_path,
+                raw,
             });
             ctx.request_repaint();
         });
@@ -242,6 +262,7 @@ impl DicomBrowserApp {
                 tab_id,
                 result,
                 edit_path: None,
+                raw: None,
             });
             ctx.request_repaint();
         });

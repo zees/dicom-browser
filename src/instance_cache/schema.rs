@@ -21,6 +21,7 @@ const INIT_SQL: &str = "CREATE TABLE IF NOT EXISTS instance (
             stored_at      INTEGER NOT NULL,
             last_access    INTEGER NOT NULL,
             gen            INTEGER NOT NULL,
+            as_received    INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (archive_key, sop_uid)
         );
         CREATE INDEX IF NOT EXISTS instance_series
@@ -32,5 +33,25 @@ const INIT_SQL: &str = "CREATE TABLE IF NOT EXISTS instance (
 
 /// Open (creating if needed) the instance cache index.
 pub(super) fn open_db(db_path: &Path) -> Result<Connection, String> {
-    open_cache_db(db_path, INIT_SQL)
+    let conn = open_cache_db(db_path, INIT_SQL)?;
+    add_as_received(&conn)?;
+    Ok(conn)
+}
+
+/// `as_received` (plan-74): 1 for a blob that holds the bytes exactly as the
+/// archive sent them, 0 for one re-encoded from the parsed object — every
+/// row written before the column existed. Added in place rather than by a
+/// generation bump, which would throw the whole cache away.
+fn add_as_received(conn: &Connection) -> Result<(), String> {
+    let has = conn
+        .prepare("SELECT 1 FROM pragma_table_info('instance') WHERE name = 'as_received'")
+        .and_then(|mut s| s.exists([]))
+        .map_err(|e| format!("cannot inspect cache schema: {e}"))?;
+    if !has {
+        conn.execute_batch(
+            "ALTER TABLE instance ADD COLUMN as_received INTEGER NOT NULL DEFAULT 0;",
+        )
+        .map_err(|e| format!("cannot migrate cache schema: {e}"))?;
+    }
+    Ok(())
 }

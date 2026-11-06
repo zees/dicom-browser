@@ -20,6 +20,9 @@ const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
 pub struct CachedEntry {
     pub path: PathBuf,
     pub series_uid: String,
+    /// The blob holds the archive's bytes as received (plan-74), not a
+    /// re-encoding of the parsed object.
+    pub as_received: bool,
 }
 
 impl InstanceCache {
@@ -53,7 +56,7 @@ impl InstanceCache {
         let mut stale: Vec<(String, String)> = Vec::new();
         {
             let mut stmt = match conn.prepare_cached(
-                "SELECT blob, gen, series_uid FROM instance
+                "SELECT blob, gen, series_uid, as_received FROM instance
                  WHERE archive_key = ?1 AND sop_uid = ?2",
             ) {
                 Ok(s) => s,
@@ -68,9 +71,10 @@ impl InstanceCache {
                         r.get::<_, String>(0)?,
                         r.get::<_, i64>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)? != 0,
                     ))
                 });
-                let (blob, generation, series_uid) = match row {
+                let (blob, generation, series_uid, as_received) = match row {
                     Ok(v) => v,
                     Err(rusqlite::Error::QueryReturnedNoRows) => continue,
                     Err(e) => {
@@ -83,7 +87,14 @@ impl InstanceCache {
                     stale.push(((*sop).to_owned(), blob));
                     continue;
                 }
-                hits.insert((*sop).to_owned(), CachedEntry { path, series_uid });
+                hits.insert(
+                    (*sop).to_owned(),
+                    CachedEntry {
+                        path,
+                        series_uid,
+                        as_received,
+                    },
+                );
             }
         }
         if !stale.is_empty() {

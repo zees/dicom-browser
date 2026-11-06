@@ -77,7 +77,9 @@ impl AttributeEditorDialog {
             // uncopyable and silently put the table selection on the clipboard
             // instead. Short-circuit: when a text edit has focus we must not even
             // look at the events, or we'd strip the event out from under it.
+            // A hex grid clicked last owns Ctrl+C for its byte selection.
             let should_copy = !ui.ctx().text_edit_focused()
+                && !crate::ui::hex_grid::grid_has_focus(ui.ctx())
                 && ui.ctx().input_mut(|i| {
                     let via_event = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
                     if via_event {

@@ -30,6 +30,7 @@ use super::{
     RetrieveOutcome, RetrieveRef, SendRsCapable, Series, StoreItem, StoreOutcome, StoreShardError,
     StudyQuery, StudyQueryObserver, TransferMeter, run_batch_with,
 };
+use crate::dicomhelper::raw_bytes::{RawInstance, RawOrigin};
 use crate::instance_cache::{CachedEntry, EntryMeta, InstanceCache};
 
 const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
@@ -360,6 +361,54 @@ impl DicomBackend for CachingBackend {
             &obj,
         );
         Ok(obj)
+    }
+
+    /// A hit hands out the blob (mapped by the viewer once needed) with
+    /// whether it holds the bytes as received. A miss stores the bytes the
+    /// archive delivered as they are (plan-74) — or, without bytes (DICOM
+    /// JSON), the object re-encoded as before — and returns them unchanged.
+    fn get_instance_object_raw(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        sop_class_uid: &str,
+    ) -> Result<(DefaultDicomObject, Option<RawInstance>), BackendError> {
+        if let Some(entry) = self.cache.lookup(&self.archive_key, sop_instance_uid)
+            && let Some(obj) =
+                self.cache
+                    .open_object(&self.archive_key, sop_instance_uid, &entry, None)
+        {
+            self.note_access([&entry]);
+            let raw = RawInstance::file(
+                entry.path,
+                RawOrigin::Cached {
+                    as_received: entry.as_received,
+                },
+                obj.meta().transfer_syntax(),
+            );
+            return Ok((obj, Some(raw)));
+        }
+        let (obj, raw) = self.inner.get_instance_object_raw(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            sop_class_uid,
+        )?;
+        let meta = EntryMeta::new(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            sop_class_uid,
+        );
+        match raw.as_ref().and_then(RawInstance::full_bytes) {
+            Some(bytes) => {
+                self.cache
+                    .store_bytes(&self.archive_key, meta, &obj, bytes.clone())
+            }
+            None => self.cache.store_object(&self.archive_key, meta, &obj),
+        }
+        Ok((obj, raw))
     }
 
     /// Served from a complete cached object when there is one; otherwise

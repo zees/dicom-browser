@@ -250,6 +250,9 @@ pub(super) enum TaskResult {
         /// The instance's own file, when it was opened from a folder
         /// connection that may edit it (plan-55 §1).
         edit_path: Option<std::path::PathBuf>,
+        /// Its encoded bytes for the hex pane (plan-74), already cut for
+        /// keeping; `None` when the backend had none.
+        raw: Option<crate::dicomhelper::raw_bytes::RawInstance>,
     },
     /// The tree's *Open in PDF viewer* finished (plan-63 §6): the status-line
     /// text, or why it failed.

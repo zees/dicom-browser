@@ -1,3 +1,4 @@
+use crate::dicomhelper::dicom_edit::AttrPath;
 use crate::dicomhelper::dicom_file::{AttrNode, NodeValue};
 use dicom_core::Tag;
 use egui::{Color32, RichText};
@@ -116,6 +117,42 @@ pub(super) fn expand_path_to_flat_idx(
         }
     }
     false
+}
+
+/// Expand every sequence and item above the row at `path`; whether that row
+/// exists. Decoded-document rows share their attribute's path and are never
+/// the target.
+pub(super) fn expand_to_path(nodes: &mut [AttrNode], path: &AttrPath) -> bool {
+    for node in nodes.iter_mut() {
+        if matches!(node.value, NodeValue::Embedded { .. }) {
+            continue;
+        }
+        if node.path == *path {
+            return true;
+        }
+        if !node.children.is_empty()
+            && is_ancestor(&node.path, path)
+            && expand_to_path(&mut node.children, path)
+        {
+            node.expanded = true;
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the row at `a` (a sequence or an item) holds the row at `p`.
+fn is_ancestor(a: &AttrPath, p: &AttrPath) -> bool {
+    let n = a.items.len();
+    if p.items.len() < n || p.items[..n] != a.items[..] {
+        return false;
+    }
+    match a.leaf {
+        // A sequence: `p` runs through one of its items.
+        Some(seq) => p.items.get(n).is_some_and(|(s, _)| *s == seq),
+        // An item: `p` is inside it.
+        None => p != a,
+    }
 }
 
 pub(super) fn vis_row_for_flat_idx(nodes: &[AttrNode], flat_target: usize) -> Option<usize> {

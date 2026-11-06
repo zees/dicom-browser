@@ -378,6 +378,37 @@ impl DicomBackend for RecordingBackend {
         Ok(obj)
     }
 
+    /// Forwarded like the object call: the default would drop the bytes.
+    fn get_instance_object_raw(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        sop_class_uid: &str,
+    ) -> Result<
+        (
+            DefaultDicomObject,
+            Option<crate::dicomhelper::raw_bytes::RawInstance>,
+        ),
+        BackendError,
+    > {
+        let _foreground = self.foreground();
+        let (obj, raw) = self.inner.get_instance_object_raw(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            sop_class_uid,
+        )?;
+        self.record_object(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            sop_class_uid,
+            &obj,
+        );
+        Ok((obj, raw))
+    }
+
     fn get_instance_object_until(
         &self,
         study_instance_uid: &str,

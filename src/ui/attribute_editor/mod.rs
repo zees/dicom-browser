@@ -2,11 +2,13 @@ use dicom_object::DefaultDicomObject;
 use egui::{Color32, RichText};
 
 use crate::dicomhelper::dicom_file::{AttrNode, DicomFileState};
+use crate::dicomhelper::raw_bytes::RawOrigin;
 use crate::ui::attribute_renderers::RendererRegistry;
 
 mod detail_dialog;
 mod edit;
 mod helpers;
+mod hex_pane;
 mod hex_view;
 mod rt_panel;
 mod search;
@@ -49,12 +51,16 @@ pub struct AttributeEditorDialog {
     sel_drag_active: bool,
     /// Edit mode and its state (plan-55).
     edit: edit::EditState,
+    /// The instance's bytes, below the tree (plan-74).
+    hex_pane: hex_pane::HexPaneState,
 }
 
 impl AttributeEditorDialog {
     pub fn open_file(&mut self, path: impl AsRef<std::path::Path>) {
         match DicomFileState::load(path) {
             Ok(state) => {
+                self.hex_pane
+                    .set_file(state.path.clone(), RawOrigin::File, state.obj.meta().transfer_syntax());
                 self.file = Some(state);
                 self.edit = edit::EditState::fresh(self.edit.review_before_save);
                 self.view_tree = None;
@@ -80,6 +86,17 @@ impl AttributeEditorDialog {
     }
 
     pub fn open_object(&mut self, path: std::path::PathBuf, obj: DefaultDicomObject) {
+        // A file opened from disk shows its own bytes; an object held in
+        // memory gets them from whoever opened it (`set_raw`), if at all.
+        if path.as_os_str().is_empty() {
+            self.hex_pane.clear();
+        } else {
+            self.hex_pane
+                .set_file(path.clone(), RawOrigin::File, obj.meta().transfer_syntax());
+        }
+        for d in &mut self.detail_dialogs {
+            d.hex = Default::default();
+        }
         let state = DicomFileState::from_object(path, obj);
         self.file = Some(state);
         // Whoever opened this decides afterwards whether it may be edited.
@@ -199,6 +216,8 @@ impl AttributeEditorDialog {
         }
 
         self.show_search_bar(ui);
+        // The hex pane is the bottom-most panel: added first, it is outermost.
+        self.show_hex_pane(ui);
         let mut open_mlc = None;
         if self.has_rt_content() {
             egui::Panel::bottom("rt_summary_inline")
@@ -210,6 +229,9 @@ impl AttributeEditorDialog {
                 });
         }
         self.show_tree(ui, ui.available_height());
+        if self.hex_pane_needs_sync() {
+            ui.ctx().request_repaint();
+        }
         self.show_detail_dialogs(ui.ctx());
         self.show_roi_preview_dialog(ui.ctx());
         self.show_save_review(ui.ctx());
