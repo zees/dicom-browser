@@ -7,6 +7,7 @@ use crate::ui::attribute_renderers::RendererRegistry;
 mod detail_dialog;
 mod edit;
 mod helpers;
+mod hex_view;
 mod rt_panel;
 mod search;
 mod tree_view;
@@ -33,7 +34,10 @@ pub struct AttributeEditorDialog {
     search_cursor: usize,
     search_scroll_to: Option<f32>,
     rt_cache: RtCache,
-    detail_dialog: Option<AttributeDetailState>,
+    /// Open Attribute Detail dialogs, oldest first.
+    detail_dialogs: Vec<AttributeDetailState>,
+    /// Last id handed to a detail dialog.
+    next_detail_id: u64,
     /// Structures reconstructed from the loaded RTSTRUCT for the ROI 3D preview,
     /// parsed lazily on first use and cleared when the file changes.
     roi_structures: Option<Vec<crate::model::Structure3D>>,
@@ -64,7 +68,7 @@ impl AttributeEditorDialog {
                 self.search_cursor = 0;
                 self.search_scroll_to = None;
                 self.rt_cache = RtCache::default();
-                self.detail_dialog = None;
+                self.detail_dialogs.clear();
                 self.roi_structures = None;
                 self.roi_preview = None;
             }
@@ -206,7 +210,7 @@ impl AttributeEditorDialog {
                 });
         }
         self.show_tree(ui, ui.available_height());
-        self.show_detail_dialog(ui.ctx());
+        self.show_detail_dialogs(ui.ctx());
         self.show_roi_preview_dialog(ui.ctx());
         self.show_save_review(ui.ctx());
         self.show_edit_dialogs(ui.ctx());

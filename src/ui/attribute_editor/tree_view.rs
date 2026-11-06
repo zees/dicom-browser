@@ -6,6 +6,7 @@ use super::helpers::{
     enclosing_item_attrs, highlighted_label, prim_val, row_context_menu,
     toggle_expanded_by_visible_row, truncate_preview,
 };
+use crate::dicomhelper::dicom_edit::AttrPath;
 use crate::dicomhelper::dicom_file::{AttrNode, NodeValue};
 use crate::ui::attribute_renderers::RenderContext;
 use crate::ui::table_selection::{SELECTION_BG, handle_cell, in_selection};
@@ -43,8 +44,16 @@ impl AttributeEditorDialog {
         {
             let mut toggle_row_idx: Option<usize> = None;
             let mut select_and_edit: Option<usize> = None;
-            let mut detail_request: Option<(Tag, String, String, u32, String, RenderContext)> =
-                None;
+            #[allow(clippy::type_complexity)]
+            let mut detail_request: Option<(
+                Tag,
+                String,
+                String,
+                u32,
+                String,
+                RenderContext,
+                AttrPath,
+            )> = None;
 
             let instance_sop_class_uid = prim_val(tree_ref, 0x0008, 0x0016);
             let rows = collect_visible_rows(tree_ref, 0);
@@ -517,6 +526,7 @@ impl AttributeEditorDialog {
                                                         &rows, row_idx,
                                                     ),
                                                 },
+                                                node.path.clone(),
                                             ));
                                         }
                                         NodeValue::Other { vr } => {
@@ -527,6 +537,7 @@ impl AttributeEditorDialog {
                                                 0,
                                                 String::new(),
                                                 RenderContext::default(),
+                                                node.path.clone(),
                                             ));
                                         }
                                         _ => {}
@@ -565,14 +576,17 @@ impl AttributeEditorDialog {
                 }
             }
 
-            if let Some((tag, keyword, vr, multiplicity, raw_value, render_context)) =
+            if let Some((tag, keyword, vr, multiplicity, raw_value, render_context, path)) =
                 detail_request
             {
                 let has_adapted = self
                     .renderer_registry
                     .has_adapted_renderer(&tag, &keyword, &vr);
-                self.detail_dialog = Some(AttributeDetailState {
+                let state = AttributeDetailState {
+                    id: 0,
                     tag,
+                    path,
+                    hex: Default::default(),
                     keyword,
                     vr,
                     multiplicity,
@@ -590,7 +604,8 @@ impl AttributeEditorDialog {
                     pixel_pan: egui::Vec2::ZERO,
                     pixel_error: None,
                     pixel_decode_attempted: false,
-                });
+                };
+                self.open_detail_dialog(ui.ctx(), state);
             }
         }
         if let Some(action) = edit_action {
