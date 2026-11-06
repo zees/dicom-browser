@@ -7,6 +7,7 @@ use crate::ui::attribute_renderers::RendererRegistry;
 mod detail_dialog;
 mod edit;
 mod helpers;
+mod hex_view;
 mod rt_panel;
 mod search;
 mod tree_view;

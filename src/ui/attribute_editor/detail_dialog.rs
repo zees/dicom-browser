@@ -1,4 +1,6 @@
 use super::AttributeEditorDialog;
+use super::hex_view::{self, HexSource, HexState};
+use crate::dicomhelper::dicom_edit::AttrPath;
 use crate::model::{RawFrame, compute_auto_window, frame_to_color_image};
 use crate::ui::attribute_renderers::RenderContext;
 use dicom_core::Tag;
@@ -9,10 +11,15 @@ use egui::{Color32, RichText, Window};
 pub(super) enum ViewMode {
     Raw,
     Adapted,
+    /// The element's bytes as stored in the file.
+    Hex,
 }
 
 pub(super) struct AttributeDetailState {
     pub(super) tag: Tag,
+    /// Where the attribute lives in the data set — finds its bytes in the file.
+    pub(super) path: AttrPath,
+    pub(super) hex: HexState,
     pub(super) keyword: String,
     pub(super) vr: String,
     pub(super) multiplicity: u32,
@@ -56,6 +63,19 @@ impl AttributeEditorDialog {
                     Err(e) => s.pixel_error = Some(e),
                 }
             }
+        }
+
+        // The hex view reads the file on first use.
+        let hex_source = self.hex_source();
+        let hex_available = hex_source.is_ok();
+        if let Some(s) = self.detail_dialog.as_mut() {
+            if s.view_mode == ViewMode::Hex && matches!(s.hex, HexState::Idle) {
+                s.hex = match hex_source {
+                    Ok(source) => hex_view::start(ctx, source, s.path.clone()),
+                    Err(msg) => HexState::Failed(msg),
+                };
+            }
+            hex_view::poll(&mut s.hex);
         }
 
         let Some(state) = &mut self.detail_dialog else {
@@ -107,6 +127,14 @@ impl AttributeEditorDialog {
                     ui.add_enabled_ui(has_adapted, |ui| {
                         ui.selectable_value(&mut state.view_mode, ViewMode::Adapted, "Adapted");
                     });
+                    ui.add_enabled_ui(hex_available, |ui| {
+                        ui.selectable_value(&mut state.view_mode, ViewMode::Hex, "Hex")
+                            .on_hover_text("The bytes of this element exactly as stored in the file")
+                            .on_disabled_hover_text(
+                                "Only available for a file opened from disk: this object is \
+                                 held in memory.",
+                            );
+                    });
                     ui.separator();
                     let can_copy = !state.raw_value.is_empty();
                     if ui
@@ -120,9 +148,17 @@ impl AttributeEditorDialog {
 
                 ui.separator();
 
+                if state.view_mode == ViewMode::Hex {
+                    // Its own (virtualised) scroll area: an element can be
+                    // hundreds of megabytes.
+                    hex_view::show(ui, &state.hex);
+                    return;
+                }
+
                 egui::ScrollArea::both()
                     .id_salt("attr_detail_scroll")
                     .show(ui, |ui| match state.view_mode {
+                        ViewMode::Hex => {}
                         ViewMode::Raw => {
                             if state.raw_value.is_empty() {
                                 ui.label(
@@ -170,6 +206,23 @@ impl AttributeEditorDialog {
         if !open {
             self.detail_dialog = None;
         }
+    }
+
+    /// The file the hex view reads, or why there is none.
+    fn hex_source(&self) -> Result<HexSource, String> {
+        let file = self
+            .file
+            .as_ref()
+            .filter(|f| !f.path.as_os_str().is_empty())
+            .ok_or_else(|| {
+                "The hex view needs a file opened from disk; this object is held in memory."
+                    .to_owned()
+            })?;
+        Ok(HexSource {
+            file: file.path.clone(),
+            transfer_syntax: file.obj.meta().transfer_syntax().to_owned(),
+            unsaved_edits: !file.pending_ops().is_empty(),
+        })
     }
 }
 
