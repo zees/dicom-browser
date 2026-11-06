@@ -15,7 +15,14 @@ pub(super) enum ViewMode {
     Hex,
 }
 
+fn detail_window_id(id: u64) -> egui::Id {
+    egui::Id::new(("attr_detail_dialog", id))
+}
+
 pub(super) struct AttributeDetailState {
+    /// Unique among the open dialogs (assigned by `open_detail_dialog`):
+    /// keys the window and its widgets.
+    pub(super) id: u64,
     pub(super) tag: Tag,
     /// Where the attribute lives in the data set — finds its bytes in the file.
     pub(super) path: AttrPath,
@@ -36,59 +43,80 @@ pub(super) struct AttributeDetailState {
 }
 
 impl AttributeEditorDialog {
-    pub(super) fn show_detail_dialog(&mut self, ctx: &egui::Context) {
-        // Lazy pixel decode before any borrow of self.detail_dialog.
-        let pixel_needs_decode = self
-            .detail_dialog
-            .as_ref()
-            .map(|s| s.tag == Tag(0x7FE0, 0x0010) && !s.pixel_decode_attempted)
-            .unwrap_or(false);
+    /// Opens a detail dialog, or brings the one already showing this
+    /// attribute to the front.
+    pub(super) fn open_detail_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        mut state: AttributeDetailState,
+    ) {
+        if let Some(existing) = self.detail_dialogs.iter().find(|d| d.path == state.path) {
+            ctx.move_to_top(egui::LayerId::new(
+                egui::Order::Middle,
+                detail_window_id(existing.id),
+            ));
+            return;
+        }
+        self.next_detail_id += 1;
+        state.id = self.next_detail_id;
+        self.detail_dialogs.push(state);
+    }
 
-        if pixel_needs_decode {
-            let frame = self.detail_dialog.as_ref().unwrap().pixel_frame;
-            let obj = self.file.as_ref().map(|f| &f.obj).or(self.view_file.as_ref());
+    pub(super) fn show_detail_dialogs(&mut self, ctx: &egui::Context) {
+        let mut dialogs = std::mem::take(&mut self.detail_dialogs);
+        dialogs.retain_mut(|state| self.show_detail_dialog(ctx, state));
+        self.detail_dialogs = dialogs;
+    }
+
+    /// Shows one detail dialog; `false` once the user closed it.
+    fn show_detail_dialog(&self, ctx: &egui::Context, state: &mut AttributeDetailState) -> bool {
+        // Lazy pixel decode.
+        if state.tag == Tag(0x7FE0, 0x0010) && !state.pixel_decode_attempted {
+            let obj = self
+                .file
+                .as_ref()
+                .map(|f| &f.obj)
+                .or(self.view_file.as_ref());
             let result = if let Some(obj) = obj {
-                decode_pixel_frame_from_obj(obj, frame, ctx)
+                decode_pixel_frame_from_obj(obj, state.pixel_frame, ctx)
             } else {
                 Err("Pixel data rendering requires a loaded file.".to_owned())
             };
-            if let Some(s) = self.detail_dialog.as_mut() {
-                s.pixel_decode_attempted = true;
-                match result {
-                    Ok((preview, nframes)) => {
-                        s.pixel_preview = Some(preview);
-                        s.pixel_frame_count = nframes;
-                        s.pixel_error = None;
-                    }
-                    Err(e) => s.pixel_error = Some(e),
+            state.pixel_decode_attempted = true;
+            match result {
+                Ok((preview, nframes)) => {
+                    state.pixel_preview = Some(preview);
+                    state.pixel_frame_count = nframes;
+                    state.pixel_error = None;
                 }
+                Err(e) => state.pixel_error = Some(e),
             }
         }
 
         // The hex view reads the file on first use.
         let hex_source = self.hex_source();
         let hex_available = hex_source.is_ok();
-        if let Some(s) = self.detail_dialog.as_mut() {
-            if s.view_mode == ViewMode::Hex && matches!(s.hex, HexState::Idle) {
-                s.hex = match hex_source {
-                    Ok(source) => hex_view::start(ctx, source, s.path.clone()),
-                    Err(msg) => HexState::Failed(msg),
-                };
-            }
-            hex_view::poll(&mut s.hex);
+        if state.view_mode == ViewMode::Hex && matches!(state.hex, HexState::Idle) {
+            state.hex = match hex_source {
+                Ok(source) => hex_view::start(ctx, source, state.path.clone()),
+                Err(msg) => HexState::Failed(msg),
+            };
         }
+        hex_view::poll(&mut state.hex);
 
-        let Some(state) = &mut self.detail_dialog else {
-            return;
-        };
         let mut open = true;
 
         let is_pixel_data = state.tag == Tag(0x7FE0, 0x0010);
         let tag_str = format!("({:04X},{:04X})", state.tag.group(), state.tag.element());
-        let title = format!("Attribute Detail – {}", tag_str);
+        // The keyword tells several open dialogs apart.
+        let title = if state.keyword.is_empty() {
+            format!("Attribute Detail – {tag_str}")
+        } else {
+            format!("Attribute Detail – {tag_str} {}", state.keyword)
+        };
 
         Window::new(title)
-            .id(egui::Id::new("attr_detail_dialog"))
+            .id(detail_window_id(state.id))
             .open(&mut open)
             .resizable(true)
             .default_width(520.0)
@@ -129,7 +157,9 @@ impl AttributeEditorDialog {
                     });
                     ui.add_enabled_ui(hex_available, |ui| {
                         ui.selectable_value(&mut state.view_mode, ViewMode::Hex, "Hex")
-                            .on_hover_text("The bytes of this element exactly as stored in the file")
+                            .on_hover_text(
+                                "The bytes of this element exactly as stored in the file",
+                            )
                             .on_disabled_hover_text(
                                 "Only available for a file opened from disk: this object is \
                                  held in memory.",
@@ -151,7 +181,7 @@ impl AttributeEditorDialog {
                 if state.view_mode == ViewMode::Hex {
                     // Its own (virtualised) scroll area: an element can be
                     // hundreds of megabytes.
-                    hex_view::show(ui, &state.hex);
+                    hex_view::show(ui, &mut state.hex);
                     return;
                 }
 
@@ -173,7 +203,7 @@ impl AttributeEditorDialog {
                                 let mut v: &str = state.raw_value.as_str();
                                 ui.add(
                                     egui::TextEdit::multiline(&mut v)
-                                        .id(egui::Id::new("attr_detail_value"))
+                                        .id(egui::Id::new(("attr_detail_value", state.id)))
                                         .desired_width(f32::INFINITY)
                                         .font(egui::TextStyle::Monospace),
                                 );
@@ -203,9 +233,7 @@ impl AttributeEditorDialog {
                     });
             });
 
-        if !open {
-            self.detail_dialog = None;
-        }
+        open
     }
 
     /// The file the hex view reads, or why there is none.

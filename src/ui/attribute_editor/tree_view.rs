@@ -582,7 +582,8 @@ impl AttributeEditorDialog {
                 let has_adapted = self
                     .renderer_registry
                     .has_adapted_renderer(&tag, &keyword, &vr);
-                self.detail_dialog = Some(AttributeDetailState {
+                let state = AttributeDetailState {
+                    id: 0,
                     tag,
                     path,
                     hex: Default::default(),
@@ -603,7 +604,8 @@ impl AttributeEditorDialog {
                     pixel_pan: egui::Vec2::ZERO,
                     pixel_error: None,
                     pixel_decode_attempted: false,
-                });
+                };
+                self.open_detail_dialog(ui.ctx(), state);
             }
         }
         if let Some(action) = edit_action {

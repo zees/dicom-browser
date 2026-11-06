@@ -381,7 +381,9 @@ impl Walker<'_> {
                 }
                 return Err((
                     pos,
-                    format!("Item delimiter (FFFE,E00D) at offset 0x{pos:X} outside an undefined-length item."),
+                    format!(
+                        "Item delimiter (FFFE,E00D) at offset 0x{pos:X} outside an undefined-length item."
+                    ),
                 ));
             }
             if tag.0 == 0xFFFE {
@@ -688,7 +690,10 @@ mod tests {
     fn a_length_beyond_the_file_is_reported_with_its_offset() {
         let mut bytes = encode(&sample(), "1.2.840.10008.1.2.1");
         let layout = scan(&bytes, "1.2.840.10008.1.2.1");
-        let pid = layout.span(&AttrPath::element(&[], PATIENT_ID)).unwrap().clone();
+        let pid = layout
+            .span(&AttrPath::element(&[], PATIENT_ID))
+            .unwrap()
+            .clone();
         // Patch PatientID's 16-bit length to something huge.
         bytes[pid.offset + 6] = 0xFF;
         bytes[pid.offset + 7] = 0x7F;
@@ -697,8 +702,10 @@ mod tests {
         assert_eq!(*offset, pid.offset);
         assert!(msg.contains("(0010,0020)"), "{msg}");
         // Elements before the damage keep their spans.
-        assert!(broken
-            .span(&AttrPath::element(&[], Tag(0x0008, 0x0016)))
-            .is_some());
+        assert!(
+            broken
+                .span(&AttrPath::element(&[], Tag(0x0008, 0x0016)))
+                .is_some()
+        );
     }
 }
