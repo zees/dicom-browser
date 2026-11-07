@@ -34,7 +34,8 @@ pub struct AttributeEditorDialog {
     search_text: String,
     search_matches: Vec<usize>,
     search_cursor: usize,
-    search_scroll_to: Option<f32>,
+    /// Visible tree row (0-based, header excluded) to scroll into view next frame.
+    scroll_to_row: Option<usize>,
     rt_cache: RtCache,
     /// Open Attribute Detail dialogs, oldest first.
     detail_dialogs: Vec<AttributeDetailState>,
@@ -72,7 +73,7 @@ impl AttributeEditorDialog {
                 self.search_text = String::new();
                 self.search_matches.clear();
                 self.search_cursor = 0;
-                self.search_scroll_to = None;
+                self.scroll_to_row = None;
                 self.rt_cache = RtCache::default();
                 self.detail_dialogs.clear();
                 self.roi_structures = None;
@@ -110,7 +111,7 @@ impl AttributeEditorDialog {
         self.search_text = String::new();
         self.search_matches.clear();
         self.search_cursor = 0;
-        self.search_scroll_to = None;
+        self.scroll_to_row = None;
         self.rt_cache = RtCache::default();
         self.roi_structures = None;
         self.roi_preview = None;

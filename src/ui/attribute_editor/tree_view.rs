@@ -95,15 +95,18 @@ impl AttributeEditorDialog {
 
             let scroll_width = ui.available_width();
             let scroll_height = max_height;
-            let mut scroll_area = egui::ScrollArea::both()
+            let scroll_area = egui::ScrollArea::both()
                 .id_salt("attr_tree_scroll")
                 .min_scrolled_width(0.0)
                 .min_scrolled_height(scroll_height)
                 .max_height(scroll_height)
                 .auto_shrink([false, false]);
-            if let Some(y) = self.search_scroll_to.take() {
-                scroll_area = scroll_area.vertical_scroll_offset(y);
-            }
+            // Scroll to the row's laid-out rect rather than a computed offset:
+            // a row's pitch is its height plus the item spacing. The table's
+            // own `scroll_to_row` can't be used — with `vscroll(false)` its
+            // inner scroll area swallows the scroll target.
+            let scroll_row = self.scroll_to_row.take();
+            let mut scroll_rect: Option<egui::Rect> = None;
             scroll_area.show(ui, |ui| {
                 ui.set_max_width(scroll_width);
                 TableBuilder::new(ui)
@@ -504,6 +507,9 @@ impl AttributeEditorDialog {
                                     );
                                     highlighted_label(ui, &val_str, &search_query, sel, val_color);
                                 });
+                                if scroll_row == Some(row_idx) {
+                                    scroll_rect = Some(row.response().rect);
+                                }
 
                                 if row_double_clicked
                                     && edit_mode
@@ -548,6 +554,14 @@ impl AttributeEditorDialog {
                             });
                         }
                     });
+                if let Some(rect) = scroll_rect {
+                    // Vertical only: the alignment applies to both axes, and a
+                    // row is wider than the view, so centring its full rect
+                    // would scroll sideways. The visible x range keeps the
+                    // horizontal offset where it is.
+                    let rect = egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), rect.y_range());
+                    ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                }
             });
 
             let _ = row_count;

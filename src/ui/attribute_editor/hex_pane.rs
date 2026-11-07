@@ -558,8 +558,7 @@ impl AttributeEditorDialog {
         // The byte selection stays as clicked: the tree now matches it.
         self.hex_pane.synced = Some((cell, cell));
         self.hex_pane.note = None;
-        // Header = 22 px, rows = 20 px each (as the search does).
-        self.search_scroll_to = Some((22.0 + idx as f32 * 20.0 - 150.0).max(0.0));
+        self.scroll_to_row = Some(idx);
     }
 }
 
