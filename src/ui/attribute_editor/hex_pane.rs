@@ -255,7 +255,6 @@ impl AttributeEditorDialog {
         if !self.hex_pane.has_source() {
             return;
         }
-        ui.separator();
         let available = self.hex_pane.has_bytes();
         let resp = ui
             .add_enabled(

@@ -183,26 +183,8 @@ impl AttributeEditorDialog {
             ui.style_mut().visuals.override_text_color = Some(c);
         }
 
-        if let Some(f) = &self.file {
-            ui.label(
-                RichText::new(
-                    f.path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .as_ref(),
-                )
-                .small()
-                .color(Color32::from_gray(160)),
-            )
-            .on_hover_text(f.path.display().to_string());
-            ui.separator();
-        } else if let Some(title) = &self.view_title {
-            ui.label(RichText::new(title).small().color(Color32::from_gray(160)));
-            ui.separator();
-        }
-
-        self.show_edit_toolbar(ui);
+        // One header row: search, Edit / Hex, edit actions, file name.
+        self.show_search_bar(ui);
         if self.edit_panel_open() {
             egui::Panel::right("attr_edit_panel")
                 .resizable(true)
@@ -215,7 +197,6 @@ impl AttributeEditorDialog {
                 });
         }
 
-        self.show_search_bar(ui);
         // The hex pane is the bottom-most panel: added first, it is outermost.
         self.show_hex_pane(ui);
         let mut open_mlc = None;
@@ -239,5 +220,34 @@ impl AttributeEditorDialog {
         self.show_save_review(ui.ctx());
         self.show_edit_dialogs(ui.ctx());
         open_mlc
+    }
+
+    /// The file name (or view title), right-aligned at the end of the search
+    /// row and truncated when space is short. Nothing for viewers without one.
+    fn show_source_name(&self, ui: &mut egui::Ui) {
+        let (text, hover) = if let Some(f) = &self.file {
+            (
+                f.path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                f.path.display().to_string(),
+            )
+        } else if let Some(title) = &self.view_title {
+            (title.clone(), title.clone())
+        } else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(text).small().color(Color32::from_gray(160)))
+                    .truncate(),
+            )
+            .on_hover_text(hover);
+        });
     }
 }

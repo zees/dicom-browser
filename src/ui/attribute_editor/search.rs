@@ -141,7 +141,13 @@ impl AttributeEditorDialog {
                     );
                 }
             }
+            if self.file.is_some() {
+                ui.separator();
+            }
+            self.show_edit_toggle(ui);
             self.show_hex_toggle(ui);
+            self.show_edit_toolbar(ui);
+            self.show_source_name(ui);
         });
         if text_changed {
             self.rebuild_search();

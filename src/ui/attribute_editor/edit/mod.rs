@@ -548,21 +548,36 @@ impl AttributeEditorDialog {
         }
     }
 
-    /// The header bar of an editable viewer: the Edit toggle, and in edit
-    /// mode undo/redo, the change count and Save / Save As.
-    pub(super) fn show_edit_toolbar(&mut self, ui: &mut egui::Ui) {
+    /// The Edit toggle of an instance view, in the search row: *✏ Edit*, or a
+    /// disabled *Read-Only* saying why.
+    pub(super) fn show_edit_toggle(&mut self, ui: &mut egui::Ui) {
         if self.file.is_none() {
             return;
         }
         if let EditCapability::ReadOnly(reason) = &self.edit.capability {
+            let resp = ui.add_enabled(false, egui::Button::new("Read-Only"));
             if !reason.is_empty() {
-                ui.label(
-                    RichText::new(format!("Read-only — {reason}"))
-                        .small()
-                        .color(Color32::GRAY),
-                );
-                ui.separator();
+                resp.on_disabled_hover_text(reason.as_str());
             }
+            return;
+        }
+        let toggle = ui.selectable_label(self.edit.mode, "✏ Edit").on_hover_text(
+            "Edit this file. Changes stay in memory until saved; \
+                 nothing else in the file is changed for you.",
+        );
+        if toggle.clicked() && !self.edit.saving {
+            self.edit.mode = !self.edit.mode;
+            if !self.edit.mode {
+                self.edit.panel = None;
+            }
+        }
+    }
+
+    /// The edit actions, inline in the search row after the toggles: in edit
+    /// mode (or with unsaved changes) undo/redo, Save / Save As / Revert and
+    /// the change count.
+    pub(super) fn show_edit_toolbar(&mut self, ui: &mut egui::Ui) {
+        if self.file.is_none() || matches!(self.edit.capability, EditCapability::ReadOnly(_)) {
             return;
         }
 
@@ -577,20 +592,7 @@ impl AttributeEditorDialog {
         let mut save = false;
         let mut save_as = false;
         let mut revert = false;
-        ui.horizontal(|ui| {
-            let toggle = ui.selectable_label(self.edit.mode, "✏ Edit").on_hover_text(
-                "Edit this file. Changes stay in memory until saved; \
-                     nothing else in the file is changed for you.",
-            );
-            if toggle.clicked() && !saving {
-                self.edit.mode = !self.edit.mode;
-                if !self.edit.mode {
-                    self.edit.panel = None;
-                }
-            }
-            if !self.edit.mode && !dirty {
-                return;
-            }
+        if self.edit.mode || dirty {
             ui.separator();
             ui.add_enabled_ui(!saving, |ui| {
                 undo = ui
@@ -623,8 +625,7 @@ impl AttributeEditorDialog {
                 };
                 ui.label(RichText::new(text).color(MODIFIED_COLOR));
             }
-        });
-        ui.separator();
+        }
 
         // Keyboard shortcuts, only while no text field owns the keyboard.
         if self.edit.mode && !saving && !ui.ctx().text_edit_focused() {
