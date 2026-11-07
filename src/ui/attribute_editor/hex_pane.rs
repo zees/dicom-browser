@@ -70,6 +70,8 @@ pub(super) struct HexPaneState {
     note: Option<String>,
     /// Legend of the whole file, computed once.
     parts: Option<Vec<Part>>,
+    /// The info panel (origin, warnings, legend) is folded away.
+    info_folded: bool,
 }
 
 type SelPair = (Option<(usize, usize)>, Option<(usize, usize)>);
@@ -325,7 +327,6 @@ impl AttributeEditorDialog {
         };
         let layout = raw.layout.clone().unwrap_or_default();
 
-        self.show_hex_header(ui, &raw, &layout);
         self.sync_tree_to_hex(&layout);
 
         let parts = self
@@ -333,9 +334,43 @@ impl AttributeEditorDialog {
             .parts
             .get_or_insert_with(|| layout.headers.parts_in(0..raw.bytes.len()))
             .clone();
-        ui.horizontal(|ui| hex_grid::legend(ui, &parts));
-        hex_grid::selection_line(ui, &raw.bytes, &self.hex_pane.grid);
+        let mut folded = self.hex_pane.info_folded;
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::selectable(!folded, "☰"))
+                    .on_hover_text(if folded {
+                        "Show the bytes' origin, warnings and legend"
+                    } else {
+                        "Hide the bytes' origin, warnings and legend"
+                    })
+                    .clicked()
+                {
+                    folded = !folded;
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    hex_grid::selection_line(ui, &raw.bytes, &self.hex_pane.grid);
+                });
+            });
+        });
+        self.hex_pane.info_folded = folded;
         ui.separator();
+        if !folded {
+            egui::Panel::right("attr_hex_pane_info")
+                .resizable(true)
+                .min_size(160.0)
+                .default_size(240.0)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("attr_hex_pane_info_scroll")
+                        .show(ui, |ui| {
+                            self.show_hex_info(ui, &raw, &layout);
+                            ui.separator();
+                            ui.strong("Legend");
+                            hex_grid::legend(ui, &parts);
+                        });
+                });
+        }
 
         let part_at = part_lookup(&layout);
         let gap_label = |range: Range<usize>| cut_label(&layout, range);
@@ -353,7 +388,8 @@ impl AttributeEditorDialog {
         }
     }
 
-    fn show_hex_header(&self, ui: &mut egui::Ui, raw: &RawInstance, layout: &RawLayout) {
+    /// The info panel's top: where the bytes come from, and any warnings.
+    fn show_hex_info(&self, ui: &mut egui::Ui, raw: &RawInstance, layout: &RawLayout) {
         let path = raw.bytes.path().map(|p| p.display().to_string());
         let (origin, banner) = match raw.origin {
             RawOrigin::File => (format!("File: {}", path.unwrap_or_default()), None),
@@ -376,33 +412,30 @@ impl AttributeEditorDialog {
         let ts = raw.transfer_syntax.trim_end_matches('\0').trim();
         let ts_label = crate::config::resolve_uid_label(ts).unwrap_or_else(|| ts.to_owned());
         let gaps = raw.bytes.gaps();
-        ui.horizontal_wrapped(|ui| {
-            let o = ui.label(RichText::new(origin).small());
-            if let Some(p) = raw.bytes.path() {
-                o.on_hover_text(p.display().to_string());
-            }
-            ui.label(RichText::new(format!("· {ts_label}")).small())
-                .on_hover_text(ts);
-            ui.label(RichText::new(format!("· {}", fmt_size(raw.bytes.len()))).small());
-            if !gaps.is_empty() {
-                let cut: usize = gaps.iter().map(|g| g.len()).sum();
-                ui.label(
-                    RichText::new(format!(
-                        "· {} of {} large value(s) not kept",
-                        fmt_size(cut),
-                        gaps.len()
-                    ))
-                    .small()
-                    .color(WARN),
-                )
-                .on_hover_text(format!(
-                    "Received bytes are kept with every value over {} cut to its first {}; \
-                     all headers and offsets are exact.",
-                    fmt_size(crate::dicomhelper::raw_bytes::CUT_ABOVE),
-                    fmt_size(crate::dicomhelper::raw_bytes::KEEP)
-                ));
-            }
-        });
+        let o = ui.label(RichText::new(origin).small());
+        if let Some(p) = raw.bytes.path() {
+            o.on_hover_text(p.display().to_string());
+        }
+        ui.label(RichText::new(ts_label).small()).on_hover_text(ts);
+        ui.label(RichText::new(fmt_size(raw.bytes.len())).small());
+        if !gaps.is_empty() {
+            let cut: usize = gaps.iter().map(|g| g.len()).sum();
+            ui.label(
+                RichText::new(format!(
+                    "{} of {} large value(s) not kept",
+                    fmt_size(cut),
+                    gaps.len()
+                ))
+                .small()
+                .color(WARN),
+            )
+            .on_hover_text(format!(
+                "Received bytes are kept with every value over {} cut to its first {}; \
+                 all headers and offsets are exact.",
+                fmt_size(crate::dicomhelper::raw_bytes::CUT_ABOVE),
+                fmt_size(crate::dicomhelper::raw_bytes::KEEP)
+            ));
+        }
         if let Some(banner) = banner {
             ui.label(RichText::new(format!("ⓘ {banner}")).small().color(WARN));
         }
