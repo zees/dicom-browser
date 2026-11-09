@@ -198,7 +198,7 @@ The MR path also reads the sequence from the series — weighting (T1, T2, PD, F
 
 #### Settings → 3D
 
-- **Surface smoothing** (*Coarse* / *Medium* / *Smooth*) — how heavily the data is blurred before a surface is extracted. Coarser data (thick slices) benefits from more smoothing; fine detail survives better with less. On MR the smoothing is applied to the body's distance field, so its strength is in millimetres and does not depend on the slice spacing. Changing this re-extracts the surfaces of every open volume.
+- **Surface smoothing** (*Coarse* / *Medium* / *Smooth*) — how heavily the data is blurred before a surface is extracted. Coarser data (thick slices) benefits from more smoothing; fine detail survives better with less. On MR the smoothing is applied to the body's distance field, so its strength is in millimetres and does not depend on the slice spacing. On CT the bone surface is not blurred at all — blurring thickens bone, fuses neighbouring bones and erases thin plates — and is smoothed as a mesh instead, which leaves it where the data put it. Changing this re-extracts the surfaces of every open volume.
 - **Show bone iso-surface** — display only: it hides or reveals a surface that has already been extracted, so it takes effect at once and costs nothing. The same toggle sits in the 3D pane's own controls.
 - **Estimate bone surface on MR (experimental)** — off by default. Switching it on re-extracts the surfaces, because on MR the bone mesh is not built at all until it is asked for.
 

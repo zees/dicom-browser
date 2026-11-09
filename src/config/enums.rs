@@ -222,8 +222,11 @@ impl ContourCapture {
     }
 }
 
-/// How aggressively the 3D pane pre-blurs the CT volume before extracting
-/// skin/bone iso-surfaces. Higher = smoother mesh, slightly less detail.
+/// How aggressively the 3D pane smooths the skin/bone iso-surfaces. Higher =
+/// smoother mesh, slightly less detail. The level is passed around as a
+/// box-blur pass count, which is what it literally is for the skin envelope;
+/// CT bone is never blurred (that inflates it and erases thin plates) and
+/// maps the level to mesh-smoothing iterations instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum IsoSurfaceSmoothing {
@@ -265,7 +268,8 @@ impl IsoSurfaceSmoothing {
         }
     }
 
-    /// Number of 3×3×3 box-blur passes to apply to the HU volume.
+    /// Number of 3×3×3 box-blur passes to apply to the volume (the smoothing
+    /// level, for the surfaces that are not blurred).
     pub fn blur_passes(self) -> u32 {
         match self {
             IsoSurfaceSmoothing::Coarse => 0,
