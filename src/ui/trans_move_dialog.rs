@@ -271,7 +271,7 @@ impl TransMoveDialog {
         let title = if is_download { "Download" } else { "Send" };
         let mut still_open = self.open;
         egui::Window::new(title)
-            .id(egui::Id::new("trans_move_window"))
+            .id(egui::Id::unique("trans_move_window"))
             .open(&mut still_open)
             .collapsible(false)
             .resizable(true)

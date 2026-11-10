@@ -517,7 +517,7 @@ fn show_marker(
     };
     let resp = ui.interact(
         r,
-        ui.id().with(("series_timeline_marker", m.bundle_idx)),
+        ui.scope_id().with(("series_timeline_marker", m.bundle_idx)),
         Sense::click(),
     );
     let c = card_colors(ui, resp.hovered());

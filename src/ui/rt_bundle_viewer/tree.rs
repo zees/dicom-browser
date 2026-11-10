@@ -86,7 +86,7 @@ struct Ids {
 impl Ids {
     fn new(bundle: &RtBundle) -> Self {
         Self {
-            base: Id::new(("rt_bundle_tree", bundle.key().unwrap_or_default())),
+            base: Id::unique(("rt_bundle_tree", bundle.key().unwrap_or_default())),
         }
     }
 

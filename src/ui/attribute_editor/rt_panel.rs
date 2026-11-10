@@ -420,7 +420,7 @@ impl AttributeEditorDialog {
         let mut open = true;
         let title = format!("ROI 3D — {}", preview.name());
         egui::Window::new(title)
-            .id(egui::Id::new("roi_3d_preview_dialog"))
+            .id(egui::Id::unique("roi_3d_preview_dialog"))
             .open(&mut open)
             .resizable(true)
             .default_width(480.0)

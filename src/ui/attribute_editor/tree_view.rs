@@ -126,7 +126,7 @@ impl AttributeEditorDialog {
                             h.col(|ui| {
                                 let resp = ui.interact(
                                     ui.max_rect(),
-                                    egui::Id::new("ah_hdr").with(col_idx),
+                                    egui::Id::unique("ah_hdr").with(col_idx),
                                     egui::Sense::click(),
                                 );
                                 let sel = in_selection(prev_anchor, prev_cursor, 0, col_idx);
@@ -164,7 +164,7 @@ impl AttributeEditorDialog {
 
                             body.row(20.0, |mut row: egui_extras::TableRow<'_, '_>| {
                                 let mut row_double_clicked = false;
-                                let row_id = egui::Id::new("attr_row_dbl").with(row_idx);
+                                let row_id = egui::Id::unique("attr_row_dbl").with(row_idx);
                                 row.set_selected(_is_selected);
 
                                 let tag_str = if matches!(node.value, NodeValue::Embedded { .. }) {

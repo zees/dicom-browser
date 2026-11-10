@@ -357,7 +357,7 @@ impl LiveState {
         let mut open = self.settings_open;
         let mut close = false;
         egui::Window::new("Capture settings")
-            .id(egui::Id::new("trace_live_settings"))
+            .id(egui::Id::unique("trace_live_settings"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)

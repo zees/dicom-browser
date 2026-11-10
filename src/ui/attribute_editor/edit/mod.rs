@@ -432,7 +432,7 @@ impl AttributeEditorDialog {
             let mut choice: Option<EditRequest> = None;
             let mut cancel = false;
             egui::Window::new("File changed on disk")
-                .id(egui::Id::new("attr_save_conflict"))
+                .id(egui::Id::unique("attr_save_conflict"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -462,7 +462,7 @@ impl AttributeEditorDialog {
             let mut cancel = false;
             let changes = self.file.as_ref().map_or(0, |f| f.change_count());
             egui::Window::new("Unsaved changes")
-                .id(egui::Id::new("attr_confirm_close"))
+                .id(egui::Id::unique("attr_confirm_close"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -771,7 +771,7 @@ impl AttributeEditorDialog {
             _ => "Save changes".to_owned(),
         };
         egui::Window::new(title)
-            .id(egui::Id::new("attr_save_review"))
+            .id(egui::Id::unique("attr_save_review"))
             .collapsible(false)
             .resizable(true)
             .default_width(560.0)

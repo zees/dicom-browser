@@ -751,7 +751,7 @@ fn finish_row(
     let menu_rect = card_menu_rect(rect);
     let menu_resp = ui.interact(
         menu_rect,
-        ui.id().with(("series_card_menu", &row.series_instance_uid)),
+        ui.scope_id().with(("series_card_menu", &row.series_instance_uid)),
         Sense::click(),
     );
     paint_card_menu(ui, menu_rect, resp.hovered(), &menu_resp, c);

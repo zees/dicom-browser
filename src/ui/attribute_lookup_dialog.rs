@@ -167,7 +167,7 @@ impl AttributeLookupDialog {
         egui::Window::new("Lookup DICOM Attribute")
             .id(self
                 .picker_id
-                .unwrap_or_else(|| egui::Id::new("attribute_lookup_dialog")))
+                .unwrap_or_else(|| egui::Id::unique("attribute_lookup_dialog")))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)

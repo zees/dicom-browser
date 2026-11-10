@@ -269,7 +269,7 @@ pub(super) fn draw_dvh_plot(
     let x_title_rect = Align2::CENTER_BOTTOM.anchor_size(x_title_anchor, x_title_size);
     let x_title_resp = ui.interact(
         x_title_rect.expand2(Vec2::new(6.0, 3.0)),
-        ui.id().with("dvh_x_axis_title"),
+        ui.scope_id().with("dvh_x_axis_title"),
         Sense::click(),
     );
     let axis_clicked = x_title_resp.clicked();
@@ -518,7 +518,7 @@ fn draw_conformity_table(ui: &mut Ui, targets: &[(usize, f32)], viewer: &MprView
         ui.label(RichText::new(text).small().color(TEXT_SECONDARY))
             .on_hover_text(hover);
     };
-    egui::Grid::new(ui.id().with("dvh_conformity_grid"))
+    egui::Grid::new(ui.scope_id().with("dvh_conformity_grid"))
         .striped(true)
         .min_row_height(CONFORMITY_ROW_H - 4.0)
         .spacing(Vec2::new(12.0, 4.0))

@@ -164,7 +164,7 @@ impl AttributeRenderer for ContourDataRenderer {
 
         // Pan/zoom state persists across frames in egui memory, keyed by the
         // value so a different contour opens fitted.
-        let view_id = ui.id().with(("contour_data_view", value));
+        let view_id = ui.scope_id().with(("contour_data_view", value));
         let mut view: ViewState = ui.data(|d| d.get_temp(view_id)).unwrap_or_default();
 
         ui.horizontal(|ui| {

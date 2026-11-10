@@ -461,7 +461,7 @@ impl AnonymizeTab {
             folder_refused: None,
             rules_text: String::new(),
             rule_errors: Vec::new(),
-            rules_lookup: AttributeLookupDialog::picker(egui::Id::new((
+            rules_lookup: AttributeLookupDialog::picker(egui::Id::unique((
                 "anon_rules_lookup",
                 Arc::as_ptr(&cancel) as usize,
             ))),
@@ -2502,7 +2502,7 @@ impl AnonymizeTab {
             "Write objects unmasked?"
         };
         egui::Window::new(title)
-            .id(egui::Id::new("anon_confirm"))
+            .id(egui::Id::unique("anon_confirm"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])

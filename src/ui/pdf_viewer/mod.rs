@@ -119,7 +119,7 @@ impl PdfViewer {
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<PdfViewerAction> {
         self.poll(ui.ctx());
         let ready = matches!(self.state, State::Ready);
-        let search_id = egui::Id::new(("pdf_search", &self.sop_uid));
+        let search_id = egui::Id::unique(("pdf_search", &self.sop_uid));
         // Ctrl+F belongs to the tree when the pointer is over it, so take it
         // only over this tab or from the search field itself.
         let ours = ui.rect_contains_pointer(ui.max_rect()) || ui.memory(|m| m.has_focus(search_id));

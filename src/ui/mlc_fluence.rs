@@ -540,7 +540,7 @@ pub fn options_window(ctx: &egui::Context, s: &mut FluenceSettings, layers: &[St
     let mut open = s.options_open;
 
     egui::Window::new("Fluence options")
-        .id(egui::Id::new("mlc_fluence_options"))
+        .id(egui::Id::unique("mlc_fluence_options"))
         .open(&mut open)
         .resizable(false)
         .collapsible(false)

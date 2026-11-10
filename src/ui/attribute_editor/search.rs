@@ -91,7 +91,7 @@ impl AttributeEditorDialog {
                 i.key_pressed(egui::Key::F) && i.modifiers.command,
             )
         });
-        let search_id = egui::Id::new("attr_search_edit");
+        let search_id = egui::Id::unique("attr_search_edit");
         if ctrl_f {
             ui.ctx().memory_mut(|m| m.request_focus(search_id));
         }

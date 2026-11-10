@@ -215,7 +215,7 @@ fn reg_chip(
     rows: &HashMap<&str, &SeriesPreviewRow>,
     sink: &mut CardSink<'_>,
 ) {
-    let resp = ui.interact(rect, ui.id().with(id_salt), Sense::click());
+    let resp = ui.interact(rect, ui.scope_id().with(id_salt), Sense::click());
     let v = ui.visuals();
     let (fill, stroke) = if resp.hovered() {
         (v.widgets.hovered.weak_bg_fill, v.widgets.hovered.bg_stroke)

@@ -34,7 +34,7 @@ fn structure_view_max_width(area_rect: egui::Rect) -> f32 {
 /// The drawer's current width, clamped to the current half-width cap each
 /// frame, so moving the Tree↔Viewer splitter re-clamps it.
 fn structure_view_overlay_width(ctx: &egui::Context, area_rect: egui::Rect) -> f32 {
-    ctx.data_mut(|d| d.get_persisted::<f32>(egui::Id::new(STRUCTURE_VIEW_WIDTH_KEY)))
+    ctx.data_mut(|d| d.get_persisted::<f32>(egui::Id::unique(STRUCTURE_VIEW_WIDTH_KEY)))
         .unwrap_or(360.0)
         .clamp(STRUCTURE_VIEW_MIN, structure_view_max_width(area_rect))
 }
@@ -329,7 +329,7 @@ impl DicomBrowserApp {
         // A `Middle`-order Area paints above the (background-layer) tree and,
         // being interactable, swallows clicks so they don't fall through to the
         // tree hidden behind it.
-        egui::Area::new(egui::Id::new("structure_view_overlay"))
+        egui::Area::new(egui::Id::unique("structure_view_overlay"))
             .order(egui::Order::Middle)
             .movable(false)
             .fixed_pos(overlay_rect.min)
@@ -372,7 +372,7 @@ impl DicomBrowserApp {
                 );
                 let resp = ui.interact(
                     handle_rect,
-                    egui::Id::new("structure_view_overlay_resize"),
+                    egui::Id::unique("structure_view_overlay_resize"),
                     egui::Sense::drag(),
                 );
                 if resp.hovered() || resp.dragged() {
@@ -393,7 +393,7 @@ impl DicomBrowserApp {
             });
 
         ui.ctx()
-            .data_mut(|d| d.insert_persisted(egui::Id::new(STRUCTURE_VIEW_WIDTH_KEY), width));
+            .data_mut(|d| d.insert_persisted(egui::Id::unique(STRUCTURE_VIEW_WIDTH_KEY), width));
     }
 
     /// Render the Structure View pane: its tab strip, then the Attributes tab's

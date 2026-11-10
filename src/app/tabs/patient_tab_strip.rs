@@ -209,7 +209,7 @@ fn draw_one_patient_tab(
     );
     let close_resp = ui.interact(
         close_rect,
-        ui.id().with("patient_tab_close").with(i),
+        ui.scope_id().with("patient_tab_close").with(i),
         Sense::click(),
     );
 

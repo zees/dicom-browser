@@ -191,7 +191,7 @@ fn show_node(ui: &mut egui::Ui, node: &SrNode, depth: usize, sibling_idx: usize)
     match node.value_type.as_str() {
         "CONTAINER" => {
             // Use a stable ID that incorporates label + depth + sibling position.
-            let id = egui::Id::new(("sr_container", depth, sibling_idx, &label));
+            let id = egui::Id::unique(("sr_container", depth, sibling_idx, &label));
             egui::CollapsingHeader::new(RichText::new(&label).strong())
                 .id_salt(id)
                 .default_open(true)

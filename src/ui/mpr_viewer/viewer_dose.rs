@@ -121,7 +121,7 @@ impl MprViewer {
         let mut cancel = false;
 
         egui::Window::new("Select RT Doses")
-            .id(egui::Id::new("rt_dose_select_dialog"))
+            .id(egui::Id::unique("rt_dose_select_dialog"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)

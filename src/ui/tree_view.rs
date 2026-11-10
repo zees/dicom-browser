@@ -889,7 +889,7 @@ fn row_menu_button(
     selected: bool,
 ) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(ROW_MENU_SIZE), Sense::hover());
-    let resp = ui.interact(rect, ui.id().with(id_salt), Sense::click());
+    let resp = ui.interact(rect, ui.scope_id().with(id_salt), Sense::click());
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
     if selected || open || label_resp.hovered() || resp.hovered() {
         let hot = resp.hovered() || open;
