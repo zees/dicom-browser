@@ -138,7 +138,7 @@ pub fn window(
     let mut clicked = None;
 
     egui::Window::new("Beam dynamics")
-        .id(egui::Id::new("mlc_dynamics"))
+        .id(egui::Id::unique("mlc_dynamics"))
         .open(&mut open)
         .resizable(true)
         .default_size([660.0, 620.0])

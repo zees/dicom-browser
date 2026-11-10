@@ -267,7 +267,7 @@ pub fn area_title_tab(ui: &mut egui::Ui, label: &str) -> bool {
     );
     let close_resp = ui.interact(
         close_rect,
-        ui.id().with(("area_close", label)),
+        ui.scope_id().with(("area_close", label)),
         Sense::click(),
     );
 

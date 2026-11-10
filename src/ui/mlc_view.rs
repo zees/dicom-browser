@@ -730,7 +730,7 @@ fn draw_side_column(ui: &mut Ui, state: &mut MlcView) {
     // ── Splitter ─────────────────────────────────────────────────────────────
     let handle = ui.interact(
         handle_rect,
-        ui.id().with("mlc_beam_split"),
+        ui.scope_id().with("mlc_beam_split"),
         Sense::click_and_drag(),
     );
     if handle.dragged() {

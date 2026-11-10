@@ -333,7 +333,7 @@ pub(super) fn render_viewport_cells(
         }
 
         // ── Input: drag ────────────────────────────────────────────────────────
-        let response = ui.interact(rect, ui.id().with(vp_idx), Sense::click_and_drag());
+        let response = ui.interact(rect, ui.scope_id().with(vp_idx), Sense::click_and_drag());
 
         // Maximize/restore button — added AFTER ui.interact so the button
         // is the topmost interactive widget at its rect and receives the click.
@@ -347,7 +347,7 @@ pub(super) fn render_viewport_cells(
         // drag — same ordering as the maximize button.
         ui.interact(
             label_rect,
-            ui.id().with(("plane_label", vp_idx)),
+            ui.scope_id().with(("plane_label", vp_idx)),
             Sense::hover(),
         )
         .on_hover_text(&title.detail);

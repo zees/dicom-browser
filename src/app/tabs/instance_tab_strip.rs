@@ -440,7 +440,7 @@ fn draw_one_tab(
     );
     let close_resp = ui.interact(
         close_rect,
-        ui.id().with("tab_close").with(tab.id),
+        ui.scope_id().with("tab_close").with(tab.id),
         Sense::click(),
     );
 
@@ -454,7 +454,7 @@ fn draw_one_tab(
     );
     let menu_resp = ui.interact(
         menu_rect,
-        ui.id().with("tab_menu").with(tab.id),
+        ui.scope_id().with("tab_menu").with(tab.id),
         Sense::click(),
     );
     let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&menu_resp));

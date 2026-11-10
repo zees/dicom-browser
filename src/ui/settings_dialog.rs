@@ -316,7 +316,7 @@ impl SettingsDialog {
         let mut open = self.open;
 
         egui::Window::new("Settings")
-            .id(egui::Id::new("settings_dialog"))
+            .id(egui::Id::unique("settings_dialog"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)

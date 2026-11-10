@@ -104,7 +104,7 @@ fn draw_one_browser_tab(
     let close_resp = closable.then(|| {
         ui.interact(
             close_rect,
-            ui.id().with("browser_tab_close").with(tab.id),
+            ui.scope_id().with("browser_tab_close").with(tab.id),
             Sense::click(),
         )
     });

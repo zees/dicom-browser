@@ -130,7 +130,7 @@ pub struct HexGridResponse {
 const FOCUS_KEY: &str = "hex_grid_focus";
 
 fn focus_id() -> egui::Id {
-    egui::Id::new(FOCUS_KEY)
+    egui::Id::unique(FOCUS_KEY)
 }
 
 /// A hex grid owns the keyboard's copy: it was clicked last and is still

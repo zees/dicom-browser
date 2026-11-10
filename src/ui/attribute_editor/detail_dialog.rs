@@ -17,7 +17,7 @@ pub(super) enum ViewMode {
 }
 
 fn detail_window_id(id: u64) -> egui::Id {
-    egui::Id::new(("attr_detail_dialog", id))
+    egui::Id::unique(("attr_detail_dialog", id))
 }
 
 pub(super) struct AttributeDetailState {
@@ -220,7 +220,7 @@ impl AttributeEditorDialog {
                                 let mut v: &str = state.raw_value.as_str();
                                 ui.add(
                                     egui::TextEdit::multiline(&mut v)
-                                        .id(egui::Id::new(("attr_detail_value", state.id)))
+                                        .id(egui::Id::unique(("attr_detail_value", state.id)))
                                         .desired_width(f32::INFINITY)
                                         .font(egui::TextStyle::Monospace),
                                 );

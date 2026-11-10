@@ -601,7 +601,7 @@ pub(super) fn hover_badge_rect(painter: &Painter, viewport: Rect) -> Rect {
     let base = badge_rect(viewport);
     // The badge's own corner is its identity: one badge per viewport, and two
     // viewports never share a corner.
-    let id = egui::Id::new((
+    let id = egui::Id::unique((
         "orientation_badge_magnify",
         base.max.x.to_bits(),
         base.max.y.to_bits(),
