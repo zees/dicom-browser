@@ -945,14 +945,20 @@ impl DicomBrowserApp {
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result =
-                backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid);
+            let (result, raw) = super::tree_actions::retrieve_for_view(
+                &*backend,
+                &study_uid,
+                &series_uid,
+                &sop_uid,
+                &sop_class_uid,
+            );
             let _ = tx.send(TaskResult::InstanceFileReady {
                 series_desc: String::new(),
                 inst_num: String::new(),
                 tab_id,
                 result,
                 edit_path: None,
+                raw,
             });
             ctx.request_repaint();
         });

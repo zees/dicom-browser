@@ -25,6 +25,7 @@ use super::{
     run_batch_with, write_scratch_file,
 };
 use crate::config::{DimseConfig, RetrieveMethod, RetrieveMode, RtMetadataQuery};
+use crate::dicomhelper::raw_bytes::{RawInstance, Transport};
 use assoc::aet_implied_port;
 use attr::{collect_attributes, get_str};
 use cmove::{SharedCmoveScp, run_shared_cmove_scp};
@@ -622,6 +623,42 @@ impl DicomBackend for DimseBackend {
                 self.do_cmove_instance(study_instance_uid, series_instance_uid, sop_instance_uid)
             }
         }
+    }
+
+    /// The data set as received, behind a locally built file meta group
+    /// (DIMSE carries none).
+    fn get_instance_object_raw(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        sop_class_uid: &str,
+    ) -> Result<(DefaultDicomObject, Option<RawInstance>), BackendError> {
+        let (obj, bytes, via) = match self.config.retrieve_method {
+            RetrieveMethod::CGet => {
+                let (obj, bytes) = self.do_cget_with(
+                    study_instance_uid,
+                    series_instance_uid,
+                    sop_instance_uid,
+                    sop_class_uid,
+                    None,
+                    None,
+                    true,
+                )?;
+                (obj, bytes, Transport::DimseCGet)
+            }
+            RetrieveMethod::CMove => {
+                let (obj, bytes) = self.do_cmove_instance_with(
+                    study_instance_uid,
+                    series_instance_uid,
+                    sop_instance_uid,
+                    true,
+                )?;
+                (obj, bytes, Transport::DimseCMove)
+            }
+        };
+        let raw = bytes.map(|b| RawInstance::received(b, via, obj.meta().transfer_syntax()));
+        Ok((obj, raw))
     }
 
     /// C-GET parses the object off the wire up to `stop_tag` (and skips an

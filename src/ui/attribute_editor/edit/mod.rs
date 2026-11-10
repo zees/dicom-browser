@@ -376,7 +376,13 @@ impl AttributeEditorDialog {
 
     /// The app's next job for this viewer, if any.
     pub fn take_edit_request(&mut self) -> Option<EditRequest> {
-        self.edit.request.take()
+        let request = self.edit.request.take();
+        // A save replaces the file: drop the hex view's mapping first, or
+        // Windows refuses the replace (plan-74). It maps again afterwards.
+        if matches!(request, Some(EditRequest::Save | EditRequest::SaveOverwrite)) {
+            self.release_hex_bytes();
+        }
+        request
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -492,6 +498,15 @@ impl AttributeEditorDialog {
         self.edit.saving = false;
         match result {
             Ok((path, obj)) => {
+                // The pane follows the file as written (or as re-read).
+                self.hex_pane.set_file(
+                    path.clone(),
+                    crate::dicomhelper::raw_bytes::RawOrigin::File,
+                    obj.meta().transfer_syntax(),
+                );
+                for d in &mut self.detail_dialogs {
+                    d.hex = Default::default();
+                }
                 if let Some(f) = &mut self.file {
                     f.replace_saved(path, obj);
                 }
@@ -533,21 +548,36 @@ impl AttributeEditorDialog {
         }
     }
 
-    /// The header bar of an editable viewer: the Edit toggle, and in edit
-    /// mode undo/redo, the change count and Save / Save As.
-    pub(super) fn show_edit_toolbar(&mut self, ui: &mut egui::Ui) {
+    /// The Edit toggle of an instance view, in the search row: *✏ Edit*, or a
+    /// disabled *Read-Only* saying why.
+    pub(super) fn show_edit_toggle(&mut self, ui: &mut egui::Ui) {
         if self.file.is_none() {
             return;
         }
         if let EditCapability::ReadOnly(reason) = &self.edit.capability {
+            let resp = ui.add_enabled(false, egui::Button::new("Read-Only"));
             if !reason.is_empty() {
-                ui.label(
-                    RichText::new(format!("Read-only — {reason}"))
-                        .small()
-                        .color(Color32::GRAY),
-                );
-                ui.separator();
+                resp.on_disabled_hover_text(reason.as_str());
             }
+            return;
+        }
+        let toggle = ui.selectable_label(self.edit.mode, "✏ Edit").on_hover_text(
+            "Edit this file. Changes stay in memory until saved; \
+                 nothing else in the file is changed for you.",
+        );
+        if toggle.clicked() && !self.edit.saving {
+            self.edit.mode = !self.edit.mode;
+            if !self.edit.mode {
+                self.edit.panel = None;
+            }
+        }
+    }
+
+    /// The edit actions, inline in the search row after the toggles: in edit
+    /// mode (or with unsaved changes) undo/redo, Save / Save As / Revert and
+    /// the change count.
+    pub(super) fn show_edit_toolbar(&mut self, ui: &mut egui::Ui) {
+        if self.file.is_none() || matches!(self.edit.capability, EditCapability::ReadOnly(_)) {
             return;
         }
 
@@ -562,20 +592,7 @@ impl AttributeEditorDialog {
         let mut save = false;
         let mut save_as = false;
         let mut revert = false;
-        ui.horizontal(|ui| {
-            let toggle = ui.selectable_label(self.edit.mode, "✏ Edit").on_hover_text(
-                "Edit this file. Changes stay in memory until saved; \
-                     nothing else in the file is changed for you.",
-            );
-            if toggle.clicked() && !saving {
-                self.edit.mode = !self.edit.mode;
-                if !self.edit.mode {
-                    self.edit.panel = None;
-                }
-            }
-            if !self.edit.mode && !dirty {
-                return;
-            }
+        if self.edit.mode || dirty {
             ui.separator();
             ui.add_enabled_ui(!saving, |ui| {
                 undo = ui
@@ -608,8 +625,7 @@ impl AttributeEditorDialog {
                 };
                 ui.label(RichText::new(text).color(MODIFIED_COLOR));
             }
-        });
-        ui.separator();
+        }
 
         // Keyboard shortcuts, only while no text field owns the keyboard.
         if self.edit.mode && !saving && !ui.ctx().text_edit_focused() {

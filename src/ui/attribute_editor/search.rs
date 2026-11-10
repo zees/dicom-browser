@@ -78,9 +78,8 @@ impl AttributeEditorDialog {
             self.selected_tag = Some(tag);
         }
         if let Some(vis_row) = vis_row_opt {
-            // Header = 22 px, rows = 20 px each. Centre the match vertically.
-            let y = (22.0 + vis_row as f32 * 20.0 - 150.0).max(0.0);
-            self.search_scroll_to = Some(y);
+            // Centred by the tree once it has laid the row out.
+            self.scroll_to_row = Some(vis_row);
         }
     }
 
@@ -141,6 +140,13 @@ impl AttributeEditorDialog {
                     );
                 }
             }
+            if self.file.is_some() {
+                ui.separator();
+            }
+            self.show_edit_toggle(ui);
+            self.show_hex_toggle(ui);
+            self.show_edit_toolbar(ui);
+            self.show_source_name(ui);
         });
         if text_changed {
             self.rebuild_search();

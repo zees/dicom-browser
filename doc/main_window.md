@@ -114,7 +114,7 @@ The list is kept on this computer, in `archive_tree.db` beside the other caches 
 
 For a slow archive — a remote PACS over VPN, a cloud DICOMweb endpoint, an archive that serves C-MOVE slowly — the browser can keep the images it has retrieved on this computer, so reopening a series, an RT bundle, a SEG or a dose comes from local disk instead of being transferred again. It is **off unless you switch it on twice**: once for the workstation under **Settings → Preview → Image cache**, and once for each archive with that connection's **Cache retrieved images on this computer** setting. File system connections are never cached; their data is already local.
 
-What exists is always asked of the archive: opening a series still queries its instance list, and only the images it names are taken from the cache, the rest are retrieved as usual (a series that is mostly missing on a C-MOVE series-mode archive is moved whole, once). The log says how many instances of a series came from the cache. Only complete objects are stored — a header read never is — and a stored file that no longer reads is dropped and retrieved again.
+What exists is always asked of the archive: opening a series still queries its instance list, and only the images it names are taken from the cache, the rest are retrieved as usual (a series that is mostly missing on a C-MOVE series-mode archive is moved whole, once). The log says how many instances of a series came from the cache. Only complete objects are stored — a header read never is — and a stored file that no longer reads is dropped and retrieved again. An instance opened in an attribute tab is stored exactly as the archive sent it (see [Hex Pane](#hex-pane)); images stored by earlier versions were re-encoded and are kept until they age out.
 
 **Where and how much.** The cache lives in `%LOCALAPPDATA%\dicom_browser\cache` on Windows (deliberately not the roaming `%APPDATA%`) and in `~/.cache/dicom_browser` (or `$XDG_CACHE_HOME/dicom_browser`) on Linux; Settings can point it at another folder, for example a data drive. Changing the location does not move the cache: what is stored at the old location is deleted when you apply. The cache is bounded by a **size limit** (default 20 GB; whole series are dropped, least recently used first) and a **retention** (default 30 days, at most 365) counted from the last time an image was opened, not from when it was downloaded. Series opened in the last 15 minutes are never dropped. Files are named by a hash, so no patient or UID appears in a file name.
 
@@ -273,6 +273,33 @@ Double-clicking any attribute row in the attribute viewer opens a dialog showing
 
 - The full tag value, untruncated.
 - For pixel-data tags: a rendered image with **Prev Frame** / **Next Frame** navigation (for multi-frame objects), a frame counter, and window center / window width controls.
+- A **Hex** tab: the element's bytes exactly as stored — tag, VR, length and value, nothing decoded — with its file offset, the encoding and the length field. Header bytes are coloured as in the hex pane below; nested item and delimiter headers inside a sequence are coloured too. It works for every instance view that has the instance's bytes (see below), remote instances included.
+
+### Hex Pane
+
+The **🔢 Hex** button at the end of the search bar of an instance view opens a pane below the attribute tree showing the **whole instance** byte by byte: offset, 16 bytes in hex, and their ASCII. It is off by default, per tab, and can be resized by dragging its top edge. While it is open, an RT Plan's Beam Overview and an RT Structure Set's ROI Overview are hidden; closing the pane brings them back.
+
+Where the bytes came from (file path or connection, transfer syntax, size), any warnings and the colour legend are shown in an info panel on the pane's right. The **☰** button at the right end of the selection line folds it away and back; it is open by default.
+
+- **Tree → hex.** Selecting a row selects that element's bytes and scrolls to its first byte; selecting several rows selects from the first element's start to the last element's end.
+- **Hex → tree.** Clicking a byte selects the row of the element it belongs to, expanding the sequences above it. The byte selection stays as clicked. Bytes of the file meta group, the preamble and `DICM` have no tree row.
+- **Selecting bytes.** Drag over the hex or the ASCII column (shift+click extends); the selection is marked in both. *Copy hex* / *Copy ASCII* or Ctrl+C copy it (up to 1 MiB), as hex or as text depending on the column it was made in. Ctrl+C belongs to whichever was clicked last, the tree or a hex view.
+- **Colours.** Tag, VR, reserved bytes and length of each element header; the preamble, `DICM`, sequence item headers, item and sequence delimiters, and fragment headers of encapsulated pixel data (the Basic Offset Table's included) each have their own colour; value bytes are uncoloured. A file whose structure cannot be read from some offset on is shown whole, with the offset and the reason; bytes after it are not coloured.
+
+**Where the bytes come from** (shown in the pane's header line):
+
+| Source | Bytes shown |
+|---|---|
+| Folder connection, local file | The file on disk. It is read only once the pane (or a detail *Hex* tab) is opened, and only the parts scrolled to; a 1 GB multi-frame costs a few MB of memory. |
+| DICOMweb (Part-10) | The response body as received (a gateway's multipart wrapper removed). |
+| DIMSE C-GET / C-MOVE | The data set exactly as received. DIMSE carries no file meta group, so the preamble and meta group in front of it are built locally — the header line says so. |
+| Image cache, *as received* | The bytes the archive sent, as stored. |
+| Image cache, *re-encoded* | Images cached by an earlier version, which stored a re-encoding of the parsed object: the bytes may differ from what the archive sent. They age out normally. |
+| DICOMweb (DICOM JSON) | None: the instance never arrived as DICOM bytes. The *Hex* button is disabled. |
+
+**Large values of remote instances** are not kept whole: every value larger than 1 MiB (typically Pixel Data) keeps only its first 64 KiB and the rest is shown as one row, *… 48.2 MB of (7FE0,0010) not kept*. Every header and every offset — also after the cut — is exact. Copying a selection that spans a cut copies only the kept bytes. Open the instance from the image cache (second open with the cache on) to see it whole.
+
+**Unsaved edits** are not in the bytes: the pane then says that it shows the file on disk. Saving reloads the pane with the bytes just written. Trace views and the diff viewer have no hex pane.
 
 ### Editing Attributes
 

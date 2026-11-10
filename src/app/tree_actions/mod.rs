@@ -6,6 +6,7 @@ mod fhir_actions;
 mod locator_actions;
 mod patient_overview_open;
 mod remote_open;
+pub(in crate::app) use remote_open::retrieve_for_view;
 mod rt_bundles;
 mod scope_open;
 mod selection_actions;
@@ -987,7 +988,8 @@ impl DicomBrowserApp {
                     );
                     let edit_store = self.browser_tabs[self.active_browser].edit_backend.clone();
                     std::thread::spawn(move || {
-                        let result = backend.get_instance_object(
+                        let (result, raw) = remote_open::retrieve_for_view(
+                            &*backend,
                             &study_uid,
                             &series_uid,
                             &sop_uid,
@@ -1005,6 +1007,7 @@ impl DicomBrowserApp {
                             tab_id,
                             result,
                             edit_path,
+                            raw,
                         });
                         ctx.request_repaint();
                     });
@@ -1083,7 +1086,8 @@ impl DicomBrowserApp {
                     let edit_store = self.browser_tabs[self.active_browser].edit_backend.clone();
                     let series_desc = modality.clone();
                     std::thread::spawn(move || {
-                        let result = backend.get_instance_object(
+                        let (result, raw) = remote_open::retrieve_for_view(
+                            &*backend,
                             &study_uid,
                             &series_uid,
                             &sop_uid,
@@ -1101,6 +1105,7 @@ impl DicomBrowserApp {
                             tab_id,
                             result,
                             edit_path,
+                            raw,
                         });
                         ctx.request_repaint();
                     });

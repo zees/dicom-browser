@@ -12,6 +12,7 @@ use super::json::{self, first_multipart_body, multipart_parts};
 use super::json_instance::{self, BulkPart, BulkRef, BulkValue};
 use crate::backend::{BackendError, InstanceTransfer};
 use crate::config::InstanceEncoding;
+use crate::dicomhelper::raw_bytes::{RawInstance, Transport};
 
 /// Concurrent WADO-RS instance requests per batch. Bounded so a large series
 /// neither oversubscribes the machine with threads nor buries the server under
@@ -54,10 +55,7 @@ impl DicomwebBackend {
                         sop_instance_uid,
                         transfer,
                     )?;
-                    OpenFileOptions::new()
-                        .read_preamble(ReadPreamble::Auto)
-                        .from_reader(std::io::Cursor::new(bytes))
-                        .map_err(|e| BackendError(format!("Failed to parse DICOM: {e}")))
+                    parse_part10(&bytes)
                 }
             },
             InstanceEncoding::Json => self.fetch_instance_json(
@@ -67,6 +65,44 @@ impl DicomwebBackend {
                 stop_tag,
                 transfer,
             ),
+        }
+    }
+
+    /// Retrieve one whole instance and keep the Part-10 body it arrived as
+    /// (plan-74): the bytes are the response's own buffer, shared, not
+    /// copied. DICOM JSON has no such bytes.
+    pub(super) fn fetch_instance_object_raw(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+    ) -> Result<(DefaultDicomObject, Option<RawInstance>), BackendError> {
+        match self.encoding {
+            InstanceEncoding::Part10 => {
+                let bytes = self.fetch_instance_bytes(
+                    study_instance_uid,
+                    series_instance_uid,
+                    sop_instance_uid,
+                    None,
+                )?;
+                let obj = parse_part10(&bytes)?;
+                let raw = RawInstance::received(
+                    bytes,
+                    Transport::DicomwebPart10,
+                    obj.meta().transfer_syntax(),
+                );
+                Ok((obj, Some(raw)))
+            }
+            InstanceEncoding::Json => {
+                let obj = self.fetch_instance_json(
+                    study_instance_uid,
+                    series_instance_uid,
+                    sop_instance_uid,
+                    None,
+                    None,
+                )?;
+                Ok((obj, None))
+            }
         }
     }
 
@@ -397,7 +433,7 @@ impl DicomwebBackend {
         series_instance_uid: &str,
         sop_instance_uid: &str,
         transfer: Option<&InstanceTransfer>,
-    ) -> Result<impl AsRef<[u8]> + use<>, BackendError> {
+    ) -> Result<bytes::Bytes, BackendError> {
         let started = Instant::now();
         let (_, resp) =
             self.request_instance(study_instance_uid, series_instance_uid, sop_instance_uid)?;
@@ -423,6 +459,14 @@ impl DicomwebBackend {
         }
         Ok(body)
     }
+}
+
+/// Parse a whole Part-10 body, with or without preamble.
+fn parse_part10(bytes: &[u8]) -> Result<DefaultDicomObject, BackendError> {
+    OpenFileOptions::new()
+        .read_preamble(ReadPreamble::Auto)
+        .from_reader(std::io::Cursor::new(bytes))
+        .map_err(|e| BackendError(format!("Failed to parse DICOM: {e}")))
 }
 
 #[cfg(test)]
@@ -617,6 +661,68 @@ mod tests {
     }
 
     const GATEWAY_TYPE: &str = "multipart/related; type=\"application/dicom\"; boundary=GW";
+
+    fn retrieve_raw(
+        url: String,
+        encoding: crate::config::InstanceEncoding,
+    ) -> Option<crate::dicomhelper::raw_bytes::RawInstance> {
+        let mut config = DicomWebConfig::new(url);
+        config.instance_encoding = encoding;
+        let (obj, raw) = DicomwebBackend::new(config)
+            .get_instance_object_raw("1.2", "1.2.3", "1.2.3.4", "")
+            .unwrap();
+        assert_eq!(
+            obj.element(TAG_SOP_INSTANCE_UID).unwrap().to_str().unwrap(),
+            "1.2.3.4"
+        );
+        raw
+    }
+
+    /// The hex view's bytes are the body exactly as served (plan-74).
+    #[test]
+    fn a_part10_body_is_kept_as_served() {
+        use crate::config::InstanceEncoding;
+        let body = dose_part10(true);
+        let raw = retrieve_raw(
+            serve_once(body.clone(), "application/dicom"),
+            InstanceEncoding::Part10,
+        )
+        .expect("bytes");
+        assert_eq!(raw.full_bytes().unwrap()[..], body[..]);
+        // Cut for keeping: the grid's value goes, every header stays.
+        let kept = raw.into_kept();
+        assert_eq!(kept.bytes.len(), body.len());
+        assert_eq!(kept.bytes.gaps().len(), 1);
+    }
+
+    /// A gateway's multipart wrapper is not part of the instance.
+    #[test]
+    fn a_multipart_body_keeps_only_its_part() {
+        use crate::config::InstanceEncoding;
+        let part = dose_part10(false);
+        let raw = retrieve_raw(
+            serve_once(gateway_multipart(part.clone()), GATEWAY_TYPE),
+            InstanceEncoding::Part10,
+        )
+        .expect("bytes");
+        assert_eq!(raw.full_bytes().unwrap()[..], part[..]);
+    }
+
+    /// DICOM JSON never had DICOM bytes.
+    #[test]
+    fn dicom_json_has_no_bytes() {
+        use crate::config::InstanceEncoding;
+        let metadata = br#"[{
+            "00080016": {"vr": "UI", "Value": ["1.2.840.10008.5.1.4.1.1.481.2"]},
+            "00080018": {"vr": "UI", "Value": ["1.2.3.4"]}
+        }]"#
+        .to_vec();
+        let raw = retrieve_raw(
+            serve_once(metadata, "application/dicom+json"),
+            InstanceEncoding::Json,
+        );
+        assert!(raw.is_none());
+    }
 
     /// Multipart with a part length streams like a plain body: a header-only
     /// read stops at the stop tag instead of taking the grid.

@@ -1,10 +1,10 @@
 [package]
 name = "dicom_browser"
-version = "26.10.1"
+version = "26.11.0"
 edition = "2024"
 build = "build.rs"
 publish = false
-description = "A browser for DICOM messages and files."
+description = "A browser/editor for DICOM messages and files."
 license = "AGPL"
 repository = "https://git.christofschadt.de/IHE-RO-Tooling/dicom-browser/"
 
@@ -33,6 +33,7 @@ toml = "1.1.0"
 reqwest = { version = "0.13.2", default-features = false, features = ["blocking", "json", "rustls"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 bytes = "1"
+memmap2 = "0.9"
 rusqlite = { version = "0.40.0", features = ["bundled"] }
 walkdir = "2"
 dicom-pixeldata = { version = "0.10", features = ["openjp2", "jpegxl"] }

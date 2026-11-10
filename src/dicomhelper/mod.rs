@@ -8,6 +8,7 @@ pub mod embedded_decode;
 pub mod encapsulated_doc;
 pub mod open;
 pub mod private_attributes;
+pub mod raw_bytes;
 pub mod raw_layout;
 pub mod seg_geometry;
 pub mod sop_class_lookup;

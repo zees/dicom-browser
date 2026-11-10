@@ -375,7 +375,8 @@ impl DicomBrowserApp {
                     let edit_store = self.browser_tabs[self.active_browser].edit_backend.clone();
                     let series_desc = inst.modality.clone();
                     std::thread::spawn(move || {
-                        let result = backend.get_instance_object(
+                        let (result, raw) = crate::app::tree_actions::retrieve_for_view(
+                            &*backend,
                             &inst.study_uid,
                             &inst.series_uid,
                             &inst.sop_uid,
@@ -393,6 +394,7 @@ impl DicomBrowserApp {
                             tab_id,
                             result,
                             edit_path,
+                            raw,
                         });
                         ctx2.request_repaint();
                     });

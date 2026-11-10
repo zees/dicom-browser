@@ -1196,6 +1196,7 @@ impl DicomBrowserApp {
         inst_num: String,
         result: Result<DefaultDicomObject, BackendError>,
         edit_path: Option<std::path::PathBuf>,
+        raw: Option<crate::dicomhelper::raw_bytes::RawInstance>,
     ) {
         let review_before_save = self.review_attribute_saves;
         match result {
@@ -1226,6 +1227,7 @@ impl DicomBrowserApp {
                                 edit_path,
                                 review_before_save,
                             );
+                            viewer.set_raw(raw);
                             *loading = false;
                             true
                         }

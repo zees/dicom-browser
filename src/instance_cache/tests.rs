@@ -329,3 +329,73 @@ fn reconcile_removes_orphan_files_and_rows_without_files() {
     assert_eq!(cache.stats().instances, 1);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn bytes_are_stored_exactly_and_flagged() {
+    let (cache, dir) = tmp_cache("bytes");
+    let obj = test_object("ST", "SE", "1.1");
+    let mut bytes = Vec::new();
+    obj.write_all(&mut bytes).unwrap();
+    bytes[..4].copy_from_slice(b"RAW!");
+    cache.store_bytes(
+        "web:a",
+        EntryMeta::new("ST", "SE", "1.1", CT_IMAGE),
+        &obj,
+        bytes::Bytes::from(bytes.clone()),
+    );
+    store(&cache, "web:a", "ST", "SE", "1.2");
+    cache.flush();
+    let raw = cache.lookup("web:a", "1.1").unwrap();
+    assert!(raw.as_received);
+    assert_eq!(std::fs::read(&raw.path).unwrap(), bytes);
+    assert!(!cache.lookup("web:a", "1.2").unwrap().as_received);
+    // The identity check still applies.
+    cache.store_bytes(
+        "web:a",
+        EntryMeta::new("ST", "SE", "9.9", CT_IMAGE),
+        &obj,
+        bytes::Bytes::from(bytes),
+    );
+    cache.flush();
+    assert!(!cached(&cache, "web:a", "9.9"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An index from before plan-74 has no `as_received` column: it is added,
+/// and its rows read as re-encoded.
+#[test]
+fn an_old_index_gains_the_column() {
+    let (cache, dir) = tmp_cache("migrate");
+    store(&cache, "web:a", "ST", "SE", "1.1");
+    cache.flush();
+    sql(&cache, "ALTER TABLE instance DROP COLUMN as_received;");
+    let entry = cache.lookup("web:a", "1.1").expect("still a hit");
+    assert!(!entry.as_received);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A blob that cannot be deleted (on Windows: mapped by an open hex view)
+/// keeps its row, so the next sweep retries instead of orphaning the file.
+#[test]
+fn an_undeletable_blob_keeps_its_row() {
+    let (cache, dir) = tmp_cache("undeletable");
+    store(&cache, "web:a", "ST", "SE", "1.1");
+    cache.flush();
+    let blob = cache.lookup("web:a", "1.1").unwrap().path;
+    // A non-empty directory in its place: `remove_file` fails, and not
+    // with NotFound.
+    std::fs::remove_file(&blob).unwrap();
+    std::fs::create_dir_all(blob.join("x")).unwrap();
+    let rows = |cache: &InstanceCache| -> i64 {
+        rusqlite::Connection::open(cache.db_path())
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM instance", [], |r| r.get(0))
+            .unwrap()
+    };
+    cache.forget_instances("web:a", &["1.1".to_owned()]);
+    assert_eq!(rows(&cache), 1);
+    std::fs::remove_dir_all(&blob).unwrap();
+    cache.forget_instances("web:a", &["1.1".to_owned()]);
+    assert_eq!(rows(&cache), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}

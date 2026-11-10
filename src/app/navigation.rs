@@ -1285,8 +1285,13 @@ impl DicomBrowserApp {
             let edit_store = self.browser_tabs[tab_idx].edit_backend.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let result =
-                    backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid);
+                let (result, raw) = super::tree_actions::retrieve_for_view(
+                    &*backend,
+                    &study_uid,
+                    &series_uid,
+                    &sop_uid,
+                    &sop_class_uid,
+                );
                 let edit_path = super::attr_edit::locate_for_edit(
                     edit_store.as_ref(),
                     &study_uid,
@@ -1299,6 +1304,7 @@ impl DicomBrowserApp {
                     tab_id: new_tab_id,
                     result,
                     edit_path,
+                    raw,
                 });
                 ctx.request_repaint();
             });

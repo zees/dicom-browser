@@ -2,11 +2,13 @@ use dicom_object::DefaultDicomObject;
 use egui::{Color32, RichText};
 
 use crate::dicomhelper::dicom_file::{AttrNode, DicomFileState};
+use crate::dicomhelper::raw_bytes::RawOrigin;
 use crate::ui::attribute_renderers::RendererRegistry;
 
 mod detail_dialog;
 mod edit;
 mod helpers;
+mod hex_pane;
 mod hex_view;
 mod rt_panel;
 mod search;
@@ -32,7 +34,8 @@ pub struct AttributeEditorDialog {
     search_text: String,
     search_matches: Vec<usize>,
     search_cursor: usize,
-    search_scroll_to: Option<f32>,
+    /// Visible tree row (0-based, header excluded) to scroll into view next frame.
+    scroll_to_row: Option<usize>,
     rt_cache: RtCache,
     /// Open Attribute Detail dialogs, oldest first.
     detail_dialogs: Vec<AttributeDetailState>,
@@ -49,12 +52,16 @@ pub struct AttributeEditorDialog {
     sel_drag_active: bool,
     /// Edit mode and its state (plan-55).
     edit: edit::EditState,
+    /// The instance's bytes, below the tree (plan-74).
+    hex_pane: hex_pane::HexPaneState,
 }
 
 impl AttributeEditorDialog {
     pub fn open_file(&mut self, path: impl AsRef<std::path::Path>) {
         match DicomFileState::load(path) {
             Ok(state) => {
+                self.hex_pane
+                    .set_file(state.path.clone(), RawOrigin::File, state.obj.meta().transfer_syntax());
                 self.file = Some(state);
                 self.edit = edit::EditState::fresh(self.edit.review_before_save);
                 self.view_tree = None;
@@ -66,7 +73,7 @@ impl AttributeEditorDialog {
                 self.search_text = String::new();
                 self.search_matches.clear();
                 self.search_cursor = 0;
-                self.search_scroll_to = None;
+                self.scroll_to_row = None;
                 self.rt_cache = RtCache::default();
                 self.detail_dialogs.clear();
                 self.roi_structures = None;
@@ -80,6 +87,17 @@ impl AttributeEditorDialog {
     }
 
     pub fn open_object(&mut self, path: std::path::PathBuf, obj: DefaultDicomObject) {
+        // A file opened from disk shows its own bytes; an object held in
+        // memory gets them from whoever opened it (`set_raw`), if at all.
+        if path.as_os_str().is_empty() {
+            self.hex_pane.clear();
+        } else {
+            self.hex_pane
+                .set_file(path.clone(), RawOrigin::File, obj.meta().transfer_syntax());
+        }
+        for d in &mut self.detail_dialogs {
+            d.hex = Default::default();
+        }
         let state = DicomFileState::from_object(path, obj);
         self.file = Some(state);
         // Whoever opened this decides afterwards whether it may be edited.
@@ -93,7 +111,7 @@ impl AttributeEditorDialog {
         self.search_text = String::new();
         self.search_matches.clear();
         self.search_cursor = 0;
-        self.search_scroll_to = None;
+        self.scroll_to_row = None;
         self.rt_cache = RtCache::default();
         self.roi_structures = None;
         self.roi_preview = None;
@@ -166,26 +184,8 @@ impl AttributeEditorDialog {
             ui.style_mut().visuals.override_text_color = Some(c);
         }
 
-        if let Some(f) = &self.file {
-            ui.label(
-                RichText::new(
-                    f.path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .as_ref(),
-                )
-                .small()
-                .color(Color32::from_gray(160)),
-            )
-            .on_hover_text(f.path.display().to_string());
-            ui.separator();
-        } else if let Some(title) = &self.view_title {
-            ui.label(RichText::new(title).small().color(Color32::from_gray(160)));
-            ui.separator();
-        }
-
-        self.show_edit_toolbar(ui);
+        // One header row: search, Edit / Hex, edit actions, file name.
+        self.show_search_bar(ui);
         if self.edit_panel_open() {
             egui::Panel::right("attr_edit_panel")
                 .resizable(true)
@@ -198,9 +198,12 @@ impl AttributeEditorDialog {
                 });
         }
 
-        self.show_search_bar(ui);
+        // The hex pane is the bottom-most panel: added first, it is outermost.
+        self.show_hex_pane(ui);
         let mut open_mlc = None;
-        if self.has_rt_content() {
+        // The Beam / ROI Overview gives way to the hex pane: both below the
+        // tree would leave it too little room.
+        if !self.hex_pane_visible() && self.has_rt_content() {
             egui::Panel::bottom("rt_summary_inline")
                 .resizable(true)
                 .min_size(80.0)
@@ -210,10 +213,42 @@ impl AttributeEditorDialog {
                 });
         }
         self.show_tree(ui, ui.available_height());
+        if self.hex_pane_needs_sync() {
+            ui.ctx().request_repaint();
+        }
         self.show_detail_dialogs(ui.ctx());
         self.show_roi_preview_dialog(ui.ctx());
         self.show_save_review(ui.ctx());
         self.show_edit_dialogs(ui.ctx());
         open_mlc
+    }
+
+    /// The file name (or view title), right-aligned at the end of the search
+    /// row and truncated when space is short. Nothing for viewers without one.
+    fn show_source_name(&self, ui: &mut egui::Ui) {
+        let (text, hover) = if let Some(f) = &self.file {
+            (
+                f.path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                f.path.display().to_string(),
+            )
+        } else if let Some(title) = &self.view_title {
+            (title.clone(), title.clone())
+        } else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(text).small().color(Color32::from_gray(160)))
+                    .truncate(),
+            )
+            .on_hover_text(hover);
+        });
     }
 }

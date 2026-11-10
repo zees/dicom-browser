@@ -476,6 +476,18 @@ impl DicomBackend for DicomwebBackend {
         )
     }
 
+    fn get_instance_object_raw(
+        &self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+        sop_instance_uid: &str,
+        _sop_class_uid: &str,
+    ) -> Result<(DefaultDicomObject, Option<crate::dicomhelper::raw_bytes::RawInstance>), BackendError>
+    {
+        debug!("WADO-RS get_instance (with bytes): sop={sop_instance_uid}");
+        self.fetch_instance_object_raw(study_instance_uid, series_instance_uid, sop_instance_uid)
+    }
+
     fn get_instance_object_until(
         &self,
         study_instance_uid: &str,

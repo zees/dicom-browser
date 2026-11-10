@@ -1,5 +1,6 @@
 use super::AttributeEditorDialog;
-use super::hex_view::{self, HexSource, HexState};
+use super::hex_pane::BytesStatus;
+use super::hex_view::{self, HexState};
 use crate::dicomhelper::dicom_edit::AttrPath;
 use crate::model::{RawFrame, compute_auto_window, frame_to_color_image};
 use crate::ui::attribute_renderers::RenderContext;
@@ -63,6 +64,15 @@ impl AttributeEditorDialog {
     }
 
     pub(super) fn show_detail_dialogs(&mut self, ctx: &egui::Context) {
+        // A *Hex* tab shows the viewer's own bytes: map and scan them now if
+        // nothing has yet — but never while a save replaces the file.
+        let wants_bytes = self.detail_dialogs.iter().any(|d| {
+            d.view_mode == ViewMode::Hex && matches!(d.hex, HexState::Idle | HexState::Waiting)
+        });
+        if wants_bytes && !self.edit.saving {
+            self.hex_pane.ensure_started(ctx);
+        }
+        self.hex_pane.poll();
         let mut dialogs = std::mem::take(&mut self.detail_dialogs);
         dialogs.retain_mut(|state| self.show_detail_dialog(ctx, state));
         self.detail_dialogs = dialogs;
@@ -93,16 +103,23 @@ impl AttributeEditorDialog {
             }
         }
 
-        // The hex view reads the file on first use.
-        let hex_source = self.hex_source();
-        let hex_available = hex_source.is_ok();
-        if state.view_mode == ViewMode::Hex && matches!(state.hex, HexState::Idle) {
-            state.hex = match hex_source {
-                Ok(source) => hex_view::start(ctx, source, state.path.clone()),
-                Err(msg) => HexState::Failed(msg),
+        // The hex view uses the viewer's bytes once they are ready.
+        let hex_available = self.hex_pane.has_bytes();
+        if state.view_mode == ViewMode::Hex
+            && matches!(state.hex, HexState::Idle | HexState::Waiting)
+        {
+            let unsaved_edits = self.file.as_ref().is_some_and(|f| !f.pending_ops().is_empty());
+            state.hex = match self.hex_pane.status() {
+                _ if self.edit.saving => HexState::Waiting,
+                BytesStatus::Ready(raw) => {
+                    hex_view::load(std::sync::Arc::clone(raw), &state.path, unsaved_edits)
+                }
+                BytesStatus::Pending => HexState::Waiting,
+                BytesStatus::None(why) | BytesStatus::Failed(why) => {
+                    HexState::Failed(why.to_owned())
+                }
             };
         }
-        hex_view::poll(&mut state.hex);
 
         let mut open = true;
 
@@ -160,10 +177,10 @@ impl AttributeEditorDialog {
                             .on_hover_text(
                                 "The bytes of this element exactly as stored in the file",
                             )
-                            .on_disabled_hover_text(
-                                "Only available for a file opened from disk: this object is \
-                                 held in memory.",
-                            );
+                            .on_disabled_hover_text(match self.hex_pane.status() {
+                                BytesStatus::None(why) => why.to_owned(),
+                                _ => String::new(),
+                            });
                     });
                     ui.separator();
                     let can_copy = !state.raw_value.is_empty();
@@ -181,7 +198,7 @@ impl AttributeEditorDialog {
                 if state.view_mode == ViewMode::Hex {
                     // Its own (virtualised) scroll area: an element can be
                     // hundreds of megabytes.
-                    hex_view::show(ui, &mut state.hex);
+                    hex_view::show(ui, &mut state.hex, state.id);
                     return;
                 }
 
@@ -234,23 +251,6 @@ impl AttributeEditorDialog {
             });
 
         open
-    }
-
-    /// The file the hex view reads, or why there is none.
-    fn hex_source(&self) -> Result<HexSource, String> {
-        let file = self
-            .file
-            .as_ref()
-            .filter(|f| !f.path.as_os_str().is_empty())
-            .ok_or_else(|| {
-                "The hex view needs a file opened from disk; this object is held in memory."
-                    .to_owned()
-            })?;
-        Ok(HexSource {
-            file: file.path.clone(),
-            transfer_syntax: file.obj.meta().transfer_syntax().to_owned(),
-            unsaved_edits: !file.pending_ops().is_empty(),
-        })
     }
 }
 

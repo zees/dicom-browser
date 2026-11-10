@@ -96,6 +96,22 @@ impl DicomBackend for Fake {
         self.calls().single += 1;
         Ok(Self::object(sop, Some(stop_tag)))
     }
+    fn get_instance_object_raw(
+        &self,
+        _: &str,
+        _: &str,
+        sop: &str,
+        _: &str,
+    ) -> Result<(DefaultDicomObject, Option<RawInstance>), BackendError> {
+        self.calls().single += 1;
+        let bytes = bytes::Bytes::from(received_bytes(sop));
+        let raw = RawInstance::received(
+            bytes,
+            crate::dicomhelper::raw_bytes::Transport::DicomwebPart10,
+            "1.2.840.10008.1.2.1",
+        );
+        Ok((Self::object(sop, None), Some(raw)))
+    }
     /// Delivers in reverse — completion order is not submission order.
     fn get_instance_objects(
         &self,
@@ -147,6 +163,15 @@ impl DicomBackend for Fake {
     fn store_instance_object(&self, _: &DefaultDicomObject) -> Result<(), BackendError> {
         Ok(())
     }
+}
+
+/// The bytes the fake archive "sends": a Part-10 file whose preamble no
+/// re-encoding would write, so a blob holding it was stored as received.
+fn received_bytes(sop: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    Fake::object(sop, None).write_all(&mut out).unwrap();
+    out[..8].copy_from_slice(b"RECEIVED");
+    out
 }
 
 /// The fake behind a decorator on a fresh store.
@@ -385,5 +410,67 @@ fn a_corrupt_cached_file_falls_through_to_the_archive() {
     let obj = get(&deco, "1.0");
     assert!(obj.element(PAYLOAD_TAG).is_ok());
     assert_eq!(fake.calls().single, 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn received_bytes_are_cached_as_they_arrived() {
+    let (fake, deco, cache, dir) = setup("raw_miss", Fake::new(1));
+    let (obj, raw) = deco
+        .get_instance_object_raw(STUDY, SERIES, "1.0", CT_IMAGE)
+        .unwrap();
+    assert_eq!(sop_uid_of(&obj), "1.0");
+    // Returned unchanged: whole, for the caller to cut.
+    let raw = raw.expect("bytes");
+    assert_eq!(raw.full_bytes().unwrap()[..], received_bytes("1.0")[..]);
+    cache.flush();
+
+    let entry = cache.lookup("web:fake", "1.0").expect("stored");
+    assert!(entry.as_received);
+    assert_eq!(std::fs::read(&entry.path).unwrap(), received_bytes("1.0"));
+
+    // A hit is the blob, flagged, and never reaches the archive.
+    let (_, raw) = deco
+        .get_instance_object_raw(STUDY, SERIES, "1.0", CT_IMAGE)
+        .unwrap();
+    let raw = raw.expect("bytes");
+    assert_eq!(fake.calls().single, 1);
+    assert_eq!(raw.origin, RawOrigin::Cached { as_received: true });
+    assert_eq!(raw.bytes.path(), Some(entry.path.as_path()));
+    let raw = raw.prepare().unwrap();
+    assert_eq!(raw.bytes.slice(0..8), Some(&b"RECEIVED"[..]));
+    drop(raw);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_object_cached_without_bytes_reads_as_re_encoded() {
+    let (_fake, deco, cache, dir) = setup("raw_old", Fake::new(1));
+    // The plain path re-encodes, as every entry before plan-74 was written.
+    get(&deco, "1.0");
+    cache.flush();
+    let (_, raw) = deco
+        .get_instance_object_raw(STUDY, SERIES, "1.0", CT_IMAGE)
+        .unwrap();
+    assert_eq!(
+        raw.expect("bytes").origin,
+        RawOrigin::Cached { as_received: false }
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Both decorators pass the bytes through: a wrapper relying on the trait
+/// default would silently return none.
+#[test]
+fn the_recorder_and_the_cache_forward_raw_bytes() {
+    use crate::backend::recording_backend::{InstanceRecord, RecordingBackend};
+    let (_fake, deco, _cache, dir) = setup("raw_forward", Fake::new(1));
+    let record = Arc::new(InstanceRecord::default());
+    let recorder = RecordingBackend::new(Arc::new(deco), Arc::clone(&record));
+    let (_, raw) = recorder
+        .get_instance_object_raw(STUDY, SERIES, "1.0", CT_IMAGE)
+        .unwrap();
+    assert!(raw.and_then(|r| r.full_bytes().cloned()).is_some());
+    assert_eq!(record.snapshot().len(), 1, "recorded like the object call");
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "dicom_browser"
-version = "26.10.1"
+version = "26.11.0"
 dependencies = [
  "bytemuck",
  "bytes",
@@ -1282,6 +1282,7 @@ dependencies = [
  "image",
  "libc",
  "log",
+ "memmap2",
  "ndarray",
  "notify",
  "notify-debouncer-mini",

@@ -227,7 +227,15 @@ impl DicomBrowserApp {
                     inst_num,
                     result,
                     edit_path,
-                } => self.on_instance_file_ready(tab_id, series_desc, inst_num, result, edit_path),
+                    raw,
+                } => self.on_instance_file_ready(
+                    tab_id,
+                    series_desc,
+                    inst_num,
+                    result,
+                    edit_path,
+                    raw,
+                ),
                 TaskResult::AttributeSaved { tab_id, result } => {
                     self.on_attribute_saved(tab_id, result, ui.ctx())
                 }
