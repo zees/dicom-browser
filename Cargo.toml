@@ -1,10 +1,10 @@
 [package]
 name = "dicom_browser"
-version = "26.11"
+version = "26.11.0"
 edition = "2024"
 build = "build.rs"
 publish = false
-description = "A browser for DICOM messages and files."
+description = "A browser/editor for DICOM messages and files."
 license = "AGPL"
 repository = "https://git.christofschadt.de/IHE-RO-Tooling/dicom-browser/"
 
