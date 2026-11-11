@@ -10,6 +10,8 @@ pub struct AttributeLookupDialog {
     /// Set for a dialog that fills a text field: every row gets an *Insert*
     /// button, and `show` returns the tag it picked.
     picker_id: Option<egui::Id>,
+    /// Tag `"(GGGG,EEEE)"` of the row the user clicked, for *Search*.
+    selected: Option<String>,
 }
 
 /// DICOM PS3.5 definitions for all standard VRs, plus context-dependent forms.
@@ -130,12 +132,14 @@ impl AttributeLookupDialog {
         self.open = true;
         self.query.clear();
         self.results.clear();
+        self.selected = None;
     }
 
     fn update_results(&mut self) {
         let q = self.query.trim();
         if q.len() < 3 {
             self.results.clear();
+            self.selected = None;
             return;
         }
         // Tag strings are uppercase "(GGGG,EEEE)"; names are mixed case.
@@ -151,6 +155,11 @@ impl AttributeLookupDialog {
             .map(|(tag, (name, vr))| (name.clone(), tag.clone(), vr.clone()))
             .collect();
         matches.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some(sel) = &self.selected
+            && !matches.iter().any(|(_, tag, _)| tag == sel)
+        {
+            self.selected = None;
+        }
         self.results = matches;
     }
 
@@ -163,6 +172,7 @@ impl AttributeLookupDialog {
         }
         let picker = self.picker_id.is_some();
         let mut picked = None;
+        let mut clicked_tag: Option<String> = None;
         let mut open = self.open;
         egui::Window::new("Lookup DICOM Attribute")
             .id(self
@@ -200,7 +210,24 @@ impl AttributeLookupDialog {
                         ui.label("No attributes found.");
                     }
                 } else {
-                    ui.label(format!("{} attribute(s) found:", self.results.len()));
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{} attribute(s) found:", self.results.len()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let search = ui
+                                .add_enabled(self.selected.is_some(), egui::Button::new("Search"))
+                                .on_hover_text(
+                                    "Search the DICOM Standard for the selected attribute",
+                                )
+                                .on_disabled_hover_text("Select an attribute in the list first");
+                            if search.clicked()
+                                && let Some(tag) = &self.selected
+                            {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
+                                    "https://dicom.nema.org/search/?q=%22{tag}%22"
+                                )));
+                            }
+                        });
+                    });
                     ui.add_space(4.0);
                     ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                         Grid::new("lookup_results")
@@ -216,7 +243,10 @@ impl AttributeLookupDialog {
                                 }
                                 ui.end_row();
                                 for (name, tag, vr) in &self.results {
-                                    ui.label(name);
+                                    let is_selected = self.selected.as_deref() == Some(tag);
+                                    if ui.selectable_label(is_selected, name).clicked() {
+                                        clicked_tag = Some(tag.clone());
+                                    }
                                     ui.label(egui::RichText::new(tag).monospace());
                                     let tooltip = vr_tooltip(vr);
                                     let vr_label = ui.label(egui::RichText::new(vr).monospace());
@@ -237,6 +267,9 @@ impl AttributeLookupDialog {
                     });
                 }
             });
+        if let Some(tag) = clicked_tag {
+            self.selected = Some(tag);
+        }
         self.open = open;
         picked
     }
