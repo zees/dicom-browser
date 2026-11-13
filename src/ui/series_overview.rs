@@ -255,23 +255,41 @@ pub fn show_series_overview(ui: &mut Ui, panel: &mut SeriesOverviewPanel<'_>) {
     }
 
     sink.visible.clear();
-    // The timeline's expand/collapse clicks, applied once drawing is done.
-    let mut toggles: Vec<(String, bool)> = Vec::new();
+    // The registration highlight lives only while that layout is on screen:
+    // the timeline's 🔗 chip sets it together with the layout (below), and
+    // the user's next layout change drops it.
+    if state.view.view != OverviewViewMode::Registrations {
+        state.registration_highlight.clear();
+        state.scroll_to_registration_highlight = false;
+    }
+    // One-shot: consumed whether or not the series is drawn this frame.
+    let reg_scroll = std::mem::take(&mut state.scroll_to_registration_highlight);
+    // The timeline's clicks, applied once drawing is done.
+    let mut out = timeline::TimelineOutput::default();
     let view = &*state;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .id_salt("series_overview_scroll")
         .show(ui, |ui| match view.view.view {
             OverviewViewMode::Registrations => {
-                registrations::show_registration_view(ui, view, &shown, &mut sink);
+                let highlight = registrations::RegHighlight {
+                    uids: &view.registration_highlight,
+                    scroll: reg_scroll,
+                };
+                registrations::show_registration_view(ui, view, &shown, highlight, &mut sink);
             }
             OverviewViewMode::Timeline => {
-                timeline::show_timeline_view(ui, view, &shown, rt_bundles, &mut sink, &mut toggles);
+                timeline::show_timeline_view(ui, view, &shown, rt_bundles, &mut sink, &mut out);
             }
             _ if view.group_by_study => show_grouped(ui, view, &shown, &mut sink),
             _ => show_entries(ui, view, &shown, &mut sink),
         });
-    state.timeline_expanded.extend(toggles);
+    state.timeline_expanded.extend(out.toggles);
+    if let Some(uids) = out.show_in_registrations {
+        state.view.view = OverviewViewMode::Registrations;
+        state.registration_highlight = uids;
+        state.scroll_to_registration_highlight = true;
+    }
 }
 
 /// The rows to draw, in display order.
@@ -751,7 +769,8 @@ fn finish_row(
     let menu_rect = card_menu_rect(rect);
     let menu_resp = ui.interact(
         menu_rect,
-        ui.scope_id().with(("series_card_menu", &row.series_instance_uid)),
+        ui.scope_id()
+            .with(("series_card_menu", &row.series_instance_uid)),
         Sense::click(),
     );
     paint_card_menu(ui, menu_rect, resp.hovered(), &menu_resp, c);

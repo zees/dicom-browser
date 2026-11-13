@@ -134,6 +134,49 @@ pub fn resolve_links(
     out
 }
 
+/// A series that a member of some set of series is registered with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegPartner {
+    /// The member of the queried set.
+    pub own: String,
+    /// The series it is linked to — possibly another member of the set.
+    pub other: String,
+    /// Every link between the two, in link order.
+    pub links: Vec<RegLink>,
+}
+
+/// The registration partners of a set of series — what a timeline entry lists
+/// for its study. One entry per `(own, other)` pair, in first-appearance
+/// order. A pair with both ends inside the set is listed once, from its moving
+/// end, so a same-study fusion does not show up twice.
+pub fn partners_of(links: &[RegLink], series: &HashSet<&str>) -> Vec<RegPartner> {
+    let mut out: Vec<RegPartner> = Vec::new();
+    for link in links {
+        let (own, other) = match (
+            series.contains(link.moving.as_str()),
+            series.contains(link.fixed.as_str()),
+        ) {
+            (true, _) => (&link.moving, &link.fixed),
+            (false, true) => (&link.fixed, &link.moving),
+            (false, false) => continue,
+        };
+        // Both ends inside: an earlier link of the same pair may already have
+        // been filed the other way round.
+        let same_pair = |p: &RegPartner| {
+            (&p.own == own && &p.other == other) || (&p.own == other && &p.other == own)
+        };
+        match out.iter_mut().find(|p| same_pair(p)) {
+            Some(p) => p.links.push(link.clone()),
+            None => out.push(RegPartner {
+                own: own.clone(),
+                other: other.clone(),
+                links: vec![link.clone()],
+            }),
+        }
+    }
+    out
+}
+
 /// One series placed in a registration tree.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegTreeNode {
@@ -550,6 +593,25 @@ mod tests {
 
     fn owned(v: &[(&str, usize)]) -> Vec<(String, usize)> {
         v.iter().map(|(s, d)| ((*s).to_owned(), *d)).collect()
+    }
+
+    #[test]
+    fn partners_are_listed_once_per_pair_from_the_set_side() {
+        let all = links(&[
+            ("r1", "a1", "x"),  // a1 moving onto an outside series
+            ("r2", "y", "a2"),  // an outside series moving onto a2
+            ("r3", "a1", "a2"), // inside the set
+            ("r4", "a2", "a1"), // the same pair, the other way round
+            ("r5", "x", "y"),   // nothing to do with the set
+        ]);
+        let set: HashSet<&str> = ["a1", "a2"].into_iter().collect();
+        let partners = partners_of(&all, &set);
+        let pairs: Vec<(&str, &str, usize)> = partners
+            .iter()
+            .map(|p| (p.own.as_str(), p.other.as_str(), p.links.len()))
+            .collect();
+        assert_eq!(pairs, vec![("a1", "x", 1), ("a2", "y", 1), ("a1", "a2", 2)]);
+        assert!(partners_of(&all, &HashSet::new()).is_empty());
     }
 
     #[test]

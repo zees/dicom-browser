@@ -53,8 +53,9 @@ pub use patient_position::PatientPosition;
 pub use radial_series::{RadialSeries, Spoke, detect_radial};
 pub use raw_frame::RawFrame;
 pub use registration_graph::{
-    ImageSetCandidate, ParsedRegistration, RegKind, RegLink, RegSide, RegTree, RegistrationBatch,
-    RegistrationState, Unplaceable, build_forest, registered_image_sets,
+    ImageSetCandidate, ParsedRegistration, RegKind, RegLink, RegPartner, RegSide, RegTree,
+    RegistrationBatch, RegistrationState, Unplaceable, build_forest, partners_of,
+    registered_image_sets,
 };
 pub use rigid_transform::{RigidAdjustment, RigidComponents, decompose_rigid};
 pub use rt_bundle::{

@@ -15,7 +15,10 @@ members = [".", "crates/phantom", "crates/dicom-trace"]
 phantom = { path = "crates/phantom" }
 dicom-trace = { path = "crates/dicom-trace" }
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "persistence", "wgpu"] }
-egui = "0.37"
+# `monochrome_emoji_fonts`: since egui 0.37 the bundled NotoEmoji and
+# emoji-icon-font are behind this feature, and `default_fonts` no longer implies
+# it. Without it the UI's emoji glyphs (🔗 📅 📁 …) render blank.
+egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
 egui_extras = { version = "0.37" }
 bytemuck = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

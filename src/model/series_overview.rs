@@ -185,6 +185,12 @@ pub struct SeriesOverviewState {
     /// A study without an entry follows the density's default, so a re-scale
     /// never overrides an explicit choice.
     pub timeline_expanded: HashMap<String, bool>,
+    /// Series UIDs the registration view outlines — set when the timeline's 🔗
+    /// chip jumps there, cleared as soon as another layout is shown. Display
+    /// only, keyed by UID.
+    pub registration_highlight: Vec<String>,
+    /// One-shot: scroll the registration view to the first highlighted series.
+    pub scroll_to_registration_highlight: bool,
 }
 
 impl SeriesOverviewState {
@@ -202,6 +208,8 @@ impl SeriesOverviewState {
             prefer_registrations: false,
             timeline_scale: TimelineScale::default(),
             timeline_expanded: HashMap::new(),
+            registration_highlight: Vec::new(),
+            scroll_to_registration_highlight: false,
         }
     }
 

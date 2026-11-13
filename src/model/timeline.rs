@@ -77,6 +77,27 @@ pub fn format_gap(days: i32) -> String {
     }
 }
 
+/// Days between two `(date, time)` sort keys, `None` when either is undated.
+/// Always non-negative: which one is older does not matter here.
+pub fn days_apart(a: (u32, u32), b: (u32, u32)) -> Option<i32> {
+    let (a, _) = when(a)?;
+    let (b, _) = when(b)?;
+    Some((a - b).abs())
+}
+
+/// `days_apart` in words: `same day`, else `format_gap`. For the distance
+/// between two registered image sets — "same day" is the one value worth
+/// spelling out, since a registration between same-day sets usually fuses one
+/// anatomical state while months apart it aligns two states for comparison.
+/// The view states the distance and leaves that reading to the reader.
+pub fn format_days_apart(days: i32) -> String {
+    if days == 0 {
+        "same day".to_owned()
+    } else {
+        format_gap(days)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Events and markers
 // ---------------------------------------------------------------------------
@@ -488,7 +509,13 @@ mod tests {
         day_number(yyyymmdd).unwrap()
     }
 
-    fn row(study: &str, series: &str, date: &str, time: &str, study_date: &str) -> SeriesPreviewRow {
+    fn row(
+        study: &str,
+        series: &str,
+        date: &str,
+        time: &str,
+        study_date: &str,
+    ) -> SeriesPreviewRow {
         SeriesPreviewRow {
             series_instance_uid: series.to_owned(),
             study_instance_uid: study.to_owned(),
@@ -503,6 +530,22 @@ mod tests {
             thumb_sop_uid: String::new(),
             thumb: ThumbState::Pending,
         }
+    }
+
+    #[test]
+    fn days_apart_ignores_order_and_time_and_needs_both_dates() {
+        assert_eq!(days_apart((20260312, 81400), (20260310, 0)), Some(2));
+        assert_eq!(days_apart((20260310, 0), (20260312, 0)), Some(2));
+        assert_eq!(days_apart((20260312, 80000), (20260312, 170000)), Some(0));
+        assert_eq!(days_apart((0, 0), (20260312, 0)), None);
+        assert_eq!(days_apart((20260231, 0), (20260312, 0)), None);
+    }
+
+    #[test]
+    fn days_apart_reads_same_day_or_the_gap() {
+        assert_eq!(format_days_apart(0), "same day");
+        assert_eq!(format_days_apart(3), "3 d");
+        assert_eq!(format_days_apart(120), "4 mo");
     }
 
     /// `n` event days, `every` days apart, ending today-ish.
@@ -598,7 +641,11 @@ mod tests {
         let b = l.breaks[0];
         assert_eq!(b.after, 4, "between the oldest follow-up and the old study");
         assert_eq!(b.days, 4 * 365);
-        assert!(l.height < 2000.0, "the pause costs no screens: {}", l.height);
+        assert!(
+            l.height < 2000.0,
+            "the pause costs no screens: {}",
+            l.height
+        );
     }
 
     /// A real history: two planning CTs in 2018, then 3.8 years of nothing
@@ -649,7 +696,11 @@ mod tests {
     #[test]
     fn the_pause_does_not_set_the_scale() {
         let days = [day(20230313), day(20220923), day(20181212)];
-        assert_eq!(typical_gap(&days), Some(171.0), "the 3.8 y pause is left out");
+        assert_eq!(
+            typical_gap(&days),
+            Some(171.0),
+            "the 3.8 y pause is left out"
+        );
     }
 
     #[test]
@@ -686,7 +737,10 @@ mod tests {
             resolve_density(TimelineScale::Fixed(Density::Detailed), &days),
             Density::Detailed
         );
-        assert_eq!(resolve_density(TimelineScale::Auto, &days), Density::Compact);
+        assert_eq!(
+            resolve_density(TimelineScale::Auto, &days),
+            Density::Compact
+        );
     }
 
     #[test]
@@ -758,7 +812,11 @@ mod tests {
             }],
             baseline: None,
         };
-        let bundles = vec![plan("Brain", "20250101"), dose_only, plan("Lung", "20260101")];
+        let bundles = vec![
+            plan("Brain", "20250101"),
+            dose_only,
+            plan("Lung", "20260101"),
+        ];
         let (m, undated) = build_markers(&bundles, "");
         assert_eq!(undated, 1);
         assert_eq!(

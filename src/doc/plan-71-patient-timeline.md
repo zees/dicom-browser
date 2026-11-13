@@ -261,9 +261,32 @@ study date, RT plan and structure set dates) is already queried.
   kept the thumbnails and most of the height, so the click barely seemed to do
   anything.
 
+## Bridges to the 🔗 view (added later)
+
+The two layouts answer different questions — 🔗 *what is aligned to what*,
+📅 *when* — and merging them would do both worse. DICOM carries no attribute
+for what a registration *means*: a same-session CT–MR fusion and a follow-up
+aligned to its baseline have the same kind of matrix. The one observable hint
+is the time between the two image sets, so both views now state it and leave
+the reading to the user.
+
+- **Time on every registration edge.** In 🔗 the chip on a connector carries
+  the distance between the two series' dates under it ("same day", "4 mo",
+  from `model::timeline::days_apart`), a cross link appends it to its line,
+  and the chip tooltip spells it out ("Series dates 4 mo apart").
+- **🔗 chip on a timeline study.** A study that takes part in a registration
+  wears `🔗 n` (distinct REGs) at the right end of its header. The header and
+  chip tooltips list each registered pair as `own → other · REG · 4 mo`
+  (`model::partners_of`; a same-study pair is listed once). Clicking the chip
+  switches the layout to 🔗, outlines the study's registered series there
+  (`registration_highlight`, by UID) and scrolls to the first one. The
+  highlight is cleared as soon as another layout is shown.
+
 ## Not in scope
 
-- Registration arcs on the timeline (🔗 covers them).
+- Registration arcs on the timeline (🔗 covers them; the chip above is the
+  bridge). Worth revisiting only if the chip and the gap labels still leave
+  you switching between 🔗 and 📅 to answer one question.
 - Times relative to an anchor ("RT + 3 mo"). The interval labels cover the
   common case; an anchor can be added later.
 - A horizontal timeline, or one spanning both halves of the tab.
