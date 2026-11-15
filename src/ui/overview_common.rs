@@ -156,10 +156,10 @@ pub fn paint_card_menu(
 // Header
 // ---------------------------------------------------------------------------
 
-/// Each panel's one header row: the layout switch (grid / list, plus the
-/// registration and timeline views where `series_modes`) and the panel's `leading`
-/// extras on the left, its `trailing` controls — Rescan, progress — right-
-/// aligned on the same line. Both panels open with exactly this.
+/// Each panel's one header row: the view combo (grid / details list, plus the
+/// registration and timeline views where `series_modes`) and the panel's
+/// `leading` extras on the left, its `trailing` controls — Rescan, progress —
+/// right-aligned on the same line. Both panels open with exactly this.
 ///
 /// Everything `opts` carries is display-only — see `model::overview_view`.
 /// Filter and sort are not drawn here: the combined Patient Overview tab draws
@@ -173,25 +173,21 @@ pub fn show_panel_header(
     trailing: impl FnOnce(&mut Ui),
 ) {
     ui.horizontal(|ui| {
-        view_mode_button(ui, opts, OverviewViewMode::Grid, "▦", "Grid of cards");
-        view_mode_button(ui, opts, OverviewViewMode::List, "☰", "Detailed list");
-        if series_modes {
-            view_mode_button(
-                ui,
-                opts,
-                OverviewViewMode::Registrations,
-                "🔗",
-                "Registrations — series linked by Spatial Registration, one tree per group with \
-                 the newest series at the root",
-            );
-            view_mode_button(
-                ui,
-                opts,
-                OverviewViewMode::Timeline,
-                "📅",
-                "Timeline — studies on a time axis, newest on top, with RT plans as markers",
-            );
-        }
+        let modes: &[OverviewViewMode] = if series_modes {
+            &OverviewViewMode::ALL
+        } else {
+            &OverviewViewMode::SHARED
+        };
+        egui::ComboBox::from_id_salt(("overview_view_mode", series_modes))
+            .selected_text(opts.view.label())
+            .show_ui(ui, |ui| {
+                for &mode in modes {
+                    ui.selectable_value(&mut opts.view, mode, mode.label())
+                        .on_hover_text(mode.tip());
+                }
+            })
+            .response
+            .on_hover_text("View");
         leading(ui);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
     });
@@ -225,22 +221,6 @@ pub fn sort_controls(ui: &mut Ui, opts: &mut OverviewViewOptions, id_salt: &str)
     };
     if ui.button(glyph).on_hover_text(tip).clicked() {
         opts.descending = !opts.descending;
-    }
-}
-
-fn view_mode_button(
-    ui: &mut Ui,
-    opts: &mut OverviewViewOptions,
-    mode: OverviewViewMode,
-    glyph: &str,
-    tip: &str,
-) {
-    if ui
-        .selectable_label(opts.view == mode, glyph)
-        .on_hover_text(tip)
-        .clicked()
-    {
-        opts.view = mode;
     }
 }
 

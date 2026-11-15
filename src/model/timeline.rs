@@ -1,22 +1,21 @@
 //! Layout model of the Series Overview's timeline view (plan-71): the
 //! patient's studies on a vertical time axis, with the RT bundles as markers.
 //!
-//! Pure data in, layout out — no egui. The scale is decided from the data
-//! itself: a handful of studies from the last few weeks get a roomy axis with
-//! their series spelled out, dozens of quarterly follow-ups over years a dense
-//! one, and a long quiet stretch is cut short by an axis break rather than
-//! costing screens of nothing.
+//! Pure data in, layout out — no egui. The [`Density`] — series rows, a
+//! thumbnail strip or one line per study — is the user's choice.
 //!
 //! **Everything here is display-only.** Events hold indices into
 //! `SeriesOverviewState::rows` built from the frame's `shown` list, and markers
 //! indices into `RtBundleState::bundles`; neither model is reordered.
 //!
-//! An item stands for one moment, so time does not run alongside it: it runs
-//! only in the free space *between* items, proportionally to the days there.
-//! A tall expanded study therefore never has other dates painted beside it,
-//! and every gap gets room in proportion to its length.
+//! The axis is *not* to scale. Every item sits a fixed step below the one
+//! before it — the step holds the interval label (`6 wk`, `3 mo`) and a New
+//! Year tick — however many days lie between them, so no screen space is spent
+//! on empty time. A pause that stands out from the patient's rhythm is marked
+//! instead: the axis is cut there ([`AxisBreak`]) and labelled with its length.
 
 use chrono::{Datelike, Duration, NaiveDate};
+use serde::{Deserialize, Serialize};
 
 use crate::model::{RtBundle, SeriesPreviewRow};
 
@@ -245,21 +244,27 @@ pub fn merge_items(
 }
 
 // ---------------------------------------------------------------------------
-// The scale decision
+// Density
 // ---------------------------------------------------------------------------
 
-/// How much each event shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How much each event shows — the user's choice, from the timeline's header.
+///
+/// Serialised into `settings.toml` as the default density, so the variant
+/// names are a file format: rename only with a serde alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Density {
-    /// Few studies or a short span: every event expanded to its series rows.
+    /// Every event expanded to its series rows.
     Detailed,
     /// A header plus a strip of thumbnails per event.
+    #[default]
     Normal,
     /// One line per event.
     Compact,
 }
 
 impl Density {
+    pub const ALL: [Density; 3] = [Density::Detailed, Density::Normal, Density::Compact];
+
     pub fn label(self) -> &'static str {
         match self {
             Density::Detailed => "Detailed",
@@ -269,57 +274,7 @@ impl Density {
     }
 }
 
-/// The user's choice of density; `Auto` lets the data decide.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TimelineScale {
-    #[default]
-    Auto,
-    Fixed(Density),
-}
-
-impl TimelineScale {
-    pub const ALL: [TimelineScale; 4] = [
-        TimelineScale::Auto,
-        TimelineScale::Fixed(Density::Detailed),
-        TimelineScale::Fixed(Density::Normal),
-        TimelineScale::Fixed(Density::Compact),
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            TimelineScale::Auto => "Auto",
-            TimelineScale::Fixed(d) => d.label(),
-        }
-    }
-}
-
 const DAYS_PER_YEAR: i32 = 365;
-
-fn span(days: &[i32]) -> i32 {
-    match (days.iter().min(), days.iter().max()) {
-        (Some(lo), Some(hi)) => hi - lo,
-        _ => 0,
-    }
-}
-
-/// The density the data asks for. `days` are the dated events' days.
-pub fn auto_density(days: &[i32]) -> Density {
-    let (n, span) = (days.len(), span(days));
-    if n <= 4 || span <= 60 {
-        Density::Detailed
-    } else if n <= 20 && span <= 3 * DAYS_PER_YEAR + 1 {
-        Density::Normal
-    } else {
-        Density::Compact
-    }
-}
-
-pub fn resolve_density(scale: TimelineScale, days: &[i32]) -> Density {
-    match scale {
-        TimelineScale::Auto => auto_density(days),
-        TimelineScale::Fixed(d) => d,
-    }
-}
 
 /// The New Years strictly between `a` and `b` (days, either order), as
 /// `(day, year)`, ascending — the only ticks the axis draws. Every entry
@@ -363,13 +318,17 @@ const BREAK_RATIO: f32 = 4.0;
 /// between studies is not a pause. It also keeps two or three studies within a
 /// month — where the "other gaps" are one or two numbers — on a plain axis.
 const MIN_BREAK_DAYS: i32 = 60;
+/// With no other gap to compare with — two studies, or a single marker beside
+/// one — there is no rhythm, so only a pause this long is cut.
+const LONE_BREAK_DAYS: i32 = 3 * DAYS_PER_YEAR;
 
 /// Whether a gap of `days` stands out against `gaps` (sorted).
 ///
 /// It is compared with the median of the gaps *other than itself*. With only a
 /// few studies the long pause is itself a large share of the gaps — of two, it
 /// is half — and a median that includes it rises with it, so the pause could
-/// never stand out. With no other gap to compare with, it stands out.
+/// never stand out. With no other gap to compare with, an absolute threshold
+/// decides.
 fn stands_out(gaps: &[i32], days: i32) -> bool {
     if days < MIN_BREAK_DAYS {
         return false;
@@ -378,57 +337,34 @@ fn stands_out(gaps: &[i32], days: i32) -> bool {
     if let Some(at) = others.iter().position(|&g| g == days) {
         others.remove(at);
     }
-    median(&others).is_none_or(|m| days as f32 >= BREAK_RATIO * m)
-}
-
-/// The patient's rhythm: the median gap between consecutive study days, over
-/// the gaps that do not [`stand_out`](stands_out). The median, and without
-/// the outliers, so a multi-year pause sets neither the scale nor — when there
-/// are only a few studies — the measure it is itself compared with.
-pub fn typical_gap(days: &[i32]) -> Option<f32> {
-    let gaps = gaps_between(days);
-    let regular: Vec<i32> = gaps
-        .iter()
-        .copied()
-        .filter(|&g| !stands_out(&gaps, g))
-        .collect();
-    median(&regular).or_else(|| median(&gaps))
+    match median(&others) {
+        Some(m) => days as f32 >= BREAK_RATIO * m,
+        None => days >= LONE_BREAK_DAYS,
+    }
 }
 
 /// Parameters of [`layout`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutParams {
-    pub px_per_day: f32,
-    /// Minimum space between two items.
+    /// Space between two items on different days, whatever the distance: room
+    /// for the interval label and a year tick.
+    pub step: f32,
+    /// Space between two items on the same day — no time passes, no label.
     pub gap: f32,
     /// Height an axis break takes.
     pub break_height: f32,
     /// The gaps between the studies' days, sorted — what a gap is measured
-    /// against to decide whether it may be cut…
+    /// against to decide whether it is cut.
     pub event_gaps: Vec<i32>,
-    /// …and it is only cut when it would also leave more than this much empty
-    /// space.
-    pub max_empty: f32,
 }
 
-pub const MIN_PX_PER_DAY: f32 = 0.5;
-pub const MAX_PX_PER_DAY: f32 = 40.0;
-
 impl LayoutParams {
-    /// Scale the axis so a typical gap between events leaves about a collapsed
-    /// event's height (`ref_height`) of free space under it: enough room for an
-    /// interval label and ticks, without stretching a quarterly rhythm across
-    /// screens.
-    pub fn new(event_days: &[i32], ref_height: f32) -> Self {
-        let px_per_day = typical_gap(event_days).map_or(MAX_PX_PER_DAY, |g| {
-            (ref_height / g).clamp(MIN_PX_PER_DAY, MAX_PX_PER_DAY)
-        });
+    pub fn new(event_days: &[i32]) -> Self {
         Self {
-            px_per_day,
+            step: 18.0,
             gap: 6.0,
             break_height: 30.0,
             event_gaps: gaps_between(event_days),
-            max_empty: (3.0 * ref_height).max(120.0),
         }
     }
 
@@ -464,10 +400,9 @@ impl AxisLayout {
 
 /// Place `(day, height)` items, already in display order, down the axis.
 ///
-/// Each item sits `|Δdays| × px_per_day` below the *bottom* of the one before
-/// it — time runs only between items — but never closer than `gap`, and a gap
-/// that stands out from the rhythm ([`LayoutParams::may_break`]) and would
-/// leave more than `max_empty` of nothing becomes a fixed-height break.
+/// Each item sits `step` below the *bottom* of the one before it when the day
+/// changes, `gap` when it does not, and a gap that stands out from the rhythm
+/// ([`LayoutParams::may_break`]) becomes a fixed-height break instead.
 pub fn layout(items: &[(i32, f32)], p: &LayoutParams) -> AxisLayout {
     let mut out = AxisLayout::default();
     for (i, &(day, _)) in items.iter().enumerate() {
@@ -477,8 +412,7 @@ pub fn layout(items: &[(i32, f32)], p: &LayoutParams) -> AxisLayout {
             let (prev_day, prev_h) = items[i - 1];
             let prev_bottom = out.tops[i - 1] + prev_h;
             let days = (day - prev_day).abs();
-            let empty = days as f32 * p.px_per_day;
-            if empty > p.max_empty && p.may_break(days) {
+            if p.may_break(days) {
                 let bottom = prev_bottom + p.break_height;
                 out.breaks.push(AxisBreak {
                     after: i - 1,
@@ -487,8 +421,10 @@ pub fn layout(items: &[(i32, f32)], p: &LayoutParams) -> AxisLayout {
                     days,
                 });
                 bottom
+            } else if days == 0 {
+                prev_bottom + p.gap
             } else {
-                prev_bottom + empty.max(p.gap)
+                prev_bottom + p.step
             }
         };
         out.tops.push(top);
@@ -553,17 +489,8 @@ mod tests {
         (0..n).map(|i| 20_000 + i * every).collect()
     }
 
-    /// The UI's collapsed heights per density (`ui::series_overview::timeline`).
-    fn ref_for(d: Density) -> f32 {
-        match d {
-            Density::Detailed => 148.0,
-            Density::Normal => 78.0,
-            Density::Compact => 22.0,
-        }
-    }
-
     fn lay(days: &[i32], h: f32) -> AxisLayout {
-        let p = LayoutParams::new(days, h);
+        let p = LayoutParams::new(days);
         let mut sorted = days.to_vec();
         sorted.sort_unstable_by(|a, b| b.cmp(a));
         let items: Vec<(i32, f32)> = sorted.iter().map(|&d| (d, h)).collect();
@@ -615,21 +542,33 @@ mod tests {
     }
 
     #[test]
-    fn a_few_recent_studies_get_the_detailed_scale_without_breaks() {
+    fn a_few_recent_studies_are_not_cut() {
         let days = vec![day(20261001), day(20261006), day(20261026)];
-        assert_eq!(auto_density(&days), Density::Detailed);
         assert!(lay(&days, 146.0).breaks.is_empty());
     }
 
     #[test]
-    fn years_of_quarterly_follow_ups_get_the_compact_scale() {
+    fn years_of_quarterly_follow_ups_are_evenly_spaced() {
         let days = every(24, 91);
-        assert_eq!(auto_density(&days), Density::Compact);
         let l = lay(&days, 22.0);
         assert!(l.breaks.is_empty(), "a steady rhythm is never cut");
-        // Proportional: every step is the same.
         let steps: Vec<f32> = l.tops.windows(2).map(|w| w[1] - w[0]).collect();
         assert!(steps.iter().all(|s| (s - steps[0]).abs() < 0.01));
+    }
+
+    /// The axis is not to scale: a week and a year apart take the same room,
+    /// so long as neither stands out from the rhythm.
+    #[test]
+    fn every_gap_takes_the_same_room_whatever_its_length() {
+        let days = [day(20261006), day(20260929), day(20260601), day(20251001)];
+        let l = lay(&days, 22.0);
+        assert!(l.breaks.is_empty(), "{l:?}");
+        let steps: Vec<f32> = l.tops.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(
+            steps.iter().all(|s| (s - steps[0]).abs() < 0.01),
+            "{steps:?}"
+        );
+        assert!((steps[0] - (22.0 + 18.0)).abs() < 0.01);
     }
 
     #[test]
@@ -657,8 +596,6 @@ mod tests {
             20230622, 20230313, 20230313, 20230210, 20220923, 20220923, 20181212, 20181212,
         ];
         let days: Vec<i32> = dates.iter().map(|&d| day(d)).collect();
-        let density = auto_density(&days);
-        assert_eq!(density, Density::Compact);
         let l = lay(&days, 22.0);
         assert_eq!(l.breaks.len(), 1, "{l:?}");
         assert_eq!(l.breaks[0].after, 13);
@@ -675,8 +612,7 @@ mod tests {
             &[20220923, 20181212][..],
         ] {
             let days: Vec<i32> = dates.iter().map(|&d| day(d)).collect();
-            let h = ref_for(auto_density(&days));
-            let l = lay(&days, h);
+            let l = lay(&days, 22.0);
             assert_eq!(l.breaks.len(), 1, "{dates:?}: {l:?}");
             assert_eq!(l.breaks[0].days, day(20220923) - day(20181212));
         }
@@ -687,60 +623,30 @@ mod tests {
         for step in [7, 30, 91, 365, 730] {
             for n in [2, 3, 6, 25] {
                 let days = every(n, step);
-                let h = ref_for(auto_density(&days));
-                assert!(lay(&days, h).breaks.is_empty(), "step {step}, n {n}");
+                assert!(lay(&days, 22.0).breaks.is_empty(), "step {step}, n {n}");
             }
         }
     }
 
     #[test]
-    fn the_pause_does_not_set_the_scale() {
-        let days = [day(20230313), day(20220923), day(20181212)];
-        assert_eq!(
-            typical_gap(&days),
-            Some(171.0),
-            "the 3.8 y pause is left out"
-        );
-    }
-
-    #[test]
     fn same_day_items_stack_instead_of_overlapping() {
-        let p = LayoutParams::new(&[0, 0, 100], 50.0);
+        let p = LayoutParams::new(&[0, 0, 100]);
         let l = layout(&[(100, 50.0), (0, 50.0), (0, 50.0)], &p);
-        assert!(l.tops[2] >= l.tops[1] + 50.0 + p.gap);
+        assert!((l.tops[2] - (l.tops[1] + 50.0 + p.gap)).abs() < 0.01);
         assert!(l.tops.windows(2).all(|w| w[1] > w[0]));
     }
 
-    /// A study expanded to many series must not eat the gap below it: the
-    /// weeks to the next study run after its bottom, not alongside it.
+    /// A study expanded to many series must not eat the step below it: the
+    /// interval label's room comes after its bottom, not alongside it.
     #[test]
-    fn a_tall_entry_does_not_swallow_the_gap_below_it() {
-        let days = [day(20261006), day(20250814)];
-        let p = LayoutParams::new(&days, 148.0);
+    fn a_tall_entry_does_not_swallow_the_step_below_it() {
+        let days = [day(20261006), day(20260814)];
+        let p = LayoutParams::new(&days);
         let tall = 22.0 + 15.0 * 62.0;
         let l = layout(&[(days[0], tall), (days[1], 148.0)], &p);
-        let free = l.tops[1] - tall;
-        let want = (days[0] - days[1]) as f32 * p.px_per_day;
-        assert!((free - want).abs() < 0.01, "free {free}, want {want}");
-
-        let days = [day(20261006), day(20260814)];
-        let p = LayoutParams::new(&days, 148.0);
-        let l = layout(&[(days[0], tall), (days[1], 148.0)], &p);
         assert!(l.breaks.is_empty());
-        assert!(l.tops[1] - tall >= 140.0, "room for ticks: {l:?}");
-    }
-
-    #[test]
-    fn an_override_beats_auto() {
-        let days = every(24, 91);
-        assert_eq!(
-            resolve_density(TimelineScale::Fixed(Density::Detailed), &days),
-            Density::Detailed
-        );
-        assert_eq!(
-            resolve_density(TimelineScale::Auto, &days),
-            Density::Compact
-        );
+        let free = l.tops[1] - tall;
+        assert!((free - p.step).abs() < 0.01, "free {free}, step {}", p.step);
     }
 
     #[test]

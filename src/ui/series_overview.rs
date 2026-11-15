@@ -27,7 +27,7 @@ use egui::{
 
 use crate::backend::Patient;
 use crate::dicomhelper::datetime::format_dicom_datetime;
-use crate::model::timeline::TimelineScale;
+use crate::model::timeline::Density;
 use crate::model::{
     OverviewViewMode, RtBundleState, SeriesOverviewPhase, SeriesOverviewState, SeriesPreviewRow,
     ThumbImage, ThumbState,
@@ -342,8 +342,7 @@ fn show_header(
     // The registration scan only matters to the view that shows its result.
     let registration_view = state.view.view == OverviewViewMode::Registrations;
     let timeline_view = state.view.view == OverviewViewMode::Timeline;
-    // What Auto would pick, so the scale combo can say so.
-    let timeline_auto = timeline_view.then(|| timeline::scale_summary(state));
+    let can_group = state.view.view.can_group_by_study();
     let reg = &state.registrations;
     let reg_scanning = registration_view && reg.scanning;
     let reg_problems: Vec<String> = if registration_view {
@@ -358,36 +357,27 @@ fn show_header(
     let view = &mut state.view;
     let image_only = &mut state.image_only;
     let group_by_study = &mut state.group_by_study;
-    let timeline_scale = &mut state.timeline_scale;
+    let timeline_density = &mut state.timeline_density;
     let leading = |ui: &mut Ui| {
         ui.separator();
         ui.checkbox(image_only, "Images only")
             .on_hover_text("Hide series that carry no pixel data (RTSTRUCT, RTPLAN, SR, …)");
-        ui.add_enabled(
-            !registration_view && !timeline_view,
-            egui::Checkbox::new(group_by_study, "Group by study"),
-        )
-        .on_disabled_hover_text(if timeline_view {
-            "The timeline already shows one entry per study"
-        } else {
-            "Registration trees can span studies, so they are not grouped"
-        });
-        if let Some(auto) = &timeline_auto {
-            let text = |s: TimelineScale| match s {
-                TimelineScale::Auto => format!("Auto ({auto})"),
-                TimelineScale::Fixed(d) => d.label().to_owned(),
-            };
-            egui::ComboBox::from_id_salt("series_timeline_scale")
-                .selected_text(text(*timeline_scale))
+        // Only where it means something: the registration trees span studies
+        // and the timeline already has one entry per study.
+        if can_group {
+            ui.checkbox(group_by_study, "Group by study");
+        }
+        if timeline_view {
+            egui::ComboBox::from_id_salt("series_timeline_density")
+                .selected_text(timeline_density.label())
                 .show_ui(ui, |ui| {
-                    for s in TimelineScale::ALL {
-                        ui.selectable_value(timeline_scale, s, text(s));
+                    for d in Density::ALL {
+                        ui.selectable_value(timeline_density, d, d.label());
                     }
                 })
                 .response
                 .on_hover_text(
-                    "How much each study shows. Auto decides from how many studies there are \
-                     and how far apart they lie.\nThe timeline is always ordered by date; the \
+                    "How much each study shows.\nThe timeline is always ordered by date; the \
                      sort arrow puts the newest or the oldest on top.",
                 );
         }

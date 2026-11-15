@@ -286,13 +286,13 @@ fn merge_study_rows(state: &mut SeriesOverviewState, rows: Vec<SeriesPreviewRow>
 }
 
 /// Honour `prefer_registrations` once the rows include a REG series — unless
-/// the user has already left the default layout, in which case their choice
-/// stands and the preference is dropped.
+/// the user has already left the view the tab opened with, in which case
+/// their choice stands and the preference is dropped.
 fn apply_registration_preference(state: &mut SeriesOverviewState) {
     if !state.prefer_registrations {
         return;
     }
-    if state.view.view != OverviewViewMode::default() {
+    if state.view.view != state.default_view {
         state.prefer_registrations = false;
         return;
     }

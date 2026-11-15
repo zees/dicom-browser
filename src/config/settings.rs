@@ -6,6 +6,8 @@ use super::enums::{
     TabBarPosition,
 };
 use super::settings_path;
+use crate::model::OverviewViewMode;
+use crate::model::timeline::Density;
 
 // ---------------------------------------------------------------------------
 // AppSettings (app-wide settings → settings.toml)
@@ -131,6 +133,15 @@ pub struct AppSettings {
     /// least-recently-used rows at startup.
     #[serde(default = "default_series_preview_cache_mb")]
     pub series_preview_cache_mb: u64,
+    /// The view a Series Overview opens in. Read when a patient overview is
+    /// opened; the header's view combo changes the open tab only.
+    #[serde(default)]
+    pub series_overview_view: OverviewViewMode,
+    /// How much each study shows in the Series Overview's timeline view when
+    /// a patient overview is opened; the header's density combo changes the
+    /// open tab only.
+    #[serde(default)]
+    pub timeline_density: Density,
     /// Site-wide master switch for the archive tree cache (plan-46).
     ///
     /// The per-connection `archive_cache` field is the per-archive refinement;
@@ -385,6 +396,8 @@ impl Default for AppSettings {
             series_preview_thumb_px: default_series_preview_thumb_px(),
             series_preview_parallel: default_series_preview_parallel(),
             series_preview_cache_mb: default_series_preview_cache_mb(),
+            series_overview_view: OverviewViewMode::default(),
+            timeline_density: Density::default(),
             archive_tree_cache: default_archive_tree_cache(),
             review_attribute_saves: default_review_attribute_saves(),
             archive_tree_cache_mb: default_archive_tree_cache_mb(),

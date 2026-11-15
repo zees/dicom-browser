@@ -1,12 +1,13 @@
 //! The Series Overview's timeline view (plan-71): one entry per study on a
 //! vertical time axis, newest on top, with the patient's RT bundles as markers.
 //!
-//! The layout is `model::timeline`; this module only paints it. The scale is
-//! the data's own: few studies close together are drawn expanded on a roomy
-//! axis, years of follow-ups as one line each on a dense one, and a long pause
-//! is cut short by an axis break. Only New Year is ticked: every entry shows
-//! its date and every gap its length. An expanded study is the ☰
-//! list's rows, so its series click, double-click and ⋮ exactly like a row.
+//! The layout is `model::timeline`; this module only paints it. The density —
+//! studies expanded to their series, a thumbnail strip each, or one line each
+//! — is the header combo's. The axis is not to scale — every gap takes the
+//! same room, and a pause that stands out from the rhythm is an axis break.
+//! Only New Year is ticked: every entry shows its date and every gap its
+//! length. An expanded study is the ☰ list's rows, so its series click,
+//! double-click and ⋮ exactly like a row.
 //!
 //! Registrations are not drawn here — 🔗 is their layout — but a study that
 //! takes part in one wears a 🔗 chip: its tooltip lists the registered series
@@ -19,8 +20,7 @@ use egui::{Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, 
 
 use crate::model::timeline::{
     AxisLayout, Density, ItemKind, LayoutParams, TimelineEvent, TimelineItem, TimelineMarker,
-    auto_density, build_events, build_markers, format_day, format_gap, layout, merge_items,
-    resolve_density, year_starts,
+    build_events, build_markers, format_day, format_gap, layout, merge_items, year_starts,
 };
 use crate::model::{
     RegPartner, RtBundle, RtBundleState, SeriesOverviewState, SeriesPreviewRow, partners_of,
@@ -35,7 +35,6 @@ use super::registrations::{
 };
 use super::{
     CardSink, description_line, head_line, open_series, paint_thumb, select_series, show_list_row,
-    visible_rows,
 };
 
 /// What the timeline asks its caller to change once drawing is done
@@ -97,23 +96,8 @@ fn shape_height(shape: Shape, n_rows: usize) -> f32 {
     }
 }
 
-/// The height a typical event takes at `density` — what the axis is scaled to.
-fn ref_height(density: Density) -> f32 {
-    match density {
-        Density::Detailed => shape_height(Shape::Rows, 2),
-        Density::Normal => shape_height(Shape::Strip, 0),
-        Density::Compact => shape_height(Shape::Line, 0),
-    }
-}
-
 fn event_days(events: &[TimelineEvent]) -> Vec<i32> {
     events.iter().filter_map(|e| e.when.map(|w| w.0)).collect()
-}
-
-/// What Auto would choose for the rows on screen: `Normal`.
-pub(super) fn scale_summary(state: &SeriesOverviewState) -> String {
-    let events = build_events(&state.rows, &visible_rows(state));
-    auto_density(&event_days(&events)).label().to_owned()
 }
 
 pub(super) fn show_timeline_view(
@@ -135,13 +119,13 @@ pub(super) fn show_timeline_view(
     let (markers, undated_bundles) = rt.map_or((Vec::new(), 0), |rt| {
         build_markers(&rt.bundles, &state.view.needle())
     });
-    // The scale is the studies'; markers only fall back to it when there are
-    // no dated studies at all.
+    // The rhythm a pause is measured against is the studies'; markers only
+    // stand in when there are no dated studies at all.
     let mut days = event_days(&events);
     if days.is_empty() {
         days = markers.iter().map(|m| m.day).collect();
     }
-    let density = resolve_density(state.timeline_scale, &days);
+    let density = state.timeline_density;
     let items = merge_items(&events, &markers, state.view.descending);
 
     let shape =
@@ -156,7 +140,7 @@ pub(super) fn show_timeline_view(
             (it.day, h)
         })
         .collect();
-    let lay = layout(&sizes, &LayoutParams::new(&days, ref_height(density)));
+    let lay = layout(&sizes, &LayoutParams::new(&days));
 
     let undated: Vec<&TimelineEvent> = events.iter().filter(|e| e.when.is_none()).collect();
 
@@ -277,8 +261,8 @@ fn paint_axis(ui: &Ui, rect: Rect, items: &[TimelineItem], sizes: &[(i32, f32)],
         }
         painter.line_segment([Pos2::new(x, a), Pos2::new(x, b)], line);
         if da != db {
-            // Time runs only in the free space between the two entries (see
-            // `model::timeline::layout`), never alongside an entry.
+            // The interval and its year ticks go in the fixed step between the
+            // two entries (see `model::timeline::layout`), never alongside one.
             let free_top = rect.top() + lay.tops[i] + sizes[i].1;
             let free = rect.top() + lay.tops[i + 1] - free_top;
             for (day, year) in year_starts(da, db) {

@@ -280,6 +280,10 @@ impl eframe::App for DicomBrowserApp {
             s.series_preview_thumb_px = self.settings_dialog.applied_series_preview_thumb_px();
             s.series_preview_parallel = self.settings_dialog.applied_series_preview_parallel();
             s.series_preview_cache_mb = self.settings_dialog.applied_series_preview_cache_mb();
+            s.series_overview_view = self.settings_dialog.applied_series_overview_view();
+            self.series_overview_view = s.series_overview_view;
+            s.timeline_density = self.settings_dialog.applied_timeline_density();
+            self.timeline_density = s.timeline_density;
             s.archive_tree_cache = self.settings_dialog.applied_archive_tree_cache();
             s.review_attribute_saves = self.settings_dialog.applied_review_attribute_saves();
             self.review_attribute_saves = s.review_attribute_saves;

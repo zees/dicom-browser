@@ -29,6 +29,8 @@ impl DicomBrowserApp {
         studies: Vec<StudyScope>,
         ctx: &egui::Context,
     ) {
+        let default_view = self.series_overview_view;
+        let default_density = self.timeline_density;
         let Some(tab) = self.tab_by_id_mut(tab_id) else {
             return;
         };
@@ -67,21 +69,31 @@ impl DicomBrowserApp {
 
         let queue = Arc::new(ThumbQueue::new());
         let cancel = QueryCancel::new();
-        // Whatever filter / sort / layout the user last set carries over to the
-        // new scope: re-opening the overview must not silently throw their
-        // chosen view away.
+        // A fresh tab opens with the Settings defaults. Whatever filter /
+        // sort / layout / density the user last set carries over to the new
+        // scope: re-opening the overview must not silently throw their chosen
+        // view away.
         let first_run = viewer.series.is_none();
-        let view = viewer
-            .series
-            .as_ref()
-            .map(|s| s.view.clone())
-            .unwrap_or_default();
+        let (view, density) = viewer.series.as_ref().map_or_else(
+            || {
+                let view = crate::model::OverviewViewOptions {
+                    view: default_view,
+                    ..Default::default()
+                };
+                (view, default_density)
+            },
+            |s| (s.view.clone(), s.timeline_density),
+        );
         let patient_id = viewer.patient_id.clone();
         let mut state = SeriesOverviewState::new(generation);
         state.view = view;
+        state.default_view = default_view;
+        state.timeline_density = density;
         // A freshly opened tab leads with the registration view when the
-        // patient has any REG — that is the more telling picture then.
-        state.prefer_registrations = first_run;
+        // patient has any REG — that is the more telling picture then. Not
+        // when the user chose one of the special views as their default: that
+        // choice is explicit and stands.
+        state.prefer_registrations = first_run && default_view.can_group_by_study();
         viewer.series = Some(state);
         *series_queue = Some(Arc::clone(&queue));
         *series_cancel = Some(cancel.clone());
