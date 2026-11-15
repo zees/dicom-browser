@@ -716,12 +716,17 @@ impl ConnectionSettingsDialog {
             // shrink it on every tab switch. Every page claims at least the
             // size of the Connections page (list only, form closed), which is
             // the tallest resting state and the one the dialog opens in.
+            // `set_min_size` claims space from the cursor, not from the page's
+            // top, so the measurement must start there too or it grows by the
+            // offset every frame.
+            let start = ui.cursor().min;
             ui.set_min_size(self.page_min_size);
             match tab {
                 Tab::Connections => {
                     changed = self.show_connections_tab(ui, entries);
                     if !self.show_form {
-                        self.page_min_size = self.page_min_size.max(ui.min_rect().size());
+                        let used = ui.min_rect().max - start;
+                        self.page_min_size = self.page_min_size.max(used);
                     }
                 }
                 Tab::PushDestinations => changed = show_send_destinations(ui, send_destinations),
