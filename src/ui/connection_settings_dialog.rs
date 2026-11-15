@@ -9,6 +9,7 @@ use crate::config::{
 };
 use crate::rt_bundle_cache::{QueryVerdict, RtBundleCache, RtKind};
 use crate::sqlite_cache::archive_key;
+use crate::ui::tab_strip::dialog_pages;
 
 // ---------------------------------------------------------------------------
 // Echo state
@@ -570,8 +571,19 @@ impl EntryEditBuffer {
 // Dialog
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Connections,
+    PushDestinations,
+    TlsCertificates,
+}
+
 pub struct ConnectionSettingsDialog {
     pub open: bool,
+    active_tab: Tab,
+    /// Size of the Connections page with its form closed, applied as the
+    /// minimum size of every page so switching tabs never resizes the window.
+    page_min_size: egui::Vec2,
     edit_idx: Option<usize>,
     buffer: EntryEditBuffer,
     show_form: bool,
@@ -612,6 +624,8 @@ impl Default for ConnectionSettingsDialog {
         let (capabilities_tx, capabilities_rx) = mpsc::channel();
         Self {
             open: false,
+            active_tab: Tab::Connections,
+            page_min_size: egui::Vec2::ZERO,
             edit_idx: None,
             buffer: EntryEditBuffer::default(),
             show_form: false,
@@ -675,7 +689,7 @@ impl ConnectionSettingsDialog {
         egui::Window::new("Connection Settings")
             .open(&mut open)
             .resizable(true)
-            .min_width(520.0)
+            .min_width(660.0)
             .show(ctx, |ui| {
                 changed = self.show_contents(ui, entries, send_destinations);
             });
@@ -691,6 +705,34 @@ impl ConnectionSettingsDialog {
         entries: &mut Vec<Connection>,
         send_destinations: &mut Vec<crate::config::SendDestination>,
     ) -> bool {
+        const TABS: [(Tab, &str); 3] = [
+            (Tab::Connections, "Connections"),
+            (Tab::PushDestinations, "Push Destinations"),
+            (Tab::TlsCertificates, "TLS certificates"),
+        ];
+        let mut changed = false;
+        self.active_tab = dialog_pages(ui, self.active_tab, &TABS, |ui, tab| {
+            // The window auto-sizes to its page, so the shorter pages would
+            // shrink it on every tab switch. Every page claims at least the
+            // size of the Connections page (list only, form closed), which is
+            // the tallest resting state and the one the dialog opens in.
+            ui.set_min_size(self.page_min_size);
+            match tab {
+                Tab::Connections => {
+                    changed = self.show_connections_tab(ui, entries);
+                    if !self.show_form {
+                        self.page_min_size = self.page_min_size.max(ui.min_rect().size());
+                    }
+                }
+                Tab::PushDestinations => changed = show_send_destinations(ui, send_destinations),
+                Tab::TlsCertificates => self.show_tls_tab(ui),
+            }
+        });
+        changed
+    }
+
+    /// The saved-connection list plus the add/edit form beneath it.
+    fn show_connections_tab(&mut self, ui: &mut Ui, entries: &mut Vec<Connection>) -> bool {
         let mut changed = false;
         let mut to_delete: Option<usize> = None;
         let mut to_edit: Option<usize> = None;
@@ -698,9 +740,6 @@ impl ConnectionSettingsDialog {
         let mut to_capabilities: Option<usize> = None;
 
         // ---- Saved connection list ------------------------------------------
-        ui.label(egui::RichText::new("Saved connections").strong());
-        ui.add_space(4.0);
-
         ScrollArea::vertical()
             .max_height(180.0)
             .id_salt("conn_scroll")
@@ -1415,8 +1454,21 @@ impl ConnectionSettingsDialog {
             self.capabilities_dialog_idx = Some(i);
         }
 
-        ui.separator();
-        ui.label(egui::RichText::new("TLS trusted certificates (global)").strong());
+        changed
+    }
+
+    /// The global trust store: certificates every TLS connection accepts.
+    fn show_tls_tab(&mut self, ui: &mut Ui) {
+        ui.label(
+            egui::RichText::new(
+                "Trusted certificates apply to every TLS connection. A server \
+                 certificate that is not trusted is offered for import when an \
+                 Echo fails.",
+            )
+            .small()
+            .color(egui::Color32::from_gray(160)),
+        );
+        ui.add_space(4.0);
         let trust_path = crate::backend::tls::trusted_certs_path();
         let trust_count = crate::backend::tls::count_trusted_certs().unwrap_or(0);
         ui.label(format!("Bundle: {}", trust_path.display()));
@@ -1446,19 +1498,6 @@ impl ConnectionSettingsDialog {
                 };
             }
         });
-
-        // ── Server Push Destinations ─────────────────────────────────────────────
-        ui.add_space(8.0);
-        ui.separator();
-        CollapsingHeader::new("Server Push Destinations")
-            .default_open(false)
-            .show(ui, |ui| {
-                changed |= show_send_destinations(ui, send_destinations);
-            })
-            .header_response
-            .clicked();
-
-        changed
     }
 
     /// Client-certificate (mutual TLS) rows, shared by DIMSE, DICOMweb and

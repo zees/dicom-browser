@@ -366,9 +366,9 @@ Opened from **File → Settings…**. Application-level settings, grouped in tab
 
 ### Connection Settings Dialog
 
-Opened with the ⚙ button in the address bar. Manages the list of saved connections and global TLS trust, with per-type configuration.
+Opened with the ⚙ button in the address bar. Three tabs down the left edge, laid out like the Settings dialog: **Connections** (the saved-connection list and its add/edit form), **Push Destinations**, and **TLS certificates**.
 
-**Per-connection fields:**
+**Per-connection fields** (Connections tab):
 
 | Field | Applies to | Description |
 |---|---|---|
@@ -460,12 +460,12 @@ watching entirely; the **⟳** button still works.
 
 **📋 Query Capabilities** *(DICOMweb)* — reports the server's HTTP status, supported services (QIDO-RS / WADO-RS / STOW-RS / SEND-RS), MIME types, and QIDO-RS query parameters.
 
-**Send Destinations** — a collapsible section listing saved push targets used by the Send dialog:
+**Push Destinations** tab — the saved push targets used by the Send dialog's Server Push mode:
 
-- **AET** entries — a DIMSE AE Title (for C-MOVE server push). Add with **+ AET**.
+- **AET** entries — a DIMSE AE Title (for C-MOVE server push). Add with **+ AE Title**.
 - **URL** entries — a DICOMweb URL (for SEND-RS server push). Add with **+ DICOMweb URL**.
 
-**TLS trusted certificates (global)** — shows the trusted-CA bundle location and certificate count, with **Import PEM/CRT** to add certificates and **Clear local trust store** to reset.
+**TLS certificates** tab — the global trust store shared by every TLS connection: shows the trusted-CA bundle location and certificate count, with **Import PEM/CRT** to add certificates and **Clear local trust store** to reset.
 
 ### Recent Items Dialog
 

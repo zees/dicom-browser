@@ -11,11 +11,9 @@ use crate::config::{
 };
 use crate::model::OverviewViewMode;
 use crate::model::timeline::Density;
-use crate::ui::tab_strip::{
-    Orientation, PAD_LEFT, PAD_RIGHT, TAB_HEIGHT, paint_tab_shape, tab_palette,
-};
+use crate::ui::tab_strip::dialog_pages;
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Tab {
     General,
     Downloads,
@@ -333,43 +331,30 @@ impl SettingsDialog {
             .resizable(true)
             .default_size([560.0, 420.0])
             .show(ctx, |ui| {
-                let row = ui.horizontal_top(|ui| {
-                    let tabs = self.show_tab_column(ui);
-                    ui.add_space(10.0);
-                    ui.vertical(|ui| {
-                        ui.add_space(4.0);
-                        match self.active_tab {
-                            Tab::General => self.show_general_tab(ui),
-                            Tab::Downloads => self.show_downloads_tab(ui),
-                            Tab::Preview => self.show_preview_tab(ui),
-                            Tab::SeriesOverview => self.show_series_overview_tab(ui),
-                            Tab::Query => self.show_query_tab(ui),
-                            Tab::Image => self.show_image_tab(ui),
-                            Tab::Contour => self.show_contour_tab(ui),
-                            Tab::Dose => self.show_dose_tab(ui),
-                            Tab::ThreeD => self.show_3d_tab(ui),
-                            Tab::TextColors => self.show_text_colors_tab(ui),
-                        }
-                    });
-                    tabs
+                const TABS: [(Tab, &str); 10] = [
+                    (Tab::General, "General"),
+                    (Tab::Downloads, "Downloads"),
+                    (Tab::Query, "Query"),
+                    (Tab::Image, "Image"),
+                    (Tab::Preview, "Preview"),
+                    (Tab::SeriesOverview, "Series Overview"),
+                    (Tab::Contour, "Contour"),
+                    (Tab::Dose, "Dose"),
+                    (Tab::ThreeD, "3D"),
+                    (Tab::TextColors, "Text Colors"),
+                ];
+                self.active_tab = dialog_pages(ui, self.active_tab, &TABS, |ui, tab| match tab {
+                    Tab::General => self.show_general_tab(ui),
+                    Tab::Downloads => self.show_downloads_tab(ui),
+                    Tab::Preview => self.show_preview_tab(ui),
+                    Tab::SeriesOverview => self.show_series_overview_tab(ui),
+                    Tab::Query => self.show_query_tab(ui),
+                    Tab::Image => self.show_image_tab(ui),
+                    Tab::Contour => self.show_contour_tab(ui),
+                    Tab::Dose => self.show_dose_tab(ui),
+                    Tab::ThreeD => self.show_3d_tab(ui),
+                    Tab::TextColors => self.show_text_colors_tab(ui),
                 });
-                // Line along the page edge, broken where the active tab joins the
-                // page; it spans the whole row so it runs alongside tall pages.
-                let (column, active, border) = row.inner;
-                let (x, top, bottom) = (column.right(), column.top(), row.response.rect.bottom());
-                let stroke = egui::Stroke::new(1.0, border);
-                match active {
-                    Some(a) => {
-                        ui.painter()
-                            .vline(x, egui::Rangef::new(top, a.top()), stroke);
-                        ui.painter()
-                            .vline(x, egui::Rangef::new(a.bottom(), bottom), stroke);
-                    }
-                    None => {
-                        ui.painter()
-                            .vline(x, egui::Rangef::new(top, bottom), stroke);
-                    }
-                }
 
                 ui.add_space(4.0);
                 ui.separator();
@@ -404,78 +389,6 @@ impl SettingsDialog {
         // combine rather than overwrite.
         self.open = open && self.open;
         applied
-    }
-
-    /// Page selector: a column of left-hand tabs drawn like the viewer's sidebar
-    /// tabs, with the active one merging into the page to its right. Returns the
-    /// column rect, the active tab's rect and the border colour, so the caller
-    /// can draw the page edge once the page height is known.
-    fn show_tab_column(&mut self, ui: &mut egui::Ui) -> (egui::Rect, Option<egui::Rect>, Color32) {
-        const TABS: [(Tab, &str); 10] = [
-            (Tab::General, "General"),
-            (Tab::Downloads, "Downloads"),
-            (Tab::Query, "Query"),
-            (Tab::Image, "Image"),
-            (Tab::Preview, "Preview"),
-            (Tab::SeriesOverview, "Series Overview"),
-            (Tab::Contour, "Contour"),
-            (Tab::Dose, "Dose"),
-            (Tab::ThreeD, "3D"),
-            (Tab::TextColors, "Text Colors"),
-        ];
-        let mut pal = tab_palette(ui);
-        // The page sits on the window background, not the panel background.
-        pal.active_fill = ui.visuals().window_fill;
-        let font = egui::FontId::proportional(13.0);
-        let label_w = TABS
-            .iter()
-            .map(|(_, label)| {
-                ui.painter()
-                    .layout_no_wrap(label.to_string(), font.clone(), pal.text_active)
-                    .size()
-                    .x
-            })
-            .fold(0.0f32, f32::max);
-        let tab_w = PAD_LEFT + label_w + PAD_RIGHT + 12.0;
-
-        let column = ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            let mut active_rect = None;
-            for (tab, label) in TABS {
-                let is_active = self.active_tab == tab;
-                let (rect, resp) =
-                    ui.allocate_exact_size(egui::vec2(tab_w, TAB_HEIGHT), egui::Sense::click());
-                paint_tab_shape(
-                    ui,
-                    rect,
-                    Orientation::Vertical,
-                    is_active,
-                    resp.hovered(),
-                    &pal,
-                );
-                let color = if is_active {
-                    pal.text_active
-                } else {
-                    pal.text_inactive
-                };
-                ui.painter().text(
-                    egui::pos2(rect.left() + PAD_LEFT, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    label,
-                    font.clone(),
-                    color,
-                );
-                if resp.clicked() {
-                    self.active_tab = tab;
-                }
-                if is_active {
-                    active_rect = Some(rect);
-                }
-            }
-            active_rect
-        });
-
-        (column.response.rect, column.inner, pal.border)
     }
 
     fn show_general_tab(&mut self, ui: &mut egui::Ui) {

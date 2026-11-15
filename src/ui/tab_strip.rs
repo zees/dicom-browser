@@ -314,6 +314,100 @@ pub fn area_title_tab(ui: &mut egui::Ui, label: &str) -> bool {
     close_clicked
 }
 
+/// Dialog page selector: a column of left-hand tabs drawn like the viewer's
+/// sidebar tabs, with the active one merging into the page to its right, and
+/// a border line along the page edge broken where the active tab joins it.
+/// Used by the Settings and Connection Settings dialogs so they look alike.
+///
+/// `active` is the page shown this frame; `page` draws it. Returns the page
+/// selected for the next frame (the caller stores it back — passing the value
+/// in rather than `&mut` lets `page` borrow the caller's state mutably).
+pub fn dialog_pages<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    active: T,
+    tabs: &[(T, &str)],
+    page: impl FnOnce(&mut egui::Ui, T),
+) -> T {
+    let mut next = active;
+    let row = ui.horizontal_top(|ui| {
+        let mut pal = tab_palette(ui);
+        // The page sits on the window background, not the panel background.
+        pal.active_fill = ui.visuals().window_fill;
+        let font = FontId::proportional(13.0);
+        let label_w = tabs
+            .iter()
+            .map(|(_, label)| {
+                ui.painter()
+                    .layout_no_wrap(label.to_string(), font.clone(), pal.text_active)
+                    .size()
+                    .x
+            })
+            .fold(0.0f32, f32::max);
+        let tab_w = PAD_LEFT + label_w + PAD_RIGHT + 12.0;
+
+        let column = ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            let mut active_rect = None;
+            for &(tab, label) in tabs {
+                let is_active = active == tab;
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(tab_w, TAB_HEIGHT), Sense::click());
+                paint_tab_shape(
+                    ui,
+                    rect,
+                    Orientation::Vertical,
+                    is_active,
+                    resp.hovered(),
+                    &pal,
+                );
+                let color = if is_active {
+                    pal.text_active
+                } else {
+                    pal.text_inactive
+                };
+                ui.painter().text(
+                    Pos2::new(rect.left() + PAD_LEFT, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    font.clone(),
+                    color,
+                );
+                if resp.clicked() {
+                    next = tab;
+                }
+                if is_active {
+                    active_rect = Some(rect);
+                }
+            }
+            active_rect
+        });
+
+        ui.add_space(10.0);
+        ui.vertical(|ui| {
+            ui.add_space(4.0);
+            page(ui, active);
+        });
+        (column.response.rect, column.inner, pal.border)
+    });
+
+    // Line along the page edge, broken where the active tab joins the page;
+    // it spans the whole row so it runs alongside tall pages.
+    let (column, active_rect, border) = row.inner;
+    let (x, top, bottom) = (column.right(), column.top(), row.response.rect.bottom());
+    let stroke = Stroke::new(1.0, border);
+    match active_rect {
+        Some(a) => {
+            ui.painter().vline(x, Rangef::new(top, a.top()), stroke);
+            ui.painter()
+                .vline(x, Rangef::new(a.bottom(), bottom), stroke);
+        }
+        None => {
+            ui.painter().vline(x, Rangef::new(top, bottom), stroke);
+        }
+    }
+    next
+}
+
 /// A centered spinner with a caption — used while a tab's content is loading.
 pub fn show_loading_spinner(ui: &mut egui::Ui, msg: &str) {
     ui.centered_and_justified(|ui| {
