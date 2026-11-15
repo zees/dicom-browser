@@ -17,6 +17,37 @@ pub(super) fn truncate_preview(value: &str, max_chars: usize) -> String {
     }
 }
 
+/// Attaches a PS3.5 Table 6.2-1 tooltip (definition, character repertoire,
+/// length of value) to `resp` for every VR code in `vr` (e.g. `"DS"`,
+/// `"US or SS"`). Text that names no VR (`"—"`, embedded formats) gets none.
+pub(super) fn vr_hover(resp: egui::Response, vr: &str) -> egui::Response {
+    use crate::dicomhelper::vr_definitions::vr_definitions_in;
+    let defs = vr_definitions_in(vr);
+    if defs.is_empty() {
+        return resp;
+    }
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(480.0);
+        for (i, d) in defs.iter().enumerate() {
+            if i > 0 {
+                ui.separator();
+            }
+            ui.label(RichText::new(format!("{} – {}", d.code, d.name)).strong());
+            ui.add_space(4.0);
+            for (heading, text) in [
+                ("Definition", d.definition),
+                ("Character Repertoire", d.character_repertoire),
+                ("Length of Value", d.length_of_value),
+            ] {
+                ui.label(RichText::new(heading).strong().small());
+                ui.label(text);
+                ui.add_space(4.0);
+            }
+        }
+        ui.label(RichText::new("DICOM PS3.5 Table 6.2-1").small().weak());
+    })
+}
+
 pub(super) fn collect_visible_rows(nodes: &[AttrNode], depth: usize) -> Vec<(&AttrNode, usize)> {
     let mut rows = Vec::new();
     for node in nodes {
@@ -334,7 +365,7 @@ pub(super) fn highlighted_label(
     query: &str,
     selected: bool,
     color: Option<Color32>,
-) {
+) -> egui::Response {
     let lower = text.to_lowercase();
     let can_highlight = !query.is_empty() && lower.len() == text.len() && lower.contains(query);
     if !can_highlight {
@@ -344,8 +375,7 @@ pub(super) fn highlighted_label(
         } else if let Some(c) = color {
             rt = rt.color(c);
         }
-        ui.label(rt);
-        return;
+        return ui.label(rt);
     }
 
     let style = ui.style();
@@ -391,7 +421,7 @@ pub(super) fn highlighted_label(
         job.append(&text[cursor..], 0.0, normal_fmt.clone());
     }
 
-    ui.label(job);
+    ui.label(job)
 }
 
 /// Returns `true` if any searchable text in `node` contains `query` (lower-cased).
