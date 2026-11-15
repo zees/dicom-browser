@@ -16,6 +16,8 @@
 //! both sides: a DICOM `DA`/`TM` pair, with anything unparseable sorting last
 //! in *both* directions rather than pretending to be the epoch.
 
+use serde::{Deserialize, Serialize};
+
 /// What the panels sort by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OverviewSort {
@@ -38,7 +40,10 @@ impl OverviewSort {
 }
 
 /// How the entries are laid out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+///
+/// Serialised into `settings.toml` as the Series Overview's default view, so
+/// the variant names are a file format: rename only with a serde alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum OverviewViewMode {
     /// Reflowing grid of cards.
     #[default]
@@ -51,6 +56,48 @@ pub enum OverviewViewMode {
     /// Studies on a vertical time axis, newest on top, with the RT bundles as
     /// markers (plan-71). Only the Series Overview offers it.
     Timeline,
+}
+
+impl OverviewViewMode {
+    /// Every view, in menu order — what the Series Overview offers.
+    pub const ALL: [OverviewViewMode; 4] = [
+        OverviewViewMode::Grid,
+        OverviewViewMode::List,
+        OverviewViewMode::Registrations,
+        OverviewViewMode::Timeline,
+    ];
+    /// The views both panels offer; the rest are the Series Overview's alone.
+    pub const SHARED: [OverviewViewMode; 2] = [OverviewViewMode::Grid, OverviewViewMode::List];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OverviewViewMode::Grid => "Grid",
+            OverviewViewMode::List => "Details List",
+            OverviewViewMode::Registrations => "Registrations",
+            OverviewViewMode::Timeline => "Timeline",
+        }
+    }
+
+    pub fn tip(self) -> &'static str {
+        match self {
+            OverviewViewMode::Grid => "A grid of cards",
+            OverviewViewMode::List => "One full-width row per entry with the details spelled out",
+            OverviewViewMode::Registrations => {
+                "Series linked by Spatial Registration, one tree per group with the newest \
+                 series at the root"
+            }
+            OverviewViewMode::Timeline => {
+                "Studies on a time axis, newest on top, with RT plans as markers"
+            }
+        }
+    }
+
+    /// Whether the view lists entries that can be grouped under a heading per
+    /// study. The registration trees span studies and the timeline already has
+    /// one entry per study, so neither groups.
+    pub fn can_group_by_study(self) -> bool {
+        matches!(self, OverviewViewMode::Grid | OverviewViewMode::List)
+    }
 }
 
 /// The display state both overview panels carry.

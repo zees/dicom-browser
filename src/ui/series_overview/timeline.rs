@@ -1,30 +1,52 @@
 //! The Series Overview's timeline view (plan-71): one entry per study on a
 //! vertical time axis, newest on top, with the patient's RT bundles as markers.
 //!
-//! The layout is `model::timeline`; this module only paints it. The scale is
-//! the data's own: few studies close together are drawn expanded on a roomy
-//! axis, years of follow-ups as one line each on a dense one, and a long pause
-//! is cut short by an axis break. Only New Year is ticked: every entry shows
-//! its date and every gap its length. An expanded study is the ☰
-//! list's rows, so its series click, double-click and ⋮ exactly like a row.
+//! The layout is `model::timeline`; this module only paints it. The density —
+//! studies expanded to their series, a thumbnail strip each, or one line each
+//! — is the header combo's. The axis is not to scale — every gap takes the
+//! same room, and a pause that stands out from the rhythm is an axis break.
+//! Only New Year is ticked: every entry shows its date and every gap its
+//! length. An expanded study is the ☰ list's rows, so its series click,
+//! double-click and ⋮ exactly like a row.
+//!
+//! Registrations are not drawn here — 🔗 is their layout — but a study that
+//! takes part in one wears a 🔗 chip: its tooltip lists the registered series
+//! with how far apart in time they lie, and a click jumps to the registration
+//! view with those series outlined.
+
+use std::collections::{HashMap, HashSet};
 
 use egui::{Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use crate::model::timeline::{
     AxisLayout, Density, ItemKind, LayoutParams, TimelineEvent, TimelineItem, TimelineMarker,
-    auto_density, build_events, build_markers, format_day, format_gap, layout, merge_items,
-    resolve_density, year_starts,
+    build_events, build_markers, format_day, format_gap, layout, merge_items, year_starts,
 };
-use crate::model::{RtBundle, RtBundleState, SeriesOverviewState, SeriesPreviewRow};
+use crate::model::{
+    RegPartner, RtBundle, RtBundleState, SeriesOverviewState, SeriesPreviewRow, partners_of,
+};
 use crate::ui::overview_common::{
     ACCENT, LIST_BOX, LIST_ROW_H, TextCursor, card_colors, paint_card_bg,
 };
 use crate::ui::rt_bundle_viewer::{bundle_date, bundle_open_action};
 
-use super::{
-    CardSink, description_line, head_line, open_series, paint_thumb, select_series,
-    show_list_row, visible_rows,
+use super::registrations::{
+    CHIP_H, Flow, all_deformable, distinct_regs, flow, gap_between, paint_chip, series_title,
 };
+use super::{
+    CardSink, description_line, head_line, open_series, paint_thumb, select_series, show_list_row,
+};
+
+/// What the timeline asks its caller to change once drawing is done
+/// (deferred-mutation convention).
+#[derive(Default)]
+pub(super) struct TimelineOutput {
+    /// Expand/collapse clicks, by study UID.
+    pub toggles: Vec<(String, bool)>,
+    /// A study's 🔗 chip was clicked: switch to the registration view and
+    /// outline these series there.
+    pub show_in_registrations: Option<Vec<String>>,
+}
 
 /// Width of the axis column: tick labels, then the axis line.
 const AXIS_W: f32 = 84.0;
@@ -40,6 +62,8 @@ const MAX_STRIP: usize = 8;
 const GAP_LABEL_MIN: f32 = 14.0;
 /// RT markers, distinct from the series accent.
 const RT_COLOR: Color32 = Color32::from_rgb(0xD9, 0x6C, 0x2B);
+/// The 🔗 chip at the right end of a registered study's header.
+const REG_CHIP_W: f32 = 40.0;
 
 /// How one event is drawn.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,23 +96,8 @@ fn shape_height(shape: Shape, n_rows: usize) -> f32 {
     }
 }
 
-/// The height a typical event takes at `density` — what the axis is scaled to.
-fn ref_height(density: Density) -> f32 {
-    match density {
-        Density::Detailed => shape_height(Shape::Rows, 2),
-        Density::Normal => shape_height(Shape::Strip, 0),
-        Density::Compact => shape_height(Shape::Line, 0),
-    }
-}
-
 fn event_days(events: &[TimelineEvent]) -> Vec<i32> {
     events.iter().filter_map(|e| e.when.map(|w| w.0)).collect()
-}
-
-/// What Auto would choose for the rows on screen: `Normal`.
-pub(super) fn scale_summary(state: &SeriesOverviewState) -> String {
-    let events = build_events(&state.rows, &visible_rows(state));
-    auto_density(&event_days(&events)).label().to_owned()
 }
 
 pub(super) fn show_timeline_view(
@@ -97,24 +106,30 @@ pub(super) fn show_timeline_view(
     shown: &[usize],
     rt: Option<&RtBundleState>,
     sink: &mut CardSink<'_>,
-    toggles: &mut Vec<(String, bool)>,
+    out: &mut TimelineOutput,
 ) {
     let events = build_events(&state.rows, shown);
+    // Every row by UID, for naming the far end of a registration link (which
+    // may be filtered out of `shown`, or hidden by "Images only").
+    let by_uid: HashMap<&str, &SeriesPreviewRow> = state
+        .rows
+        .iter()
+        .map(|r| (r.series_instance_uid.as_str(), r))
+        .collect();
     let (markers, undated_bundles) = rt.map_or((Vec::new(), 0), |rt| {
         build_markers(&rt.bundles, &state.view.needle())
     });
-    // The scale is the studies'; markers only fall back to it when there are
-    // no dated studies at all.
+    // The rhythm a pause is measured against is the studies'; markers only
+    // stand in when there are no dated studies at all.
     let mut days = event_days(&events);
     if days.is_empty() {
         days = markers.iter().map(|m| m.day).collect();
     }
-    let density = resolve_density(state.timeline_scale, &days);
+    let density = state.timeline_density;
     let items = merge_items(&events, &markers, state.view.descending);
 
-    let shape = |ev: &TimelineEvent| {
-        shape_of(density, state.timeline_expanded.get(&ev.study_uid).copied())
-    };
+    let shape =
+        |ev: &TimelineEvent| shape_of(density, state.timeline_expanded.get(&ev.study_uid).copied());
     let sizes: Vec<(i32, f32)> = items
         .iter()
         .map(|it| {
@@ -125,7 +140,7 @@ pub(super) fn show_timeline_view(
             (it.day, h)
         })
         .collect();
-    let lay = layout(&sizes, &LayoutParams::new(&days, ref_height(density)));
+    let lay = layout(&sizes, &LayoutParams::new(&days));
 
     let undated: Vec<&TimelineEvent> = events.iter().filter(|e| e.when.is_none()).collect();
 
@@ -154,7 +169,7 @@ pub(super) fn show_timeline_view(
             match (item.kind, rt) {
                 (ItemKind::Event(e), _) => {
                     let ev = &events[e];
-                    show_event(ui, r, ev, shape(ev), state, sink, toggles);
+                    show_event(ui, r, ev, shape(ev), state, &by_uid, sink, out);
                 }
                 (ItemKind::Marker(m), Some(rt)) => show_marker(ui, r, rt, &markers[m], sink),
                 (ItemKind::Marker(_), None) => {}
@@ -178,7 +193,7 @@ pub(super) fn show_timeline_view(
             );
             let r = Rect::from_min_max(Pos2::new(r.left() + AXIS_W, r.top()), r.max);
             if ui.is_rect_visible(r) {
-                show_event(ui, r, ev, shape, state, sink, toggles);
+                show_event(ui, r, ev, shape, state, &by_uid, sink, out);
             }
             ui.add_space(4.0);
         }
@@ -207,13 +222,7 @@ fn anchor(rect: Rect, lay: &AxisLayout, i: usize) -> f32 {
     rect.top() + lay.tops[i] + HEADER_H / 2.0
 }
 
-fn paint_axis(
-    ui: &Ui,
-    rect: Rect,
-    items: &[TimelineItem],
-    sizes: &[(i32, f32)],
-    lay: &AxisLayout,
-) {
+fn paint_axis(ui: &Ui, rect: Rect, items: &[TimelineItem], sizes: &[(i32, f32)], lay: &AxisLayout) {
     let painter = ui.painter();
     let weak = ui.visuals().weak_text_color();
     let strong = ui.visuals().strong_text_color();
@@ -252,8 +261,8 @@ fn paint_axis(
         }
         painter.line_segment([Pos2::new(x, a), Pos2::new(x, b)], line);
         if da != db {
-            // Time runs only in the free space between the two entries (see
-            // `model::timeline::layout`), never alongside an entry.
+            // The interval and its year ticks go in the fixed step between the
+            // two entries (see `model::timeline::layout`), never alongside one.
             let free_top = rect.top() + lay.tops[i] + sizes[i].1;
             let free = rect.top() + lay.tops[i + 1] - free_top;
             for (day, year) in year_starts(da, db) {
@@ -332,12 +341,11 @@ fn paint_sticky_year(ui: &Ui, rect: Rect, items: &[TimelineItem], lay: &AxisLayo
     let year = &format_day(items[i].day)[6..];
     let pos = Pos2::new(rect.left() + 4.0, top + 2.0);
     let font = FontId::proportional(12.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(year.to_owned(), font, ui.visuals().strong_text_color());
+    let galley =
+        ui.painter()
+            .layout_no_wrap(year.to_owned(), font, ui.visuals().strong_text_color());
     let bg = Rect::from_min_size(pos, galley.size()).expand(3.0);
-    ui.painter()
-        .rect_filled(bg, 3.0, ui.visuals().window_fill);
+    ui.painter().rect_filled(bg, 3.0, ui.visuals().window_fill);
     ui.painter()
         .galley(pos, galley, ui.visuals().strong_text_color());
 }
@@ -346,14 +354,16 @@ fn paint_sticky_year(ui: &Ui, rect: Rect, items: &[TimelineItem], lay: &AxisLayo
 // Entries
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn show_event(
     ui: &mut Ui,
     r: Rect,
     ev: &TimelineEvent,
     shape: Shape,
     state: &SeriesOverviewState,
+    by_uid: &HashMap<&str, &SeriesPreviewRow>,
     sink: &mut CardSink<'_>,
-    toggles: &mut Vec<(String, bool)>,
+    out: &mut TimelineOutput,
 ) {
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -372,18 +382,55 @@ fn show_event(
 
     // ── Header: click to expand or collapse ─────────────────────────────────
     let (hr, resp) = ui.allocate_exact_size(Vec2::new(r.width(), HEADER_H), Sense::click());
-    let c = card_colors(ui, resp.hovered());
-    if resp.hovered() {
+
+    // The registrations this study takes part in (plan-44 links), for the 🔗
+    // chip at the header's right end. Registered on top of the header, like
+    // a row's ⋮, so a click on it is not a toggle.
+    let partners = if state.registrations.links.is_empty() {
+        Vec::new()
+    } else {
+        let own: HashSet<&str> = rows
+            .iter()
+            .map(|r| r.series_instance_uid.as_str())
+            .collect();
+        partners_of(&state.registrations.links, &own)
+    };
+    let chip = (!partners.is_empty()).then(|| {
+        let rect = Rect::from_center_size(
+            Pos2::new(hr.right() - 4.0 - REG_CHIP_W / 2.0, hr.center().y),
+            Vec2::new(REG_CHIP_W, CHIP_H),
+        );
+        let resp = ui.interact(
+            rect,
+            ui.scope_id().with(("series_timeline_reg", &ev.study_uid)),
+            Sense::click(),
+        );
+        (rect, resp)
+    });
+    let chip_hovered = chip.as_ref().is_some_and(|(_, r)| r.hovered());
+    let chip_clicked = chip.as_ref().is_some_and(|(_, r)| r.clicked());
+
+    let c = card_colors(ui, resp.hovered() || chip_hovered);
+    if resp.hovered() || chip_hovered {
         paint_card_bg(ui, hr, true, &c);
     }
-    let date = ev.when.map_or_else(|| "undated".to_owned(), |(d, _)| format_day(d));
+    let date = ev
+        .when
+        .map_or_else(|| "undated".to_owned(), |(d, _)| format_day(d));
     let study = rows
         .first()
         .map(|r| r.study_description.trim())
         .filter(|d| !d.is_empty())
         .unwrap_or("Study without description");
     let n = rows.len();
-    let mut cursor = TextCursor::new(hr.left() + 4.0, hr.top() + 3.0, hr.width() - 8.0);
+    let text_w = hr.width()
+        - 8.0
+        - if chip.is_some() {
+            REG_CHIP_W + 6.0
+        } else {
+            0.0
+        };
+    let mut cursor = TextCursor::new(hr.left() + 4.0, hr.top() + 3.0, text_w);
     cursor.line(
         ui,
         format!(
@@ -394,14 +441,18 @@ fn show_event(
         FontId::proportional(12.5),
         c.strong,
     );
-    if resp.clicked() {
-        toggles.push((ev.study_uid.clone(), !expanded));
+    if resp.clicked() && !chip_clicked {
+        out.toggles.push((ev.study_uid.clone(), !expanded));
     }
     let _ = resp.on_hover_ui(|ui| {
         ui.label(RichText::new(study).strong());
         ui.label(format!("Date: {date}"));
         ui.label(format!("{n} series shown"));
         ui.label(RichText::new(&ev.study_uid).small().weak());
+        if !partners.is_empty() {
+            ui.separator();
+            partner_lines(ui, &partners, by_uid);
+        }
         ui.label(
             RichText::new(if expanded {
                 "Click to collapse"
@@ -412,6 +463,42 @@ fn show_event(
             .weak(),
         );
     });
+
+    if let Some((chip_rect, chip_resp)) = chip {
+        let n_regs = partners
+            .iter()
+            .flat_map(|p| distinct_regs(&p.links))
+            .map(|r| r.sop_uid.as_str())
+            .collect::<HashSet<_>>()
+            .len();
+        paint_chip(ui, chip_rect, &format!("🔗 {n_regs}"), chip_resp.hovered());
+        if chip_clicked {
+            // Every series of this study that a registration touches, once.
+            let mut own: Vec<String> = Vec::new();
+            for p in &partners {
+                if !own.contains(&p.own) {
+                    own.push(p.own.clone());
+                }
+            }
+            out.show_in_registrations = Some(own);
+        }
+        let _ = chip_resp.on_hover_ui(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{n_regs} registration{} touch{} this study",
+                    if n_regs == 1 { "" } else { "s" },
+                    if n_regs == 1 { "es" } else { "" },
+                ))
+                .strong(),
+            );
+            partner_lines(ui, &partners, by_uid);
+            ui.label(
+                RichText::new("Click to show them in the 🔗 Registrations layout")
+                    .small()
+                    .weak(),
+            );
+        });
+    }
 
     match shape {
         Shape::Line => {}
@@ -429,22 +516,53 @@ fn show_event(
                 let fit = ((ui.available_width() + STRIP_GAP) / (LIST_BOX + STRIP_GAP)).floor();
                 let cap = (fit.max(1.0) as usize).min(MAX_STRIP);
                 // Leave the last slot for "+k" when not everything fits.
-                let thumbs = if rows.len() > cap { cap - 1 } else { rows.len() };
+                let thumbs = if rows.len() > cap {
+                    cap - 1
+                } else {
+                    rows.len()
+                };
                 for row in &rows[..thumbs] {
                     mini_thumb(ui, row, sink);
                 }
                 if thumbs < rows.len() {
                     let more = rows.len() - thumbs;
-                    let resp = ui.add_sized(
-                        Vec2::splat(LIST_BOX),
-                        egui::Button::new(format!("+{more}")),
-                    );
+                    let resp =
+                        ui.add_sized(Vec2::splat(LIST_BOX), egui::Button::new(format!("+{more}")));
                     if resp.on_hover_text("List every series").clicked() {
-                        toggles.push((ev.study_uid.clone(), true));
+                        out.toggles.push((ev.study_uid.clone(), true));
                     }
                 }
             });
         }
+    }
+}
+
+/// One line per registered pair: `CT · #2 → MR · #5 · Head · 12.03.2026 ·
+/// REG · same day`. The arrow runs from the moving series to the fixed one,
+/// as in the 🔗 view; the distance in time is the only hint there is to what
+/// the registration is for (a same-day fusion, or a follow-up aligned to a
+/// baseline), so it is stated and not interpreted.
+fn partner_lines(ui: &mut Ui, partners: &[RegPartner], by_uid: &HashMap<&str, &SeriesPreviewRow>) {
+    for p in partners {
+        let arrow = match flow(&p.links, &p.own) {
+            Flow::Toward => "→",
+            Flow::Away => "←",
+            Flow::Both => "↔",
+        };
+        let kind = match distinct_regs(&p.links).len() {
+            0 | 1 if all_deformable(&p.links) => "DEF".to_owned(),
+            0 | 1 => "REG".to_owned(),
+            n => format!("{n}×"),
+        };
+        let own = by_uid
+            .get(p.own.as_str())
+            .map_or_else(|| p.own.clone(), |r| head_line(r));
+        let mut line = format!("{own} {arrow} {} · {kind}", series_title(by_uid, &p.other));
+        if let Some(apart) = gap_between(by_uid, &p.own, &p.other) {
+            line.push_str(" · ");
+            line.push_str(&apart);
+        }
+        ui.label(line);
     }
 }
 

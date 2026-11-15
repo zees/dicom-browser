@@ -140,6 +140,10 @@ pub struct DicomBrowserApp {
     // starts, so changing them in Settings affects the next overview opened.
     series_preview_thumb_px: u32,
     series_preview_parallel: usize,
+    // The view and timeline density a Series Overview opens with. Mirror
+    // AppSettings.
+    series_overview_view: crate::model::OverviewViewMode,
+    timeline_density: crate::model::timeline::Density,
 
     // Archive tree cache (plan-46). Mirror AppSettings; read when a connect
     // starts. `archive_tree_cache` is the site-wide master switch, and always
@@ -405,6 +409,8 @@ impl DicomBrowserApp {
             download_store_layout: app_settings.download_store_layout,
             series_preview_thumb_px: app_settings.series_preview_thumb_px,
             series_preview_parallel: app_settings.series_preview_parallel,
+            series_overview_view: app_settings.series_overview_view,
+            timeline_density: app_settings.timeline_density,
             archive_tree_cache: app_settings.archive_tree_cache,
             archive_tree_max_age_hours: app_settings.archive_tree_max_age_hours,
             review_attribute_saves: app_settings.review_attribute_saves,

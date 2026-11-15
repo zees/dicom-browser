@@ -10,9 +10,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::model::overview_view::{OverviewViewOptions, sort_key};
+use crate::model::overview_view::{OverviewViewMode, OverviewViewOptions, sort_key};
 use crate::model::registration_graph::RegistrationState;
-use crate::model::timeline::TimelineScale;
+use crate::model::timeline::Density;
 
 /// A decoded thumbnail, ready to be uploaded as a texture.
 ///
@@ -163,6 +163,9 @@ pub struct SeriesOverviewState {
     /// Filter / sort / grid-or-list, shared with the RT Bundles panel.
     /// Display only: it never reorders or removes anything in `rows`.
     pub view: OverviewViewOptions,
+    /// The view this tab opened with (the Settings default): `view.view` still
+    /// equal to it means the user has not picked a layout themselves.
+    pub default_view: OverviewViewMode,
     /// Hide modalities that carry no pixel data (display only). On by default:
     /// the overview answers "what imaging does this patient have?", and the RT
     /// and document objects are what the RT Bundles tab is for.
@@ -179,12 +182,18 @@ pub struct SeriesOverviewState {
     /// only on a tab's first run, and dropped once the series query is done or
     /// the user picks a layout themselves — a re-open or rescan keeps theirs.
     pub prefer_registrations: bool,
-    /// Density of the timeline view (plan-71); `Auto` lets the data decide.
-    pub timeline_scale: TimelineScale,
+    /// Density of the timeline view (plan-71).
+    pub timeline_density: Density,
     /// The user's own expand/collapse toggles in the timeline, by study UID.
     /// A study without an entry follows the density's default, so a re-scale
     /// never overrides an explicit choice.
     pub timeline_expanded: HashMap<String, bool>,
+    /// Series UIDs the registration view outlines — set when the timeline's 🔗
+    /// chip jumps there, cleared as soon as another layout is shown. Display
+    /// only, keyed by UID.
+    pub registration_highlight: Vec<String>,
+    /// One-shot: scroll the registration view to the first highlighted series.
+    pub scroll_to_registration_highlight: bool,
 }
 
 impl SeriesOverviewState {
@@ -194,14 +203,17 @@ impl SeriesOverviewState {
             phase: SeriesOverviewPhase::QueryingSeries,
             generation,
             view: OverviewViewOptions::default(),
+            default_view: OverviewViewMode::default(),
             image_only: true,
             group_by_study: false,
             paused: false,
             error: None,
             registrations: RegistrationState::default(),
             prefer_registrations: false,
-            timeline_scale: TimelineScale::default(),
+            timeline_density: Density::default(),
             timeline_expanded: HashMap::new(),
+            registration_highlight: Vec::new(),
+            scroll_to_registration_highlight: false,
         }
     }
 

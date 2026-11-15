@@ -9,17 +9,18 @@ use crate::config::{
     FigureHandColors, ImageInterpolation, IsoSurfaceSmoothing, LogLevel, OrientationMarker,
     StoreLayout, TabBarPosition, TextColors, VrColorRule,
 };
-use crate::ui::tab_strip::{
-    Orientation, PAD_LEFT, PAD_RIGHT, TAB_HEIGHT, paint_tab_shape, tab_palette,
-};
+use crate::model::OverviewViewMode;
+use crate::model::timeline::Density;
+use crate::ui::tab_strip::dialog_pages;
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Tab {
     General,
     Downloads,
     Query,
     Image,
     Preview,
+    SeriesOverview,
     Contour,
     Dose,
     ThreeD,
@@ -121,6 +122,10 @@ pub struct SettingsDialog {
     mr_bone_surface_changed: bool,
     disable_splash: bool,
     tab_bar_position: TabBarPosition,
+    /// The view a Series Overview opens in.
+    series_overview_view: OverviewViewMode,
+    /// The timeline density a Series Overview opens with.
+    timeline_density: Density,
     /// Folder layout used by the tree's "Download…" action (plan-42).
     download_store_layout: StoreLayout,
     cfind_charset: CFindCharacterSet,
@@ -213,6 +218,8 @@ impl Default for SettingsDialog {
             mr_bone_surface_changed: false,
             disable_splash: false,
             tab_bar_position: TabBarPosition::default(),
+            series_overview_view: OverviewViewMode::default(),
+            timeline_density: Density::default(),
             download_store_layout: StoreLayout::default(),
             cfind_charset: CFindCharacterSet::default(),
             query_checkin_secs: 10,
@@ -249,6 +256,8 @@ impl SettingsDialog {
     pub fn open_with_settings(&mut self, s: &AppSettings) {
         self.disable_splash = s.disable_splash;
         self.tab_bar_position = s.tab_bar_position;
+        self.series_overview_view = s.series_overview_view;
+        self.timeline_density = s.timeline_density;
         self.download_store_layout = s.download_store_layout;
         self.log_level = s.log_level;
         self.image_interpolation = s.image_interpolation;
@@ -322,42 +331,30 @@ impl SettingsDialog {
             .resizable(true)
             .default_size([560.0, 420.0])
             .show(ctx, |ui| {
-                let row = ui.horizontal_top(|ui| {
-                    let tabs = self.show_tab_column(ui);
-                    ui.add_space(10.0);
-                    ui.vertical(|ui| {
-                        ui.add_space(4.0);
-                        match self.active_tab {
-                            Tab::General => self.show_general_tab(ui),
-                            Tab::Downloads => self.show_downloads_tab(ui),
-                            Tab::Preview => self.show_preview_tab(ui),
-                            Tab::Query => self.show_query_tab(ui),
-                            Tab::Image => self.show_image_tab(ui),
-                            Tab::Contour => self.show_contour_tab(ui),
-                            Tab::Dose => self.show_dose_tab(ui),
-                            Tab::ThreeD => self.show_3d_tab(ui),
-                            Tab::TextColors => self.show_text_colors_tab(ui),
-                        }
-                    });
-                    tabs
+                const TABS: [(Tab, &str); 10] = [
+                    (Tab::General, "General"),
+                    (Tab::Downloads, "Downloads"),
+                    (Tab::Query, "Query"),
+                    (Tab::Image, "Image"),
+                    (Tab::Preview, "Preview"),
+                    (Tab::SeriesOverview, "Series Overview"),
+                    (Tab::Contour, "Contour"),
+                    (Tab::Dose, "Dose"),
+                    (Tab::ThreeD, "3D"),
+                    (Tab::TextColors, "Text Colors"),
+                ];
+                self.active_tab = dialog_pages(ui, self.active_tab, &TABS, |ui, tab| match tab {
+                    Tab::General => self.show_general_tab(ui),
+                    Tab::Downloads => self.show_downloads_tab(ui),
+                    Tab::Preview => self.show_preview_tab(ui),
+                    Tab::SeriesOverview => self.show_series_overview_tab(ui),
+                    Tab::Query => self.show_query_tab(ui),
+                    Tab::Image => self.show_image_tab(ui),
+                    Tab::Contour => self.show_contour_tab(ui),
+                    Tab::Dose => self.show_dose_tab(ui),
+                    Tab::ThreeD => self.show_3d_tab(ui),
+                    Tab::TextColors => self.show_text_colors_tab(ui),
                 });
-                // Line along the page edge, broken where the active tab joins the
-                // page; it spans the whole row so it runs alongside tall pages.
-                let (column, active, border) = row.inner;
-                let (x, top, bottom) = (column.right(), column.top(), row.response.rect.bottom());
-                let stroke = egui::Stroke::new(1.0, border);
-                match active {
-                    Some(a) => {
-                        ui.painter()
-                            .vline(x, egui::Rangef::new(top, a.top()), stroke);
-                        ui.painter()
-                            .vline(x, egui::Rangef::new(a.bottom(), bottom), stroke);
-                    }
-                    None => {
-                        ui.painter()
-                            .vline(x, egui::Rangef::new(top, bottom), stroke);
-                    }
-                }
 
                 ui.add_space(4.0);
                 ui.separator();
@@ -392,77 +389,6 @@ impl SettingsDialog {
         // combine rather than overwrite.
         self.open = open && self.open;
         applied
-    }
-
-    /// Page selector: a column of left-hand tabs drawn like the viewer's sidebar
-    /// tabs, with the active one merging into the page to its right. Returns the
-    /// column rect, the active tab's rect and the border colour, so the caller
-    /// can draw the page edge once the page height is known.
-    fn show_tab_column(&mut self, ui: &mut egui::Ui) -> (egui::Rect, Option<egui::Rect>, Color32) {
-        const TABS: [(Tab, &str); 9] = [
-            (Tab::General, "General"),
-            (Tab::Downloads, "Downloads"),
-            (Tab::Query, "Query"),
-            (Tab::Image, "Image"),
-            (Tab::Preview, "Preview"),
-            (Tab::Contour, "Contour"),
-            (Tab::Dose, "Dose"),
-            (Tab::ThreeD, "3D"),
-            (Tab::TextColors, "Text Colors"),
-        ];
-        let mut pal = tab_palette(ui);
-        // The page sits on the window background, not the panel background.
-        pal.active_fill = ui.visuals().window_fill;
-        let font = egui::FontId::proportional(13.0);
-        let label_w = TABS
-            .iter()
-            .map(|(_, label)| {
-                ui.painter()
-                    .layout_no_wrap(label.to_string(), font.clone(), pal.text_active)
-                    .size()
-                    .x
-            })
-            .fold(0.0f32, f32::max);
-        let tab_w = PAD_LEFT + label_w + PAD_RIGHT + 12.0;
-
-        let column = ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            let mut active_rect = None;
-            for (tab, label) in TABS {
-                let is_active = self.active_tab == tab;
-                let (rect, resp) =
-                    ui.allocate_exact_size(egui::vec2(tab_w, TAB_HEIGHT), egui::Sense::click());
-                paint_tab_shape(
-                    ui,
-                    rect,
-                    Orientation::Vertical,
-                    is_active,
-                    resp.hovered(),
-                    &pal,
-                );
-                let color = if is_active {
-                    pal.text_active
-                } else {
-                    pal.text_inactive
-                };
-                ui.painter().text(
-                    egui::pos2(rect.left() + PAD_LEFT, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    label,
-                    font.clone(),
-                    color,
-                );
-                if resp.clicked() {
-                    self.active_tab = tab;
-                }
-                if is_active {
-                    active_rect = Some(rect);
-                }
-            }
-            active_rect
-        });
-
-        (column.response.rect, column.inner, pal.border)
     }
 
     fn show_general_tab(&mut self, ui: &mut egui::Ui) {
@@ -559,6 +485,56 @@ impl SettingsDialog {
             let _ = std::fs::create_dir_all(&self.log_dir);
             let _ = crate::reveal::open_folder(&self.log_dir);
         }
+    }
+
+    fn show_series_overview_tab(&mut self, ui: &mut egui::Ui) {
+        Grid::new("settings_series_overview_grid")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Default view:");
+                let before = self.series_overview_view;
+                ComboBox::from_id_salt("series_overview_view_combo")
+                    .selected_text(self.series_overview_view.label())
+                    .show_ui(ui, |ui| {
+                        for v in OverviewViewMode::ALL {
+                            ui.selectable_value(&mut self.series_overview_view, v, v.label())
+                                .on_hover_text(v.tip());
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "The view a patient's Series Overview opens in. The view combo in its \
+                         header changes the open tab only.\nWith Grid or Details List, a \
+                         patient who has spatial registrations opens in the Registrations view \
+                         instead.",
+                    );
+                if self.series_overview_view != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
+
+                ui.label("Timeline density:");
+                let before = self.timeline_density;
+                ComboBox::from_id_salt("timeline_density_combo")
+                    .selected_text(self.timeline_density.label())
+                    .show_ui(ui, |ui| {
+                        for d in Density::ALL {
+                            ui.selectable_value(&mut self.timeline_density, d, d.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "How much each study shows in the Timeline view: Detailed expands every \
+                         study to its series, Normal shows a strip of thumbnails per study, \
+                         Compact one line per study. The density combo in the timeline's header \
+                         changes the open tab only.",
+                    );
+                if self.timeline_density != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
+            });
     }
 
     fn show_downloads_tab(&mut self, ui: &mut egui::Ui) {
@@ -1673,6 +1649,14 @@ The next connect to each archive queries it in full.",
 
     pub fn applied_tab_bar_position(&self) -> TabBarPosition {
         self.tab_bar_position
+    }
+
+    pub fn applied_series_overview_view(&self) -> OverviewViewMode {
+        self.series_overview_view
+    }
+
+    pub fn applied_timeline_density(&self) -> Density {
+        self.timeline_density
     }
 
     pub fn applied_cfind_charset(&self) -> CFindCharacterSet {
