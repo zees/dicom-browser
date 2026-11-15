@@ -4,7 +4,7 @@ use super::edit::{EditAction, edit_menu, modified_color, touched_paths};
 use super::helpers::{
     SELECTED_TEXT_COLOR, VALUE_PREVIEW_MAX_CHARS, collect_visible_rows, copy_attr_selection,
     enclosing_item_attrs, highlighted_label, prim_val, row_context_menu,
-    toggle_expanded_by_visible_row, truncate_preview,
+    toggle_expanded_by_visible_row, truncate_preview, vr_hover,
 };
 use crate::dicomhelper::dicom_edit::AttrPath;
 use crate::dicomhelper::dicom_file::{AttrNode, NodeValue};
@@ -456,7 +456,12 @@ impl AttributeEditorDialog {
                                         &mut new_cursor,
                                         &mut new_drag_active,
                                     );
-                                    highlighted_label(ui, &vr_str, &search_query, sel, None);
+                                    // On the label, not the cell: the label is drawn
+                                    // over the cell's click area and takes the hover.
+                                    vr_hover(
+                                        highlighted_label(ui, &vr_str, &search_query, sel, None),
+                                        &vr_str,
+                                    );
                                 });
 
                                 // Value column

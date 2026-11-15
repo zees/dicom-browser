@@ -152,7 +152,10 @@ impl AttributeEditorDialog {
                         ui.label(state.keyword.clone());
                         ui.end_row();
                         ui.strong("VR:");
-                        ui.label(RichText::new(state.vr.clone()).monospace());
+                        super::helpers::vr_hover(
+                            ui.label(RichText::new(state.vr.clone()).monospace()),
+                            &state.vr,
+                        );
                         ui.end_row();
                         ui.strong("VM:");
                         ui.label(state.multiplicity.to_string());
