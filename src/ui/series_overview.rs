@@ -285,6 +285,13 @@ pub fn show_series_overview(ui: &mut Ui, panel: &mut SeriesOverviewPanel<'_>) {
             _ => show_entries(ui, view, &shown, &mut sink),
         });
     state.timeline_expanded.extend(out.toggles);
+    for (study, open) in out.reg_toggles {
+        if open {
+            state.timeline_reg_expanded.insert(study);
+        } else {
+            state.timeline_reg_expanded.remove(&study);
+        }
+    }
     if let Some(uids) = out.show_in_registrations {
         state.view.view = OverviewViewMode::Registrations;
         state.registration_highlight = uids;

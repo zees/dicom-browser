@@ -21,7 +21,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use egui::{Align, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{
+    Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
+};
 
 use crate::dicomhelper::datetime::format_dicom_datetime;
 use crate::model::timeline::{days_apart, format_days_apart};
@@ -29,6 +31,7 @@ use crate::model::{
     ParsedRegistration, RegKind, RegLink, RegTree, SeriesOverviewState, SeriesPreviewRow,
     build_forest,
 };
+use crate::ui::overview_common::LIST_ROW_H;
 use crate::ui::tree_view::wire_row_menu;
 
 use super::{
@@ -41,6 +44,11 @@ const INDENT: f32 = 64.0;
 const STEM_X: f32 = 12.0;
 const CHIP_W: f32 = 44.0;
 pub(super) const CHIP_H: f32 = 16.0;
+/// Height of a "↺ also" line under a row. Fixed, so `tree_height` can tell a
+/// tree's height before it is drawn.
+const CROSS_H: f32 = 18.0;
+/// Vertical gap after each row and each "↺ also" line.
+const ROW_GAP: f32 = 2.0;
 
 /// Series the view outlines (jumped to from the timeline), and whether to
 /// scroll to the first of them this frame.
@@ -103,7 +111,7 @@ pub(super) fn show_registration_view(
     }
     let mut scroll = highlight.scroll;
     for tree in &groups {
-        show_tree(ui, tree, &rows, highlight.uids, &mut scroll, sink);
+        show_tree(ui, tree, &rows, highlight.uids, &mut scroll, 0.0, sink);
         ui.add_space(12.0);
     }
 
@@ -119,18 +127,30 @@ pub(super) fn show_registration_view(
     }
 }
 
-fn show_tree(
+/// What `show_tree` takes vertically in a Ui with `item_spacing.y == 0` (the
+/// timeline's entries, whose heights are laid out before drawing).
+pub(super) fn tree_height(tree: &RegTree) -> f32 {
+    tree.nodes
+        .iter()
+        .map(|n| LIST_ROW_H + ROW_GAP + n.cross.len() as f32 * (CROSS_H + ROW_GAP))
+        .sum()
+}
+
+/// One group as an indented tree. `base_indent` shifts the whole tree right
+/// (the timeline sets it off from the study's own series list).
+pub(super) fn show_tree(
     ui: &mut Ui,
     tree: &RegTree,
     rows: &HashMap<&str, &SeriesPreviewRow>,
     highlight: &[String],
     scroll: &mut bool,
+    base_indent: f32,
     sink: &mut CardSink<'_>,
 ) {
     // Rects by node position, so a child can reach its parent's.
     let mut rects: Vec<Rect> = Vec::with_capacity(tree.nodes.len());
     for node in &tree.nodes {
-        let indent = node.depth as f32 * INDENT;
+        let indent = base_indent + node.depth as f32 * INDENT;
         let rect = match rows.get(node.series_uid.as_str()) {
             Some(row) => {
                 ui.horizontal(|ui| {
@@ -144,7 +164,7 @@ fn show_tree(
             None => Rect::NOTHING,
         };
         rects.push(rect);
-        ui.add_space(2.0);
+        ui.add_space(ROW_GAP);
 
         if rect.is_positive() && highlight.contains(&node.series_uid) {
             // The outline a selected marker wears in the timeline.
@@ -204,7 +224,9 @@ fn show_tree(
         // Links that close a circle, named in words under the row rather than
         // drawn as a line across the tree.
         for (other, links) in &node.cross {
-            ui.horizontal(|ui| {
+            let size = Vec2::new(ui.available_width(), CROSS_H);
+            ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+                ui.set_min_height(CROSS_H);
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.add_space(indent + 8.0);
                 ui.label(RichText::new("↺ also").small().weak());
@@ -230,7 +252,7 @@ fn show_tree(
                     ui.label(RichText::new(format!("· {apart}")).small().weak());
                 }
             });
-            ui.add_space(2.0);
+            ui.add_space(ROW_GAP);
         }
     }
 }
@@ -470,6 +492,7 @@ pub(super) fn series_title(rows: &HashMap<&str, &SeriesPreviewRow>, uid: &str) -
 mod tests {
     use super::*;
     use crate::model::RegSide;
+    use crate::model::registration_graph::RegTreeNode;
 
     fn link(sop: &str, moving: &str, fixed: &str, kind: RegKind) -> RegLink {
         RegLink {
@@ -512,6 +535,37 @@ mod tests {
         assert!(!all_deformable(&links));
         assert!(all_deformable(&links[..1]));
         assert_eq!(distinct_regs(&links).len(), 2);
+    }
+
+    fn tree(uids: &[&str], cross_on_last: usize) -> RegTree {
+        let n = uids.len();
+        RegTree {
+            nodes: uids
+                .iter()
+                .enumerate()
+                .map(|(i, u)| RegTreeNode {
+                    series_uid: (*u).to_owned(),
+                    depth: usize::from(i > 0),
+                    parent: (i > 0).then_some(0),
+                    to_parent: Vec::new(),
+                    cross: if i + 1 == n {
+                        (0..cross_on_last).map(|k| (format!("x{k}"), Vec::new())).collect()
+                    } else {
+                        Vec::new()
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn tree_height_counts_rows_and_cross_lines() {
+        let row = LIST_ROW_H + ROW_GAP;
+        assert_eq!(tree_height(&tree(&["a", "b", "c"], 0)), 3.0 * row);
+        assert_eq!(
+            tree_height(&tree(&["a", "b"], 2)),
+            2.0 * row + 2.0 * (CROSS_H + ROW_GAP)
+        );
     }
 
     #[test]
