@@ -377,15 +377,13 @@ mod tests {
 
     fn loaded(wc: f64) -> Result<LoadedBaseSet, String> {
         Ok(LoadedBaseSet {
-            volume: ImageVolume {
-                data: ndarray::Array3::zeros((1, 1, 1)),
-                spacing: (1.0, 1.0, 1.0),
-                origin: [0.0; 3],
-                iop: None,
-                modality: Some("MR".to_owned()),
-                slice_source: None,
-                mr: None,
-            },
+            volume: ImageVolume::uniform(
+                ndarray::Array3::zeros((1, 1, 1)),
+                (1.0, 1.0, 1.0),
+                [0.0; 3],
+                None,
+                Some("MR".to_owned()),
+            ),
             iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             wc,
             ww: 100.0,

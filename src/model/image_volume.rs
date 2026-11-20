@@ -4,7 +4,12 @@ use ndarray::{Array2, Array3, ArrayView2, s};
 use rayon::prelude::*;
 
 use super::raw_frame::RawFrame;
-use super::slice_lattice::plan_slice_lattice;
+use super::slice_lattice::{StackLayout, plan_slice_lattice};
+use super::volume_geometry::VolumeGeometry;
+
+/// A header slice spacing further than this (mm, or 1 % of the step if larger)
+/// from the measured one is reported.
+const HEADER_SPACING_TOL_MM: f32 = 0.05;
 
 /// A 3-D voxel volume built from a sorted stack of DICOM frames.
 ///
@@ -14,8 +19,9 @@ use super::slice_lattice::plan_slice_lattice;
 pub struct ImageVolume {
     /// Shape `[n_slices, rows, cols]`, values in HU.
     pub data: Array3<f32>,
-    /// Physical voxel spacing in millimetres: `(dz, dy, dx)`.
-    pub spacing: (f32, f32, f32),
+    /// Where every voxel sits: the in-plane spacing and the slice axis, which
+    /// may be non-uniform (plan-76). All voxel <-> mm conversions go through it.
+    pub geometry: VolumeGeometry,
     /// DICOM ImagePositionPatient of the first (z=0) slice in mm.
     pub origin: [f32; 3],
     /// DICOM ImageOrientationPatient (0020,0037) — six direction cosines.
@@ -44,6 +50,17 @@ pub struct ImageVolume {
     /// [`Self::modality`] does: the 3-D surface extraction needs to know what
     /// the intensities mean, and has no other way to ask.
     pub mr: Option<super::mr_acquisition::MrAcquisition>,
+    /// Per Z slot, the offset (mm along the normal, relative to the volume
+    /// origin) of the `ImagePositionPatient` of the instance in it, measured,
+    /// or `None` for a gap. `None` for the whole volume when the positions are
+    /// unknown (consecutive stacking, synthesized grids). This is the plane the
+    /// image was acquired in -- what a contour referencing it must lie on --
+    /// independent of where the geometry draws the slot.
+    pub slot_ipp_offsets_mm: Option<Vec<Option<f32>>>,
+    /// Set when the header spacing contradicts the measured positions, or the
+    /// slice axis is non-uniform: shown to the user, since a verification tool
+    /// must surface such inconsistencies.
+    pub spacing_notice: Option<String>,
 }
 
 /// What occupies one Z slice of an [`ImageVolume`] built from a slice stack.
@@ -124,34 +141,74 @@ impl ImageVolume {
             }
         }
 
-        // A series with missing instances must keep the holes: closing the
-        // stack up would move every slice above a gap off its real patient
-        // coordinate.
-        let slice_source = plan_slice_lattice(frames, iop)
-            .filter(|lattice| lattice.missing() > 0)
-            .map(|lattice| {
-                log::warn!(
-                    "Slice stack is missing {} instance(s): reconstructing the {} present \
-                     slices on their own {:.3} mm lattice and leaving the gaps blank",
-                    lattice.missing(),
-                    frames.len(),
-                    lattice.spacing_mm,
-                );
-                (lattice.spacing_mm, lattice.slots)
-            });
+        let header_dz = spacing_mm.map(|s| s.0);
+        let (dy, dx) = spacing_mm.map_or((1.0, 1.0), |s| (s.1, s.2));
 
-        let spacing = match (&slice_source, spacing_mm) {
-            // The measured lattice is authoritative for the slice axis once we
-            // know the metadata spacing does not describe the stack as stored.
-            (Some((dz, _)), Some((_, dy, dx))) => (*dz, dy, dx),
-            (Some((dz, _)), None) => (*dz, 1.0, 1.0),
-            (None, s) => s.unwrap_or((1.0, 1.0, 1.0)),
+        // Z slot -> index into `frames`, the slice-axis geometry, and the
+        // measured offset of every frame.
+        let (slots, geometry, frame_offsets) = match plan_slice_lattice(frames, iop) {
+            Some(StackLayout::Lattice(lattice)) => {
+                // A series with missing instances must keep the holes: closing
+                // the stack up would move every slice above a gap off its real
+                // patient coordinate.
+                if lattice.missing() > 0 {
+                    log::warn!(
+                        "Slice stack is missing {} instance(s): reconstructing the {} present \
+                         slices on their own {:.3} mm lattice and leaving the gaps blank",
+                        lattice.missing(),
+                        frames.len(),
+                        lattice.spacing_mm,
+                    );
+                }
+                let n = lattice.len();
+                let geometry = lattice
+                    .slot_offsets_mm
+                    .as_deref()
+                    .and_then(|offsets| VolumeGeometry::from_positions(offsets, dy, dx))
+                    .unwrap_or_else(|| VolumeGeometry::uniform((lattice.spacing_mm, dy, dx), n));
+                (lattice.slots, geometry, Some(lattice.frame_offsets_mm))
+            }
+            Some(StackLayout::NonUniform { offsets_mm }) => {
+                match VolumeGeometry::from_positions(&offsets_mm, dy, dx) {
+                    Some(geometry) => {
+                        log::warn!(
+                            "Slice stack is not evenly stepped: keeping all {} slices at their \
+                             measured positions ({})",
+                            frames.len(),
+                            geometry.non_uniform_summary().unwrap_or_default(),
+                        );
+                        let slots = (0..frames.len()).map(Some).collect();
+                        (slots, geometry, Some(offsets_mm))
+                    }
+                    None => consecutive(frames.len(), spacing_mm),
+                }
+            }
+            None => {
+                if frames.len() > 1 {
+                    log::info!(
+                        "Slice stack has no usable positions (missing IPPs, duplicates or mixed \
+                         orientations): stacking {} frames consecutively at the header spacing \
+                         {header_dz:?}",
+                        frames.len(),
+                    );
+                }
+                consecutive(frames.len(), spacing_mm)
+            }
         };
-        // Z slot -> index into `frames`; identity for a complete stack.
-        let slots: Vec<Option<usize>> = match &slice_source {
-            Some((_, slots)) => slots.clone(),
-            None => (0..frames.len()).map(Some).collect(),
-        };
+        let spacing_notice = frame_offsets
+            .as_ref()
+            .and_then(|_| header_spacing_notice(&geometry, header_dz));
+        if let Some(notice) = &spacing_notice {
+            log::warn!("{notice}");
+        }
+        let slot_ipp_offsets_mm: Option<Vec<Option<f32>>> = frame_offsets.map(|offsets| {
+            slots
+                .iter()
+                .map(|slot| slot.and_then(|i| offsets.get(i).copied()))
+                .collect()
+        });
+        let complete = slots.iter().enumerate().all(|(z, s)| *s == Some(z));
+
         let nz = slots.len();
         // Zero is water in HU, which would draw a missing slice as tissue.
         let gap_value = gap_fill_value(modality.as_deref());
@@ -199,18 +256,158 @@ impl ImageVolume {
 
         Some(Self {
             data,
-            spacing,
+            geometry,
             origin: origin.unwrap_or([0.0, 0.0, 0.0]),
             iop,
             modality,
-            slice_source: slice_source.map(|(_, slots)| {
+            slice_source: (!complete).then(|| {
                 slots
                     .into_iter()
                     .map(|s| s.map_or(SliceOrigin::Blank, SliceOrigin::Instance))
                     .collect()
             }),
             mr: None,
+            slot_ipp_offsets_mm,
+            spacing_notice,
         })
+    }
+
+    /// A volume on a uniform grid with no acquisition history: a dose grid, a
+    /// resampled or synthesized volume. `spacing = (dz, dy, dx)`.
+    pub fn uniform(
+        data: Array3<f32>,
+        spacing: (f32, f32, f32),
+        origin: [f32; 3],
+        iop: Option<[f32; 6]>,
+        modality: Option<String>,
+    ) -> Self {
+        let nz = data.shape()[0];
+        Self::with_geometry(
+            data,
+            VolumeGeometry::uniform(spacing, nz),
+            origin,
+            iop,
+            modality,
+        )
+    }
+
+    /// A volume on the given grid with no acquisition history.
+    pub fn with_geometry(
+        data: Array3<f32>,
+        geometry: VolumeGeometry,
+        origin: [f32; 3],
+        iop: Option<[f32; 6]>,
+        modality: Option<String>,
+    ) -> Self {
+        debug_assert_eq!(data.shape()[0], geometry.n_slices());
+        Self {
+            data,
+            geometry,
+            origin,
+            iop,
+            modality,
+            slice_source: None,
+            mr: None,
+            slot_ipp_offsets_mm: None,
+            spacing_notice: None,
+        }
+    }
+
+    /// The same volume with other voxel values (same shape, same geometry and
+    /// acquisition metadata).
+    pub fn with_data(&self, data: Array3<f32>) -> Self {
+        debug_assert_eq!(data.shape(), self.data.shape());
+        Self {
+            data,
+            geometry: self.geometry.clone(),
+            origin: self.origin,
+            iop: self.iop,
+            modality: self.modality.clone(),
+            slice_source: self.slice_source.clone(),
+            mr: self.mr,
+            slot_ipp_offsets_mm: self.slot_ipp_offsets_mm.clone(),
+            spacing_notice: self.spacing_notice.clone(),
+        }
+    }
+
+    /// The volume's IOP, or patient-axial when it has none.
+    pub fn iop_or_identity(&self) -> [f32; 6] {
+        self.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+    }
+
+    /// Unit slice normal (column cosine × row cosine), the direction slot
+    /// offsets are measured along.
+    pub fn slice_normal(&self) -> [f32; 3] {
+        let o = self.iop_or_identity();
+        let n = [
+            o[1] * o[5] - o[2] * o[4],
+            o[2] * o[3] - o[0] * o[5],
+            o[0] * o[4] - o[1] * o[3],
+        ];
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if len > f32::EPSILON {
+            [n[0] / len, n[1] / len, n[2] / len]
+        } else {
+            [0.0, 0.0, 1.0]
+        }
+    }
+
+    /// Fractional voxel `[x, y, z]` -> patient mm.
+    pub fn voxel_to_patient(&self, v: [f32; 3]) -> [f32; 3] {
+        self.geometry
+            .voxel_to_patient(self.iop_or_identity(), self.origin, v)
+    }
+
+    /// This volume on a uniform slice grid, for consumers that need one
+    /// (marching cubes, iso-surfaces, mask grids) — a **derived** volume, never
+    /// shown as the acquired images (plan-76 §3.5). `None` for a volume that is
+    /// uniform already — use it as is. A non-uniform one is resampled along the
+    /// normal at its finest step (at most `4 × n_slices` slices), each slice
+    /// linearly interpolated between the two acquired slots around it by true
+    /// mm distance.
+    pub fn uniform_resampled(&self) -> Option<ImageVolume> {
+        if self.geometry.is_uniform() {
+            return None;
+        }
+        let geom = &self.geometry;
+        let n = self.n_slices();
+        let span = geom.span_mm();
+        let n_out = ((span / geom.finest_step_mm()).round() as usize + 1).clamp(2, 4 * n.max(1));
+        let step = span / (n_out - 1) as f32;
+        let (rows, cols) = (self.rows(), self.cols());
+        let mut data = Array3::<f32>::zeros([n_out, rows, cols]);
+        data.axis_iter_mut(ndarray::Axis(0))
+            .into_par_iter()
+            .enumerate()
+            .for_each(|(k, mut out)| {
+                let f = geom.mm_to_slot(k as f32 * step).clamp(0.0, (n - 1) as f32);
+                let lo = f.floor() as usize;
+                let hi = (lo + 1).min(n - 1);
+                let t = f - lo as f32;
+                let (a, b) = (
+                    self.data.slice(s![lo, .., ..]),
+                    self.data.slice(s![hi, .., ..]),
+                );
+                ndarray::Zip::from(&mut out)
+                    .and(&a)
+                    .and(&b)
+                    .for_each(|o, &va, &vb| *o = va + (vb - va) * t);
+            });
+        let mut out = ImageVolume::uniform(
+            data,
+            (step, geom.row_mm(), geom.col_mm()),
+            self.origin,
+            self.iop,
+            self.modality.clone(),
+        );
+        out.mr = self.mr;
+        Some(out)
+    }
+
+    /// Patient mm -> fractional voxel `[x, y, z]`, unclamped.
+    pub fn patient_to_voxel(&self, p: [f32; 3]) -> Option<[f32; 3]> {
+        self.geometry
+            .patient_to_voxel(self.iop_or_identity(), self.origin, p)
     }
 
     /// Number of Z slices with no acquired instance behind them — the series'
@@ -313,11 +510,99 @@ impl ImageVolume {
         let x = x.min(self.cols().saturating_sub(1));
         self.data.slice(s![.., .., x]).to_owned()
     }
+
+    /// Coronal reformat at row `y` on the geometry's display raster
+    /// ([`VolumeGeometry::reformat_raster`]): shape `[raster rows, cols]`.
+    /// Identical to [`Self::coronal_slice`] on a uniform axis. On a non-uniform
+    /// one each raster row is the slot covering it (`interpolate == false`,
+    /// values repeated, never mixed) or a blend of the two slots around it by
+    /// true mm distance.
+    pub fn coronal_reformat(&self, y: usize, interpolate: bool) -> Array2<f32> {
+        let y = y.min(self.rows().saturating_sub(1));
+        self.reformat(self.data.slice(s![.., y, ..]), interpolate)
+    }
+
+    /// Sagittal reformat at column `x`: shape `[raster rows, rows]`. See
+    /// [`Self::coronal_reformat`].
+    pub fn sagittal_reformat(&self, x: usize, interpolate: bool) -> Array2<f32> {
+        let x = x.min(self.cols().saturating_sub(1));
+        self.reformat(self.data.slice(s![.., .., x]), interpolate)
+    }
+
+    /// Lay a `[nz, n]` plane out on the display raster.
+    fn reformat(&self, plane: ArrayView2<'_, f32>, interpolate: bool) -> Array2<f32> {
+        let geom = &self.geometry;
+        let raster = geom.reformat_raster();
+        if geom.is_uniform() {
+            return plane.to_owned();
+        }
+        let n = plane.shape()[1];
+        let mut out = Array2::<f32>::zeros([raster.rows, n]);
+        for (k, mut row) in out.outer_iter_mut().enumerate() {
+            let b = geom.raster_row_source(&raster, k, interpolate);
+            let lo = plane.row(b.lo);
+            if b.weight == 0.0 {
+                row.assign(&lo);
+            } else {
+                let hi = plane.row(b.hi);
+                ndarray::Zip::from(&mut row)
+                    .and(&lo)
+                    .and(&hi)
+                    .for_each(|o, &a, &c| *o = a + (c - a) * b.weight);
+            }
+        }
+        out
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// Identity slots on a uniform grid at the header spacing -- the layout when
+/// the positions cannot be used.
+fn consecutive(
+    n: usize,
+    spacing_mm: Option<(f32, f32, f32)>,
+) -> (Vec<Option<usize>>, VolumeGeometry, Option<Vec<f32>>) {
+    let spacing = spacing_mm.unwrap_or((1.0, 1.0, 1.0));
+    (
+        (0..n).map(Some).collect(),
+        VolumeGeometry::uniform(spacing, n),
+        None,
+    )
+}
+
+/// The user-facing notice when the header slice spacing does not describe the
+/// stack as its positions lay it out, or the stack is non-uniform.
+fn header_spacing_notice(geometry: &VolumeGeometry, header_dz: Option<f32>) -> Option<String> {
+    let header_dz = header_dz.filter(|h| h.is_finite() && *h > 0.0);
+    match geometry.uniform_step_mm() {
+        Some(step) => {
+            let h = header_dz?;
+            let tol = HEADER_SPACING_TOL_MM.max(0.01 * step);
+            ((h - step).abs() > tol).then(|| {
+                format!(
+                    "Slice spacing mismatch: the image positions are {step:.2} mm apart, but the \
+                     header (SpacingBetweenSlices / SliceThickness) says {h:.2} mm. The positions \
+                     are used."
+                )
+            })
+        }
+        None => {
+            let (lo, hi) = geometry.step_range_mm();
+            let header = header_dz
+                .map(|h| format!(" The header of the first instance says {h:.2} mm."))
+                .unwrap_or_default();
+            Some(format!(
+                "Non-uniform slice spacing: the image positions are {lo:.2}–{hi:.2} mm apart \
+                 ({} slices). Every image is shown at its own position; reformats show each \
+                 slice as a band of its own thickness.{header}",
+                geometry.n_slices()
+            ))
+        }
+    }
+}
 
 /// Value written into a slice the series never delivered.
 ///
@@ -412,7 +697,12 @@ mod tests {
         .expect("build");
 
         assert_eq!(volume.n_slices(), 4);
-        assert!((volume.spacing.0 - 2.0).abs() < 1e-4);
+        let dz = volume.geometry.uniform_step_mm().expect("uniform");
+        assert!((dz - 2.0).abs() < 1e-4);
+        assert_eq!(
+            volume.slot_ipp_offsets_mm,
+            Some(vec![Some(0.0), Some(2.0), None, Some(6.0)])
+        );
         assert_eq!(volume.missing_slices(), 1);
         assert_eq!(volume.filled_slices(), 0);
         assert_eq!(
@@ -431,10 +721,11 @@ mod tests {
     }
 
     #[test]
-    fn complete_stack_keeps_its_metadata_spacing() {
+    fn complete_stack_uses_its_measured_spacing_and_reports_the_header() {
         let frames = [frame(0.0, 100), frame(2.0, 200), frame(4.0, 300)];
         let volume = ImageVolume::build(
             &frames,
+            // A wrong SpacingBetweenSlices: the positions say 2 mm.
             Some((5.0, 1.0, 1.0)),
             None,
             Some(AXIAL),
@@ -444,9 +735,66 @@ mod tests {
         .expect("build");
 
         assert_eq!(volume.n_slices(), 3);
-        assert!((volume.spacing.0 - 5.0).abs() < 1e-4);
+        let dz = volume.geometry.uniform_step_mm().expect("uniform");
+        assert!((dz - 2.0).abs() < 1e-4);
         assert_eq!(volume.missing_slices(), 0);
         assert!(volume.slice_source.is_none());
+        let notice = volume.spacing_notice.expect("mismatch reported");
+        assert!(
+            notice.contains("2.00 mm") && notice.contains("5.00 mm"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn matching_header_says_nothing() {
+        let frames = [frame(0.0, 100), frame(2.0, 200), frame(4.0, 300)];
+        let volume = ImageVolume::build(
+            &frames,
+            Some((2.0, 1.0, 1.0)),
+            None,
+            Some(AXIAL),
+            None,
+            |_| {},
+        )
+        .expect("build");
+        assert!(volume.spacing_notice.is_none());
+    }
+
+    #[test]
+    fn non_uniform_stack_keeps_one_slot_per_frame_at_its_position() {
+        // 5 mm, 5 mm, then 3 mm, 3 mm, then 5 mm.
+        let zs = [-900.0, -895.0, -890.0, -887.0, -884.0, -879.0];
+        let frames: Vec<RawFrame> = zs
+            .iter()
+            .enumerate()
+            .map(|(i, &z)| frame(z, 100 + i as u16))
+            .collect();
+        let volume = ImageVolume::build(
+            &frames,
+            Some((5.0, 1.0, 1.0)),
+            Some([0.0, 0.0, -900.0]),
+            Some(AXIAL),
+            Some("CT".to_owned()),
+            |_| {},
+        )
+        .expect("build");
+
+        assert_eq!(volume.n_slices(), 6);
+        assert!(volume.slice_source.is_none());
+        assert_eq!(volume.geometry.uniform_step_mm(), None);
+        for (z, &want) in zs.iter().enumerate() {
+            let got = volume.voxel_to_patient([0.0, 0.0, z as f32])[2];
+            assert!((got - want).abs() < 1e-3, "slot {z}: {got} vs {want}");
+            // Every slot holds its own acquired pixels -- nothing interpolated.
+            assert_eq!(volume.data[[z, 0, 0]], 100.0 + z as f32);
+        }
+        assert!(
+            volume
+                .spacing_notice
+                .expect("reported")
+                .contains("Non-uniform")
+        );
     }
 
     #[test]
@@ -524,5 +872,70 @@ mod tests {
 
         assert_eq!(volume.missing_slices(), 2);
         assert_eq!(high_water.load(Ordering::Relaxed), frames.len());
+    }
+
+    #[test]
+    fn non_uniform_reformat_shows_bands_without_mixing() {
+        // Slots at 0, 5, 8 mm holding 100, 200, 300.
+        let frames = [frame(0.0, 100), frame(5.0, 200), frame(8.0, 300)];
+        let volume =
+            ImageVolume::build(&frames, None, None, Some(AXIAL), None, |_| {}).expect("build");
+        assert!(!volume.geometry.is_uniform());
+        let raster = volume.geometry.reformat_raster();
+
+        let nearest = volume.coronal_reformat(0, false);
+        assert_eq!(nearest.shape(), [raster.rows, 1]);
+        // Only acquired values, each as a band of its slot's thickness.
+        let count = |v: f32| nearest.iter().filter(|&&x| x == v).count();
+        assert_eq!(count(100.0) + count(200.0) + count(300.0), raster.rows);
+        assert_eq!(count(100.0), 10); // 5 mm band at 0.5 mm rows
+        assert_eq!(count(200.0), 8); // 2.5 below + 1.5 above
+        assert_eq!(count(300.0), 6); // 1.5 below + 1.5 extrapolated above
+
+        // Interpolated: a blend weighted by true mm distance.
+        let lin = volume.sagittal_reformat(0, true);
+        let k = raster.mm_to_row(6.5).round() as usize;
+        let mm = raster.row_mm(k);
+        let want = 200.0 + 100.0 * (mm - 5.0) / 3.0;
+        assert!((lin[[k, 0]] - want).abs() < 1e-3);
+
+        // A uniform volume's reformat is the plain one-row-per-slot slice.
+        let uniform = ImageVolume::build(
+            &[frame(0.0, 1), frame(2.0, 2), frame(4.0, 3)],
+            None,
+            None,
+            Some(AXIAL),
+            None,
+            |_| {},
+        )
+        .expect("build");
+        assert_eq!(uniform.coronal_reformat(0, true), uniform.coronal_slice(0));
+    }
+
+    #[test]
+    fn uniform_resampling_is_derived_and_linear_in_mm() {
+        // 2.5 mm then 1.5 mm, values 10 per mm: any linear-in-mm blend of
+        // them is exactly 10 × its offset.
+        let frames = [frame(0.0, 0), frame(2.5, 25), frame(4.0, 40)];
+        let volume =
+            ImageVolume::build(&frames, None, None, Some(AXIAL), None, |_| {}).expect("build");
+        let resampled = volume.uniform_resampled().expect("non-uniform resamples");
+        let step = resampled.geometry.uniform_step_mm().expect("uniform");
+        assert!(
+            step <= 1.5 + 1e-5,
+            "at least as fine as the finest step: {step}"
+        );
+        let last = resampled.n_slices() - 1;
+        assert!((last as f32 * step - 4.0).abs() < 1e-4, "spans the stack");
+        for z in 0..=last {
+            let want = 10.0 * z as f32 * step;
+            assert!((resampled.data[[z, 0, 0]] - want).abs() < 1e-3, "slice {z}");
+        }
+        assert!(
+            ImageVolume::build(&frames[..2], None, None, Some(AXIAL), None, |_| {})
+                .unwrap()
+                .uniform_resampled()
+                .is_none()
+        );
     }
 }

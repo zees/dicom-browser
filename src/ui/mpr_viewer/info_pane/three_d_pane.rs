@@ -118,8 +118,11 @@ fn isodose_geometry_signature(ov: &crate::model::OverlayLayer, levels: &[f32]) -
     for c in ov.volume.origin {
         c.to_bits().hash(&mut hasher);
     }
-    let (dz, dy, dx) = ov.volume.spacing;
-    for s in [dz, dy, dx] {
+    let geom = &ov.volume.geometry;
+    for z in 0..geom.n_slices() {
+        geom.slot_to_mm(z as f32).to_bits().hash(&mut hasher);
+    }
+    for s in [geom.row_mm(), geom.col_mm()] {
         s.to_bits().hash(&mut hasher);
     }
     for c in ov.iop {
@@ -135,7 +138,7 @@ pub(super) fn render_three_d(
     viewer: &mut MprViewer,
     ui: &mut Ui,
     _vol_dims: Option<(usize, usize, usize)>,
-    _spacing: (f32, f32, f32),
+    _geom: &crate::model::VolumeGeometry,
     _dirty: &mut PaneDirtyFlags,
 ) {
     use std::sync::Arc;
@@ -287,15 +290,8 @@ pub(super) fn render_three_d(
     // The 3D scene lives in true patient LPS, so project the voxel cursor
     // through the IOP basis (identity fallback matches axis-aligned volumes).
     {
-        let iop = volume.iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        viewer.three_d_state.target = super::super::geometry::voxel_to_patient(
-            iop,
-            volume.origin,
-            volume.spacing,
-            viewer.cursor.x,
-            viewer.cursor.y,
-            viewer.cursor.z,
-        );
+        let c = viewer.cursor;
+        viewer.three_d_state.target = volume.voxel_to_patient([c.x, c.y, c.z]);
     }
 
     // ── Camera matrices for this frame ──────────────────────────────────────

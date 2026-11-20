@@ -1,7 +1,6 @@
 use egui::{RichText, Sense, Ui, Vec2};
 
 use super::super::MprViewer;
-use super::super::geometry::patient_to_voxel_unclamped;
 use super::super::types::PaneDirtyFlags;
 use super::{TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
 use crate::model::{RoiKind, Structure3D, StructureGeometry};
@@ -242,7 +241,7 @@ fn center_cursor_on_structure(
     viewer: &mut MprViewer,
     i: usize,
     vol_dims: Option<(usize, usize, usize)>,
-    spacing: (f32, f32, f32),
+    geom: &crate::model::VolumeGeometry,
     dirty: &mut PaneDirtyFlags,
 ) {
     let Some((nz, ny, nx)) = vol_dims else {
@@ -252,9 +251,7 @@ fn center_cursor_on_structure(
         return;
     };
     // Structure geometry is already MPR-local, so map with a zero origin.
-    if let Some((vx, vy, vz)) =
-        patient_to_voxel_unclamped(viewer.iop_or_identity(), [0.0; 3], spacing, center)
-    {
+    if let Some([vx, vy, vz]) = geom.patient_to_voxel(viewer.iop_or_identity(), [0.0; 3], center) {
         viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
         viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
         viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
@@ -331,7 +328,7 @@ pub(super) fn render_roi_table_compact(
     viewer: &mut MprViewer,
     ui: &mut Ui,
     vol_dims: Option<(usize, usize, usize)>,
-    spacing: (f32, f32, f32),
+    geom: &crate::model::VolumeGeometry,
     dirty: &mut PaneDirtyFlags,
 ) {
     if viewer.structures.is_empty() {
@@ -401,7 +398,105 @@ pub(super) fn render_roi_table_compact(
 
     apply_row_changes(viewer, vis_changes, dvh_changes, dirty);
     if let Some(i) = jump {
-        center_cursor_on_structure(viewer, i, vol_dims, spacing, dirty);
+        center_cursor_on_structure(viewer, i, vol_dims, geom, dirty);
+    }
+    show_reference_check(viewer, ui, dirty);
+}
+
+/// The BRTO reference check (plan-76 §3.4) under the ROI table: every contour
+/// that does not lie on the image it references (more than 0.01 mm off its
+/// plane), or references an image not in this series, per ROI. A row jumps to
+/// the contour's slice. Contours without a reference are listed only when the
+/// user asks for that conformance check.
+fn show_reference_check(viewer: &mut MprViewer, ui: &mut Ui, dirty: &mut PaneDirtyFlags) {
+    use super::super::reference_check::{BRTO_TOLERANCE_MM, ContourPlacement};
+    let Some(check) = viewer.reference_check.as_ref() else {
+        return;
+    };
+    let flag_unreferenced = viewer.brto_flag_unreferenced;
+    let referenced = check
+        .per_roi
+        .iter()
+        .flatten()
+        .flatten()
+        .filter(|p| !matches!(p, ContourPlacement::Unreferenced))
+        .count();
+    let flagged: Vec<(usize, Vec<(usize, ContourPlacement)>)> = (0..viewer.structures.len())
+        .map(|i| (i, check.flagged(i, flag_unreferenced)))
+        .filter(|(_, f)| !f.is_empty())
+        .collect();
+
+    let mut toggle = flag_unreferenced;
+    let mut jump: Option<usize> = None;
+    ui.add_space(6.0);
+    ui.separator();
+    ui.label(
+        RichText::new("Image references (BRTO)")
+            .small()
+            .strong()
+            .color(TEXT_PRIMARY),
+    );
+    ui.checkbox(
+        &mut toggle,
+        RichText::new("Also flag contours without an image reference")
+            .small()
+            .color(TEXT_SECONDARY),
+    )
+    .on_hover_text(
+        "A conformance check for BRTO structure sets. Off by default: HDSS (Source Pixel \
+         Planes) and older exports reference no images, which is not an error.",
+    );
+    if flagged.is_empty() {
+        let text = if referenced == 0 {
+            "No contour references an image.".to_owned()
+        } else {
+            format!(
+                "All {referenced} referenced contours lie on their images (≤ {BRTO_TOLERANCE_MM} mm)."
+            )
+        };
+        ui.label(RichText::new(text).small().color(TEXT_MUTED));
+    }
+    for (i, contours) in &flagged {
+        let Some(structure) = viewer.structures.get(*i) else {
+            continue;
+        };
+        let title = format!("⚠ {} — {} contour(s)", structure.name, contours.len());
+        egui::CollapsingHeader::new(
+            RichText::new(title)
+                .small()
+                .color(egui::Color32::from_rgb(255, 150, 0)),
+        )
+        .id_salt(("brto_check", *i))
+        .default_open(false)
+        .show(ui, |ui| {
+            for (k, placement) in contours {
+                let text = format!("contour {}: {}", k + 1, placement.describe());
+                let label = RichText::new(text).small().color(TEXT_SECONDARY);
+                match placement {
+                    ContourPlacement::OnSlot { z, .. } => {
+                        if ui
+                            .add(egui::Label::new(label).sense(Sense::click()))
+                            .on_hover_text("Click to show this slice")
+                            .clicked()
+                        {
+                            jump = Some(*z);
+                        }
+                    }
+                    _ => {
+                        ui.label(label);
+                    }
+                }
+            }
+        });
+    }
+
+    if toggle != flag_unreferenced {
+        viewer.brto_flag_unreferenced = toggle;
+        dirty.axial = true;
+    }
+    if let Some(z) = jump {
+        viewer.cursor.z = z as f32;
+        dirty.mark_all();
     }
 }
 
@@ -484,7 +579,7 @@ pub(super) fn render_roi_table(
     viewer: &mut MprViewer,
     ui: &mut Ui,
     vol_dims: Option<(usize, usize, usize)>,
-    spacing: (f32, f32, f32),
+    geom: &crate::model::VolumeGeometry,
     dirty: &mut PaneDirtyFlags,
 ) {
     if viewer.structures.is_empty() {
@@ -552,8 +647,9 @@ pub(super) fn render_roi_table(
 
     apply_row_changes(viewer, vis_changes, dvh_changes, dirty);
     if let Some(i) = jump {
-        center_cursor_on_structure(viewer, i, vol_dims, spacing, dirty);
+        center_cursor_on_structure(viewer, i, vol_dims, geom, dirty);
     }
+    show_reference_check(viewer, ui, dirty);
 
     ui.add_space(8.0);
     if let Some((done, total)) = viewer.structure_build_progress {

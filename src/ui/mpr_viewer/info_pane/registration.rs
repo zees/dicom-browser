@@ -13,7 +13,7 @@ pub(super) fn render_registration_overlay(
     viewer: &mut MprViewer,
     ui: &mut Ui,
     _vol_dims: Option<(usize, usize, usize)>,
-    _spacing: (f32, f32, f32),
+    _geom: &crate::model::VolumeGeometry,
     dirty: &mut PaneDirtyFlags,
 ) {
     if viewer.reg_secondary.is_none() {

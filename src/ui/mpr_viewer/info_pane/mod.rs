@@ -41,7 +41,7 @@ type RenderFn = fn(
     &mut MprViewer,
     &mut Ui,
     Option<(usize, usize, usize)>,
-    (f32, f32, f32),
+    &crate::model::VolumeGeometry,
     &mut PaneDirtyFlags,
 );
 
@@ -154,7 +154,7 @@ pub(super) fn show_info_sidebar(
     viewer: &mut MprViewer,
     ui: &mut Ui,
     vol_dims: Option<(usize, usize, usize)>,
-    spacing: (f32, f32, f32),
+    geom: &crate::model::VolumeGeometry,
     dirty: &mut PaneDirtyFlags,
 ) {
     ensure_active_info_pane(viewer);
@@ -187,7 +187,7 @@ pub(super) fn show_info_sidebar(
             .id_salt("mpr_sidebar_center")
             .default_open(false)
             .show(ui, |ui| {
-                show_cursor_coordinates(viewer, ui, vol_dims, spacing, dirty);
+                show_cursor_coordinates(viewer, ui, vol_dims, geom, dirty);
             });
 
         if viewer.image_grid.is_some() {
@@ -215,7 +215,7 @@ pub(super) fn show_info_sidebar(
         section_divider(ui);
         ui.label(RichText::new("Info Panes").strong().color(TEXT_PRIMARY));
         ui.add_space(4.0);
-        show_info_pane_section(viewer, ui, vol_dims, spacing, dirty);
+        show_info_pane_section(viewer, ui, vol_dims, geom, dirty);
 
         ui.style_mut().visuals.override_text_color = None;
     });
@@ -343,7 +343,7 @@ fn show_info_pane_section(
     viewer: &mut MprViewer,
     ui: &mut Ui,
     vol_dims: Option<(usize, usize, usize)>,
-    spacing: (f32, f32, f32),
+    geom: &crate::model::VolumeGeometry,
     dirty: &mut PaneDirtyFlags,
 ) {
     // Toggle buttons for visible Info panes — mutually exclusive, and a click
@@ -398,11 +398,9 @@ fn show_info_pane_section(
         .auto_shrink([false, true])
         .max_height(max_height)
         .show(ui, |ui| match meta_kind {
-            InfoPaneKind::RoiTable => {
-                render_roi_table_compact(viewer, ui, vol_dims, spacing, dirty)
-            }
-            InfoPaneKind::Markers => render_geometry_compact(viewer, ui, vol_dims, spacing, dirty),
-            _ => (meta_plugin.render)(viewer, ui, vol_dims, spacing, dirty),
+            InfoPaneKind::RoiTable => render_roi_table_compact(viewer, ui, vol_dims, geom, dirty),
+            InfoPaneKind::Markers => render_geometry_compact(viewer, ui, vol_dims, geom, dirty),
+            _ => (meta_plugin.render)(viewer, ui, vol_dims, geom, dirty),
         });
 }
 
@@ -410,7 +408,7 @@ pub(super) fn show_info_content(
     viewer: &mut MprViewer,
     ui: &mut Ui,
     vol_dims: Option<(usize, usize, usize)>,
-    spacing: (f32, f32, f32),
+    geom: &crate::model::VolumeGeometry,
     dirty: &mut PaneDirtyFlags,
 ) {
     ensure_active_info_pane(viewer);
@@ -425,7 +423,7 @@ pub(super) fn show_info_content(
     if viewer.active_info_pane == InfoPaneKind::MlcView
         || viewer.active_info_pane == InfoPaneKind::ThreeD
     {
-        (plugin.render)(viewer, ui, vol_dims, spacing, dirty);
+        (plugin.render)(viewer, ui, vol_dims, geom, dirty);
     } else {
         ui.vertical(|ui| {
             ui.style_mut().visuals.override_text_color = Some(TEXT_PRIMARY);
@@ -437,7 +435,7 @@ pub(super) fn show_info_content(
             egui::ScrollArea::vertical()
                 .id_salt(("mpr_info_content", plugin.label))
                 .show(ui, |ui| {
-                    (plugin.render)(viewer, ui, vol_dims, spacing, dirty);
+                    (plugin.render)(viewer, ui, vol_dims, geom, dirty);
                 });
             ui.style_mut().visuals.override_text_color = None;
         });

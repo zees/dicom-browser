@@ -296,8 +296,9 @@ pub(super) fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegIn
     let col_dir = [iop[0], iop[1], iop[2]];
     let row_dir = [iop[3], iop[4], iop[5]];
 
-    // Slice spacing: prefer the explicit hint, else the gap between the two
-    // nearest distinct frame planes measured along the frame normal.
+    // Slice spacing: measured from the frame planes along the frame normal
+    // (plan-76: a header value that disagrees with the positions is reported,
+    // not used); the explicit hint only for a single plane.
     let normal = slice_normal(iop);
     let mut ws: Vec<f32> = frame_infos
         .iter()
@@ -309,11 +310,8 @@ pub(super) fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegIn
     }
     ws.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     ws.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
-    let dz = slice_sp_hint
-        .filter(|v| *v > 0.0)
-        .or_else(|| (ws.len() >= 2).then(|| (ws[1] - ws[0]).abs()))
-        .filter(|v| *v > 0.0)
-        .unwrap_or(1.0);
+    let planes = SegPlanes::measure(&ws, slice_sp_hint);
+    let dz = planes.grid_step_mm;
 
     // Collect each occupied voxel's true patient position per segment,
     // honouring the frame IOP (so e.g. FFS `col_dir = −x` is placed, not
@@ -343,9 +341,13 @@ pub(super) fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegIn
             if occ {
                 let r = (p / cols) as f32;
                 let c = (p % cols) as f32;
-                voxels.push(voxel_patient_mm(
-                    info.ipp, col_dir, row_dir, row_sp, col_sp, r, c,
-                ));
+                let at = voxel_patient_mm(info.ipp, col_dir, row_dir, row_sp, col_sp, r, c);
+                // An uneven plane stack is gridded finer than its thick zones:
+                // a frame fills every grid plane of its own band (repeated,
+                // never interpolated), so no zone leaves holes.
+                for shift in planes.band_shifts(dot(info.ipp, normal)) {
+                    voxels.push(std::array::from_fn(|i| at[i] + shift * normal[i]));
+                }
             }
         }
     }
@@ -497,6 +499,100 @@ fn decode_rle_frame(frag: &[u8], len: usize) -> Result<Vec<u8>, String> {
 
 /// Patient-mm centre of the pixel at (row `r`, column `c`) of a frame located
 /// at `ipp`, per PS3.3 C.7.6.2.1.1: `ipp + c·col_sp·col_dir + r·row_sp·row_dir`.
+/// How a SEG's frame planes are spaced along the frame normal.
+struct SegPlanes {
+    /// Step of the mask grid along the normal (mm).
+    grid_step_mm: f32,
+    /// For an uneven stack: the sorted distinct plane offsets, whose bands
+    /// (halfway to each neighbour) each frame fills. `None` when even.
+    uneven: Option<Vec<f32>>,
+}
+
+impl SegPlanes {
+    /// From the sorted, de-duplicated plane offsets `ws`. Even stacks take the
+    /// mean step (which averages out IPP jitter); the hint is used only when
+    /// there is no step to measure.
+    fn measure(ws: &[f32], hint: Option<f32>) -> Self {
+        let gaps: Vec<f32> = ws.windows(2).map(|w| w[1] - w[0]).collect();
+        let hint = hint.filter(|v| v.is_finite() && *v > 0.0);
+        let Some((lo, hi)) = gaps.iter().fold(None, |acc: Option<(f32, f32)>, &g| {
+            Some(acc.map_or((g, g), |(a, b)| (a.min(g), b.max(g))))
+        }) else {
+            return Self {
+                grid_step_mm: hint.unwrap_or(1.0),
+                uneven: None,
+            };
+        };
+        let mean = (ws[ws.len() - 1] - ws[0]) / gaps.len() as f32;
+        let tol = 0.05_f32.max(0.01 * mean);
+        let even = hi - lo <= tol;
+        if even {
+            if let Some(h) = hint
+                && (h - mean).abs() > tol
+            {
+                warn!(
+                    "SEG: SpacingBetweenSlices says {h:.3} mm but the frame planes are \
+                     {mean:.3} mm apart — using the positions"
+                );
+            }
+            return Self {
+                grid_step_mm: mean,
+                uneven: None,
+            };
+        }
+        // At least as fine as the finest gap, evenly dividing the span so both
+        // outer planes sit on the grid: every band then holds at least one grid
+        // plane, and every placed voxel lies exactly on one.
+        let span = ws[ws.len() - 1] - ws[0];
+        let n = ((span / lo) - 1e-3).ceil().max(1.0);
+        let step = span / n;
+        warn!(
+            "SEG: frame planes are unevenly spaced ({lo:.3}–{hi:.3} mm) — gridding the mask at \
+             {step:.3} mm, each frame filling its own band"
+        );
+        Self {
+            grid_step_mm: step,
+            uneven: Some(ws.to_vec()),
+        }
+    }
+
+    /// Offsets (mm along the normal) at which a voxel of the frame plane at `w`
+    /// is placed: `[0]` for an even stack; for an uneven one, onto every grid
+    /// plane (`ws[0] + k·step`) of the frame's band — halfway to each
+    /// neighbour, the lower boundary included. Values are repeated, never
+    /// interpolated.
+    fn band_shifts(&self, w: f32) -> Vec<f32> {
+        const EPS: f32 = 1e-4;
+        let Some(ws) = &self.uneven else {
+            return vec![0.0];
+        };
+        let n = ws.len();
+        let i = ws
+            .iter()
+            .enumerate()
+            .min_by(|a, b| (a.1 - w).abs().total_cmp(&(b.1 - w).abs()))
+            .map_or(0, |(i, _)| i);
+        let lo = if i > 0 {
+            0.5 * (ws[i - 1] + ws[i])
+        } else {
+            ws[0]
+        };
+        let hi = if i + 1 < n {
+            0.5 * (ws[i] + ws[i + 1])
+        } else {
+            ws[n - 1] + 2.0 * EPS
+        };
+        let (g0, step) = (ws[0], self.grid_step_mm);
+        let mut k = (((lo - g0) / step) - EPS).ceil().max(0.0) as usize;
+        let mut out = Vec::new();
+        while g0 + k as f32 * step < hi - EPS {
+            out.push(g0 + k as f32 * step - w);
+            k += 1;
+        }
+        out
+    }
+}
+
 fn voxel_patient_mm(
     ipp: [f32; 3],
     col_dir: [f32; 3],
@@ -840,15 +936,13 @@ pub(super) fn synthesize_empty_volume(segments: &[ParsedSegment]) -> ImageVolume
 
     // ImageVolume layout is [nz, ny, nx]; spacing is (dz, dy, dx).
     let data = Array3::<f32>::zeros([dims[2], dims[1], dims[0]]);
-    ImageVolume {
+    ImageVolume::uniform(
         data,
-        spacing: (sp[2], sp[1], sp[0]),
-        origin: lo,
-        iop: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-        modality: Some("SEG".to_owned()),
-        slice_source: None,
-        mr: None,
-    }
+        (sp[2], sp[1], sp[0]),
+        lo,
+        Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        Some("SEG".to_owned()),
+    )
 }
 
 // ── Materialization to MPR-local structures ──────────────────────────────────────
@@ -1104,6 +1198,38 @@ mod tests {
         // FFS: columns advance along −x.
         let p = voxel_patient_mm(ipp, [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 2.0, 0.5, 3.0, 4.0);
         assert_eq!(p, [100.0 - 4.0 * 0.5, 20.0 + 3.0 * 2.0, 5.0]);
+    }
+
+    #[test]
+    fn even_seg_planes_use_their_measured_step() {
+        let p = SegPlanes::measure(&[0.0, 2.99, 6.01, 9.0], Some(5.0));
+        assert!((p.grid_step_mm - 3.0).abs() < 1e-4);
+        assert!(p.uneven.is_none());
+        assert_eq!(p.band_shifts(6.01), vec![0.0]);
+        // A single plane has nothing to measure: the hint stands.
+        assert_eq!(SegPlanes::measure(&[4.0], Some(2.5)).grid_step_mm, 2.5);
+    }
+
+    #[test]
+    fn uneven_seg_planes_fill_their_own_band() {
+        // 5 mm, then 3 mm: 16 mm span on a grid at most 3 mm fine -> 6 steps.
+        let ws = [0.0, 5.0, 10.0, 13.0, 16.0];
+        let p = SegPlanes::measure(&ws, Some(5.0));
+        let step = p.grid_step_mm;
+        assert!((step - 16.0 / 6.0).abs() < 1e-5);
+        // Every grid plane is filled by exactly one frame, exactly on the
+        // grid: no holes, no collisions.
+        let mut hits = vec![0; 7];
+        for w in ws {
+            for shift in p.band_shifts(w) {
+                let k = (w + shift) / step;
+                assert!((k - k.round()).abs() < 1e-3, "off grid: {}", w + shift);
+                hits[k.round() as usize] += 1;
+            }
+        }
+        assert_eq!(hits, vec![1; 7]);
+        // The 5 mm plane owns [2.5, 7.5): grid planes 2.67 and 5.33.
+        assert_eq!(p.band_shifts(5.0).len(), 2);
     }
 
     #[test]

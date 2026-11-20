@@ -230,6 +230,9 @@ impl DicomBrowserApp {
             } = &mut tab.content
         {
             let (missing, filled) = (volume.missing_slices(), volume.filled_slices());
+            // A header spacing that contradicts the positions, or a
+            // non-uniform slice axis, is reported to the user (plan-76).
+            let spacing_notice = volume.spacing_notice.clone();
             let t_apply = std::time::Instant::now();
             viewer.apply_volume(volume);
             if let Some(signal) = viewer.first_image_signal.take() {
@@ -241,6 +244,9 @@ impl DicomBrowserApp {
             );
             *loading = false;
             if let Some(notice) = missing_slice_notice(missing, filled) {
+                viewer.warnings.push(notice);
+            }
+            if let Some(notice) = spacing_notice {
                 viewer.warnings.push(notice);
             }
             self.status = "MPR volume ready".to_owned();

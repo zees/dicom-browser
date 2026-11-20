@@ -341,7 +341,10 @@ pub fn render_dose_pm_preview(obj: &DefaultDicomObject) -> Result<RenderedPrevie
         .iter()
         .copied()
         .collect();
-    let (_, row_sp, col_sp) = decoded.volume.spacing;
+    let (row_sp, col_sp) = (
+        decoded.volume.geometry.row_mm(),
+        decoded.volume.geometry.col_mm(),
+    );
     let (cols, rows) = (nx as u32, ny as u32);
     let (dst_w, dst_h) = crate::app::series_overview::thumb::target_size(
         cols,

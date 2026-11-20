@@ -119,13 +119,15 @@ impl MprViewer {
     pub(super) fn ensure_structure_masks(
         &mut self,
         dims: (usize, usize, usize),
-        spacing: (f32, f32, f32),
+        // `VolumeGeometry::resolution_hint_mm`: the SDF grid resolution, never
+        // a position.
+        resolution_mm: (f32, f32, f32),
         ctx: &egui::Context,
     ) {
         if !self.structure_masks_dirty
             && let Some(cache) = self.structure_masks.as_ref()
             && cache.dims == dims
-            && cache.spacing == spacing
+            && cache.resolution_mm == resolution_mm
         {
             return;
         }
@@ -137,7 +139,7 @@ impl MprViewer {
         if self.structures.is_empty() {
             self.structure_masks = Some(StructureMaskCache {
                 dims,
-                spacing,
+                resolution_mm,
                 per_structure: Vec::new(),
             });
             self.structure_masks_dirty = false;
@@ -162,7 +164,7 @@ impl MprViewer {
         }
 
         if let Some(cache) = self.structure_masks.as_ref()
-            && (cache.dims != dims || cache.spacing != spacing)
+            && (cache.dims != dims || cache.resolution_mm != resolution_mm)
         {
             self.structure_masks = None;
             self.structure_volume_mm3 = vec![None; self.structures.len()];
@@ -171,7 +173,7 @@ impl MprViewer {
         if self.structure_masks.is_none() {
             self.structure_masks = Some(StructureMaskCache {
                 dims,
-                spacing,
+                resolution_mm,
                 per_structure: vec![None; self.structures.len()],
             });
         }
@@ -180,7 +182,7 @@ impl MprViewer {
         // and SUPPORT ROIs (couch/immobilisation — noise, whatever their size).
         let never_auto: Vec<bool> = (0..self.structures.len())
             .map(|i| {
-                let est = estimate_structure_voxel_volume(&self.structures[i], spacing);
+                let est = estimate_structure_voxel_volume(&self.structures[i], resolution_mm);
                 let is_large = est > DEFER_LARGE_ROI_VOXEL_THRESHOLD;
                 self.structure_deferred_large[i] = is_large;
                 is_large || self.structures[i].roi_kind() == Some(RoiKind::Support)
@@ -266,7 +268,7 @@ impl MprViewer {
                 &structures,
                 &build_flags,
                 dims,
-                spacing,
+                resolution_mm,
                 generation,
                 &tx,
             );

@@ -1045,15 +1045,15 @@ pub fn to_image_volume(hu: &Volume<i16>) -> ImageVolume {
     )
     .expect("volume length matches its grid");
     let d = g.direction;
-    ImageVolume {
+    ImageVolume::uniform(
         data,
-        spacing: (
+        (
             g.spacing[2] as f32,
             g.spacing[1] as f32,
             g.spacing[0] as f32,
         ),
-        origin: g.origin.as_vec3().to_array(),
-        iop: Some([
+        g.origin.as_vec3().to_array(),
+        Some([
             d.x_axis.x as f32,
             d.x_axis.y as f32,
             d.x_axis.z as f32,
@@ -1061,10 +1061,8 @@ pub fn to_image_volume(hu: &Volume<i16>) -> ImageVolume {
             d.y_axis.y as f32,
             d.y_axis.z as f32,
         ]),
-        modality: Some("CT".to_owned()),
-        slice_source: None,
-        mr: None,
-    }
+        Some("CT".to_owned()),
+    )
 }
 
 /// RT ROI Interpreted Type of a phantom ROI: the body outline, a metastasis
@@ -1167,7 +1165,7 @@ mod tests {
         let v = to_image_volume(&out.hu);
         let (i, j, k) = (7, 11, 13);
         assert_eq!(v.data[[k, j, i]], out.hu.get(i, j, k) as f32);
-        assert_eq!(v.spacing, (4.0, 4.0, 4.0));
+        assert_eq!(v.geometry.uniform_spacing(), Some((4.0, 4.0, 4.0)));
         assert_eq!(v.origin, grid.origin.as_vec3().to_array());
         assert_eq!(v.iop, Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]));
     }

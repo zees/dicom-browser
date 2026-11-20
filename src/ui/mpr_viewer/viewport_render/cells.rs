@@ -1,5 +1,7 @@
 use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, RichText, Stroke, TextureId, Vec2};
 
+use crate::model::VolumeGeometry;
+
 use super::super::MprViewer;
 use super::super::geometry;
 use super::super::orientation_figure::{self, FigureBody, ViewBasis};
@@ -30,18 +32,18 @@ pub(super) fn draw_viewport_image(
     rect: Rect,
     tex_id: Option<TextureId>,
     vol_dims: Option<(usize, usize, usize)>,
-    spacing: (f32, f32, f32),
+    geom: &VolumeGeometry,
     plane: Plane,
     viewer: &MprViewer,
 ) -> Option<ViewportTransform> {
     painter.rect_filled(rect, 0.0, Color32::BLACK);
 
     let mut plane_transform = None;
-    if let (Some(tid), Some((nz, ny, nx))) = (tex_id, vol_dims) {
-        let (phys_w, phys_h) = plane_phys_size(plane, nz, ny, nx, spacing);
+    if let (Some(tid), Some((_, ny, nx))) = (tex_id, vol_dims) {
+        let (phys_w, phys_h) = plane_phys_size(plane, ny, nx, geom);
         if phys_w > 0.0 && phys_h > 0.0 {
             let scale = fit_scale_phys(phys_w, phys_h, rect) * viewer.zoom;
-            let (pu_mm, pv_mm_raw) = in_plane_cursor_mm(viewer.cursor, plane, spacing);
+            let (pu_mm, pv_mm_raw) = in_plane_cursor_mm(viewer.cursor, plane, geom);
             let v_flip = matches!(plane, Plane::Coronal | Plane::Sagittal);
             let pv_mm = if v_flip {
                 phys_h - pv_mm_raw
@@ -49,7 +51,7 @@ pub(super) fn draw_viewport_image(
                 pv_mm_raw
             };
             let origin = rect.center() - Vec2::new(pu_mm * scale, pv_mm * scale);
-            let image_mm = slice_image_rect_mm(plane, spacing, phys_w, phys_h, v_flip);
+            let image_mm = slice_image_rect_mm(plane, geom, phys_w, phys_h, v_flip);
             plane_transform = Some(ViewportTransform {
                 phys_h,
                 scale,
@@ -81,7 +83,7 @@ pub(super) fn draw_structure_hover_overlay(
     viewer: &MprViewer,
     plane: Plane,
     vol_dims: Option<(usize, usize, usize)>,
-    spacing: (f32, f32, f32),
+    geom: &VolumeGeometry,
     transform: Option<ViewportTransform>,
 ) -> OverlayHover {
     let Some(t) = transform else {
@@ -100,7 +102,7 @@ pub(super) fn draw_structure_hover_overlay(
         plane,
         viewer.cursor,
         vol_dims.unwrap_or((0, 0, 0)),
-        spacing,
+        geom,
         viewer.iop(),
         t.origin,
         t.scale,
@@ -117,6 +119,8 @@ pub(super) fn draw_structure_hover_overlay(
         viewer.hovered_vertex,
         &viewer.structure_volume_mm3,
         clip.as_ref().map(|f| f as &dyn Fn([f32; 3]) -> bool),
+        viewer.reference_check.as_ref(),
+        viewer.brto_flag_unreferenced,
     )
 }
 
@@ -419,14 +423,14 @@ pub(super) fn draw_markers(
     painter: &egui::Painter,
     viewer: &MprViewer,
     plane: Plane,
-    spacing: (f32, f32, f32),
+    geom: &VolumeGeometry,
     transform: Option<ViewportTransform>,
     hover_pos: Option<Pos2>,
 ) {
     const HOVER_RADIUS_PX: f32 = 8.0;
     let mut hovered: Option<(f32, Pos2, String)> = None;
     let Some(t) = transform else { return };
-    let (dz, dy, dx) = spacing;
+    let (dy, dx) = (geom.row_mm(), geom.col_mm());
     let iop = viewer.iop_or_identity();
     let col_dir = [iop[0], iop[1], iop[2]];
     let row_dir = [iop[3], iop[4], iop[5]];
@@ -447,7 +451,7 @@ pub(super) fn draw_markers(
             Plane::Axial => (
                 vx_mm,
                 vy_mm,
-                (vz_mm / dz).round() as usize == viewer.cursor.axial_index(),
+                geom.slot_containing(vz_mm) == Some(viewer.cursor.axial_index()),
             ),
             Plane::Coronal => (
                 vx_mm,

@@ -180,7 +180,7 @@ fn ensure_roi_shadows(
     let (mask_dims, mask_spacing) = viewer
         .structure_masks
         .as_ref()
-        .map_or(((0, 0, 0), (0.0, 0.0, 0.0)), |m| (m.dims, m.spacing));
+        .map_or(((0, 0, 0), (0.0, 0.0, 0.0)), |m| (m.dims, m.resolution_mm));
     let key = ShadowKey {
         mask_generation: viewer.structure_build_generation,
         mask_dims,
@@ -403,7 +403,7 @@ pub(super) fn render_mlc_view(
     viewer: &mut MprViewer,
     ui: &mut Ui,
     _vol_dims: Option<(usize, usize, usize)>,
-    _spacing: (f32, f32, f32),
+    _geom: &crate::model::VolumeGeometry,
     _dirty: &mut PaneDirtyFlags,
 ) {
     use super::super::bev;

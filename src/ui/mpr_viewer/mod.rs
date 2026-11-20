@@ -6,7 +6,9 @@ use crate::config::{
     ContourCapture, ContourDisplay, DoseInterpolation, ImageInterpolation, IsoSurfaceSmoothing,
     OrientationMarker,
 };
-use crate::model::{Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, Structure3D};
+use crate::model::{
+    Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, Structure3D, VolumeGeometry,
+};
 
 mod bev;
 mod body_region;
@@ -22,6 +24,7 @@ mod info_pane;
 pub(crate) mod linac_room;
 mod object_downloads;
 mod orientation_figure;
+mod reference_check;
 mod rt_images;
 mod slice_extraction;
 mod structure_cache;
@@ -248,6 +251,13 @@ pub struct MprViewer {
     /// SOPInstanceUIDs in Z-slice order (same ordering as the built volume).
     /// Index `n` holds the SOP UID of axial slice `n`.
     pub slice_sop_uids: Vec<String>,
+    /// BRTO reference check of the loaded contours against `slice_sop_uids`
+    /// (plan-76 §3.4), recomputed by `ensure_reference_check` when the volume,
+    /// the structures or the UIDs change.
+    reference_check: Option<reference_check::ReferenceCheck>,
+    /// The ROI pane's explicit BRTO conformance check: also flag contours that
+    /// reference no image. Off by default — HDSS and older exports carry none.
+    pub(crate) brto_flag_unreferenced: bool,
 
     /// Summary info derived from the RT bundle (label + date/time). Shown as
     /// "Plan" and "Date" rows below the patient demographics in the sidebar.
@@ -515,6 +525,8 @@ impl MprViewer {
             pending_open_instance: None,
             native_instance_ref: None,
             slice_sop_uids: Vec::new(),
+            reference_check: None,
+            brto_flag_unreferenced: false,
             rt_bundle_info: None,
             rt_dose_selection: None,
             dose_grid_cache: std::collections::HashMap::new(),
@@ -792,6 +804,7 @@ impl MprViewer {
 
             let mut any_pending = false;
             let slice_tex_opts = self.slice_texture_options();
+            let interpolate = matches!(self.image_interpolation, ImageInterpolation::Linear);
             for (i, vp) in self.viewports.iter_mut().enumerate() {
                 // 1. Poll: has a background task finished?
                 if let Some(rx) = &vp.pending
@@ -821,6 +834,7 @@ impl MprViewer {
                             plane,
                             wc,
                             ww,
+                            interpolate,
                             ov_arc.as_ref().as_ref(),
                             base_arc.as_ref().as_ref(),
                         );
@@ -845,15 +859,18 @@ impl MprViewer {
             .as_ref()
             .map(|v| (v.n_slices(), v.rows(), v.cols()));
 
-        let spacing: (f32, f32, f32) = self
+        // Every voxel <-> mm conversion below goes through the volume's
+        // geometry: its slice axis may be non-uniform (plan-76).
+        let geom: VolumeGeometry = self
             .volume
             .as_ref()
-            .map(|v| v.spacing)
-            .unwrap_or((1.0, 1.0, 1.0));
+            .map(|v| v.geometry.clone())
+            .unwrap_or_else(|| VolumeGeometry::uniform((1.0, 1.0, 1.0), 1));
 
         if let Some((nz, ny, nx)) = vol_dims {
-            self.ensure_structure_masks((nz, ny, nx), spacing, ui.ctx());
+            self.ensure_structure_masks((nz, ny, nx), geom.resolution_hint_mm(), ui.ctx());
         }
+        self.ensure_reference_check();
 
         // ── Ctrl + scroll → zoom all viewports ───────────────────────────────
         ui.ctx().options_mut(|o| o.zoom_with_keyboard = false);
@@ -890,9 +907,7 @@ impl MprViewer {
 
         // ── Per-viewport render + input ───────────────────────────────────────
         let (mut dirty, next_hover, next_hovered_vertex, cursor_in_any_viewport) =
-            viewport_render::render_viewport_cells(
-                self, ui, vol_dims, spacing, vp_rects, vp_visible,
-            );
+            viewport_render::render_viewport_cells(self, ui, vol_dims, &geom, vp_rects, vp_visible);
         self.hovered_structure = if cursor_in_any_viewport {
             next_hover
         } else {
@@ -920,7 +935,7 @@ impl MprViewer {
             // clip rect, so any widget that asks for more room than the quadrant
             // has is still painted (and hit-tested) outside it. Clip explicitly.
             child.shrink_clip_rect(info_content_rect);
-            show_info_content(self, &mut child, vol_dims, spacing, &mut dirty);
+            show_info_content(self, &mut child, vol_dims, &geom, &mut dirty);
         }
 
         // ── Right-side patient/tabs pane ────────────────────────────────────
@@ -937,7 +952,7 @@ impl MprViewer {
             let mut child =
                 ui.new_child(egui::UiBuilder::new().max_rect(info_side_rect.shrink(8.0)));
             child.shrink_clip_rect(info_side_rect);
-            show_info_sidebar(self, &mut child, vol_dims, spacing, &mut dirty);
+            show_info_sidebar(self, &mut child, vol_dims, &geom, &mut dirty);
         }
 
         // ── Propagate dirty flags ─────────────────────────────────────────────

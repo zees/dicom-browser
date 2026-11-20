@@ -8,7 +8,7 @@ pub(super) fn render_dose_wash(
     viewer: &mut MprViewer,
     ui: &mut Ui,
     _vol_dims: Option<(usize, usize, usize)>,
-    _spacing: (f32, f32, f32),
+    _geom: &crate::model::VolumeGeometry,
     dirty: &mut PaneDirtyFlags,
 ) {
     show_dose_selection_section(viewer, ui);

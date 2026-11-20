@@ -6,11 +6,12 @@ use super::super::geometry::{cross3, dot3};
 use super::super::types::Plane;
 use super::params::BaseOverrideParams;
 use super::registration::reg_sample_bilinear;
+use super::{ReformatPixels, nearest_acquired_slot};
 
 /// Render an alternate image set onto the reference grid as a mono background.
 ///
-/// For every screen pixel: reference voxel → reference patient mm (via the
-/// reference `origin`/`iop`/`spacing`), apply `base.matrix_inv` → base patient
+/// For every screen pixel: reference pixel → reference patient mm (via the
+/// reference `origin`/`iop`/geometry), apply `base.matrix_inv` → base patient
 /// mm, sample the base volume (nearest slice + bilinear in-plane), window with
 /// `wc`/`ww`. The reference grid (and therefore all overlays anchored to it) is
 /// untouched — only the pixels change.
@@ -23,36 +24,26 @@ pub(super) fn extract_slice_image_base_transformed(
     ww: f64,
     base: &BaseOverrideParams,
 ) -> egui::ColorImage {
+    // The reference grid's image shape: the native slice or the reformat
+    // raster, so the overlays anchored to it stay put.
+    let raster_rows = vol.geometry.reformat_raster().rows;
     let (rows, cols) = match plane {
-        Plane::Axial => {
-            let s = vol.axial_slice(cursor.axial_index());
-            (s.shape()[0], s.shape()[1])
-        }
-        Plane::Coronal => {
-            let s = vol.coronal_slice(cursor.coronal_index());
-            (s.shape()[0], s.shape()[1])
-        }
-        Plane::Sagittal => {
-            let s = vol.sagittal_slice(cursor.sagittal_index());
-            (s.shape()[0], s.shape()[1])
-        }
+        Plane::Axial => (vol.rows(), vol.cols()),
+        Plane::Coronal => (raster_rows, vol.cols()),
+        Plane::Sagittal => (raster_rows, vol.rows()),
     };
 
-    // Reference geometry.
-    let (dz, dy, dx) = vol.spacing;
-    let origin = vol.origin;
-    let col_dir = [primary_iop[0], primary_iop[1], primary_iop[2]];
-    let row_dir = [primary_iop[3], primary_iop[4], primary_iop[5]];
-    let normal = cross3(col_dir, row_dir);
+    // Reference geometry: output pixel → reference patient mm.
+    let pixels_at = ReformatPixels::new(vol, primary_iop, cursor, plane);
 
     // Base (alternate) geometry.
     let b_iop = base.iop;
     let b_col = [b_iop[0], b_iop[1], b_iop[2]];
     let b_row = [b_iop[3], b_iop[4], b_iop[5]];
     let b_normal = cross3(b_col, b_row);
-    let (b_dz, b_dy, b_dx) = base.volume.spacing;
+    let b_geom = &base.volume.geometry;
+    let (b_dy, b_dx) = (b_geom.row_mm(), b_geom.col_mm());
     let b_origin = base.volume.origin;
-    let b_nz = base.volume.n_slices();
 
     let lower = wc - ww / 2.0;
     let range = ww.max(1.0);
@@ -63,25 +54,9 @@ pub(super) fn extract_slice_image_base_transformed(
         .map(|idx| {
             let sr = idx / cols;
             let sc = idx % cols;
-            let (xv, yv, zv) = match plane {
-                Plane::Axial => (sc, sr, cursor.axial_index()),
-                Plane::Coronal => (sc, cursor.coronal_index(), sr),
-                Plane::Sagittal => (cursor.sagittal_index(), sc, sr),
-            };
 
-            // Reference voxel → reference patient.
-            let px = origin[0]
-                + xv as f32 * dx * col_dir[0]
-                + yv as f32 * dy * row_dir[0]
-                + zv as f32 * dz * normal[0];
-            let py = origin[1]
-                + xv as f32 * dx * col_dir[1]
-                + yv as f32 * dy * row_dir[1]
-                + zv as f32 * dz * normal[1];
-            let pz = origin[2]
-                + xv as f32 * dx * col_dir[2]
-                + yv as f32 * dy * row_dir[2]
-                + zv as f32 * dz * normal[2];
+            // Reference pixel → reference patient.
+            let [px, py, pz] = pixels_at.patient(sr, sc);
 
             // Reference patient → base patient.
             let bx = m[0][0] * px + m[0][1] * py + m[0][2] * pz + m[0][3];
@@ -90,23 +65,17 @@ pub(super) fn extract_slice_image_base_transformed(
 
             // Base patient → base voxel (nearest slice + bilinear in-plane).
             let off = [bx - b_origin[0], by - b_origin[1], bz - b_origin[2]];
-            let z_f = dot3(off, b_normal) / b_dz;
-            let z = z_f.round() as isize;
-            let norm = if z < 0 || z as usize >= b_nz {
-                0.0
-            } else {
-                let z_us = z as usize;
-                let z_ipp = [
-                    b_origin[0] + z_us as f32 * b_dz * b_normal[0],
-                    b_origin[1] + z_us as f32 * b_dz * b_normal[1],
-                    b_origin[2] + z_us as f32 * b_dz * b_normal[2],
-                ];
-                let off2 = [bx - z_ipp[0], by - z_ipp[1], bz - z_ipp[2]];
-                let c = dot3(off2, b_col) / b_dx;
-                let r = dot3(off2, b_row) / b_dy;
-                let hu = reg_sample_bilinear(&base.volume, z_us, c, r);
-                ((hu - lower) / range).clamp(0.0, 1.0)
-            };
+            let norm =
+                if let Some((z_us, z_mm)) = nearest_acquired_slot(b_geom, dot3(off, b_normal)) {
+                    let z_ipp: [f32; 3] = std::array::from_fn(|k| b_origin[k] + z_mm * b_normal[k]);
+                    let off2 = [bx - z_ipp[0], by - z_ipp[1], bz - z_ipp[2]];
+                    let c = dot3(off2, b_col) / b_dx;
+                    let r = dot3(off2, b_row) / b_dy;
+                    let hu = reg_sample_bilinear(&base.volume, z_us, c, r);
+                    ((hu - lower) / range).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
 
             let g = (norm * 255.0) as u8;
             egui::epaint::Color32::from_rgb(g, g, g)

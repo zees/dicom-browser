@@ -1,7 +1,8 @@
 use crate::config::ContourCapture;
-use crate::model::{ContourGeometry, Cursor3D};
+use crate::model::{ContourGeometry, Cursor3D, SamplingGeometrySource, VolumeGeometry};
 
 use super::super::geometry::dot3;
+use super::super::reference_check::ContourPlacement;
 use super::super::types::Plane;
 use super::basis::{PlaneBasis, project_uv};
 
@@ -9,10 +10,13 @@ use super::basis::{PlaneBasis, project_uv};
 /// recorded contour plane may sit from the current slice and still be drawn.
 ///
 /// `fixed` is the viewport's slice-normal axis (`PlaneBasis::fixed`), `dz` the
-/// image slice spacing. `Auto` shrinks the slab to half the *contour* plane
-/// spacing when that is finer than the image slices (dense HDSS stacks), so
-/// each axial slice shows only its nearest recorded plane; for 1:1 (BRTO) data
-/// it equals the legacy `½·dz`.
+/// displayed slot's distance to its nearer neighbouring slot
+/// ([`VolumeGeometry::slot_gap_mm`]; the slice spacing on a uniform axis), so
+/// on a non-uniform axis a slot never captures a contour lying closer to its
+/// neighbour. `Auto` shrinks the slab to half the *contour* plane spacing when
+/// that is finer than the image slices (dense HDSS stacks), so each axial slice
+/// shows only its nearest recorded plane; for 1:1 (BRTO) data it equals the
+/// legacy `½·dz`.
 pub(super) fn axial_capture_tolerance_mm(
     cg: &ContourGeometry,
     dz: f32,
@@ -34,8 +38,14 @@ pub(super) fn axial_capture_tolerance_mm(
 /// be determined: the declared Source-Pixel-Planes slice spacing, else the
 /// median gap between the contours' mean offsets. `None` when there is only a
 /// single plane (caller falls back to the image slice spacing).
+///
+/// Only an HDSS ROI's own declaration is trusted. A `ReferencedImage` sampling
+/// geometry's slice spacing is a copy of the referenced image's header — the
+/// value plan-76 distrusts — so referenced data always uses the measured gaps.
 fn contour_plane_gap(cg: &ContourGeometry, fixed: [f32; 3]) -> Option<f32> {
-    if let Some(s) = cg.sampling_geometry.as_ref().and_then(|g| g.slice_spacing)
+    if let Some(g) = cg.sampling_geometry.as_ref()
+        && matches!(g.source, SamplingGeometrySource::SourcePixelPlanes)
+        && let Some(s) = g.slice_spacing
         && s > 0.0
     {
         return Some(s);
@@ -93,11 +103,16 @@ pub(super) fn fallback_intersect_segments(
     cg: &ContourGeometry,
     plane: Plane,
     cursor: Cursor3D,
-    (dz, dy, dx): (f32, f32, f32),
+    geom: &VolumeGeometry,
     basis: &PlaneBasis,
 ) -> Vec<([f32; 2], [f32; 2])> {
+    let (dy, dx) = (geom.row_mm(), geom.col_mm());
     let (slice_mm, tolerance_mm) = match plane {
-        Plane::Axial => (cursor.z * dz, dz.max(0.5)),
+        // The displayed acquired slice, at its own position.
+        Plane::Axial => {
+            let z = cursor.axial_index();
+            (geom.slot_to_mm(z as f32), geom.slot_gap_mm(z).max(0.5))
+        }
         Plane::Coronal => (cursor.y * dy, dy.max(0.5)),
         Plane::Sagittal => (cursor.x * dx, dx.max(0.5)),
     };
@@ -136,6 +151,27 @@ pub(super) struct RawVertex {
     pub(super) kind: RawVertexKind,
 }
 
+/// Which acquired slot the axial viewport shows, and where each of the ROI's
+/// contours belongs (BRTO reference check, plan-76 §3.4). A contour placed on a
+/// slot by its image reference is drawn on that slot — entirely, and nowhere
+/// else — instead of by slab distance; every other contour keeps the slab.
+#[derive(Clone, Copy)]
+pub(super) struct AxialSlot<'a> {
+    pub(super) slot: usize,
+    pub(super) placements: Option<&'a [ContourPlacement]>,
+}
+
+impl AxialSlot<'_> {
+    /// `Some(shown)` for a contour placed by reference, `None` for slab capture.
+    fn placed(&self, contour: usize) -> Option<bool> {
+        match self.placements?.get(contour)? {
+            ContourPlacement::OnSlot { z, .. } => Some(*z == self.slot),
+            ContourPlacement::Unreferenced | ContourPlacement::MissingInstance => None,
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn raw_contour_vertices(
     cg: &ContourGeometry,
     plane: Plane,
@@ -143,8 +179,20 @@ pub(super) fn raw_contour_vertices(
     axial_tol_mm: f32,
     basis: &PlaneBasis,
 ) -> Vec<RawVertex> {
+    raw_contour_vertices_on(cg, plane, plane_mm, axial_tol_mm, basis, None)
+}
+
+/// [`raw_contour_vertices`] with the axial viewport's reference placement.
+pub(super) fn raw_contour_vertices_on(
+    cg: &ContourGeometry,
+    plane: Plane,
+    plane_mm: f32,
+    axial_tol_mm: f32,
+    basis: &PlaneBasis,
+    slot: Option<AxialSlot<'_>>,
+) -> Vec<RawVertex> {
     match plane {
-        Plane::Axial => raw_axial_vertices(cg, plane_mm, axial_tol_mm, basis),
+        Plane::Axial => raw_axial_vertices(cg, plane_mm, axial_tol_mm, basis, slot),
         Plane::Coronal | Plane::Sagittal => raw_perpendicular_vertices(cg, plane_mm, basis),
     }
 }
@@ -154,18 +202,23 @@ fn raw_axial_vertices(
     plane_mm: f32,
     tolerance: f32,
     basis: &PlaneBasis,
+    slot: Option<AxialSlot<'_>>,
 ) -> Vec<RawVertex> {
     // Every recorded point within the capture slab, across all contours (a
     // tilted ring contributes only the portion crossing this slab; multiple
     // islands each contribute their own in-slab points).
     let mut out = Vec::new();
-    for contour in &cg.contours {
+    for (k, contour) in cg.contours.iter().enumerate() {
         if contour.len() < 3 {
+            continue;
+        }
+        let placed = slot.and_then(|s| s.placed(k));
+        if placed == Some(false) {
             continue;
         }
         let last = contour.len() - 1;
         for (i, p) in contour.iter().enumerate() {
-            if (dot3(*p, basis.fixed) - plane_mm).abs() <= tolerance {
+            if placed == Some(true) || (dot3(*p, basis.fixed) - plane_mm).abs() <= tolerance {
                 let kind = if i == 0 {
                     RawVertexKind::First
                 } else if i == last {
@@ -219,6 +272,7 @@ fn raw_perpendicular_vertices(
 // viewport normal, so tilted rings render as slanted ribs. All coordinates are
 // projected onto the viewport's `PlaneBasis` axes.
 
+#[cfg(test)]
 pub(super) fn raw_contour_segments(
     cg: &ContourGeometry,
     plane: Plane,
@@ -226,8 +280,20 @@ pub(super) fn raw_contour_segments(
     axial_tol_mm: f32,
     basis: &PlaneBasis,
 ) -> RawContourSegments {
+    raw_contour_segments_on(cg, plane, plane_mm, axial_tol_mm, basis, None)
+}
+
+/// [`raw_contour_segments`] with the axial viewport's reference placement.
+pub(super) fn raw_contour_segments_on(
+    cg: &ContourGeometry,
+    plane: Plane,
+    plane_mm: f32,
+    axial_tol_mm: f32,
+    basis: &PlaneBasis,
+    slot: Option<AxialSlot<'_>>,
+) -> RawContourSegments {
     match plane {
-        Plane::Axial => raw_axial_segments(cg, plane_mm, axial_tol_mm, basis),
+        Plane::Axial => raw_axial_segments(cg, plane_mm, axial_tol_mm, basis, slot),
         Plane::Coronal | Plane::Sagittal => raw_perpendicular_segments(cg, plane_mm, basis),
     }
 }
@@ -237,6 +303,7 @@ fn raw_axial_segments(
     plane_mm: f32,
     tolerance: f32,
     basis: &PlaneBasis,
+    slot: Option<AxialSlot<'_>>,
 ) -> RawContourSegments {
     let mut out = RawContourSegments::default();
     for (k, contour) in cg.contours.iter().enumerate() {
@@ -247,7 +314,14 @@ fn raw_axial_segments(
         if closed && contour.len() < 3 {
             continue;
         }
-        append_slab_clipped_polygon(contour, closed, plane_mm, tolerance, basis, &mut out);
+        // A contour placed on its referenced image is drawn whole on that
+        // slot (an unbounded slab around its own plane), and nowhere else.
+        let (plane_k, tol_k) = match slot.and_then(|s| s.placed(k)) {
+            Some(false) => continue,
+            Some(true) => (plane_mm, f32::INFINITY),
+            None => (plane_mm, tolerance),
+        };
+        append_slab_clipped_polygon(contour, closed, plane_k, tol_k, basis, &mut out);
     }
     out
 }
@@ -1161,7 +1235,8 @@ mod tests {
         // cursor.z = 7 slices × dz 2 mm → voxel-grid plane at 14 mm, which the
         // FFS basis maps to patient-local z = −14.
         let cursor = Cursor3D::new(0.0, 0.0, 7.0);
-        let segs = fallback_intersect_segments(&cg, Plane::Axial, cursor, (2.0, 1.0, 1.0), &basis);
+        let geom = VolumeGeometry::uniform((2.0, 1.0, 1.0), 10);
+        let segs = fallback_intersect_segments(&cg, Plane::Axial, cursor, &geom, &basis);
         assert!(!segs.is_empty(), "FFS fallback slice must find the contour");
         for (a, b) in &segs {
             for p in [a, b] {
@@ -1171,5 +1246,134 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Plan-76: on a non-uniform image axis the slab of a 3 mm slot next to a
+    /// 5 mm slot reaches only half-way to its nearer neighbour, so it never
+    /// captures a contour lying closer to that neighbour.
+    #[test]
+    fn slab_of_a_thin_slot_stays_within_its_own_half_gaps() {
+        let geom = VolumeGeometry::from_positions(&[0.0, 5.0, 10.0, 13.0, 16.0], 1.0, 1.0).unwrap();
+        let basis = PlaneBasis::for_plane(Plane::Axial, None);
+        // Slot 2 at 10 mm: 5 mm below, 3 mm above → slab ±1.5 mm.
+        let gap = geom.slot_gap_mm(2);
+        assert_eq!(gap, 3.0);
+        let cg = contour_geometry(vec![
+            rect_contour(0.0, 10.0, 0.0, 10.0, 11.4),
+            rect_contour(0.0, 10.0, 0.0, 10.0, 11.6),
+        ]);
+        let tol =
+            axial_capture_tolerance_mm(&cg, gap, basis.fixed, ContourCapture::SliceSpacing, 1.0);
+        assert_eq!(tol, 1.5);
+        let segs = raw_contour_segments(&cg, Plane::Axial, geom.slot_to_mm(2.0), tol, &basis);
+        // Only the contour at 11.4 (nearer slot 2 than slot 3 at 13) is shown.
+        assert_eq!(segs.solid.len(), 4);
+        assert!(segs.solid.iter().all(|(a, _)| a[0] >= 0.0));
+        // On a uniform axis the slot gap is the slice spacing: unchanged.
+        let uniform = VolumeGeometry::uniform((2.0, 1.0, 1.0), 10);
+        assert_eq!(uniform.slot_gap_mm(4), 2.0);
+    }
+
+    /// A dense HDSS stack still shows one recorded plane per slot (`Auto`) on a
+    /// non-uniform image axis, and is never snapped to a slot.
+    #[test]
+    fn dense_hdss_stack_on_a_non_uniform_axis_shows_its_nearest_plane() {
+        let geom = VolumeGeometry::from_positions(&[0.0, 5.0, 10.0, 13.0], 1.0, 1.0).unwrap();
+        let basis = PlaneBasis::for_plane(Plane::Axial, None);
+        let mut cg = contour_geometry(
+            (0..30)
+                .map(|k| rect_contour(0.0, 10.0, 0.0, 10.0, k as f32 * 0.5))
+                .collect(),
+        );
+        cg.sampling_geometry = Some(SamplingGeometry {
+            source: SamplingGeometrySource::SourcePixelPlanes,
+            image_orientation: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            image_position: Some([0.0; 3]),
+            pixel_spacing: Some((1.0, 1.0)),
+            slice_spacing: Some(0.5),
+        });
+        let tol = axial_capture_tolerance_mm(
+            &cg,
+            geom.slot_gap_mm(3),
+            basis.fixed,
+            ContourCapture::Auto,
+            1.0,
+        );
+        assert_eq!(tol, 0.25);
+        let segs = raw_contour_segments(&cg, Plane::Axial, geom.slot_to_mm(3.0), tol, &basis);
+        assert_eq!(segs.solid.len(), 4, "exactly the plane at 13 mm");
+    }
+
+    /// The slice spacing of a `ReferencedImage` sampling geometry is a copy of
+    /// the image header; the capture uses the measured contour gaps instead.
+    #[test]
+    fn referenced_image_header_spacing_is_not_trusted() {
+        let basis = PlaneBasis::for_plane(Plane::Axial, None);
+        let mut cg = contour_geometry(vec![
+            rect_contour(0.0, 10.0, 0.0, 10.0, 0.0),
+            rect_contour(0.0, 10.0, 0.0, 10.0, 3.0),
+            rect_contour(0.0, 10.0, 0.0, 10.0, 6.0),
+        ]);
+        cg.sampling_geometry = Some(SamplingGeometry {
+            source: SamplingGeometrySource::ReferencedImage,
+            image_orientation: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            image_position: Some([0.0; 3]),
+            pixel_spacing: Some((1.0, 1.0)),
+            // A wrong header: the contours are 3 mm apart.
+            slice_spacing: Some(0.5),
+        });
+        assert_eq!(contour_plane_gap(&cg, basis.fixed), Some(3.0));
+    }
+
+    /// BRTO: a contour placed on its referenced slot is drawn whole there and
+    /// nowhere else, whatever its slab distance; unreferenced ones keep the slab.
+    #[test]
+    fn referenced_contours_are_shown_on_their_slot_only() {
+        let basis = PlaneBasis::for_plane(Plane::Axial, None);
+        // Contour 0 references slot 2 but lies 0.6 mm off it (and nearer the
+        // plane of slot 3 under a 0.5 mm slab); contour 1 is unreferenced.
+        let cg = contour_geometry(vec![
+            rect_contour(0.0, 10.0, 0.0, 10.0, 10.6),
+            rect_contour(20.0, 30.0, 0.0, 10.0, 13.0),
+        ]);
+        let placements = [
+            ContourPlacement::OnSlot {
+                z: 2,
+                distance_mm: 0.6,
+            },
+            ContourPlacement::Unreferenced,
+        ];
+        let on = |slot: usize, plane_mm: f32| {
+            raw_contour_segments_on(
+                &cg,
+                Plane::Axial,
+                plane_mm,
+                0.5,
+                &basis,
+                Some(AxialSlot {
+                    slot,
+                    placements: Some(&placements),
+                }),
+            )
+            .solid
+            .len()
+        };
+        assert_eq!(on(2, 10.0), 4, "referenced contour on its own slot");
+        assert_eq!(on(3, 13.0), 4, "only the unreferenced one on slot 3");
+        assert_eq!(
+            raw_contour_vertices_on(
+                &cg,
+                Plane::Axial,
+                10.0,
+                0.5,
+                &basis,
+                Some(AxialSlot {
+                    slot: 2,
+                    placements: Some(&placements),
+                }),
+            )
+            .len(),
+            4
+        );
     }
 }

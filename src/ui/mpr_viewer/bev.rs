@@ -3,7 +3,7 @@ use rayon::prelude::*;
 use crate::model::matrix4::transform_point;
 use crate::model::{ImageVolume, PatientPosition, RtControlPoint, RtPlanBeam};
 
-use super::geometry::{add3, cross3, dot3, normalize3, scale3};
+use super::geometry::{add3, cross3, normalize3, scale3};
 
 pub(super) struct BevProjection {
     pub(super) iso_center_mm: [f32; 3],
@@ -204,10 +204,10 @@ fn beam_frame_axes(beam_dir: [f32; 3], couch_deg: f32) -> ([f32; 3], [f32; 3]) {
 }
 
 fn volume_center_patient_mm(vol: &ImageVolume, primary_iop: [f32; 6]) -> [f32; 3] {
-    let (dz, dy, dx) = vol.spacing;
-    let z = (vol.n_slices().saturating_sub(1) as f32) * dz * 0.5;
-    let y = (vol.rows().saturating_sub(1) as f32) * dy * 0.5;
-    let x = (vol.cols().saturating_sub(1) as f32) * dx * 0.5;
+    let geom = &vol.geometry;
+    let z = geom.slot_to_mm(0.0) + geom.span_mm() * 0.5;
+    let y = (vol.rows().saturating_sub(1) as f32) * geom.row_mm() * 0.5;
+    let x = (vol.cols().saturating_sub(1) as f32) * geom.col_mm() * 0.5;
     let col_dir = [primary_iop[0], primary_iop[1], primary_iop[2]];
     let row_dir = [primary_iop[3], primary_iop[4], primary_iop[5]];
     let normal = cross3(col_dir, row_dir);
@@ -225,21 +225,11 @@ fn patient_to_voxel(
     vol: &ImageVolume,
     patient_mm: [f32; 3],
 ) -> Option<(f32, f32, f32)> {
-    let col_dir = [primary_iop[0], primary_iop[1], primary_iop[2]];
-    let row_dir = [primary_iop[3], primary_iop[4], primary_iop[5]];
-    let normal = cross3(col_dir, row_dir);
-    let offset = [
-        patient_mm[0] - vol.origin[0],
-        patient_mm[1] - vol.origin[1],
-        patient_mm[2] - vol.origin[2],
-    ];
-    let (dz, dy, dx) = vol.spacing;
-    if dx <= 0.0 || dy <= 0.0 || dz <= 0.0 {
-        return None;
-    }
-    let x = dot3(offset, col_dir) / dx;
-    let y = dot3(offset, row_dir) / dy;
-    let z = dot3(offset, normal) / dz;
+    // The fractional slot is linear in mm between neighbouring slots, so the
+    // trilinear sample below weights by true distance on a non-uniform axis.
+    let [x, y, z] = vol
+        .geometry
+        .patient_to_voxel(primary_iop, vol.origin, patient_mm)?;
 
     let max_x = vol.cols().saturating_sub(1) as f32;
     let max_y = vol.rows().saturating_sub(1) as f32;

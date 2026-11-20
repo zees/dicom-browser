@@ -112,7 +112,9 @@ impl DoseFrame {
         dose_iop: [f32; 6],
         mesh_frame_origin: [f32; 3],
     ) -> Option<Self> {
-        let (dz, dy, dx) = dose.spacing;
+        // A uniform lattice only: callers resample a non-uniform dose grid
+        // first (`ImageVolume::uniform_resampled`).
+        let (dz, dy, dx) = dose.geometry.uniform_spacing()?;
         if dx.abs() < 1e-6 || dy.abs() < 1e-6 || dz.abs() < 1e-6 {
             return None;
         }
@@ -330,6 +332,14 @@ pub(super) fn compute_dvh_with_params(
     mode: DoseInterpolation,
     p: &DvhParams,
 ) -> Dvh {
+    // The DVH is a derived quantity: an uneven dose grid (non-uniform
+    // GridFrameOffsetVector) is sampled through a uniform resampling of it,
+    // linear in mm along the normal (plan-76 §3.5).
+    let resampled = dose.uniform_resampled();
+    let dose = resampled.as_ref().unwrap_or(dose);
+    let Some(spacing) = dose.geometry.uniform_spacing() else {
+        return empty_dvh();
+    };
     let nz = dose.n_slices();
     let nr = dose.rows();
     let nc = dose.cols();
@@ -363,7 +373,7 @@ pub(super) fn compute_dvh_with_params(
     }
     let box_max_gy = box_max_gy.max(1e-6);
 
-    let [fx, fy, fz] = choose_subdivision(mesh.voxel_mm3, dose.spacing, bbox.voxels(), p);
+    let [fx, fy, fz] = choose_subdivision(mesh.voxel_mm3, spacing, bbox.voxels(), p);
     let (inv_fx, inv_fy, inv_fz) = (1.0 / fx as f32, 1.0 / fy as f32, 1.0 / fz as f32);
 
     let bins = p.bins;
@@ -427,7 +437,7 @@ pub(super) fn compute_dvh_with_params(
     }
 
     let sub_voxel_mm3 = {
-        let (dz, dy, dx) = dose.spacing;
+        let (dz, dy, dx) = spacing;
         (dz * dy * dx).abs() / (fx as u64 * fy as u64 * fz as u64) as f32
     };
     let max_dose_gy = max_inside.max(1e-6);
@@ -501,15 +511,13 @@ mod tests {
                 }
             }
         }
-        ImageVolume {
+        ImageVolume::uniform(
             data,
             spacing,
             origin,
-            iop: Some(IDENTITY_IOP),
-            modality: Some("RTDOSE".to_string()),
-            slice_source: None,
-            mr: None,
-        }
+            Some(IDENTITY_IOP),
+            Some("RTDOSE".to_string()),
+        )
     }
 
     /// A dose grid comfortably bracketing a sphere at `center` of `radius`,

@@ -85,11 +85,17 @@ pub(super) fn build_isodose_shells(
         return Vec::new();
     }
 
+    // Marching cubes needs a uniform lattice: an uneven dose grid is meshed
+    // from a uniform resampling of it (plan-76 §3.5).
+    let resampled = dose.uniform_resampled();
+    let dose = resampled.as_ref().unwrap_or(dose);
     let (nz, ny, nx) = (dose.n_slices(), dose.rows(), dose.cols());
     if nx < 2 || ny < 2 || nz < 2 {
         return Vec::new();
     }
-    let (dz, dy, dx) = dose.spacing;
+    let Some((dz, dy, dx)) = dose.geometry.uniform_spacing() else {
+        return Vec::new();
+    };
     let origin = dose.origin;
 
     // Pick a downsample factor that keeps the working grid below the budget.
@@ -193,15 +199,13 @@ mod tests {
                 }
             }
         }
-        ImageVolume {
+        ImageVolume::uniform(
             data,
-            spacing: (2.0, 2.0, 2.0),
-            origin: [-40.0, -40.0, -40.0],
-            iop: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-            modality: Some("RTDOSE".to_owned()),
-            slice_source: None,
-            mr: None,
-        }
+            (2.0, 2.0, 2.0),
+            [-40.0, -40.0, -40.0],
+            Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            Some("RTDOSE".to_owned()),
+        )
     }
 
     const IDENTITY_IOP: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
@@ -255,15 +259,13 @@ mod tests {
                 }
             }
         }
-        let vol = ImageVolume {
+        let vol = ImageVolume::uniform(
             data,
-            spacing: (1.0, 1.0, 1.0),
-            origin: [100.0, -50.0, 7.0],
-            iop: Some(IDENTITY_IOP),
-            modality: Some("RTDOSE".to_owned()),
-            slice_source: None,
-            mr: None,
-        };
+            (1.0, 1.0, 1.0),
+            [100.0, -50.0, 7.0],
+            Some(IDENTITY_IOP),
+            Some("RTDOSE".to_owned()),
+        );
 
         let level = 4.0f32; // ⇒ x index 8 ⇒ patient x = 100 + 8 = 108 mm
         let shells = build_isodose_shells(&vol, IDENTITY_IOP, &[level], 0);
@@ -292,15 +294,13 @@ mod tests {
                 }
             }
         }
-        let vol = ImageVolume {
+        let vol = ImageVolume::uniform(
             data,
-            spacing: (1.0, 1.0, 1.0),
-            origin: [100.0, -50.0, 7.0],
-            iop: Some([-1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-            modality: Some("RTDOSE".to_owned()),
-            slice_source: None,
-            mr: None,
-        };
+            (1.0, 1.0, 1.0),
+            [100.0, -50.0, 7.0],
+            Some([-1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            Some("RTDOSE".to_owned()),
+        );
 
         // Column index grows toward −x now, so the 4 Gy level (index 8) lands
         // at patient x = 100 − 8 = 92 mm.

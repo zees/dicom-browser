@@ -126,10 +126,17 @@ fn anisotropic_steps(n: [usize; 3], d: [f32; 3], budget: usize) -> [usize; 3] {
 /// sampling lattice, which is what punches holes into thin bone. A block's
 /// sample sits at the block's centre, so the grid origin moves by
 /// `(step − 1) / 2` source voxels along each axis.
-fn resample_averaged(volume: &ImageVolume, steps: [usize; 3], iop: [f32; 6]) -> WorkGrid {
+///
+/// `spacing = (dz, dy, dx)` of the (uniform) `volume`.
+fn resample_averaged(
+    volume: &ImageVolume,
+    spacing: (f32, f32, f32),
+    steps: [usize; 3],
+    iop: [f32; 6],
+) -> WorkGrid {
     use rayon::prelude::*;
     let (nz, ny, nx) = volume.data.dim();
-    let (dz, dy, dx) = volume.spacing;
+    let (dz, dy, dx) = spacing;
     let src = volume.data.as_standard_layout();
     let src = src.as_slice().expect("standard layout is contiguous");
     let [stx, sty, stz] = steps;
@@ -182,9 +189,9 @@ fn resample_averaged(volume: &ImageVolume, steps: [usize; 3], iop: [f32; 6]) -> 
 
 /// The historical resampling the MR and Otsu paths are tuned on: one uniform
 /// power-of-two step, taking every `step`-th voxel.
-fn resample_uniform(volume: &ImageVolume, budget: usize) -> WorkGrid {
+fn resample_uniform(volume: &ImageVolume, spacing: (f32, f32, f32), budget: usize) -> WorkGrid {
     let (nz, ny, nx) = volume.data.dim();
-    let (dz, dy, dx) = volume.spacing;
+    let (dz, dy, dx) = spacing;
     let mut step: usize = 1;
     while (nx / step).max(1) * (ny / step).max(1) * (nz / step).max(1) > budget {
         step *= 2;
@@ -241,6 +248,20 @@ pub(super) fn build_iso_surfaces(
     blur_passes: u32,
     strategy: IsoStrategy,
 ) -> IsoBuildResult {
+    // Marching cubes needs a uniform lattice: a non-uniform stack is meshed
+    // from a uniform resampling of it — a derived surface, never shown as the
+    // acquired images (plan-76 §3.5).
+    let resampled = volume.uniform_resampled();
+    let volume = resampled.as_ref().unwrap_or(volume);
+    let Some(vol_spacing) = volume.geometry.uniform_spacing() else {
+        return IsoBuildResult {
+            skin: None,
+            bone: None,
+            generation,
+            center_mm: volume.origin,
+            radius_mm: 0.0,
+        };
+    };
     let (nz, ny, nx) = (
         volume.data.shape()[0],
         volume.data.shape()[1],
@@ -252,11 +273,11 @@ pub(super) fn build_iso_surfaces(
 
     let grid = match strategy {
         IsoStrategy::Ct => {
-            let (dz, dy, dx) = volume.spacing;
+            let (dz, dy, dx) = vol_spacing;
             let steps = anisotropic_steps([nx, ny, nz], [dx, dy, dz], MAX_CT_ISO_VOXELS);
-            resample_averaged(volume, steps, iop)
+            resample_averaged(volume, vol_spacing, steps, iop)
         }
-        _ => resample_uniform(volume, MAX_ISO_VOXELS),
+        _ => resample_uniform(volume, vol_spacing, MAX_ISO_VOXELS),
     };
     let WorkGrid {
         mut data,
@@ -422,15 +443,13 @@ mod tests {
                 }
             }
         }
-        ImageVolume {
+        ImageVolume::uniform(
             data,
-            spacing: (1.0, 1.0, 1.0),
-            origin: [10.0, 20.0, 30.0],
+            (1.0, 1.0, 1.0),
+            [10.0, 20.0, 30.0],
             iop,
-            modality: Some("CT".to_owned()),
-            slice_source: None,
-            mr: None,
-        }
+            Some("CT".to_owned()),
+        )
     }
 
     fn assert_center_near(actual: [f32; 3], expected: [f32; 3]) {
@@ -485,7 +504,8 @@ mod tests {
         ] {
             let vol = sphere_volume(iop);
             let iop = iop.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-            let grid = resample_averaged(&vol, [2, 2, 1], iop);
+            let spacing = vol.geometry.uniform_spacing().expect("uniform");
+            let grid = resample_averaged(&vol, spacing, [2, 2, 1], iop);
             assert_eq!(grid.dims, [12, 12, 24]);
             let mesh = extract_iso_mesh(
                 &grid.data,
@@ -527,15 +547,8 @@ mod tests {
                 data[[16, y, x]] = 500.0;
             }
         }
-        let vol = ImageVolume {
-            data,
-            spacing: (1.0, 1.0, 1.0),
-            origin: [0.0; 3],
-            iop: None,
-            modality: Some("CT".to_owned()),
-            slice_source: None,
-            mr: None,
-        };
+        let vol =
+            ImageVolume::uniform(data, (1.0, 1.0, 1.0), [0.0; 3], None, Some("CT".to_owned()));
         let result = build_iso_surfaces(&vol, 1, 1, IsoStrategy::Ct);
         let bone = result.bone.expect("thin plate lost");
         let (lo, hi) = bone
