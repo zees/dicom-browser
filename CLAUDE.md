@@ -1,6 +1,6 @@
 # dicom-browser
 
-Desktop DICOM query/retrieve browser and RT viewer. Rust 2024, egui/eframe 0.36
+Desktop DICOM query/retrieve browser and RT viewer. Rust 2024, egui/eframe 0.37
 (immediate-mode GUI, wgpu), dicom-rs 0.10 for DICOM. A cargo workspace: the app
 (root package, one binary) plus `crates/phantom` and `crates/dicom-trace`.
 

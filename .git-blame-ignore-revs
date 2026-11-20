@@ -8,3 +8,6 @@
 
 # style: keep hand-aligned message enums (rustfmt::skip)
 11dadca8e689039ab16a6d27174ef0ee40270f4d
+
+# style: format the 13 files rustfmt disagreed with (no logic changes)
+e827b3f5b77716b064ef4c4dea9cd04f74046156
