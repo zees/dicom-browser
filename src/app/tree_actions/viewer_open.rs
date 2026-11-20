@@ -4,6 +4,7 @@ use crate::backend;
 use crate::ui::mpr_viewer::{LoadedInstanceRef, MprViewer, PatientInfo, RtBundleDisplayInfo};
 
 use super::super::DicomBrowserApp;
+use super::super::dose_worker::{FirstImageGate, load_dose_selection};
 use super::super::kos_worker::{load_baseline_into_mpr, load_kos_into_mpr};
 use super::super::rtstruct_worker::load_rtstruct_into_mpr;
 use super::super::seg_worker::load_seg_into_mpr;
@@ -550,5 +551,238 @@ impl DicomBrowserApp {
         {
             viewer.rt_bundle_info = Some(info);
         }
+    }
+}
+
+impl DicomBrowserApp {
+    pub(super) fn view_series(&mut self, pi: usize, si: usize, ri: usize, ui: &mut egui::Ui) {
+        let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+            self.status = "No active backend".to_owned();
+            return;
+        };
+        // Only an image stack can be decoded frame-by-frame into an
+        // MPR volume. Every other modality either has its own viewer
+        // (route to it) or none at all (say so instead of opening a
+        // tab that never finishes loading). The tree menu already
+        // offers the right entry — this is the guard for every other
+        // caller of the generic "open this series" action.
+        let series_modality = self.browser_tabs[self.active_browser].patients[pi].studies[si]
+            .series[ri]
+            .modality
+            .clone();
+        match crate::backend::series_viewer(&series_modality) {
+            Some(crate::backend::SeriesViewer::ImageStack) => {}
+            Some(crate::backend::SeriesViewer::Segmentation) => {
+                // A Segmentation series is not a plain image stack —
+                // decoding its frames as images yields garbage. The
+                // SEG viewer reconstructs the segments and opens the
+                // underlying image set.
+                let study_uid = self.browser_tabs[self.active_browser].patients[pi].studies[si]
+                    .study_instance_uid
+                    .clone();
+                let series_uid = self.browser_tabs[self.active_browser].patients[pi].studies[si]
+                    .series[ri]
+                    .series_instance_uid
+                    .clone();
+                self.open_seg_viewer(ui, pi, study_uid, series_uid);
+                return;
+            }
+            Some(viewer) => {
+                // Per-instance viewer: usable without a pick only
+                // when the series holds exactly one instance.
+                let single = (self.browser_tabs[self.active_browser].patients[pi].studies[si]
+                    .series[ri]
+                    .instances
+                    .len()
+                    == 1)
+                    .then(|| super::per_instance_view_action(viewer, pi, si, ri, 0))
+                    .flatten();
+                match single {
+                    Some(follow_up) => self.handle_tree_actions(vec![follow_up], ui),
+                    None => {
+                        self.status = format!(
+                            "{series_modality} has no series-level viewer — pick an instance in the series context menu"
+                        );
+                    }
+                }
+                return;
+            }
+            None => {
+                // A document series previews its first PDF; the
+                // others stay in the tree (plan-63 §6 item 5).
+                let first_pdf = self.browser_tabs[self.active_browser].patients[pi].studies[si]
+                    .series[ri]
+                    .instances
+                    .iter()
+                    .position(|inst| {
+                        crate::dicomhelper::encapsulated_doc::is_encapsulated_pdf(
+                            &inst.sop_class_uid,
+                            None,
+                        )
+                    });
+                match first_pdf {
+                    Some(ii) => self.open_remote_pdf_view(pi, si, ri, ii, ui.ctx()),
+                    None => {
+                        self.status =
+                            format!("{series_modality} series cannot be viewed as an image");
+                    }
+                }
+                return;
+            }
+        }
+        self.open_series_mpr(pi, si, ri, ui.ctx());
+    }
+
+    pub(super) fn view_mlc_leaves(
+        &mut self,
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+        ctx: &egui::Context,
+    ) {
+        if self.browser_tabs[self.active_browser].backend.is_none() {
+            self.status = "No active backend".to_owned();
+            return;
+        }
+        let plan = self.tree_instance_ref(pi, si, ri, ii);
+        let backend = Arc::clone(
+            self.browser_tabs[self.active_browser]
+                .backend
+                .as_ref()
+                .unwrap(),
+        );
+        self.open_mlc_viewer(ctx, backend, plan, self.patient_group(pi), None);
+        self.status = "Loading MLC leaves…".to_owned();
+    }
+
+    pub(super) fn view_dose_references(
+        &mut self,
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+        ctx: &egui::Context,
+    ) {
+        if self.browser_tabs[self.active_browser].backend.is_none() {
+            self.status = "No active backend".to_owned();
+            return;
+        }
+        let plan = self.tree_instance_ref(pi, si, ri, ii);
+        self.open_dose_ref_viewer(ctx, plan, self.patient_group(pi));
+        self.status = "Loading dose references…".to_owned();
+    }
+
+    pub(super) fn view_rt_structure_set(
+        &mut self,
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+        ui: &mut egui::Ui,
+    ) {
+        if self.browser_tabs[self.active_browser].backend.is_none() {
+            self.status = "No active backend".to_owned();
+            return;
+        }
+        let rtstruct = self.tree_instance_ref(pi, si, ri, ii);
+        self.open_rtstruct_viewer(ui, pi, rtstruct);
+    }
+
+    pub(super) fn view_segmentation(&mut self, pi: usize, si: usize, ri: usize, ui: &mut egui::Ui) {
+        if self.browser_tabs[self.active_browser].backend.is_none() {
+            self.status = "No active backend".to_owned();
+            return;
+        }
+        let patient = &self.browser_tabs[self.active_browser].patients[pi];
+        let study = &patient.studies[si];
+        let series = &study.series[ri];
+        let (study_uid, series_uid) = (
+            study.study_instance_uid.clone(),
+            series.series_instance_uid.clone(),
+        );
+        self.open_seg_viewer(ui, pi, study_uid, series_uid);
+    }
+
+    pub(super) fn view_dose(
+        &mut self,
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+        ctx: &egui::Context,
+    ) {
+        if self.browser_tabs[self.active_browser].backend.is_none() {
+            self.status = "No active backend".to_owned();
+            return;
+        }
+        let patient = &self.browser_tabs[self.active_browser].patients[pi];
+        let study = &patient.studies[si];
+        let series = &study.series[ri];
+        let instance = &series.instances[ii];
+        // A dose opened straight from the tree has no bundle context:
+        // no plan, no structure set, no CT. It becomes the primary
+        // volume of its own tab (the dose-only bundle mode).
+        let dose = crate::model::RtDoseInfo {
+            sop_uid: instance.sop_instance_uid.clone(),
+            study_uid: study.study_instance_uid.clone(),
+            series_uid: series.series_instance_uid.clone(),
+            sop_class_uid: instance.sop_class_uid.clone(),
+            dose_comment: String::new(),
+            dose_type: String::new(),
+            dose_summation_type: String::new(),
+            referenced_plan_uid: None,
+            referenced_rtstruct_uid: None,
+            referenced_beam_number: None,
+            frame_of_reference_uid: String::new(),
+            extent_mm: None,
+            grid: None,
+            dose_units: String::new(),
+            encoding: crate::model::DoseEncoding::RtDose,
+            content_label: String::new(),
+        };
+        let loaded_instance = LoadedInstanceRef::of_modality("RTDOSE", (&dose).into());
+        let tab_id = self.open_dose_viewer(pi, dose.sop_uid.clone(), true);
+        self.set_loaded_instances(tab_id, vec![loaded_instance]);
+
+        let tx = self.task_tx.clone();
+        let ctx = ctx.clone();
+        let backend = Arc::clone(
+            self.browser_tabs[self.active_browser]
+                .backend
+                .as_ref()
+                .unwrap(),
+        );
+        std::thread::spawn(move || {
+            load_dose_selection(
+                backend,
+                vec![(0, dose)],
+                std::collections::HashMap::new(),
+                /* as_primary */ true,
+                None,
+                // The dose is the image; nothing to wait for.
+                FirstImageGate::open(),
+                tab_id,
+                tx,
+                ctx,
+            );
+        });
+        self.status = "Loading RT dose…".to_owned();
+    }
+
+    pub(super) fn view_key_object_selection(
+        &mut self,
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+        ui: &mut egui::Ui,
+    ) {
+        if self.browser_tabs[self.active_browser].backend.is_none() {
+            self.status = "No active backend".to_owned();
+            return;
+        }
+        let kos = self.tree_instance_ref(pi, si, ri, ii);
+        self.open_kos_viewer(ui, pi, kos);
     }
 }

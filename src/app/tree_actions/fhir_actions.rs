@@ -203,3 +203,19 @@ fn extract_imaging_study(
     }
     first.ok_or_else(|| format!("ImagingStudy with StudyInstanceUID {uid} not found."))
 }
+
+impl DicomBrowserApp {
+    pub(super) fn view_imaging_study(&mut self, pi: usize, si: usize, ctx: &egui::Context) {
+        if let Some(uid) = self.browser_tabs[self.active_browser]
+            .patients
+            .get(pi)
+            .and_then(|p| p.studies.get(si))
+            .map(|s| s.study_instance_uid.clone())
+            .filter(|u| !u.is_empty())
+        {
+            self.open_fhir_imaging_study(ctx, uid, self.patient_group(pi));
+        } else {
+            self.status = "Study has no Study Instance UID.".to_owned();
+        }
+    }
+}

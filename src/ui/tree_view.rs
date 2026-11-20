@@ -360,6 +360,29 @@ impl SearchMarks {
 // Tree actions (signalled back to the caller for lazy loading)
 // ---------------------------------------------------------------------------
 
+/// What [`TreeAction::ViewRtDose`] opens: an RT bundle's doses with its plan
+/// and structure set.
+pub struct RtDoseView {
+    pub pi: usize,
+    /// Anchor RT Dose instance (bundle lookup + tab identity). This is
+    /// the first dose of `initial_dose_sop_uids`, or the bundle's first
+    /// dose when that list is empty.
+    pub dose: crate::backend::InstanceRef,
+    /// SOP UIDs of the doses to load initially (single dose, or an
+    /// auto-summable set of disjoint PLAN tiles). Empty when the bundle's
+    /// PLAN doses overlap — then nothing is loaded and the dose selection
+    /// dialog opens for the user to decide.
+    pub initial_dose_sop_uids: Vec<String>,
+    /// Referenced RT Plan (from the same bundle), if present.
+    pub plan: Option<crate::backend::InstanceRef>,
+    /// Referenced RT Structure Set (from the same bundle), if present.
+    pub rtstruct: Option<crate::backend::InstanceRef>,
+    /// Where the archive keeps the RT Images the sweep listed. The tab
+    /// resolves its plan's DRR references against it once the plan has
+    /// loaded (plan-57 §7), for the MLC pane.
+    pub rt_image_locations: std::sync::Arc<crate::model::RtImageLocations>,
+}
+
 pub enum TreeAction {
     /// User double-clicked an instance – open attribute viewer.
     InstanceActivated(usize, usize, usize, usize),
@@ -456,26 +479,7 @@ pub enum TreeAction {
         rt_image_locations: std::sync::Arc<crate::model::RtImageLocations>,
     },
     /// User clicked "View" on a bundle whose primary component is an RT Dose.
-    ViewRtDose {
-        pi: usize,
-        /// Anchor RT Dose instance (bundle lookup + tab identity). This is
-        /// the first dose of `initial_dose_sop_uids`, or the bundle's first
-        /// dose when that list is empty.
-        dose: crate::backend::InstanceRef,
-        /// SOP UIDs of the doses to load initially (single dose, or an
-        /// auto-summable set of disjoint PLAN tiles). Empty when the bundle's
-        /// PLAN doses overlap — then nothing is loaded and the dose selection
-        /// dialog opens for the user to decide.
-        initial_dose_sop_uids: Vec<String>,
-        /// Referenced RT Plan (from the same bundle), if present.
-        plan: Option<crate::backend::InstanceRef>,
-        /// Referenced RT Structure Set (from the same bundle), if present.
-        rtstruct: Option<crate::backend::InstanceRef>,
-        /// Where the archive keeps the RT Images the sweep listed. The tab
-        /// resolves its plan's DRR references against it once the plan has
-        /// loaded (plan-57 §7), for the MLC pane.
-        rt_image_locations: std::sync::Arc<crate::model::RtImageLocations>,
-    },
+    ViewRtDose(RtDoseView),
     /// User clicked "View" on a dose-baseline bundle (plan-73): its KOS, and
     /// the bundle's doses looked up by its key, the primary dose.
     ViewBaselineBundle {

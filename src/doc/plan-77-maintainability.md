@@ -312,7 +312,7 @@ Updated as phases land.
 | Metric | Start | Target |
 | --- | --- | --- |
 | `fmt --check` diffs | 26 | 0 |
-| Longest function (lines) | 1,245 | < 450 |
+| Longest function (lines) | 1,245 | < 450 — dispatchers ≤ 185 after phase 2 |
 | Functions > 300 lines | 19 | < 10 |
 | `allow(clippy::too_many_arguments)` | 74 (72 at phase-0 commit) | < 40 — 54 after phase 1 |
 | `browser_tabs[self.active_browser]` | 186 | < 10 |
@@ -337,6 +337,20 @@ Updated as phases land.
   below 45: after the phase only one allowed function still takes a UID
   quadruple (`backend/dimse/cget.rs`, protocol level); the rest are
   unrelated (egui painters, workers taking tx/ctx/tab_id …).
+
+- **Phase 2.** Arms moved as planned; `OpenSearch` / `OpenTransMove` became
+  methods in `tree_actions/mod.rs`, `ViewImagingStudy` in `fhir_actions.rs`.
+  `TreeAction::ViewRtDose` now carries a `RtDoseView` struct so its method
+  stays under clippy's argument limit without another `allow`. The tab-action
+  methods sit in a second `impl` block of `shell/tab_actions.rs`, grouped by
+  tab kind. `shell::ui` became `frame_housekeeping`, `menu_bar`, `dialogs`,
+  `side_panels` (status bar + viewer panel), `central_area`,
+  `trans_move_window` in `shell/frame.rs`, called in the old order; the
+  settings-apply block moved to `shell/settings_apply.rs`. No moved block
+  held a `return` out of `ui`, and every `continue` was arm-level (the only
+  inner loops, in `NavigateToSop`, use `break 'outer`). Dispatchers after:
+  `handle_tree_actions` 185 lines, `handle_tab_actions` 127, `ui` 28 — the
+  first two are the `match` alone.
 
 ## 8. Not planned: workspace crates
 

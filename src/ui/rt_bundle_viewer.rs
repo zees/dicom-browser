@@ -504,14 +504,14 @@ fn view_doses_action(
     pi: usize,
     images: &Arc<RtImageLocations>,
 ) -> TreeAction {
-    TreeAction::ViewRtDose {
+    TreeAction::ViewRtDose(crate::ui::tree_view::RtDoseView {
         pi,
         dose: anchor.into(),
         initial_dose_sop_uids,
         plan: bundle.plan.as_ref().map(Into::into),
         rtstruct: bundle.structure_set.as_ref().map(Into::into),
         rt_image_locations: Arc::clone(images),
-    }
+    })
 }
 
 /// View the plan with the bundle's structure set.

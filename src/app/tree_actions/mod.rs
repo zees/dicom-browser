@@ -2,6 +2,7 @@ mod anonymize_actions;
 mod deface_actions;
 mod delete_actions;
 mod download_actions;
+mod extract_actions;
 mod fhir_actions;
 mod locator_actions;
 mod patient_overview_open;
@@ -11,6 +12,7 @@ mod rt_bundles;
 mod scope_open;
 mod selection_actions;
 mod series_overview;
+mod tree_load;
 mod viewer_open;
 
 pub(in crate::app) use patient_overview_open::{OVERVIEW_LABEL_STALE, overview_rt_bundles};
@@ -19,24 +21,14 @@ mod zip_actions;
 
 use std::sync::Arc;
 
-use crate::backend::LoadState;
-use crate::backend::references::RefsLoadState;
-use crate::model::RtDoseInfo;
-use crate::ui::attribute_editor::AttributeEditorDialog;
-use crate::ui::mpr_viewer::LoadedInstanceRef;
 use crate::ui::structure_view::StructureViewContent;
 use crate::ui::tree_view::{TreeAction, TreeSelection};
 
 use super::DicomBrowserApp;
-use super::dose_worker::{FirstImageGate, load_dose_selection};
-use super::tree_update::StudyKey;
-use super::types::{
-    DiffSelection, DiffSource, SpecializedViewAction, TabContent, TaskResult, ViewerTabInit,
-};
 
 /// The instance-level action that opens `viewer` for one instance of a series.
 /// `None` for the whole-series viewers, which are not addressed per instance.
-fn per_instance_view_action(
+pub(super) fn per_instance_view_action(
     viewer: crate::backend::SeriesViewer,
     pi: usize,
     si: usize,
@@ -113,394 +105,46 @@ impl DicomBrowserApp {
                     self.status = "Selected open file is no longer available for diff".to_owned();
                 }
                 TreeAction::ViewSeries(pi, si, ri) => {
-                    let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref()
-                    else {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    };
-                    // Only an image stack can be decoded frame-by-frame into an
-                    // MPR volume. Every other modality either has its own viewer
-                    // (route to it) or none at all (say so instead of opening a
-                    // tab that never finishes loading). The tree menu already
-                    // offers the right entry — this is the guard for every other
-                    // caller of the generic "open this series" action.
-                    let series_modality =
-                        self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri]
-                            .modality
-                            .clone();
-                    match crate::backend::series_viewer(&series_modality) {
-                        Some(crate::backend::SeriesViewer::ImageStack) => {}
-                        Some(crate::backend::SeriesViewer::Segmentation) => {
-                            // A Segmentation series is not a plain image stack —
-                            // decoding its frames as images yields garbage. The
-                            // SEG viewer reconstructs the segments and opens the
-                            // underlying image set.
-                            let study_uid = self.browser_tabs[self.active_browser].patients[pi]
-                                .studies[si]
-                                .study_instance_uid
-                                .clone();
-                            let series_uid = self.browser_tabs[self.active_browser].patients[pi]
-                                .studies[si]
-                                .series[ri]
-                                .series_instance_uid
-                                .clone();
-                            self.open_seg_viewer(ui, pi, study_uid, series_uid);
-                            continue;
-                        }
-                        Some(viewer) => {
-                            // Per-instance viewer: usable without a pick only
-                            // when the series holds exactly one instance.
-                            let single = (self.browser_tabs[self.active_browser].patients[pi]
-                                .studies[si]
-                                .series[ri]
-                                .instances
-                                .len()
-                                == 1)
-                                .then(|| per_instance_view_action(viewer, pi, si, ri, 0))
-                                .flatten();
-                            match single {
-                                Some(follow_up) => self.handle_tree_actions(vec![follow_up], ui),
-                                None => {
-                                    self.status = format!(
-                                        "{series_modality} has no series-level viewer — pick an instance in the series context menu"
-                                    );
-                                }
-                            }
-                            continue;
-                        }
-                        None => {
-                            // A document series previews its first PDF; the
-                            // others stay in the tree (plan-63 §6 item 5).
-                            let first_pdf = self.browser_tabs[self.active_browser].patients[pi]
-                                .studies[si]
-                                .series[ri]
-                                .instances
-                                .iter()
-                                .position(|inst| {
-                                    crate::dicomhelper::encapsulated_doc::is_encapsulated_pdf(
-                                        &inst.sop_class_uid,
-                                        None,
-                                    )
-                                });
-                            match first_pdf {
-                                Some(ii) => self.open_remote_pdf_view(pi, si, ri, ii, ui.ctx()),
-                                None => {
-                                    self.status = format!(
-                                        "{series_modality} series cannot be viewed as an image"
-                                    );
-                                }
-                            }
-                            continue;
-                        }
-                    }
-                    self.open_series_mpr(pi, si, ri, ui.ctx());
+                    self.view_series(pi, si, ri, ui);
                 }
                 TreeAction::LoadSeries(pi, si) => {
-                    if self.browser_tabs[self.active_browser].patients[pi].studies[si].load_state
-                        == LoadState::Loading
-                    {
-                        continue; // already in flight
-                    }
-                    let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref()
-                    else {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    };
-                    self.browser_tabs[self.active_browser].patients[pi].studies[si].load_state =
-                        LoadState::Loading;
-                    let uid = self.browser_tabs[self.active_browser].patients[pi].studies[si]
-                        .study_instance_uid
-                        .clone();
-                    let browser_id = self.browser_tabs[self.active_browser].id;
-                    let query_gen = self.browser_tabs[self.active_browser].query_generation;
-                    let tx = self.task_tx.clone();
-                    let ctx = ui.ctx().clone();
-                    let backend = Arc::clone(
-                        self.browser_tabs[self.active_browser]
-                            .backend
-                            .as_ref()
-                            .unwrap(),
-                    );
-                    let study =
-                        StudyKey::of(&self.browser_tabs[self.active_browser].patients, pi, si);
-                    std::thread::spawn(move || {
-                        let tx_item = tx.clone();
-                        let ctx_item = ctx.clone();
-                        let result = backend.query_series_stream(&uid, &mut |series| {
-                            let _ = tx_item.send(TaskResult::SeriesStreamItem {
-                                browser_id,
-                                query_gen,
-                                study: study.clone(),
-                                series,
-                            });
-                            ctx_item.request_repaint();
-                        });
-                        let _ = tx.send(TaskResult::SeriesStreamDone {
-                            browser_id,
-                            query_gen,
-                            study,
-                            result,
-                        });
-                        ctx.request_repaint();
-                    });
+                    self.load_series(pi, si, ui.ctx());
                 }
                 TreeAction::LoadInstances(pi, si, ri) => {
-                    if self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri]
-                        .load_state
-                        == LoadState::Loading
-                    {
-                        continue; // already in flight
-                    }
-                    let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref()
-                    else {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    };
-                    self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri]
-                        .load_state = LoadState::Loading;
-                    let study_uid = self.browser_tabs[self.active_browser].patients[pi].studies[si]
-                        .study_instance_uid
-                        .clone();
-                    let series_uid =
-                        self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri]
-                            .series_instance_uid
-                            .clone();
-                    let modality = self.browser_tabs[self.active_browser].patients[pi].studies[si]
-                        .series[ri]
-                        .modality
-                        .clone();
-                    let browser_id = self.browser_tabs[self.active_browser].id;
-                    let query_gen = self.browser_tabs[self.active_browser].query_generation;
-                    let tx = self.task_tx.clone();
-                    let ctx = ui.ctx().clone();
-                    let backend = Arc::clone(
-                        self.browser_tabs[self.active_browser]
-                            .backend
-                            .as_ref()
-                            .unwrap(),
-                    );
-                    let study =
-                        StudyKey::of(&self.browser_tabs[self.active_browser].patients, pi, si);
-                    std::thread::spawn(move || {
-                        let result = backend.query_instances(&study_uid, &series_uid, &modality);
-                        let _ = tx.send(TaskResult::InstancesLoaded {
-                            browser_id,
-                            query_gen,
-                            study,
-                            series_uid,
-                            search_gen: None,
-                            result,
-                        });
-                        ctx.request_repaint();
-                    });
+                    self.load_instances(pi, si, ri, ui.ctx());
                 }
                 TreeAction::OpenSearch { pi, si, ri, ii } => {
-                    self.browser_tabs[self.active_browser].search.active = true;
-                    // Move keyboard focus into the search field so the user can
-                    // start typing immediately once the panel opens.
-                    self.browser_tabs[self.active_browser].search.focus_request = true;
-                    // Select the node the search was opened on so both the displayed
-                    // attributes and the search scope (derived from the selection at
-                    // search time) reflect it.
-                    self.browser_tabs[self.active_browser].selection = TreeSelection {
-                        patient_idx: Some(pi),
-                        study_idx: si,
-                        series_idx: ri,
-                        instance_idx: ii,
-                    };
-                    self.show_structure_view = true;
-                    self.browser_tabs[self.active_browser].structure_view_content =
-                        StructureViewContent::QueryAttributes;
+                    self.open_search_panel(pi, si, ri, ii);
                 }
                 TreeAction::OpenTransMove { pi, si, ri, ii } => {
-                    if let Some(spec) = self.build_trans_move_spec(pi, si, ri, ii) {
-                        let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref()
-                        else {
-                            self.status = "No active backend to move from.".to_owned();
-                            continue;
-                        };
-                        let first_addr = self
-                            .address_bar
-                            .history
-                            .first()
-                            .map(|c| c.address().to_owned());
-                        self.trans_move_dialog.open_for(
-                            spec,
-                            crate::backend::trans_move::TransMoveSource::Backend(Arc::clone(
-                                backend,
-                            )),
-                            first_addr.as_deref(),
-                        );
-                    } else {
-                        self.status = "No active backend to move from.".to_owned();
-                    }
+                    self.open_trans_move(pi, si, ri, ii);
                 }
                 TreeAction::LoadReferences(pi, si, ri, ii) => {
-                    let Some(backend) = self.browser_tabs[self.active_browser]
-                        .reference_backend
-                        .clone()
-                    else {
-                        continue;
-                    };
-                    let sop_uid = self.browser_tabs[self.active_browser].patients[pi].studies[si]
-                        .series[ri]
-                        .instances[ii]
-                        .sop_instance_uid
-                        .clone();
-                    // Skip if already loading or loaded.
-                    if let Some(cached) = self.browser_tabs[self.active_browser]
-                        .instance_refs
-                        .get(&sop_uid)
-                        && (cached.load_state == RefsLoadState::Loading
-                            || cached.load_state == RefsLoadState::Loaded)
-                    {
-                        continue;
-                    }
-                    self.browser_tabs[self.active_browser]
-                        .instance_refs
-                        .entry(sop_uid.clone())
-                        .or_default()
-                        .load_state = RefsLoadState::Loading;
-                    let browser_id = self.browser_tabs[self.active_browser].id;
-                    let tx = self.task_tx.clone();
-                    let ctx = ui.ctx().clone();
-                    std::thread::spawn(move || {
-                        let result = backend
-                            .references_from(&sop_uid)
-                            .and_then(|from| backend.references_to(&sop_uid).map(|to| (from, to)));
-                        let _ = tx.send(TaskResult::ReferencesLoaded {
-                            browser_id,
-                            sop_uid,
-                            result,
-                        });
-                        ctx.request_repaint();
-                    });
+                    self.load_references(pi, si, ri, ii, ui.ctx());
                 }
                 TreeAction::ViewRegistration(pi, si, ri, ii) => {
                     self.open_remote_registration_view(pi, si, ri, ii, ui.ctx());
                 }
                 TreeAction::ViewMlcLeaves { pi, si, ri, ii } => {
-                    if self.browser_tabs[self.active_browser].backend.is_none() {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    }
-                    let plan = self.tree_instance_ref(pi, si, ri, ii);
-                    let backend = Arc::clone(
-                        self.browser_tabs[self.active_browser]
-                            .backend
-                            .as_ref()
-                            .unwrap(),
-                    );
-                    self.open_mlc_viewer(ui.ctx(), backend, plan, self.patient_group(pi), None);
-                    self.status = "Loading MLC leaves…".to_owned();
+                    self.view_mlc_leaves(pi, si, ri, ii, ui.ctx());
                 }
                 TreeAction::ViewDoseReferences { pi, si, ri, ii } => {
-                    if self.browser_tabs[self.active_browser].backend.is_none() {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    }
-                    let plan = self.tree_instance_ref(pi, si, ri, ii);
-                    self.open_dose_ref_viewer(ui.ctx(), plan, self.patient_group(pi));
-                    self.status = "Loading dose references…".to_owned();
+                    self.view_dose_references(pi, si, ri, ii, ui.ctx());
                 }
                 TreeAction::ViewRtStructureSet(pi, si, ri, ii) => {
-                    if self.browser_tabs[self.active_browser].backend.is_none() {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    }
-                    let rtstruct = self.tree_instance_ref(pi, si, ri, ii);
-                    self.open_rtstruct_viewer(ui, pi, rtstruct);
+                    self.view_rt_structure_set(pi, si, ri, ii, ui);
                 }
                 TreeAction::ViewSegmentation(pi, si, ri, _ii) => {
-                    if self.browser_tabs[self.active_browser].backend.is_none() {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    }
-                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
-                    let study = &patient.studies[si];
-                    let series = &study.series[ri];
-                    let (study_uid, series_uid) = (
-                        study.study_instance_uid.clone(),
-                        series.series_instance_uid.clone(),
-                    );
-                    self.open_seg_viewer(ui, pi, study_uid, series_uid);
+                    self.view_segmentation(pi, si, ri, ui);
                 }
                 TreeAction::ViewDose { pi, si, ri, ii } => {
-                    if self.browser_tabs[self.active_browser].backend.is_none() {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    }
-                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
-                    let study = &patient.studies[si];
-                    let series = &study.series[ri];
-                    let instance = &series.instances[ii];
-                    // A dose opened straight from the tree has no bundle context:
-                    // no plan, no structure set, no CT. It becomes the primary
-                    // volume of its own tab (the dose-only bundle mode).
-                    let dose = RtDoseInfo {
-                        sop_uid: instance.sop_instance_uid.clone(),
-                        study_uid: study.study_instance_uid.clone(),
-                        series_uid: series.series_instance_uid.clone(),
-                        sop_class_uid: instance.sop_class_uid.clone(),
-                        dose_comment: String::new(),
-                        dose_type: String::new(),
-                        dose_summation_type: String::new(),
-                        referenced_plan_uid: None,
-                        referenced_rtstruct_uid: None,
-                        referenced_beam_number: None,
-                        frame_of_reference_uid: String::new(),
-                        extent_mm: None,
-                        grid: None,
-                        dose_units: String::new(),
-                        encoding: crate::model::DoseEncoding::RtDose,
-                        content_label: String::new(),
-                    };
-                    let loaded_instance = LoadedInstanceRef::of_modality("RTDOSE", (&dose).into());
-                    let tab_id = self.open_dose_viewer(pi, dose.sop_uid.clone(), true);
-                    self.set_loaded_instances(tab_id, vec![loaded_instance]);
-
-                    let tx = self.task_tx.clone();
-                    let ctx = ui.ctx().clone();
-                    let backend = Arc::clone(
-                        self.browser_tabs[self.active_browser]
-                            .backend
-                            .as_ref()
-                            .unwrap(),
-                    );
-                    std::thread::spawn(move || {
-                        load_dose_selection(
-                            backend,
-                            vec![(0, dose)],
-                            std::collections::HashMap::new(),
-                            /* as_primary */ true,
-                            None,
-                            // The dose is the image; nothing to wait for.
-                            FirstImageGate::open(),
-                            tab_id,
-                            tx,
-                            ctx,
-                        );
-                    });
-                    self.status = "Loading RT dose…".to_owned();
+                    self.view_dose(pi, si, ri, ii, ui.ctx());
                 }
                 TreeAction::ViewKeyObjectSelection { pi, si, ri, ii } => {
-                    if self.browser_tabs[self.active_browser].backend.is_none() {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    }
-                    let kos = self.tree_instance_ref(pi, si, ri, ii);
-                    self.open_kos_viewer(ui, pi, kos);
+                    self.view_key_object_selection(pi, si, ri, ii, ui);
                 }
                 TreeAction::ViewRtStructureSetFromBundle { pi, rtstruct } => {
-                    if self.browser_tabs[self.active_browser].backend.is_none() {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    }
-                    let inst = LoadedInstanceRef::of_modality("RTSTRUCT", rtstruct.clone());
-                    let ss_sop = rtstruct.sop_uid.clone();
-                    let tab_id = self.open_rtstruct_viewer(ui, pi, rtstruct);
-                    self.set_loaded_instances(tab_id, vec![inst]);
-                    self.set_rt_bundle_display_info(tab_id, None, None, Some(&ss_sop));
+                    self.view_rt_structure_set_from_bundle(pi, rtstruct, ui);
                 }
                 TreeAction::ViewRtPlan {
                     pi,
@@ -508,178 +152,10 @@ impl DicomBrowserApp {
                     rtstruct,
                     rt_image_locations,
                 } => {
-                    if self.browser_tabs[self.active_browser].backend.is_none() {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    }
-                    let Some(rtstruct) = rtstruct else {
-                        self.status =
-                            "RT Plan view requires a linked RT Structure Set with image data."
-                                .to_owned();
-                        continue;
-                    };
-
-                    let instances = vec![
-                        LoadedInstanceRef::of_modality("RTSTRUCT", rtstruct.clone()),
-                        LoadedInstanceRef::of_modality("RTPLAN", plan.clone()),
-                    ];
-                    let plan_sop = plan.sop_uid.clone();
-                    let tab_id = self.open_rtstruct_viewer(ui, pi, rtstruct);
-                    self.spawn_rtplan_load(ui, plan, tab_id);
-                    self.set_loaded_instances(tab_id, instances);
-                    self.set_rt_bundle_display_info(tab_id, Some(&plan_sop), None, None);
-                    self.set_rt_image_locations(tab_id, rt_image_locations);
+                    self.view_rt_plan(pi, plan, rtstruct, rt_image_locations, ui);
                 }
-                TreeAction::ViewRtDose {
-                    pi,
-                    dose,
-                    initial_dose_sop_uids,
-                    plan,
-                    rtstruct,
-                    rt_image_locations,
-                } => {
-                    if self.browser_tabs[self.active_browser].backend.is_none() {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    }
-
-                    // Resolve the owning bundle's full dose list — it feeds the
-                    // dose selection UI and the initial load. When the bundle
-                    // is not found (should not happen — the action originates
-                    // from the bundle panel), fall back to the anchor dose.
-                    let bundle_doses: Vec<RtDoseInfo> = self
-                        .rt_bundle_state_for_patient(pi)
-                        .and_then(|st| {
-                            st.bundles
-                                .iter()
-                                .find(|b| b.doses.iter().any(|d| d.sop_uid == dose.sop_uid))
-                        })
-                        .map(|b| b.doses.clone())
-                        .unwrap_or_else(|| {
-                            vec![RtDoseInfo {
-                                sop_uid: dose.sop_uid.clone(),
-                                study_uid: dose.study_uid.clone(),
-                                series_uid: dose.series_uid.clone(),
-                                sop_class_uid: dose.sop_class_uid.clone(),
-                                dose_comment: String::new(),
-                                dose_type: String::new(),
-                                dose_summation_type: String::new(),
-                                referenced_plan_uid: None,
-                                referenced_rtstruct_uid: None,
-                                referenced_beam_number: None,
-                                frame_of_reference_uid: String::new(),
-                                extent_mm: None,
-                                grid: None,
-                                dose_units: String::new(),
-                                encoding: crate::model::DoseEncoding::RtDose,
-                                content_label: String::new(),
-                            }]
-                        });
-                    // Indices + infos of the doses to load initially. Empty =
-                    // ambiguous topology; nothing loads and the dialog opens.
-                    let initial_selection: Vec<(usize, RtDoseInfo)> = bundle_doses
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, d)| {
-                            initial_dose_sop_uids.contains(&d.sop_uid)
-                                || (initial_dose_sop_uids.is_empty()
-                                    && bundle_doses.len() == 1
-                                    && d.sop_uid == dose.sop_uid)
-                        })
-                        .map(|(i, d)| (i, d.clone()))
-                        .collect();
-
-                    let has_rtstruct = rtstruct.is_some();
-
-                    // Loaded-instances sidebar list (anchor dose + optional
-                    // RTSTRUCT / RTPLAN), built before the refs are moved.
-                    let mut instances = Vec::new();
-                    if let Some(ss) = &rtstruct {
-                        instances.push(LoadedInstanceRef::of_modality("RTSTRUCT", ss.clone()));
-                    }
-                    instances.push(LoadedInstanceRef::of_modality("RTDOSE", dose.clone()));
-                    if let Some(p) = &plan {
-                        instances.push(LoadedInstanceRef::of_modality("RTPLAN", p.clone()));
-                    }
-
-                    // Capture UIDs for bundle lookup before moves.
-                    let dose_sop_for_lookup = dose.sop_uid.clone();
-                    let plan_sop_for_lookup = plan.as_ref().map(|p| p.sop_uid.clone());
-                    let as_primary = !has_rtstruct;
-
-                    let tab_id = match rtstruct {
-                        // open_rtstruct_viewer spawns thread 1: RTSTRUCT + CT.
-                        Some(ss) => self.open_rtstruct_viewer(ui, pi, ss),
-                        // Dose-only bundle: the dose becomes the primary volume.
-                        None => self.open_dose_viewer(
-                            pi,
-                            dose.sop_uid.clone(),
-                            !initial_selection.is_empty(),
-                        ),
-                    };
-
-                    // Thread 2: the initial dose set — in parallel with the
-                    // RTSTRUCT/CT thread. Nothing to spawn when the topology is
-                    // ambiguous; the selection dialog opens instead.
-                    if !initial_selection.is_empty() {
-                        let tx = self.task_tx.clone();
-                        let ctx = ui.ctx().clone();
-                        let backend = Arc::clone(
-                            self.browser_tabs[self.active_browser]
-                                .backend
-                                .as_ref()
-                                .unwrap(),
-                        );
-                        let selection = initial_selection;
-                        // With a structure set its CT loads alongside: hold the
-                        // dose's pixel conversion until the first image is up.
-                        let gate = match self.tab_by_id_mut(tab_id).map(|t| &mut t.content) {
-                            Some(TabContent::Mpr { viewer, .. })
-                                if has_rtstruct && viewer.volume.is_none() =>
-                            {
-                                let (gate, signal) = FirstImageGate::closed();
-                                viewer.first_image_signal = Some(signal);
-                                gate
-                            }
-                            _ => FirstImageGate::open(),
-                        };
-                        std::thread::spawn(move || {
-                            load_dose_selection(
-                                backend,
-                                selection,
-                                std::collections::HashMap::new(),
-                                as_primary,
-                                None,
-                                gate,
-                                tab_id,
-                                tx,
-                                ctx,
-                            );
-                        });
-                    }
-
-                    if let Some(plan) = plan {
-                        self.spawn_rtplan_load(ui, plan, tab_id);
-                    }
-                    self.set_loaded_instances(tab_id, instances);
-                    self.set_rt_bundle_display_info(
-                        tab_id,
-                        plan_sop_for_lookup.as_deref(),
-                        Some(&dose_sop_for_lookup),
-                        None,
-                    );
-                    self.set_rt_image_locations(tab_id, rt_image_locations);
-                    // Install the dose list for the selection UI (no-op when
-                    // the bundle has fewer than two doses).
-                    if let Some(tab) = self.tab_by_id_mut(tab_id)
-                        && let TabContent::Mpr { viewer, .. } = &mut tab.content
-                    {
-                        viewer.init_dose_selection(
-                            bundle_doses,
-                            &initial_dose_sop_uids,
-                            as_primary,
-                        );
-                    }
+                TreeAction::ViewRtDose(request) => {
+                    self.view_rt_dose(request, ui);
                 }
                 TreeAction::ViewBaselineBundle {
                     pi,
@@ -687,232 +163,23 @@ impl DicomBrowserApp {
                     primary_dose_sop_uid,
                     initial_dose_sop_uid,
                 } => {
-                    if self.browser_tabs[self.active_browser].backend.is_none() {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    }
-                    let Some(bundle) = self.rt_bundle_state_for_patient(pi).and_then(|st| {
-                        st.bundles
-                            .iter()
-                            .find(|b| b.key() == Some(primary_dose_sop_uid.as_str()))
-                            .cloned()
-                    }) else {
-                        self.status =
-                            "The baseline is no longer listed — rescan the RT bundles.".to_owned();
-                        continue;
-                    };
-                    let Some(baseline) = bundle.baseline.as_deref() else {
-                        continue;
-                    };
-                    let doses = bundle.doses.clone();
-                    let initial = doses
-                        .iter()
-                        .position(|d| d.sop_uid == initial_dose_sop_uid)
-                        .unwrap_or(0);
-                    let initial_sop = doses[initial].sop_uid.clone();
-
-                    // Loaded-instances sidebar: the KOS, the doses' maps, the SEGs.
-                    let mut instances = vec![LoadedInstanceRef::of_modality("KO", kos.clone())];
-                    instances.extend(doses.iter().map(|d| {
-                        let label = if d.content_label.is_empty() {
-                            "Dose"
-                        } else {
-                            d.content_label.as_str()
-                        };
-                        LoadedInstanceRef::new(label, "RT", d.into())
-                    }));
-                    instances.extend(
-                        baseline
-                            .segs
-                            .iter()
-                            .map(|r| LoadedInstanceRef::of_modality("SEG", r.into())),
-                    );
-
-                    let (tab_id, opened) = self.open_baseline_viewer(
-                        ui,
+                    self.view_baseline_bundle(
                         pi,
-                        &bundle.label,
                         kos,
-                        doses.clone(),
-                        initial,
+                        primary_dose_sop_uid,
+                        initial_dose_sop_uid,
+                        ui,
                     );
-                    if !opened {
-                        continue;
-                    }
-                    self.set_loaded_instances(tab_id, instances);
-                    self.set_rt_bundle_display_info(
-                        tab_id,
-                        None,
-                        Some(&primary_dose_sop_uid),
-                        None,
-                    );
-                    // The worker says whether the dose ends up the primary
-                    // volume (`DosePlacementReady`); an overlay until then.
-                    if let Some(tab) = self.tab_by_id_mut(tab_id)
-                        && let TabContent::Mpr { viewer, .. } = &mut tab.content
-                    {
-                        viewer.init_dose_selection(doses, &[initial_sop], false);
-                    }
                 }
                 TreeAction::ViewInstanceAttributes(pi, si, ri, ii) => {
-                    let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref()
-                    else {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    };
-                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
-                    let study = &patient.studies[si];
-                    let series = &study.series[ri];
-                    let instance = &series.instances[ii];
-
-                    let target = crate::backend::InstanceRef::new(
-                        &study.study_instance_uid,
-                        &series.series_instance_uid,
-                        &instance.sop_instance_uid,
-                        &instance.sop_class_uid,
-                    );
-                    let sop_uid = target.sop_uid.clone();
-                    let series_desc = series.series_description.clone();
-                    let inst_num = instance.instance_number.clone();
-                    let modality = series.modality.clone();
-
-                    // Deduplicate: if an Attribute tab for this SOP is already open, focus it.
-                    let already_open = self.instance_tabs.iter().position(|t| {
-                        matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid)
-                    });
-                    if let Some(idx) = already_open {
-                        self.active_tab = idx;
-                        self.show_viewer = true;
-                        continue;
-                    }
-
-                    let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
-                        origin_address: self.active_origin_address(),
-                        group: self.patient_group(pi),
-                        label: modality.clone(),
-                        detail: None,
-                        content: TabContent::Attribute {
-                            sop_uid: sop_uid.clone(),
-                            path: std::path::PathBuf::new(),
-                            diff_source: self.make_diff_source(pi, si, ri, ii),
-                            specialized_view: SpecializedViewAction::for_instance(
-                                &modality,
-                                &target.sop_class_uid,
-                            ),
-                            viewer: Box::new(AttributeEditorDialog::default()),
-                            loading: true,
-                            edit: self.edit_target_of(self.active_browser),
-                        },
-                    });
-                    self.active_tab = tab_idx;
-                    self.show_viewer = true;
-
-                    let tx = self.task_tx.clone();
-                    let ctx = ui.ctx().clone();
-                    let backend = Arc::clone(
-                        self.browser_tabs[self.active_browser]
-                            .backend
-                            .as_ref()
-                            .unwrap(),
-                    );
-                    let edit_store = self.browser_tabs[self.active_browser].edit_backend.clone();
-                    std::thread::spawn(move || {
-                        let (result, raw) = remote_open::retrieve_for_view(&*backend, &target);
-                        let edit_path =
-                            crate::app::attr_edit::locate_for_edit(edit_store.as_ref(), &target);
-                        let _ = tx.send(TaskResult::InstanceFileReady {
-                            series_desc,
-                            inst_num,
-                            tab_id,
-                            result,
-                            edit_path,
-                            raw,
-                        });
-                        ctx.request_repaint();
-                    });
+                    self.view_instance_attributes(pi, si, ri, ii, ui.ctx());
                 }
                 TreeAction::OpenInstanceAttributesByUid {
                     pi,
                     instance: target,
                     modality,
                 } => {
-                    let sop_uid = target.sop_uid.clone();
-                    if self.browser_tabs[self.active_browser].backend.is_none() {
-                        self.status = "No active backend".to_owned();
-                        continue;
-                    }
-
-                    let already_open = self.instance_tabs.iter().position(|t| {
-                        matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid)
-                    });
-                    if let Some(idx) = already_open {
-                        self.active_tab = idx;
-                        self.show_viewer = true;
-                        continue;
-                    }
-
-                    let diff_label = {
-                        let tail_start = sop_uid.len().saturating_sub(8);
-                        format!("{} …{}", modality, &sop_uid[tail_start..])
-                    };
-
-                    let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
-                        origin_address: self.active_origin_address(),
-                        group: self.patient_group(pi),
-                        label: modality.clone(),
-                        detail: None,
-                        content: TabContent::Attribute {
-                            sop_uid: sop_uid.clone(),
-                            path: std::path::PathBuf::new(),
-                            diff_source: DiffSource::Remote {
-                                selection: DiffSelection {
-                                    instance: target.clone(),
-                                    label: diff_label,
-                                },
-                                backend: Arc::clone(
-                                    self.browser_tabs[self.active_browser]
-                                        .backend
-                                        .as_ref()
-                                        .unwrap(),
-                                ),
-                                group: self.patient_group(pi),
-                            },
-                            specialized_view: SpecializedViewAction::for_instance(
-                                &modality,
-                                &target.sop_class_uid,
-                            ),
-                            viewer: Box::new(AttributeEditorDialog::default()),
-                            loading: true,
-                            edit: self.edit_target_of(self.active_browser),
-                        },
-                    });
-                    self.active_tab = tab_idx;
-                    self.show_viewer = true;
-
-                    let tx = self.task_tx.clone();
-                    let ctx = ui.ctx().clone();
-                    let backend = Arc::clone(
-                        self.browser_tabs[self.active_browser]
-                            .backend
-                            .as_ref()
-                            .unwrap(),
-                    );
-                    let edit_store = self.browser_tabs[self.active_browser].edit_backend.clone();
-                    let series_desc = modality.clone();
-                    std::thread::spawn(move || {
-                        let (result, raw) = remote_open::retrieve_for_view(&*backend, &target);
-                        let edit_path =
-                            crate::app::attr_edit::locate_for_edit(edit_store.as_ref(), &target);
-                        let _ = tx.send(TaskResult::InstanceFileReady {
-                            series_desc,
-                            inst_num: String::new(),
-                            tab_id,
-                            result,
-                            edit_path,
-                            raw,
-                        });
-                        ctx.request_repaint();
-                    });
+                    self.open_instance_attributes_by_uid(pi, target, modality, ui.ctx());
                 }
                 TreeAction::ViewPatientOverview { pi } => {
                     self.start_patient_overview(pi, ui.ctx());
@@ -922,80 +189,7 @@ impl DicomBrowserApp {
                     study_uid,
                     series_uid,
                 } => {
-                    use crate::app::types::PendingNavigation;
-                    // Fast path: instance is already in the in-memory tree.
-                    let mut found = false;
-                    'outer: for (pi, patient) in self.browser_tabs[self.active_browser]
-                        .patients
-                        .iter()
-                        .enumerate()
-                    {
-                        for (si, study) in patient.studies.iter().enumerate() {
-                            for (ri, series) in study.series.iter().enumerate() {
-                                for (ii, inst) in series.instances.iter().enumerate() {
-                                    if inst.sop_instance_uid == sop_uid {
-                                        self.browser_tabs[self.active_browser].selection =
-                                            TreeSelection {
-                                                patient_idx: Some(pi),
-                                                study_idx: Some(si),
-                                                series_idx: Some(ri),
-                                                instance_idx: Some(ii),
-                                            };
-                                        self.browser_tabs[self.active_browser]
-                                            .tree_state
-                                            .patients_open[pi] = true;
-                                        self.browser_tabs[self.active_browser]
-                                            .tree_state
-                                            .studies_open[pi][si] = true;
-                                        self.browser_tabs[self.active_browser]
-                                            .tree_state
-                                            .series_open[pi][si][ri] = true;
-                                        self.browser_tabs[self.active_browser]
-                                            .tree_state
-                                            .scroll_to_selection =
-                                            crate::ui::tree_view::PendingScroll::Center;
-                                        self.browser_tabs[self.active_browser]
-                                            .tree_state
-                                            .refs_open
-                                            .insert((pi, si, ri, ii), true);
-                                        found = true;
-                                        break 'outer;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Slow path: series not yet loaded – resolve study/series UIDs and hand
-                    // off to pending navigation, which lazily opens study → series → instances.
-                    if !found {
-                        // study/series UIDs may be empty when not encoded in the reference
-                        // sequence; look them up from the local DB in that case.
-                        let (resolved_study, resolved_series) = if !study_uid.is_empty() {
-                            (study_uid, (!series_uid.is_empty()).then_some(series_uid))
-                        } else if let Some(rb) = self.browser_tabs[self.active_browser]
-                            .reference_backend
-                            .as_ref()
-                        {
-                            match rb.study_series_for_sop(&sop_uid) {
-                                Ok(Some((s, r))) => (s, Some(r)),
-                                _ => (String::new(), None),
-                            }
-                        } else {
-                            (String::new(), None)
-                        };
-
-                        if !resolved_study.is_empty() {
-                            self.browser_tabs[self.active_browser].pending_navigation =
-                                Some(PendingNavigation::Remote {
-                                    study_uid: Some(resolved_study),
-                                    series_uid: resolved_series,
-                                    sop_uid: Some(sop_uid),
-                                });
-                            // Kick off the first step immediately rather than waiting for
-                            // the next background-task completion.
-                            self.try_progress_pending_navigation(self.active_browser, ui.ctx());
-                        }
-                    }
+                    self.navigate_to_sop(sop_uid, study_uid, series_uid, ui.ctx());
                 }
                 TreeAction::CreateDicomLocator { pi, si, ri, ii } => {
                     self.create_dicom_locator(pi, si, ri, ii, ui.ctx());
@@ -1007,46 +201,10 @@ impl DicomBrowserApp {
                     self.reveal_instance_in_file_manager(pi, si, ri, ii);
                 }
                 TreeAction::ExtractDataStudy { pi, si } => {
-                    let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
-                    let label = format!("{} – {}", study.study_date, study.study_description);
-                    let tab = crate::ui::extract_data_tab::ExtractDataTab::new(
-                        crate::model::extract_data::ExtractionScope::Study { pi, si },
-                        label.clone(),
-                    );
-                    self.push_tab(crate::app::types::ViewerTabInit {
-                        origin_address: self.active_origin_address(),
-                        group: self.patient_group(pi),
-                        label,
-                        detail: None,
-                        content: crate::app::types::TabContent::ExtractData {
-                            viewer: Box::new(tab),
-                        },
-                    });
-                    self.active_tab = self.instance_tabs.len() - 1;
-                    self.show_viewer = true;
+                    self.open_extract_data_study(pi, si);
                 }
                 TreeAction::ExtractDataSeries { pi, si, ri } => {
-                    let series =
-                        &self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri];
-                    let label = format!(
-                        "{} [{}] {}",
-                        series.modality, series.series_number, series.series_description
-                    );
-                    let tab = crate::ui::extract_data_tab::ExtractDataTab::new(
-                        crate::model::extract_data::ExtractionScope::Series { pi, si, ri },
-                        label.clone(),
-                    );
-                    self.push_tab(crate::app::types::ViewerTabInit {
-                        origin_address: self.active_origin_address(),
-                        group: self.patient_group(pi),
-                        label,
-                        detail: None,
-                        content: crate::app::types::TabContent::ExtractData {
-                            viewer: Box::new(tab),
-                        },
-                    });
-                    self.active_tab = self.instance_tabs.len() - 1;
-                    self.show_viewer = true;
+                    self.open_extract_data_series(pi, si, ri);
                 }
                 TreeAction::OpenSelection { pi, si, ri } => {
                     self.handle_open_selection(pi, si, ri, ui);
@@ -1073,17 +231,7 @@ impl DicomBrowserApp {
                     self.handle_create_notification(pi, si);
                 }
                 TreeAction::ViewImagingStudy { pi, si } => {
-                    if let Some(uid) = self.browser_tabs[self.active_browser]
-                        .patients
-                        .get(pi)
-                        .and_then(|p| p.studies.get(si))
-                        .map(|s| s.study_instance_uid.clone())
-                        .filter(|u| !u.is_empty())
-                    {
-                        self.open_fhir_imaging_study(ui.ctx(), uid, self.patient_group(pi));
-                    } else {
-                        self.status = "Study has no Study Instance UID.".to_owned();
-                    }
+                    self.view_imaging_study(pi, si, ui.ctx());
                 }
                 TreeAction::ReloadPatient { pi } => {
                     self.start_patient_reload(self.active_browser, pi, ui.ctx());
@@ -1104,6 +252,58 @@ impl DicomBrowserApp {
                     );
                 }
             }
+        }
+    }
+
+    pub(super) fn open_search_panel(
+        &mut self,
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    ) {
+        self.browser_tabs[self.active_browser].search.active = true;
+        // Move keyboard focus into the search field so the user can
+        // start typing immediately once the panel opens.
+        self.browser_tabs[self.active_browser].search.focus_request = true;
+        // Select the node the search was opened on so both the displayed
+        // attributes and the search scope (derived from the selection at
+        // search time) reflect it.
+        self.browser_tabs[self.active_browser].selection = TreeSelection {
+            patient_idx: Some(pi),
+            study_idx: si,
+            series_idx: ri,
+            instance_idx: ii,
+        };
+        self.show_structure_view = true;
+        self.browser_tabs[self.active_browser].structure_view_content =
+            StructureViewContent::QueryAttributes;
+    }
+
+    pub(super) fn open_trans_move(
+        &mut self,
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    ) {
+        if let Some(spec) = self.build_trans_move_spec(pi, si, ri, ii) {
+            let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+                self.status = "No active backend to move from.".to_owned();
+                return;
+            };
+            let first_addr = self
+                .address_bar
+                .history
+                .first()
+                .map(|c| c.address().to_owned());
+            self.trans_move_dialog.open_for(
+                spec,
+                crate::backend::trans_move::TransMoveSource::Backend(Arc::clone(backend)),
+                first_addr.as_deref(),
+            );
+        } else {
+            self.status = "No active backend to move from.".to_owned();
         }
     }
 
