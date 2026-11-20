@@ -1,0 +1,331 @@
+# Plan 77 — Maintainability: dispatchers, instance references, DICOM reading, viewer state
+
+Status: **proposed**.
+
+## Goal
+
+Reduce the cost of changing the code without changing what it does. Every phase
+is a behaviour-preserving refactor; none adds a feature or alters a UI.
+
+The architecture is sound and stays: immediate-mode UI, workers reporting
+through `TaskResult`, `Arc<dyn DicomBackend>`, the `app` / `ui` / `model` /
+`backend` layering, `TabId`. This plan addresses the places where the code has
+outgrown its conventions.
+
+Continues plan-08 (layering assessment). Its open items §4 (`mpr_viewer`
+compute → `model`) and §5 (`model` tidy) are not repeated here; phase 5 below
+covers the one part that overlaps (`RtBundleState` carrying a `pi`).
+
+Out of scope: splitting the root package into workspace crates (§8), any change
+to `crates/phantom` or `crates/dicom-trace`, performance work.
+
+## 1. Findings
+
+Measured on `bug-fixes` at `a346b86` (231k lines, ~7,700 functions).
+
+| # | Finding | Evidence |
+| --- | --- | --- |
+| F1 | CI does not run tests or clippy | `.forgejo/workflows/` has a release build, `fmt --check` and the layering grep only. `cargo fmt --all -- --check` reports 26 diffs in 13 files, so the fmt job cannot be green. |
+| F2 | Dispatchers with inline logic | `handle_tree_actions` (`app/tree_actions/mod.rs:60`) is ~1,250 lines; the `ViewRtDose` arm alone is ~210. `handle_tab_actions` (`app/shell/tab_actions.rs:79`) ~670, `ui` (`app/shell/mod.rs:14`) ~570. 98 functions exceed 150 lines, 19 exceed 300. |
+| F3 | Instance identity is four loose strings | `study_uid, series_uid, sop_uid, sop_class_uid` travel separately. `TreeAction::ViewRtDose` has 16 fields, three of them `Option` quadruples checked with `matches!((Some, Some, Some, Some))` and then `.unwrap()`ed. 74 `#[allow(clippy::too_many_arguments)]`. `RetrieveRef` (`backend/retrieve.rs`) and `LoadedInstanceRef` (`ui/mpr_viewer/types.rs`) already model the quadruple but are used only locally. |
+| F4 | Tree nodes addressed by position | `TreeAction` carries `(pi, si, ri, ii)`. 186 × `self.browser_tabs[self.active_browser]`, 107 × `.patients[pi]`, no accessor. Same hazard plan-54 removed for viewer tabs. |
+| F5 | DICOM tag and helper duplication | 820 per-file `TAG_*` constants; PixelData declared 16 times; ≥ 30 tags have two or three names (`TAG_IPP` / `TAG_IMAGE_POSITION` / `TAG_IMAGE_POSITION_PATIENT`). `prim_str` defined 17 times, `sequence_items` 5 times. `dicom_dictionary_std::tags` is a dependency, used in 23 places. |
+| F6 | Parsers live in worker files | `parse_rtplan`, `parse_rtstruct`, `parse_seg_instance`, `decode_dose_object` sit in `app/*_worker.rs` (`rtplan_worker.rs` 2,913 lines, `rtstruct_worker.rs` 2,113). `ui` reaches back into `app` for them: 13 references in 7 files. |
+| F7 | `MprViewer` is a 112-field struct | ~20 `reg_*`, ~12 `structure_*`, DVH, 3D toggles, dose, base switching, deface in one namespace over 16 `impl` blocks. The structure side arrays are touched in ~10 files, which is why "structure index is identity" has to be a written invariant. |
+| F8 | No shared way to start a worker | ~127 `thread::spawn` sites, 198 `let _ = tx.send(…)`. Nothing guarantees `request_repaint()` or reports a worker panic. |
+| F9 | String errors | 184 signatures return `Result<_, String>`; `thiserror` is used in both crates, not in the app. |
+| F10 | Documentation drift | CLAUDE.md says egui 0.36, `Cargo.toml` has 0.37. Design notes sit in five `doc/` directories under `src/`. |
+
+## 2. Principles
+
+- **One phase, one PR, no behaviour change.** A phase that needs a behaviour
+  change to land is split: the change goes first, on its own.
+- **Mechanical before structural.** Phases 1–4 move and rename code. Phases 5–7
+  change data shapes. Do not start a structural phase on top of an unmerged
+  mechanical one.
+- **Tests before the move.** A function gets a test in its *current* place
+  before it moves, so the move is verified by an unchanged test.
+- **Migrate, don't big-bang.** F5 and F9 are fixed file by file, each time a
+  file is touched anyway plus a bounded sweep. Old and new coexist; a counter
+  in §7 tracks the rest.
+- **The invariants in CLAUDE.md stay true at every commit.** Phase 6 is the
+  only one that touches an invariant, and it tightens it.
+
+## 3. Phases
+
+Ordered by risk, lowest first. Sizes are rough: S ≤ 1 day, M 2–4 days, L a week
+or more.
+
+### Phase 0 — Guardrails (S)
+
+1. Format the 13 dirty files. Per the repo rule, format only those files, not
+   `main.rs` or any `mod.rs` by a bare `cargo fmt`; where a dirty file *is* a
+   `mod.rs`, format it with `rustfmt --edition 2024 <file>` and review the diff.
+   Add the commit to `.git-blame-ignore-revs`.
+2. Add a `check` workflow, triggered like `fmt.yml`: `cargo clippy --workspace
+   --all-targets -- -D warnings` and `cargo test --workspace`. The two DIMSE
+   tests stay `#[ignore]`d; the env-var tests no-op.
+3. Extend `tools/pre-commit` to run `cargo fmt --all -- --check` as well.
+4. Fix CLAUDE.md (egui 0.37).
+
+Done when: all four workflows are green on a PR.
+
+### Phase 1 — `InstanceRef` (M) — F3
+
+`RetrieveRef` already is the type. Promote it instead of inventing a second one.
+
+1. Rename `backend::retrieve::RetrieveRef` to `backend::InstanceRef`, keep
+   `pub type RetrieveRef = InstanceRef;` until the last user is renamed.
+2. Replace the UID fields of `LoadedInstanceRef` with `pub instance:
+   InstanceRef`.
+3. `TreeAction`: every variant that carries a quadruple takes an `InstanceRef`
+   or `Option<InstanceRef>`. `ViewRtDose` goes from 16 fields to 6 (`pi`, dose,
+   `initial_dose_sop_uids`, `Option` plan, `Option` structure set, RT images).
+4. Same for `TaskResult` variants and worker entry points
+   (`load_rtstruct_into_mpr`, `load_rtplan_into_mpr`, `load_dose_*`,
+   `load_kos_into_mpr`, `load_registration`, `open_baseline_viewer`,
+   `open_mlc_viewer`).
+5. `DicomBackend::get_instance_object` keeps its four `&str` parameters for now
+   (four backends implement it); add a provided `get_instance(&InstanceRef)`
+   that forwards. Callers move to it as they are touched.
+
+Done when: no `matches!((Some(_), Some(_), Some(_), Some(_)))` on UID tuples is
+left, and the `too_many_arguments` count has dropped (target: below 45).
+
+### Phase 2 — Dispatchers dispatch (M) — F2
+
+Model: `drain_task_results`, which is long but contains no logic.
+
+1. `handle_tree_actions`: every arm longer than ~10 lines becomes a method in
+   the matching existing file. Proposed homes:
+
+   | Arms | File |
+   | --- | --- |
+   | `ViewSeries`, `ViewSegmentation`, `ViewDose`, `ViewRtStructureSet`, `ViewKeyObjectSelection`, `ViewMlcLeaves`, `ViewDoseReferences` | `tree_actions/viewer_open.rs` |
+   | `ViewRtDose`, `ViewRtPlan`, `ViewRtStructureSetFromBundle`, `ViewBaselineBundle` | `tree_actions/rt_bundles.rs` |
+   | `ViewInstanceAttributes`, `OpenInstanceAttributesByUid`, `NavigateToSop` | `tree_actions/remote_open.rs` |
+   | `LoadSeries`, `LoadInstances`, `LoadReferences` | new `tree_actions/tree_load.rs` |
+   | `ExtractDataStudy`, `ExtractDataSeries` | new `tree_actions/extract_actions.rs` |
+
+   The `continue` statements inside arms become early `return`s in the methods.
+   That is the one thing to check arm by arm: a `continue` skipped the rest of
+   the arm only, and so does a `return` from its method.
+2. `handle_tab_actions`: same treatment, into `shell/tab_actions.rs` methods
+   grouped by tab kind.
+3. `shell::ui`: split into `menu_bar`, `side_panels`, `central_area`,
+   `dialogs`, called in the current order. Order matters in egui (panels are
+   laid out in call order), so this is a cut along existing boundaries, not a
+   reordering.
+
+Done when: no function in `app/tree_actions/mod.rs`, `shell/tab_actions.rs`,
+`shell/mod.rs` exceeds 150 lines except the `match` itself.
+
+### Phase 3 — Tree accessors (S) — F4, part 1
+
+1. On `DicomBrowserApp`: `browser()` / `browser_mut()` for
+   `self.browser_tabs[self.active_browser]`.
+2. On `BrowserTab`: `patient(pi)`, `study(pi, si)`, `series(pi, si, ri)`,
+   `instance(pi, si, ri, ii)` and `_mut` variants, all returning `Option`.
+3. Replace the indexing chains. A `None` sets the status line and drops the
+   action, exactly as a missing backend does today.
+
+This removes the panic on a stale index. It does not remove the staleness;
+that is phase 5.
+
+Done when: `grep -c 'browser_tabs\[self.active_browser\]'` is under 10 (the
+accessors themselves and genuine split-borrow sites) and `.patients[pi]` occurs
+only inside the accessors.
+
+### Phase 4 — DICOM reading in one place (M, then incremental) — F5, F6
+
+1. New `dicomhelper::read`: `prim_str`, `sequence_items`, `int_at`, `float_at`,
+   `floats_at`, `str_at`. Before writing it, diff the 17 `prim_str` bodies. If
+   they differ (trimming, null padding, multi-value handling), list the
+   differences in this plan under §7 and pick one behaviour per helper
+   explicitly; a caller that depends on the odd one keeps a named local
+   variant. Unit-test the chosen behaviour.
+2. Tags: use `dicom_dictionary_std::tags::*` for every standard tag. A local
+   `const` remains only for a private tag or a parse-stop marker
+   (`TAG_STOP_RTDOSE_HEADER`), and then it is defined from the dictionary
+   constant, not from a literal.
+3. Migrate in this order, one PR each: the RT workers (`rtplan`, `rtstruct`,
+   `dose`, `seg`, `kos`, `reg`), then `backend`, then `ui`, then the rest.
+4. Update CLAUDE.md § Conventions: it currently prescribes the per-file
+   pattern. Do this in the first PR of the phase, not the last, or new code
+   keeps following the old rule.
+5. Move the pure parsers out of the worker files into `model` (they return
+   model types) or `dicomhelper` (they return DICOM-level data):
+   `parse_rtplan`, `plan_detail`, `plan_image_refs`, `parse_rtstruct`,
+   `parse_referenced_images`, `struct_detail`,
+   `structures_from_rtstruct_standalone`, `parse_seg_instance`,
+   `decode_dose_object`. The `materialize_*` functions stay in the workers:
+   they do the patient-mm → MPR-local shift and that must keep happening in
+   exactly one place.
+6. Remove the `ui → app` references this frees
+   (`structures_from_rtstruct_standalone`). Extend `tools/check-layering.sh`
+   with `crate::app::` in `src/ui`, allow-listing `TabId` and `TempDirGuard`
+   until they move too.
+
+Done when: one definition of each helper, zero duplicate-named tags, and the
+layering script rejects new `ui → app` imports.
+
+### Phase 5 — Tree identity by UID (M) — F4, part 2
+
+Apply plan-54's rule to the tree: anything that outlives a frame names a node
+by UID, not by position.
+
+1. Audit first: list every place a `(pi, si, ri, ii)` or a bare `pi` is
+   captured by a worker closure, stored in a `TaskResult`, or stored in state
+   that survives a frame (`RtBundleState` carries a `pi`; plan-08 §5 flagged
+   it). Put the list in §7. If it is empty, this phase reduces to step 3.
+2. For each: replace with `(patient_id, issuer)` / study UID / series UID /
+   `InstanceRef`, resolved to a position with a `BrowserTab::find_*` lookup at
+   the point of use. `None` drops the result, as with a closed tab.
+3. Document the rule in CLAUDE.md § Invariants next to the `TabId` entry:
+   positions are valid within one frame only.
+
+`TreeAction` itself may keep positions: actions are produced and consumed in
+the same frame.
+
+### Phase 6 — `MprViewer` sub-states (L) — F7
+
+The highest-value and highest-risk phase. One sub-state per PR, in this order
+(least entangled first):
+
+| Sub-state | Fields | Notes |
+| --- | --- | --- |
+| `Display3dOptions` | `show_bone_surface`, `mr_bone_surface`, `show_skin_surface`, `show_treatment_beams`, `show_setup_beams`, `show_isodose_surfaces`, `isodose_alpha`, `iso_smoothing` | plain toggles |
+| `RegistrationState` | all `reg_*`, `pending_reg_*` | ~20 fields, already a cohesive group |
+| `BaseImageState` | `alt_bases`, `selected_base`, `pending_base_load`, `base_select_pending`, `pending_base_selection`, `bundle_image_sets` | |
+| `DvhState` | `dvh_cache`, `conformity_cache`, `dvh_dirty`, `dvh_sort_alphabetical`, `dvh_dose_axis_gy` | indexed by structure; see below |
+| `StructureSet` | `structures` and every `structure_*` field | see below |
+
+`StructureSet` is the one that changes an invariant. Today `structures` and its
+side arrays are separate `Vec`s that must stay the same length and order by
+convention. Proposed shape:
+
+```rust
+pub struct StructureSet {
+    items: Vec<Structure3D>,   // private
+    state: Vec<StructureState>, // private, same length, same order
+    // masks, build progress, generation …
+}
+pub struct StructureState {
+    pub dvh_selected: bool,
+    pub volume_mm3: Option<f64>,
+    pub deferred_large: bool,
+    pub visibility_touched: bool,
+}
+```
+
+with `push`, `extend`, `clear` as the only ways to change the length, and
+`items()` handing out `&[Structure3D]` so consumers that only read structures
+are untouched. There is no `remove`, `retain` or `sort`: the type makes
+"never reorder or filter" unrepresentable instead of documented. Keeping
+`items` a separate `Vec` (rather than one `Vec<Entry>`) is deliberate: many
+consumers take `&[Structure3D]`.
+
+Before starting: read every consumer of the side arrays (`structure_masks.rs`,
+`viewer_structures.rs`, `roi_table.rs`, `overlay_draw.rs`, `workspace_state.rs`,
+`dvh_pane.rs`, `cells.rs`, `dvh.rs`) and confirm none of them resizes one array
+without the others on purpose (a lazily grown array would break the "same
+length" guarantee and needs an explicit `Option` instead). Record the result in
+§7.
+
+The same treatment for `beam.mlc.layers[l]` is **not** part of this plan; it is
+a `model` type with fewer consumers and no known bug.
+
+Workspace save/restore (`workspace_state.rs`) reads and writes many of these
+fields. The JSON format must not change; a round-trip test of a saved workspace
+goes in before the first sub-state moves.
+
+### Phase 7 — Worker spawning and errors (M, incremental) — F8, F9
+
+1. `app::spawn_task(ctx, tx, name, f)` where `f: FnOnce() -> TaskResult`:
+   names the thread, runs `f` under `catch_unwind`, sends the result, calls
+   `ctx.request_repaint()`. On panic it logs and sends a new
+   `TaskResult::WorkerPanicked { name, message }` that sets the status line. A
+   streaming variant `spawn_stream(ctx, tx, name, f)` passes `f` a sender
+   wrapper that repaints on every send.
+2. Migrate one-shot workers first (the majority), streaming workers second.
+   Workers that own a cancel flag or a long-lived loop (`change_poll`,
+   `folder_watch`, `trace_worker`) stay as they are.
+3. Errors: `backend` already has `BackendError`. Add one `thiserror` enum per
+   worker family where the UI distinguishes cases (`DoseLoadError` is the
+   existing example). Where the string only ever reaches the status line,
+   `String` stays; converting those is churn without benefit. Target is the
+   boundary functions, not all 184 signatures.
+
+## 4. Order and dependencies
+
+```
+0 ──► 1 ──► 2 ──► 3 ──► 5
+            │
+            └──► 4 ──► 6
+                       7 (any time after 0)
+```
+
+- 1 before 2: extracting the arms is far easier once they take 6 arguments
+  instead of 16.
+- 4 before 6: the parsers leave `app` before the viewer state they fill is
+  reshaped, so the two diffs do not overlap.
+- Phases 0–3 are worth doing even if nothing after them happens.
+
+## 5. Verification
+
+Every phase: `cargo build`, `cargo clippy --workspace --all-targets`,
+`cargo test --workspace`.
+
+GUI checks are manual, by the user. Per phase:
+
+| Phase | Manual check |
+| --- | --- |
+| 1, 2 | From the tree context menu, once each: open a series, an RTSTRUCT, a SEG, a KOS, an RT bundle's dose (with and without plan and structure set), a baseline bundle, an MLC view, instance attributes, a diff between two instances, extract data for a study, navigate to a referenced SOP. Each opens the same tab as before. |
+| 2 (`shell::ui`) | Menus, both side panels, tab bar in each configured position, and every dialog open and close; layout unchanged. |
+| 3, 5 | Open a viewer from a patient, then reload the tree / change the query while it loads; no panic, the result lands on the right patient or is dropped. Close a browser tab mid-load. |
+| 4 | Open one object of each kind parsed by a migrated file and compare the attribute-derived values (plan beams and MLC, structure names and colours, dose units and scaling, SEG segments) with the previous build. |
+| 6 | Structures: toggle visibility, DVH selection, load a second RTSTRUCT into the same viewer, large structure deferral, ROI table sorting and grouping. Registration: blend, edit, deformable field. Save a workspace, restart, restore it. |
+| 7 | Start and cancel a retrieval; force a worker error (unreachable host) and check the status line. |
+
+## 6. Open points
+
+1. **`get_instance_object` signature (phase 1).** Changing the trait method to
+   take `&InstanceRef` is cleaner but touches four backends plus the caching
+   and recording wrappers. The plan defers it; decide after phase 1 shows how
+   many callers are left on the old form.
+2. **Where parsers go (phase 4).** `model` must not depend on `dicom-rs` types
+   if it is ever to become its own crate (§8). Today 0 `model` files import
+   `dicomhelper`, but whether they import `dicom_object` directly was not
+   measured. If `model` is to stay DICOM-free, the parsers go to a new
+   `dicomhelper::rt` instead.
+3. **`StructureSet` and the caches (phase 6).** The DVH cache and structure
+   mask cache are keyed by structure index. Whether they move inside
+   `StructureSet` or stay outside, keyed by index plus the existing build
+   generation, is decided after the consumer read-through.
+4. **`-D warnings` in CI (phase 0).** If clippy is not currently clean on
+   `--all-targets`, start without `-D warnings`, fix, then turn it on.
+
+## 7. Tracking
+
+Updated as phases land.
+
+| Metric | Start | Target |
+| --- | --- | --- |
+| `fmt --check` diffs | 26 | 0 |
+| Longest function (lines) | 1,245 | < 450 |
+| Functions > 300 lines | 19 | < 10 |
+| `allow(clippy::too_many_arguments)` | 74 | < 40 |
+| `browser_tabs[self.active_browser]` | 186 | < 10 |
+| `fn prim_str` definitions | 17 | 1 |
+| Local `TAG_*` constants | 820 | < 60 |
+| `ui → app` references | 13 | 0 |
+| `MprViewer` fields | 112 | < 50 |
+| Raw `thread::spawn` in `src/app` | ~110 | < 25 |
+
+## 8. Not planned: workspace crates
+
+Splitting `model`, `dicomhelper` and `backend` into crates would give
+compiler-enforced layering and faster incremental builds (the root package is
+one ~208k-line compilation unit). It needs `egui::Color32` / `ColorImage` out
+of `model` first (4 files; plan-08 §5) and a decision on open point 2. Revisit
+after phase 4; it is cheap then and expensive now.
