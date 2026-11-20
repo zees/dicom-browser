@@ -1,12 +1,14 @@
-# Plan 61 — Phantom kinds: cranial, abdominal, geometric
+# Plan 61 — Phantom kinds: cranial, thoracic, pelvic, geometric
 
-Status: **proposed**; the open points of the first draft are decided (§12).
-Plan 58's P9 is being implemented in parallel; the X steps (§10) build on
-it. Extends `plan-58-procedural-phantom.md` (the cranial
+Status: **G0–G4, X1 and X5 implemented** (§13); X2–X4, X6 and X7 open.
+The abdominal kind of the first draft was re-evaluated on 2026-11-15
+(§12.1) and **replaced by a thoracic and a pelvic kind** (§6, S/T/P
+steps in §10), not started. Plan 58's P9 has landed; the X
+steps (§10) build on it. Extends `plan-58-procedural-phantom.md` (the cranial
 phantom, its renderer, export and §7.4 / P9). Brings in the Python tool
 **virtual-ct** (`/mnt/data/dev/forgejo/virtual-ct`, "Virtual Phantom CT
-Generator", IHE-RO open source tooling) as a third kind of phantom, and
-defines a new abdominal phantom.
+Generator", IHE-RO open source tooling) as a geometric kind of phantom, and
+defines two new body-region phantoms, thoracic and pelvic.
 
 See also: plan 58 §4 (SDF tree, subtree ROIs), §5 (renderer), §7.4 (export
 grid and HDSS), §13 (what the code does today); plan 60 (lesions, the
@@ -23,10 +25,11 @@ pattern for targets); plan 48 (hole convention); plan 54 (tab ids).
 | Kind | What it is | Source |
 |---|---|---|
 | **Cranial** | the procedural head and neck that exists today | plan 58, 59, 60 |
-| **Abdominal** | a procedural upper abdomen, built like the head | new, defined here (§6) |
+| **Thoracic** | a procedural lower neck and chest: lungs with nodules, mediastinum, chest wall | new, defined here (§6.2–6.4) |
+| **Pelvic** | a procedural male pelvis: prostate target, bladder, rectum, bony pelvis | new, defined here (§6.5–6.7) |
 | **Geometric** | a box "body" with geometric inserts (sphere, cuboid, cylinder, cone, frustum, pyramid, truncated pyramid, torus), each with its own HU | ported from virtual-ct (§5) |
 
-All three share the renderer, the preview tab, the recipe and the DICOM
+All four share the renderer, the preview tab, the recipe and the DICOM
 export. The export gets the virtual-ct features that plan 58 does not have
 yet (§7): free export resolution, gantry tilt (sheared stack),
 frame-of-reference rotation (with a spatial registration back to the
@@ -47,8 +50,9 @@ workflows.
   the viewer. Overlays of the internal and export grid lines (its
   *Settings* dialog) and a dose overlay in the preview tab come later
   (§12).
-- Abdomen: no contrast phases, no breath-hold variants, no breathing motion
-  or 4D CT, no pelvis, no lesions in v1 (extension points in §6.6).
+- Thorax and pelvis: no abdomen between them (no liver beyond its dome,
+  no kidneys, no bowel anywhere), no contrast phases, no breathing motion
+  or 4D CT, no female pelvis in v1 (extension points in §6.10).
 - No editor where shapes are placed with the mouse. Shapes are entered as
   numbers, as in virtual-ct.
 
@@ -152,15 +156,22 @@ two modules and makes the head one kind among others:
 ```
 crates/phantom/src/
   model.rs        Phantom: built tree + bounds + seed + pose + warnings (§4.1)
-  anatomy/        unchanged content: the head (PhantomParams, head.rs, brain.rs, …)
-  abdomen/        mod.rs (AbdomenParams, build), wall.rs, spine.rs, organs.rs,
-                  bowel.rs, vessels.rs (§6)
+  anatomy/        the head (PhantomParams, head.rs, brain.rs, …) plus, shared
+                  by every body region (§6.1): common.rs (Frame, plane,
+                  flat_tube, Layer), spine.rs (vertebrae, discs, canal),
+                  lesions.rs (host-organ placement; metastases.rs becomes
+                  the cranial adapter)
+  anatomy/thorax/ mod.rs (ThoraxParams, build), wall.rs (envelope, muscles,
+                  ribs, sternum), lungs.rs (lungs, airway, nodules),
+                  mediastinum.rs (heart, vessels, oesophagus) (§6.2–6.4)
+  anatomy/pelvis/ mod.rs (PelvisParams, build), bones.rs, organs.rs
+                  (bladder, prostate, rectum, targets) (§6.5–6.7)
   geometric.rs    GeometricPhantom, ShapeSpec, ShapeKind → tree (§5)
   sdf.rs          + Torus, CappedCylinder, CappedCone primitives (§5.2)
-  tissue.rs       + abdominal tissues, appended (§6.4)
+  tissue.rs       + thoracic and pelvic tissues, appended (§6.8)
 src/model/phantom.rs        PhantomRecipe gets PhantomKind (§4.2)
 src/ui/phantom_tab.rs       kind selector; per-kind sections move to
-src/ui/phantom_tab/{cranial,abdominal,geometric}.rs
+src/ui/phantom_tab/{cranial,thoracic,pelvic,geometric}.rs
 src/app/phantom_export/     + rtplan.rs, rtdose.rs, reg.rs; export grid, pose, profiles
 ```
 
@@ -189,7 +200,8 @@ pub struct Phantom {
 ```
 
 - `Anatomy::build(&PhantomParams) -> Phantom`,
-  `abdomen::build(&AbdomenParams) -> Phantom`,
+  `thorax::build(&ThoraxParams) -> Phantom`,
+  `pelvis::build(&PelvisParams) -> Phantom`,
   `GeometricPhantom::build(&self) -> Phantom`.
 - The renderer, `render_labels` (P9), `roi_masks` and the bound grids take
   `&Phantom`.
@@ -207,7 +219,8 @@ pub struct PhantomRecipe {
 }
 pub enum PhantomKind {
     Cranial(PhantomParams),
-    Abdominal(AbdomenParams),
+    Thoracic(ThoraxParams),
+    Pelvic(PelvisParams),
     Geometric(GeometricPhantom),
 }
 ```
@@ -220,7 +233,7 @@ pub enum PhantomKind {
   fingerprint: hash the legacy layout for `Cranial`, so deterministic UIDs
   and the preview tab identity of existing phantoms do not change (test).
 - Each kind has its own version: `ANATOMY_VERSION` (head),
-  `ABDOMEN_VERSION`, `GEOMETRY_VERSION`. The upgrade notice
+  `THORAX_VERSION`, `PELVIS_VERSION`, `GEOMETRY_VERSION`. The upgrade notice
   (`upgrade_anatomy`) works per kind.
 
 ### 4.3 ROI rule
@@ -363,110 +376,214 @@ root
 
 ---
 
-## 6. The abdominal phantom (to be defined: proposal)
+## 6. The body-region phantoms: thoracic and pelvic (proposal)
 
-### 6.1 Scope
+Reshaped 2026-11-15 (§12.1): the upper abdomen of the first draft is
+dropped. Two smaller kinds take its place, each a complete RT fixture on
+its own, and neither has a bowel: the **thoracic** kind (lower neck and
+lungs, for lung SBRT and mediastinal OAR sets) and the **pelvic** kind
+(male pelvis, for prostate RT). The rectum stays in the pelvis: it is the
+OAR prostate RT is about. No small bowel, no colon frame, in either kind.
 
-An adult upper abdomen for RT test data: liver, kidney and pancreas SBRT,
-abdominal OAR sets.
+Both are built like the head: outside in, a child shaped from its parent,
+fat as the default filler, TG-263 names where they exist (to be verified
+one by one, as for the head), SNOMED codes per structure in `codes.rs`.
+Neither is an extension of the cranial field of view: a head-to-diaphragm
+render would be four times the head, and lung or prostate test data has no
+use for a head.
 
-- Field of view: from just above the right diaphragm dome (lung bases
-  included) to the iliac crests, about **T9 to L4** (≈ 230 mm). Configurable
-  like the head's `fov_inferior_mm`: `fov_superior_mm`, `fov_inferior_mm`.
-- Supine, head first. **Origin: the centre of the L1 vertebral body**
-  (x = 0 midline, z = 0 mid-height of L1). L1 is in every upper-abdominal
-  scan and sits between the liver dome and the kidneys' lower poles.
-- Non-contrast CT (the same rule as the head). Contrast phases come with the
-  contrast plan that plan 58 §10 lists.
+### 6.1 Shared groundwork (S steps, §10)
 
-### 6.2 Structures
+- **`anatomy/spine.rs`.** The neck keeps its vertebrae private and tied to
+  its `Frame`, `spine_y`, `canal_y` and the cervical foramina (§12.1). A
+  shared builder takes a `Level { z, body half sizes, spinous length and
+  angle, transverse style }` with cervical (foramina), thoracic (costal
+  facets, steep spinous processes) and lumbar (large bodies, flat spinous
+  processes, no foramina) styles, plus the discs and the canal/cord
+  stations, along a curve the kind supplies. The neck is ported to it with
+  its output unchanged (the G0 hash test). `anatomy/common.rs` takes
+  `Frame`, `plane`, `elliptic_cylinder`, `flat_tube`, `smooth_union_all`
+  and the `Layer` field out of `head.rs`/`neck.rs`.
+- **Lesion placement by host organ.** Plan 60's `metastases::Room` is the
+  brain's hull, posterior fossa and brainstem. The placement (rejection
+  sampling with clearance, surface reach, warnings) moves to a shared
+  `anatomy/lesions.rs` over a `Host { inside: Sdf, keep_out: Vec<Sdf>,
+  regions }`; the cranial adapter keeps plan 60's behaviour and tests. The
+  thorax uses it for lung nodules (§6.3); the pelvis has no lesions.
+- **Kind plumbing once for both:** `PhantomKind::Thoracic(ThoraxParams)` /
+  `Pelvic(PelvisParams)`, `KindTag` (the *Abdominal* button becomes
+  *Thoracic* and *Pelvic*), the hooks in `model/phantom.rs` (§7.7, §8),
+  `interpreted_type` with a `CTV` arm (§7.5), and the two tab forms (seed,
+  preset, parameter grid). Each kind starts as a placeholder (envelope,
+  spine column, one organ ellipsoid) so the pipeline is proven before the
+  anatomy.
 
-Built outside in, by plan 58's rule (a child is shaped from its parent).
-TG-263 names where they exist (to be verified one by one, as for the head):
+### 6.2 Thoracic kind: scope
+
+- Field of view: from the thoracic inlet (lung apices, lower pole of the
+  thyroid, about **C7**) to the lung bases with the liver dome (about
+  **T11**), ≈ 300 mm. `fov_superior_mm` reaches up to C5 for the brachial
+  plexus roots; `fov_inferior_mm` down to L1 for the posterior recesses.
+- Supine, head first, arms up (no arms in the field).
+  **Origin: the carina** (x = 0 midline, y = 0 at the carina, z = 0 at its
+  level). Midline, in every chest CT, and the landmark scans are matched
+  on.
+- Non-contrast, inspiration (the lungs at a parameterised inflation).
+
+### 6.3 Thoracic kind: structures
 
 | Group | ROIs | Modelling layers (no ROI) |
 |---|---|---|
-| Envelope | `External` | skin, subcutaneous fat, visceral fat (the default filler, like `neck_fat`) |
-| Body wall | `Musc_Psoas_L/R` | rectus, obliques/transversus as one layer, erector spinae, quadratus lumborum, diaphragm (crura included) |
-| Skeleton | `Vertebra_T9` … `Vertebra_L4` (only levels in the FOV, as the neck does), `Ribs_L/R` (ribs 9–12 as curved tubes with costal cartilage) | cortex/marrow, discs |
-| Canal | `SpinalCanal`, `SpinalCord` (ending in the conus at L1–L2), `CaudaEquina` | CSF |
-| Thorax base | `Lung_L`, `Lung_R` (bases only), `Heart` only if the FOV reaches it | pleura |
-| Upper GI | `Stomach` (wall + content), `Duodenum`, `Bowel_Small`, `Colon` (ascending, transverse, descending) | content: fluid, gas, faeces |
-| Solid organs | `Liver`, `Gallbladder`, `Spleen`, `Pancreas`, `Kidney_L/R`, `Glnd_Adrenal_L/R` | renal cortex, medulla, sinus fat, pelvis (fluid) |
-| Vessels | `A_Aorta`, `V_Venacava_I`, `V_Portal`, `A_Renal_L/R`, `V_Renal_L/R`, `A_Celiac`, `A_Mesenteric_S` | |
+| Envelope | `External` | skin, subcutaneous fat, breasts (`sex` F: glandular `FattyGland` on the pectoralis) |
+| Wall | `Chestwall_L/R` (ribs, intercostals and pleura as one layer, the TG-263 definition) | pectoralis, lateral layer (serratus, latissimus), erector spinae, trapezius at the top |
+| Skeleton | `Vertebra_T1` … `_T12` (levels in the FOV, as the neck does), `Sternum`, `Clavicle_L/R`, `Scapula_L/R` (plates) | cortex/marrow, discs, ribs 1–12 as swept tubes with costal cartilage (inside `Chestwall`) |
+| Canal | `SpinalCanal`, `SpinalCord` | CSF |
+| Airway | `Trachea`, `Bronchus_L/R` (main and lobar bronchi, cartilage walls) | |
+| Lungs | `Lung_L`, `Lung_R` | hilar vessels as two generations of swept tubes from the hila; fissures as thin fat sheets (optional, a parameter) |
+| Mediastinum | `Heart` (with the pericardium), `A_Aorta` (ascending, arch, descending), `V_Venacava_S`, `A_Pulm` (trunk to the hila), `Esophagus`, `Glnd_Thyroid` (lower poles), `BrachialPlex_L/R` | pericardial and mediastinal fat, thymic remnant |
+| Lower neck | `A_Carotid_L/R`, `V_Jugular_L/R` (only with a high `fov_superior_mm`) | sternocleidomastoid, strap muscles, scalenes |
+| Below the diaphragm | `Liver` (dome only) | diaphragm, spleen and stomach domes as soft tissue |
+| Targets | `GTV1` … : lung nodules (§6.1's host placement, host = each lung minus the hilar vessels and bronchi, regions *peripheral* / *central*, 5–50 mm, a noise-displaced sphere with an optional spiculation amplitude), 1 Gy each for the plan and dose | |
 
-`Kidney_L/R` include the renal pelvis (subtree ROI); `Stomach` includes its
-content, as `Larynx` includes its airway in the neck.
+`Lungs` is not written: a TPS derives it, and a union ROI has no node of
+its own in the tree.
 
-### 6.3 Shapes, briefly
+**Shapes, briefly.** Envelope: a superellipse cross-section along z,
+widest at the lower ribs, flatter at the back, with the fat as an inset and
+the wall muscles as `Layer` fields under it (as the neck's extensors).
+Ribs: `Sdf::tube` from each costovertebral joint, down and round to the
+costal cartilage, the first seven to the sternum; the chest wall ROI is
+their union blurred by a smooth union with the intercostal layer. Lungs:
+an ellipsoid stack per side cut by the mediastinal half-space, the
+diaphragm dome (a sphere cap, the right one higher) and the chest wall's
+inner surface; the hila cut out for the vessels and bronchi. Heart: a
+smooth union of two ellipsoids tilted left, anterior and inferior, the
+pericardium an `offset` shell. Vessels: swept tubes along fixed station
+tables with seeded variation. Trachea and oesophagus: the neck's station
+tables continued, written against the thorax frame.
 
-- **Envelope:** a superellipse cross-section that varies along z (wider at
-  the flanks, flatter at the back), with the subcutaneous fat as an inset of
-  the skin (`Node::inset`) and the muscle wall as a `Layer` field under the
-  fat (as the neck's extensors).
-- **Spine:** reuse the neck's vertebra builder with lumbar proportions
-  (larger bodies, thick pedicles, transverse processes, no foramina). The
-  lordosis is a parameter. Ribs are swept tubes (`Sdf::tube`) from the
-  costovertebral joints, curving round to the costal margin.
-- **Liver:** a deformed ellipsoid stack (right lobe, left lobe, caudate)
-  with a smooth union, cut by the gallbladder fossa and the porta hepatis.
-  The right dome follows the diaphragm.
-- **Kidneys:** bean = ellipsoid minus the hilum, tilted (upper poles medial
-  and posterior), the right lower than the left by a parameter. Cortex,
-  medulla (pyramids as noise-modulated inner layer) and sinus fat.
-- **Bowel:** the hardest part (risk R1). The colon frame is a swept tube
-  with haustra (a periodic radius modulation). The small bowel is a set of
-  seeded random-walk tubes packed into a "bowel bag" region below the
-  transverse colon, with a cap on segment count. Content is drawn per
-  segment: fluid, gas or mixed (a noise threshold gives air–fluid
-  levels on the dependent side, which is posterior when supine).
-- **Vessels:** swept tubes along fixed paths with seeded variation, the aorta
-  to the left of the midline in front of the spine, the IVC to the right.
+### 6.4 Thoracic kind: parameters (`ThoraxParams`)
 
-### 6.4 Tissues (appended to `Tissue`)
+`seed`, `version`, `sex` (breasts; written as PatientSex), `width_mm` (LR,
+300–380), `depth_mm` (AP, 200–270), `subcutaneous_fat_mm` (5–35),
+`lung_inflation` (0.8–1.2: lung volume and the diaphragm level),
+`diaphragm_right_rise_mm` (10–30: the right dome over the left),
+`heart_scale`, `aortic_arch_height_mm`, `kyphosis` (the spine's curve),
+`fissures: bool`, `fov_superior_mm`, `fov_inferior_mm`, `lesions`
+(as plan 60's `Metastases`: none / random (count, size range, region) /
+defined list, with its own seed).
 
-| Tissue | HU (non-contrast) | Texture |
+Presets: `adult_male`, `adult_female`, `slim`, `obese`, `emphysema`
+(inflation 1.2, lung −900 HU, flat diaphragms).
+
+### 6.5 Pelvic kind: scope
+
+- Male pelvis for prostate RT: prostate, seminal vesicles, bladder,
+  rectum, femoral heads, penile bulb. A female pelvis is an extension
+  point (§6.10).
+- Field of view: from the iliac crests (**L4**) to below the ischial
+  tuberosities and the lesser trochanters, ≈ 240 mm; `fov_superior_mm` /
+  `fov_inferior_mm` as the others.
+- Supine, head first. **Origin: the top of the pubic symphysis** (x = 0,
+  y = 0 there, z = 0 at its upper edge). The prostate sits just behind and
+  above it, the femoral heads level with it.
+- Non-contrast. Bladder and rectum filling are parameters (§6.7); two
+  exports of one seed with different fillings are a deformable-registration
+  fixture (§6.10), so the prostate's and the seminal vesicles' placement is
+  driven by the two fillings from P2 on.
+
+### 6.6 Pelvic kind: structures
+
+| Group | ROIs | Modelling layers (no ROI) |
 |---|---|---|
-| `Liver` | 60 | low |
-| `Spleen` | 48 | low |
-| `KidneyCortex` / `KidneyMedulla` | 35 / 28 | none |
-| `Pancreas` | 40 | lobulated (fat interdigitation by noise) |
-| `Bile` | 8 | none |
-| `BowelWall` | 40 | none |
-| `BowelFluid` | 15 | none |
-| `Faeces` | mixed −400 … 50 | coarse noise with gas bubbles |
-| `Lung` | −850 | vessel-like noise |
-| `Urine` | 5 | none (renal pelvis) |
+| Envelope | `External` | skin, subcutaneous and gluteal fat (thick), pelvic fat as the filler |
+| Muscles | — | gluteus maximus/medius, iliopsoas, obturator internus, levator ani (a sling under the bladder and prostate), rectus and lateral abdominal wall at the top |
+| Skeleton | `Bone_Pelvic` (ilium, ischium, pubis as one ROI), `Sacrum` (with the coccyx), `Femur_Head_L/R` (head and neck to the intertrochanteric line), `Vertebra_L4/L5` (levels in the FOV) | cortex/marrow, sacroiliac joints, L5–S1 disc, acetabular cartilage, proximal femoral shafts (no ROI) |
+| Canal | `CaudaEquina` (lumbar canal and sacral canal as its ROI) | CSF |
+| Urinary | `Bladder` (wall + urine, the subtree rule as the stomach was), `Urethra` (prostatic and membranous) | urine |
+| Genital | `Prostate`, `SeminalVes`, `PenileBulb` | |
+| GI | `Rectum` (wall + content), `Colon_Sigmoid` (a short stump above the rectum, closed) | content: gas, faeces, or empty |
+| Targets | `CTV_Prost` (prostate + proximal seminal vesicles), `PTV_Prost` (the CTV grown by `ptv_margin_mm`), both with `target_dose_gy` | |
 
-Existing: `Fat`, `Muscle`, `Blood`, `CancellousBone`, `CorticalBone`,
-`Disc`, `Csf`, `SoftTissue`, `Air`.
+**Targets as `Own` ROIs.** The CTV and the PTV are the same shapes as the
+organs they cover (plus a margin), so they cannot be subtree ROIs: the
+labels belong to `Prostate` and `SeminalVes`. They are top-level nodes with
+the `Own` rule (§4.3), built from the same SDFs (`union`, then `offset` for
+the PTV), listed *after* every organ sibling so they claim no label of
+their own except where the PTV margin reaches into fat, where their tissue
+is fat and nothing changes in the image. The tree builder's restriction
+(`Own` only on a top-level node with its own SDF) holds.
+`interpreted_type` gets a `CTV` arm: a target named `CTV…` is `CTV`,
+`PTV…` is `PTV`, any other target `GTV` (§7.5).
 
-### 6.5 Parameters (`AbdomenParams`)
+**Shapes, briefly.** Envelope: a superellipse, wide and flat, the gluteal
+fat as a posterior bulge. Bony pelvis (the hard part, risk R1): the iliac
+wings as thick shells of tilted ellipsoid sections (`shell`), the sacrum a
+wedge with a curved anterior face and the sacral canal cut through it, the
+pubic rami and ischia as `tube` arcs meeting at the symphysis, the acetabula
+as spherical sockets (`subtract`) round the femoral heads; cortex as an
+`inset`. Femurs: head sphere, neck `round_cone`, trochanters, a shaft cut
+at the FOV. Bladder: an ellipsoid whose volume follows `bladder_fill`
+(100–500 ml), rising above the symphysis as it fills and flattening the
+prostate's superior face. Prostate: an ellipsoid (apex down) with the
+urethra as a tube through it; seminal vesicles as two lobulated tubes
+behind the bladder base. Rectum: a `flat_tube` behind the prostate,
+diameter from `rectum_fill`, content by a noise threshold with gas on the
+non-dependent (anterior) side.
 
-`seed`, `version`, `sex` (written as PatientSex; it moves nothing in this
-FOV), `width_mm` (LR, 280–360), `depth_mm` (AP, 190–260),
-`subcutaneous_fat_mm` (8–40), `visceral_fat` (0–1: how much fat fills
-between the organs), `liver_scale`, `spleen_scale`, `kidney_scale`,
-`right_kidney_drop_mm` (0–25), `stomach_fill` (empty / fluid / gas),
-`bowel_gas` (0–1), `fov_superior_mm`, `fov_inferior_mm`.
+### 6.7 Pelvic kind: parameters (`PelvisParams`)
 
-Presets: `adult_male`, `adult_female`, `slim`, `obese`.
+`seed`, `version`, `width_mm` (LR, 320–400), `depth_mm` (AP, 200–280),
+`subcutaneous_fat_mm` (8–45), `prostate_volume_ml` (20–80),
+`bladder_fill` (0–1 → 100–500 ml), `rectum_fill` (empty / gas / faeces /
+mixed) and `rectum_diameter_mm` (20–50), `femoral_head_radius_mm` (20–27),
+`pelvis_tilt_deg`, `fov_superior_mm`, `fov_inferior_mm`,
+`target_dose_gy` (0 = no targets; default 1 Gy), `ptv_margin_mm`
+(0 = no PTV; default 5), `seminal_vesicles_in_ctv_mm` (the proximal length
+included, default 10).
 
-### 6.6 Extension points
+Presets: `adult_male`, `slim`, `obese`, `full_bladder_empty_rectum`,
+`empty_bladder_full_rectum` (the registration pair).
 
-- Liver metastases through plan 60's lesion machinery (`GTV` ROIs, the
-  `target` flag). Plan 60's placement code is brain-specific; it would need
-  a "host organ" parameter.
-- Contrast phases (arterial, portal venous) as a `CtParams` setting that
-  overrides vessel and organ HUs.
-- Pelvis (bladder, rectum, prostate/uterus, femoral heads) as its own kind
-  or as an FOV extension.
-- Breath-hold variants (not in v1): a `breath_hold` parameter
-  (inspiration / expiration) that moves the diaphragm and the liver, spleen
-  and kidneys about 20 mm in z. Two exports of one seed would then be a
-  deformable-registration fixture. Keep the organ placement driven by one
-  diaphragm level from A2 on, so this can be added without reshaping
-  everything.
+### 6.8 Tissues (appended to `Tissue`)
+
+| Tissue | HU (non-contrast) | Texture | Used by |
+|---|---|---|---|
+| `Lung` | −850 (−900 emphysema) | fine ridged noise at low amplitude, the vessels are shapes | thorax |
+| `Liver` | 60 | low | thorax (dome) |
+| `Urine` | 5 | none | pelvis |
+| `Prostate` | 40 | low lobulated | pelvis |
+| `Faeces` | mixed −400 … 50 | coarse noise with gas bubbles | pelvis (rectum) |
+| `BowelWall` | 40 | none | pelvis (rectum, sigmoid, bladder wall) |
+
+Existing tissues cover the rest: `Fat`, `Muscle`, `Blood` (heart
+chambers and vessels), `Cartilage` (costal cartilage, bronchi),
+`CancellousBone`, `CorticalBone`, `Disc`, `Csf`, `SoftTissue`,
+`FattyGland` (breast), `Thyroid`, `Tumor`, `Air`.
+
+### 6.9 Size and performance
+
+At 1 mm the thorax's internal grid is about 380 × 270 × 300 ≈ 31 M voxels,
+three times the head's, the pelvis about 400 × 260 × 240 ≈ 25 M. The head
+previews at 1 mm in about 6 s (plan 58 §13.13), so 15–25 s here, with no
+bowel to defeat the culling: the lungs, the fat and the bladder are large
+uniform regions. *Quick* (2 mm) previews in a few seconds. Measure in S2
+with the placeholders (R2).
+
+### 6.10 Extension points
+
+- Thorax: breathing (`inflation` already moves the diaphragm; an
+  inhale/exhale pair of one seed as a deformable-registration fixture),
+  contrast phases, `Breast_L/R` ROIs, lymph node stations, a
+  head-and-neck-to-thorax stitch for cranio-spinal cases.
+- Pelvis: a female pelvis (`Uterus`, `Cervix`, `Vagina`, no prostate),
+  the bladder/rectum filling pair as a registration fixture (the presets
+  exist from P2; the REG object is the viewer's deformable path), pelvic
+  nodal `CTV_LN`, hip prostheses (a metal insert with a fixed HU, a
+  metal-artefact fixture), a bowel bag above the bladder (dropped on
+  purpose; if it ever comes back, as a textured region, never as loops).
+- Both: lesions through the host placement (liver dome, bone metastases
+  in the vertebrae and the pelvis).
 
 ---
 
@@ -498,7 +615,8 @@ writer, SEG, the RTSTRUCT encoder, the codes table, the series numbering
   (a voxel on the body centre), and an export count goes up by one when its
   parity would put the slice centres between planes (§13.6).
 - **Export grid**: P9's presets, with the field of view per kind (head 250
-  mm, abdomen 400 or 450 mm from the habitus, geometric 512 × pixel), plus
+  mm, thorax and pelvis 400 or 450 mm from the habitus, geometric 512 ×
+  pixel), plus
   **Custom**: pixel spacing, slice thickness = increment, z length, matrix
   512. This **revises P9** ("presets only"). virtual-ct users enter these
   numbers directly, and a preset list cannot hold every TPS test case.
@@ -592,12 +710,14 @@ and dose-import fixture there is.
   Different values per shape give DVH tests with several dose levels.
 - **Targets** are the structures with a dose > 0. Geometric: those shapes.
   Cranial: the GTVs of plan 60, when there are any, at 1 Gy (no per-lesion
-  value in v1). Abdominal: none in v1. With no targets, the checkbox is
-  disabled with a tooltip.
+  value in v1). Thoracic: the lung nodules (`GTV`, 1 Gy, §6.3). Pelvic:
+  `CTV_Prost` and `PTV_Prost` at `target_dose_gy` (§6.6). With no targets,
+  the checkbox is disabled with a tooltip.
 - **ROI type.** A target is typed `PTV` (`RTROIInterpretedType`), an insert
   with no dose `ORGAN`, the body `EXTERNAL`. This departs from virtual-ct
   (`ORGAN` for every insert): a structure the RT Plan prescribes to is a
-  target, and a TPS should see it as one. The plan-60 GTVs keep `GTV`.
+  target, and a TPS should see it as one. The plan-60 GTVs keep `GTV`; a
+  target named `CTV…` is typed `CTV`, `PTV…` `PTV` (the pelvis, §6.6).
 - **RT Plan** (`phantom_export/rtplan.rs`): as virtual-ct: RT General Plan
   (`RTPlanLabel PHANTOM_PLAN`, geometry PATIENT, Referenced Structure Set),
   RT Prescription with one Dose Reference per target (`VOLUME`, `QA`,
@@ -644,8 +764,11 @@ is inside exactly when the pixel is set); a test checks it for both.
   Window: from the materials (`window_for_materials`: centred on the HU
   range of body and inserts, width range × 1.2 + 100).
   `Manufacturer IHERO`, model `Phantom`, as for the other kinds.
-- **Abdominal kind**: `PHANTOM^ABDOMEN_<seed>`, `PA-<seed>`, sex from the
-  params; windows ABDOMEN 40/400, LIVER 60/160, BONE, LUNG.
+- **Thoracic kind**: `PHANTOM^THORAX_<seed>`, `PT-<seed>`, sex from the
+  params, body part `CHEST`; windows LUNG −600/1500, MEDIASTINUM 40/400,
+  BONE.
+- **Pelvic kind**: `PHANTOM^PELVIS_<seed>`, `PP-<seed>`, sex `M`, body
+  part `PELVIS`; windows PELVIS 40/400, BONE.
 - **Cranial**: unchanged. Plan 58 open point 1 stays open for the
   anatomical kinds.
 - **UID root** (export settings, optional, all kinds): when set, UIDs are
@@ -653,7 +776,7 @@ is inside exactly when the pixel is set); a test checks it for both.
   as now. The derivation (hash of fingerprint, salt, role, index) does not
   change, so determinism holds.
 - Series descriptions name the kind: `Geometric <name> CT 2 mm tilt 15°`,
-  `Abdomen seed 3 RTSS HDSS 1 mm`.
+  `Thorax seed 3 RTSS HDSS 1 mm`, `Pelvis seed 3 RTDOSE 1 mm`.
 - SEG codes for geometric shapes: category "Physical object" and a generic
   type for a phantom insert. Pick them from CID 7150/7157 and check the
   values against the standard before use (as plan 58 §13.15 says for the
@@ -665,13 +788,16 @@ is inside exactly when the pixel is set); a test checks it for both.
 
 ## 8. The tab
 
-- At the top, a **Kind** selector (three selectable labels: *Cranial*,
-  *Abdominal*, *Geometric*). The tab keeps one state per kind, so switching
-  back and forth loses no edits. The recipe's name field stays shared.
+- At the top, a **Kind** selector (four selectable labels: *Cranial*,
+  *Thoracic*, *Pelvic*, *Geometric*). The tab keeps one state per kind, so
+  switching back and forth loses no edits. The recipe's name field stays
+  shared.
 - Below it, per kind:
   - *Cranial*: today's form, unchanged.
-  - *Abdominal*: seed + 🎲, preset, parameter grid (§6.5), as the cranial
-    one.
+  - *Thoracic*: seed + 🎲, preset, parameter grid (§6.4), and the lesion
+    section of `phantom_tab/metastases.rs` reused for the lung nodules.
+  - *Pelvic*: seed + 🎲, preset, parameter grid (§6.7) with the target
+    dose and PTV margin in it.
   - *Geometric*:
     - Template combo.
     - Body: size x/y/z, HU.
@@ -687,11 +813,15 @@ is inside exactly when the pixel is set); a test checks it for both.
 - Shared sections: internal grid, CT (kernel incl. *None*, noise,
   supersampling), **Preview**, Export (§7).
 - Defaults per kind: geometric → kernel *None*, noise 0, `Regular(4)`;
-  abdominal → *Standard*, noise 8 HU (a larger body is noisier).
-- Preview tab label: `Phantom <seed>` (cranial, as now), `Abdomen <seed>`,
-  `Geometric <name>`. Initially visible ROIs: cranial as now; abdominal
-  `External`, `Liver`, `Kidney_L/R`, `SpinalCord`; geometric all.
-- Preview window: brain 40/80, abdomen 40/400, geometric from the materials.
+  thoracic and pelvic → *Standard*, noise 8 HU (a larger body is
+  noisier).
+- Preview tab label: `Phantom <seed>` (cranial, as now), `Thorax <seed>`,
+  `Pelvis <seed>`, `Geometric <name>`. Initially visible ROIs: cranial as
+  now; thoracic `External`, `Lung_L/R`, `Heart`, `SpinalCord`, the GTVs;
+  pelvic `External`, `Prostate`, `Bladder`, `Rectum`, `Femur_Head_L/R`,
+  `CTV_Prost`; geometric all.
+- Preview window: brain 40/80, thorax LUNG −600/1500, pelvis 40/400,
+  geometric from the materials.
 - egui rules from CLAUDE.md: shape edits are collected during the frame and
   applied after the table closure returns; table rows keep stable ids
   (`id_salt` from a per-shape serial number, not the row position, since
@@ -735,9 +865,24 @@ Machine-independent, no fixture paths (CLAUDE.md).
   folder, import the project, export with the same settings and compare:
   CT geometry exactly, HU within 2 (partial-volume order, §4.4), every
   BRTO/HDSS contour within ½ pixel, dose voxels exactly. No-op when unset.
-- **Abdomen**: like plan 58's head: landmarks, closed shells (ribs, vertebrae),
-  organ volume ranges for 2–3 seeds at 4 mm (liver 1.2–2.0 L, spleen
-  0.1–0.4 L, kidney 0.1–0.2 L each), `#[ignore]` 20-seed run.
+- **Spine module (S0)**: the cranial render hashes are unchanged after the
+  neck moves onto it (the G0 test).
+- **Lesion host (S1)**: plan 60's placement tests pass unchanged through
+  the cranial adapter; lung nodules lie inside their lung, clear of the
+  hilum, and are never placed in the pelvis (no host).
+- **Thorax**: like plan 58's head: landmarks (carina at the origin, the
+  right dome above the left), closed shells (ribs, vertebrae, sternum),
+  volume ranges for 2–3 seeds at 4 mm (each lung 1.5–3.5 L at inflation
+  1, heart 0.5–0.9 L), the lungs do not touch (mediastinum between them),
+  `#[ignore]` 20-seed run.
+- **Pelvis**: landmarks (symphysis at the origin, femoral head centres
+  level with it), closed bone shells (ilium, sacrum, femoral heads), the
+  acetabulum encloses the head without touching it, volumes (prostate at
+  `prostate_volume_ml` within 10 %, bladder follows `bladder_fill`),
+  `CTV_Prost` = prostate ∪ proximal vesicles exactly (the `Own` mask),
+  `PTV_Prost` ⊇ CTV grown by the margin, both typed `CTV`/`PTV` in the
+  export with the plan's dose references pointing at them, two fillings
+  of one seed move the prostate; `#[ignore]` 20-seed run.
 - **Manual GUI checklists** per 👁 step (§10).
 
 ---
@@ -767,7 +912,7 @@ step, that part drops out.
 
 | Step | Content | Done when |
 |---|---|---|
-| X1 ✅ | P9's UIDs, export grid and Source Series Information for the abdominal and geometric kinds; export grid **Custom** preset; centred grids for the geometric kind; per-kind FOV | P9's tests run for every kind; centred-grid parity test |
+| X1 ✅ | P9's UIDs, export grid and Source Series Information for the body-region and geometric kinds; export grid **Custom** preset; centred grids for the geometric kind; per-kind FOV | P9's tests run for every kind; centred-grid parity test |
 | X2 👁 | HDSS (`render_labels`) with `Own` ROIs; **BRTO and HDSS in one export** | HDSS round trip on the *Overlaps* template; both sets reference the same CT |
 | X3 👁 | P9's *Tilted* and *Sheared* for every kind | P9's tests per kind; virtual-ct's tilt cases |
 | X4 👁 | Pose / FoR rotation (§7.3), FoR UID takes the pose; REG to the unrotated frame | Pose and REG tests; aligned overlay in the viewer |
@@ -775,23 +920,39 @@ step, that part drops out.
 | X6 👁 | Geometric extras: HDSS *parallel to the images* and *object orientation* planes (§7.4), *Pixel edges* contours (§7.6), UID root | Object-orientation round trip; viewer shows a rotated cylinder's contours across its axis |
 | X7 | Opt-in reference comparison against virtual-ct (§9) | Runs green on a folder the user exports |
 
-### A: abdominal kind (open-ended, timeboxed per phase)
+### S: shared groundwork for the body regions (§6.1)
+
+| Step | Content | Done when |
+|---|---|---|
+| S0 | `anatomy/common.rs` and `anatomy/spine.rs`; the neck ported onto the spine module | Cranial hashes unchanged (G0 test) |
+| S1 | `anatomy/lesions.rs`: host-organ placement; `metastases.rs` as the cranial adapter | Plan 60's tests unchanged |
+| S2 👁 | `PhantomKind::Thoracic/Pelvic`, `KindTag`, the hooks (§7.7, §8), `CTV` typing, both tab forms, placeholder builders (envelope, spine column, one organ) through preview and export, tissues appended (§6.8); preview times at 1 mm measured (R2) | Whole pipeline works for both kinds |
+
+### T: thoracic kind (timeboxed per phase)
 
 | Phase | Steps in order | Result |
 |---|---|---|
-| A0 👁 | Placeholder abdomen (envelope, fat, one vertebra column, liver and kidney ellipsoids) through preview and export, `AbdomenParams` skeleton, tissues appended | Whole pipeline works for the kind |
-| A1 👁 | Envelope, subcutaneous fat, muscle wall, psoas → spine T9–L4 + discs + canal/cord/cauda → ribs 9–12 | Recognisable body wall and skeleton |
-| A2 👁 | Diaphragm and lung bases → liver, gallbladder → spleen → kidneys (cortex, medulla, sinus) + adrenals | Upper abdomen solid organs, OAR set |
-| A3 👁 | Aorta, IVC, renal vessels, coeliac/SMA, portal vein → pancreas, duodenum → stomach with content | Retroperitoneum and upper GI |
-| A4 👁 | Colon frame with haustra → small-bowel loops in the bowel bag → content (gas/fluid/faeces) → visceral fat as filler | Complete FOV (R1: timebox) |
-| A5 | Presets, `#[ignore]` multi-seed suite, performance pass | |
+| T1 👁 | Envelope with fat and breasts → wall muscles → spine T1–T12 + discs + canal/cord → ribs, costal cartilage, sternum, clavicles, scapulae → `Chestwall_L/R` | Recognisable chest wall and skeleton |
+| T2 👁 | Diaphragm domes → lungs → trachea, carina, bronchi → hilar vessels → lung texture → nodules as targets (S1) → liver dome | Lung SBRT fixture: CT, lungs, GTVs, plan and dose |
+| T3 👁 | Heart and pericardium → aorta, SVC, pulmonary artery → oesophagus → thyroid, brachial plexus → lower-neck vessels and muscles | Complete mediastinal OAR set |
+| T4 | Presets (incl. `emphysema`), `#[ignore]` multi-seed suite, performance pass | |
 
-**Order recommendation.** G0 first, but only after P9 has merged: both
-touch `model/phantom.rs`, the export settings and the tab (R7). Then G1–G4: the geometric kind
-is fully specified by virtual-ct and quick to finish. Then X1–X7, which take
-P9 to every kind and add virtual-ct's export features. A0 can run any
-time after G0. A1–A5 are open-ended and come last, or in parallel
-when export work is waiting on manual checks.
+### P: pelvic kind (timeboxed per phase)
+
+| Phase | Steps in order | Result |
+|---|---|---|
+| P1 👁 | Envelope with gluteal fat → muscles → bony pelvis (ilium, sacrum with canal and cauda, pubis, ischium, acetabula) → femoral heads and necks → L4–L5 | Recognisable pelvis and hips (R1: timebox) |
+| P2 👁 | Bladder from `bladder_fill` → prostate with urethra → seminal vesicles, penile bulb → rectum from `rectum_fill` → sigmoid stump → pelvic fat | Prostate OAR set; the filling presets move the prostate |
+| P3 👁 | `CTV_Prost`, `PTV_Prost` as `Own` targets with the dose → plan and dose export → `CTV` typing in the viewer's ROI list | Prostate RT fixture: CT, OARs, CTV/PTV, plan and dose |
+| P4 | Presets (incl. the filling pair), `#[ignore]` multi-seed suite, performance pass | |
+
+**Order recommendation.** G0–G4 and X1, X5 are done. S0–S2 first: they
+are small, and S2 ends with both kinds selectable. Then T1–T4, then
+P1–P4 (the pelvis is the smaller kind and could go first if the prostate
+fixture is wanted sooner; the thorax reuses more of the neck, which is why
+it is listed first). The remaining X steps (X2–X4, X6, X7) are
+independent of S/T/P and fit between phases while manual checks are
+pending; X3 waits on plan 62.
 
 ### Docs
 
@@ -805,13 +966,22 @@ when export work is waiting on manual checks.
 
 ## 11. Risks
 
-- **R1: abdominal realism, the bowel above all.** Random-walk tubes can look
-  like spaghetti. Timebox A4. The fallback is a bowel bag with a texture of
-  fluid, gas and wall, without explicit loops.
-- **R2: performance of the abdomen.** A 1 mm preview is about 360 × 260 ×
-  240 ≈ 22 M voxels, 1.7× the head, with many boundaries in the bowel.
-  Budget a `perf` pass (plan 58 §13.14) in A5. The geometric kind is
-  trivial (a few analytic shapes).
+- **R1: the bony pelvis.** Ilium, sacrum, pubis and acetabula are the one
+  shape in either kind without a simple analytic stand-in. Timebox P1. The
+  fallback is a ring of thick tubes and plates that is closed, encloses
+  the femoral heads and has the right HU, without the real contours. (The
+  bowel, the first draft's R1, is gone with the abdomen.)
+- **R2: render size.** At 1 mm the thorax is about 31 M voxels and the
+  pelvis 25 M, three and two and a half times the head (§6.9), with large
+  uniform regions (lungs, fat, bladder) where the culling is cheap. Measure
+  with the S2 placeholders; if a 1 mm preview passes 30 s, the kinds
+  default to the *Quick* internal grid and the `perf` pass (plan 58
+  §13.14) moves from T4/P4 to T2/P2. The geometric kind is trivial (a few
+  analytic shapes).
+- **R8: lung texture.** Two generations of hilar vessels plus noise may
+  still look flat next to a real lung. Accepted for v1; a procedural
+  branching tree is an extension, not a blocker, since the nodules, the
+  OARs and the dose do not depend on it.
 - **R3: a dummy RT Plan in the viewer.** `rtplan_worker` filters out
   plans without beams. Check before X5 (§7.5). *Checked in X5:* only the
   MLC tab drops them (nothing to show); the MPR load and the bundle keep
@@ -837,9 +1007,8 @@ when export work is waiting on manual checks.
 
 Decided (2026-10-16):
 
-1. **Abdomen:** no breath-hold variant in v1 (moved to §6.6). The scope in
-   §6.1–6.2 (T9–L4 with lung bases, origin at L1, the ROI list) still gets
-   a last look before A0.
+1. **Abdomen:** no breath-hold variant in v1. The scope still gets a last
+   look before A0. *Superseded on 2026-11-15 by decision 7.*
 2. **Dose per shape**, default 1 Gy (`ShapeSpec::dose_gy`, §5.1, §7.5).
 3. **ROI type:** structures with a dose are `PTV`; inserts without one stay
    `ORGAN`, the body `EXTERNAL` (§7.5).
@@ -852,11 +1021,108 @@ Decided (2026-10-16):
    in-memory dose overlay in the preview tab would need a dose path without
    DICOM.
 
+Decided (2026-11-15):
+
+7. **No abdomen.** The upper abdomen is replaced by two smaller kinds, a
+   thoracic (lower neck and lungs) and a pelvic (prostate and bladder)
+   one, §6. Neither has a bowel; the rectum stays as the prostate's OAR.
+   Each is a complete RT fixture with targets (lung nodules through the
+   host-organ placement; `CTV_Prost`/`PTV_Prost` as `Own` ROIs) and the
+   plan and dose export. Shared groundwork first (S0–S2), thorax before
+   pelvis unless the prostate fixture is wanted sooner.
+
 Still to settle during implementation:
 
-- The SEG codes for geometric shapes (§7.7), checked against the standard.
+- ~~The SEG codes for geometric shapes (§7.7), checked against the standard.~~
+  Decided in G4 (§13.5).
 - Whether the cranial GTVs get a per-lesion dose like the geometric shapes
   (v1: 1 Gy each, §7.5).
+
+### 12.1 The abdominal kind, re-evaluated (2026-11-15)
+
+*The §6.x and A-step references below are to the first draft's abdominal
+§6, replaced the same day (see the outcome at the end); §6 now holds the
+thoracic and pelvic kinds.*
+
+Decision 1 promised §6 a last look before A0. Phantom work stopped on
+2026-10-17 after X5; nothing abdominal exists beyond the disabled *Kind*
+button (`KindTag::Abdominal`, `new_recipe` → `None`). This is that look.
+
+**What the code offers it.** The crate plumbing is ready: the SDF toolkit
+(tubes, smooth booleans, noise displacement, `Inset` and `Field` layers,
+bound grids), the "last sibling is fat" filler, `Phantom`, the renderer,
+`roi_masks`, the whole export pipeline and the per-kind hooks in
+`model/phantom.rs` (grid layout, window presets, body part, patient
+defaults, titles). Adding the kind is anatomy code, not infrastructure.
+
+**What §6 gets wrong or underestimates.**
+
+1. *"Reuse the neck's vertebra builder"* (§6.3) is not available as such.
+   `neck.rs` keeps `vertebra`, `arch`, `typical` and the discs private and
+   tied to its `Frame`, `spine_y`, `canal_y` and the cervical transverse
+   foramina. Lumbar levels need their own table, their own curve and a
+   shared `spine` module extracted first. Budget it as new code with the
+   neck as the template.
+2. *Size.* §6.2 lists about 35 ROIs in seven groups, as many as the whole
+   head and neck, which took P4–P7 plus plan 59. The neck alone was 1.5 k
+   lines. A1–A4 as written are 4–6 k lines of anatomy code, with the bowel
+   (A4, risk R1) the least predictable part.
+3. *No targets in v1.* With X5 in place a phantom is RT test data when it
+   has something with a dose. §6.1 names liver, kidney and pancreas SBRT
+   as the purpose, but v1 has no lesions, so the export's *RT Plan + RT
+   Dose* stays disabled and the kind yields a CT with an OAR set, nothing
+   a head does not already exercise. Plan 60's placement is brain-bound
+   (`metastases::Room` is built from the hull, the posterior fossa and the
+   brainstem), but it is a pure function of SDFs, so a `Room` made of a
+   host organ plus exclusions (vessels, gallbladder) is a moderate
+   generalisation, not a rewrite.
+4. *R2 is overstated.* After the P7 performance pass the head previews at
+   1 mm in about 6 s. The abdomen's internal grid is roughly 1.7× the
+   voxels (R2), so 10–15 s; acceptable. The real cost is culling: uniform balls
+   fail in a bowel full of small loops, which argues for the bowel-bag
+   fallback (R1) from the start rather than as a retreat.
+
+**Options.**
+
+- *A. §6 as written* (A0–A5): the realistic upper abdomen, 4–6 k lines,
+  bowel loops included. Highest realism, longest and least predictable.
+- *B. Abdominal OAR phantom with liver targets* (recommended): the same
+  pipeline and FOV, a reduced organ list, lesions in the liver in v1.
+  - A0 as written.
+  - A1: envelope, subcutaneous fat, muscle wall, psoas; lumbar spine T9–L4
+    with discs, canal, cord and cauda (new `spine` module shared with the
+    neck's arch helper); ribs 10–12 as plain tubes, no costal cartilage.
+  - A2: diaphragm and lung bases; liver with gallbladder; spleen; kidneys
+    (cortex, medulla, sinus); adrenals. **Plus liver metastases**: a host
+    organ `Room` for plan 60's placement, `GTV` ROIs with 1 Gy, so the
+    export writes a plan and a dose. This is the first useful fixture
+    (liver SBRT: CT, OARs, GTV, plan, dose).
+  - A3 (reduced): aorta, IVC, portal vein; stomach with content; pancreas
+    as one lobulated body. Duodenum, renal vessels, coeliac and SMA move
+    to §6.6.
+  - A4 replaced by the R1 fallback: one `Bowel` ROI (TG-263 has it) as a
+    bag below the transverse colon level with a fluid / gas / wall texture
+    and no explicit loops; the colon frame and small-bowel loops move to
+    §6.6.
+  - A5 as written.
+  About 2.5–3.5 k lines over three phases; the bowel is no longer the
+  critical path.
+- *C. Drop the kind.* Legitimate if no abdominal fixture is needed: the
+  geometric kind covers the known-answer tests and the head the realistic
+  workflow. Then remove the *Abdominal* button rather than leave "Not
+  available yet" for good, and move §6 to a later-work note.
+
+**Independent of this:** X2, X3, X4, X6 and X7 do not touch the abdomen
+and the abdomen does not touch them; X3 waits on plan 62 (sheared stacks
+in the viewer). A0 can start whenever the scope is chosen.
+
+**Outcome (same day):** none of A–C. The abdomen is split into a thoracic
+and a pelvic kind with no bowel in either (decision 7, §6). What carries
+over from option B: the shared spine module, the host-organ lesion
+placement, targets in v1, the placeholder-first phase, the R2 estimate.
+What goes: liver, kidneys, spleen, pancreas, stomach, the bowel bag, the
+retroperitoneal vessels. The first draft's §6 (abdomen) is kept only in
+the git history of this file.
 
 ---
 
@@ -1052,7 +1318,7 @@ Manual check (👁):
   reference from `phantom_fingerprint()` + patient ID) and the Source Series
   Information Sequence go through the shared pipeline, so they hold for the
   geometric kind as built. X1 adds the per-kind grid layout and the *Custom*
-  export grid. The abdominal kind does not exist yet; A0 gives it an
+  export grid. The body-region kinds do not exist yet; S2 gives each an
   `Anchored` layout with its field of view.
 - **`GridLayout`** (`model/phantom.rs`), from `PhantomRecipe::grid_layout()`:
   - `Anchored { fov_mm }`: plan 58's scheme for the anatomical kinds. The
