@@ -72,7 +72,7 @@ impl DicomBrowserApp {
         // connect_to_address() drops any previous zip guard; set the
         // new one afterwards so it outlives the background scan.
         self.connect_to_address();
-        self.browser_tabs[self.active_browser].backend_zip_guard = Some(temp_guard);
+        self.browser_mut().backend_zip_guard = Some(temp_guard);
     }
 
     pub(super) fn on_zip_extract_failed(&mut self, error: String) {

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::backend::delete::DeleteCapable;
 use crate::backend::recording_backend::InstanceRecord;
 use crate::backend::references::{InstanceReferences, ReferenceQueryable};
-use crate::backend::{DicomBackend, Patient, QueryCancel};
+use crate::backend::{DicomBackend, Instance, Patient, QueryCancel, Series, Study};
 use crate::config::Connection;
 use crate::ui::structure_view::StructureViewContent;
 use crate::ui::tree_view::{MultiSelection, SearchMarks, TreeSelection, TreeViewState};
@@ -306,5 +306,140 @@ impl BrowserTab {
     /// queries read the same index a running scan is still filling.
     pub fn is_filesystem(&self) -> bool {
         matches!(self.connection, Some(Connection::FileSystem(_)))
+    }
+}
+
+/// Tree nodes by position (plan-77 phase 3). Every lookup is checked: a
+/// position that no longer exists — the tree was re-queried or reloaded since
+/// it was taken — answers `None` instead of panicking. The rest of the tree
+/// code indexes `patients` only through these.
+impl BrowserTab {
+    /// Whether the scope node `(pi, si?, ri?, ii?)` exists — the levels below
+    /// the first `None` are ignored, as in a scope action.
+    pub fn has_node(
+        &self,
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    ) -> bool {
+        match (si, ri, ii) {
+            (Some(si), Some(ri), Some(ii)) => self.instance(pi, si, ri, ii).is_some(),
+            (Some(si), Some(ri), None) => self.series(pi, si, ri).is_some(),
+            (Some(si), None, _) => self.study(pi, si).is_some(),
+            (None, _, _) => self.patient(pi).is_some(),
+        }
+    }
+
+    pub fn patient(&self, pi: usize) -> Option<&Patient> {
+        self.patients.get(pi)
+    }
+
+    pub fn patient_mut(&mut self, pi: usize) -> Option<&mut Patient> {
+        self.patients.get_mut(pi)
+    }
+
+    pub fn study(&self, pi: usize, si: usize) -> Option<&Study> {
+        self.patient(pi)?.studies.get(si)
+    }
+
+    pub fn study_mut(&mut self, pi: usize, si: usize) -> Option<&mut Study> {
+        self.patient_mut(pi)?.studies.get_mut(si)
+    }
+
+    pub fn series(&self, pi: usize, si: usize, ri: usize) -> Option<&Series> {
+        self.study(pi, si)?.series.get(ri)
+    }
+
+    pub fn series_mut(&mut self, pi: usize, si: usize, ri: usize) -> Option<&mut Series> {
+        self.study_mut(pi, si)?.series.get_mut(ri)
+    }
+
+    pub fn instance(&self, pi: usize, si: usize, ri: usize, ii: usize) -> Option<&Instance> {
+        self.series(pi, si, ri)?.instances.get(ii)
+    }
+}
+
+#[cfg(test)]
+mod accessor_tests {
+    use super::*;
+    use crate::backend::LoadState;
+
+    fn tab_with_one_instance() -> BrowserTab {
+        let instance = Instance {
+            sop_instance_uid: "SOP".to_owned(),
+            sop_class_uid: "CLASS".to_owned(),
+            instance_number: "1".to_owned(),
+            attributes: Vec::new(),
+        };
+        let series = Series {
+            series_instance_uid: "SE".to_owned(),
+            series_number: "1".to_owned(),
+            modality: "CT".to_owned(),
+            series_description: String::new(),
+            series_date: String::new(),
+            series_time: String::new(),
+            instances: vec![instance],
+            attributes: Vec::new(),
+            number_of_series_related_instances: None,
+            load_state: LoadState::Loaded,
+        };
+        let study = Study {
+            study_instance_uid: "ST".to_owned(),
+            study_date: String::new(),
+            study_description: String::new(),
+            accession_number: String::new(),
+            series: vec![series],
+            attributes: Vec::new(),
+            load_state: LoadState::Loaded,
+        };
+        let mut tab = BrowserTab::new(1);
+        tab.patients = vec![Patient {
+            patient_id: "P".to_owned(),
+            patient_name: String::new(),
+            birth_date: String::new(),
+            sex: String::new(),
+            studies: vec![study],
+            attributes: Vec::new(),
+        }];
+        tab
+    }
+
+    #[test]
+    fn a_position_that_exists_is_found_at_every_level() {
+        let tab = tab_with_one_instance();
+        assert_eq!(tab.patient(0).unwrap().patient_id, "P");
+        assert_eq!(tab.study(0, 0).unwrap().study_instance_uid, "ST");
+        assert_eq!(tab.series(0, 0, 0).unwrap().series_instance_uid, "SE");
+        assert_eq!(tab.instance(0, 0, 0, 0).unwrap().sop_instance_uid, "SOP");
+    }
+
+    #[test]
+    fn a_stale_position_is_none_not_a_panic() {
+        let mut tab = tab_with_one_instance();
+        assert!(tab.patient(1).is_none());
+        assert!(tab.study(0, 1).is_none());
+        assert!(tab.series(0, 0, 1).is_none());
+        assert!(tab.instance(0, 0, 0, 1).is_none());
+        assert!(
+            tab.study(1, 0).is_none(),
+            "a missing parent is a missing node"
+        );
+        assert!(tab.study_mut(0, 1).is_none());
+        assert!(tab.series_mut(1, 0, 0).is_none());
+    }
+
+    #[test]
+    fn has_node_checks_down_to_the_first_unset_level() {
+        let tab = tab_with_one_instance();
+        assert!(tab.has_node(0, None, None, None));
+        assert!(tab.has_node(0, Some(0), None, None));
+        assert!(tab.has_node(0, Some(0), Some(0), None));
+        assert!(tab.has_node(0, Some(0), Some(0), Some(0)));
+        assert!(!tab.has_node(0, Some(0), Some(0), Some(1)));
+        assert!(!tab.has_node(0, Some(1), None, None));
+        assert!(!tab.has_node(1, None, None, None));
+        // Levels below a `None` are not looked at, as in a scope action.
+        assert!(tab.has_node(0, None, Some(9), Some(9)));
     }
 }

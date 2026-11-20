@@ -38,11 +38,7 @@ impl DicomBrowserApp {
         &self,
         selection: &DiffSelection,
     ) -> Option<(usize, usize, usize, usize)> {
-        for (pi, patient) in self.browser_tabs[self.active_browser]
-            .patients
-            .iter()
-            .enumerate()
-        {
+        for (pi, patient) in self.browser().patients.iter().enumerate() {
             for (si, study) in patient.studies.iter().enumerate() {
                 if study.study_instance_uid != selection.instance.study_uid {
                     continue;
@@ -68,11 +64,7 @@ impl DicomBrowserApp {
         &self,
         sop_uid: &str,
     ) -> Option<(usize, usize, usize, usize)> {
-        for (pi, patient) in self.browser_tabs[self.active_browser]
-            .patients
-            .iter()
-            .enumerate()
-        {
+        for (pi, patient) in self.browser().patients.iter().enumerate() {
             for (si, study) in patient.studies.iter().enumerate() {
                 for (ri, series) in study.series.iter().enumerate() {
                     if let Some(ii) = series
@@ -96,15 +88,21 @@ impl DicomBrowserApp {
         ii: usize,
         ctx: &egui::Context,
     ) {
-        let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+        let Some(_backend) = self.browser().backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return;
         };
-        let target = self.tree_instance_ref(pi, si, ri, ii);
-        let patient = &self.browser_tabs[self.active_browser].patients[pi];
-        let study = &patient.studies[si];
-        let series = &study.series[ri];
-        let instance = &series.instances[ii];
+        let Some(target) = self.tree_instance_ref(pi, si, ri, ii) else {
+            self.tree_node_gone();
+            return;
+        };
+        let (Some(series), Some(instance)) = (
+            self.browser().series(pi, si, ri),
+            self.browser().instance(pi, si, ri, ii),
+        ) else {
+            self.tree_node_gone();
+            return;
+        };
         let sop_uid = target.sop_uid.clone();
         let sop_class_uid = target.sop_class_uid.clone();
         let modality = series.modality.clone();
@@ -132,6 +130,11 @@ impl DicomBrowserApp {
             return;
         }
 
+        let Some(diff_source) = self.make_diff_source(pi, si, ri, ii) else {
+            self.tree_node_gone();
+            return;
+        };
+
         let (tab_idx, tab_id) = if backend::is_structured_report(&modality) {
             self.push_tab(ViewerTabInit {
                 origin_address: self.active_origin_address(),
@@ -140,7 +143,7 @@ impl DicomBrowserApp {
                 detail: None,
                 content: TabContent::StructuredReport {
                     sop_uid: sop_uid.clone(),
-                    diff_source: self.make_diff_source(pi, si, ri, ii),
+                    diff_source: diff_source.clone(),
                     viewer: SrViewer::default(),
                     loading: true,
                 },
@@ -154,7 +157,7 @@ impl DicomBrowserApp {
                 content: TabContent::Attribute {
                     sop_uid: sop_uid.clone(),
                     path: std::path::PathBuf::new(),
-                    diff_source: self.make_diff_source(pi, si, ri, ii),
+                    diff_source: diff_source.clone(),
                     specialized_view: SpecializedViewAction::for_instance(
                         &modality,
                         &sop_class_uid,
@@ -171,14 +174,9 @@ impl DicomBrowserApp {
 
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
-        let backend = Arc::clone(
-            self.browser_tabs[self.active_browser]
-                .backend
-                .as_ref()
-                .unwrap(),
-        );
+        let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
         // Only an attribute tab is edited; an SR tab ignores the path.
-        let edit_store = self.browser_tabs[self.active_browser].edit_backend.clone();
+        let edit_store = self.browser().edit_backend.clone();
         std::thread::spawn(move || {
             let (result, raw) = retrieve_for_view(&*backend, &target);
             let edit_path = crate::app::attr_edit::locate_for_edit(edit_store.as_ref(), &target);
@@ -202,14 +200,21 @@ impl DicomBrowserApp {
         ii: usize,
         ctx: &egui::Context,
     ) {
-        let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+        let Some(_backend) = self.browser().backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return;
         };
-        let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
-        let series = &study.series[ri];
-        let instance = &series.instances[ii];
-        let target = self.tree_instance_ref(pi, si, ri, ii);
+        let (Some(series), Some(instance)) = (
+            self.browser().series(pi, si, ri),
+            self.browser().instance(pi, si, ri, ii),
+        ) else {
+            self.tree_node_gone();
+            return;
+        };
+        let Some(target) = self.tree_instance_ref(pi, si, ri, ii) else {
+            self.tree_node_gone();
+            return;
+        };
         let sop_uid = target.sop_uid.clone();
         let series_desc = series.series_description.clone();
         let inst_num = instance.instance_number.clone();
@@ -222,6 +227,11 @@ impl DicomBrowserApp {
             return;
         }
 
+        let Some(diff_source) = self.make_diff_source(pi, si, ri, ii) else {
+            self.tree_node_gone();
+            return;
+        };
+
         let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group: self.patient_group(pi),
@@ -229,7 +239,7 @@ impl DicomBrowserApp {
             detail: None,
             content: TabContent::StructuredReport {
                 sop_uid: sop_uid.clone(),
-                diff_source: self.make_diff_source(pi, si, ri, ii),
+                diff_source: diff_source.clone(),
                 viewer: SrViewer::default(),
                 loading: true,
             },
@@ -240,12 +250,7 @@ impl DicomBrowserApp {
 
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
-        let backend = Arc::clone(
-            self.browser_tabs[self.active_browser]
-                .backend
-                .as_ref()
-                .unwrap(),
-        );
+        let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
         std::thread::spawn(move || {
             let result = backend.get_object(&target);
             let _ = tx.send(TaskResult::InstanceFileReady {
@@ -268,7 +273,10 @@ impl DicomBrowserApp {
         ii: usize,
         ctx: &egui::Context,
     ) {
-        let reg = self.tree_instance_ref(pi, si, ri, ii);
+        let Some(reg) = self.tree_instance_ref(pi, si, ri, ii) else {
+            self.tree_node_gone();
+            return;
+        };
         self.open_registration_view_by_uid(pi, reg, ctx);
     }
 
@@ -282,11 +290,11 @@ impl DicomBrowserApp {
         reg: backend::InstanceRef,
         ctx: &egui::Context,
     ) {
-        let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+        let Some(_backend) = self.browser().backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return;
         };
-        let Some(patient) = self.browser_tabs[self.active_browser].patients.get(pi) else {
+        let Some(patient) = self.browser().patients.get(pi) else {
             return;
         };
 
@@ -327,13 +335,8 @@ impl DicomBrowserApp {
 
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
-        let backend = Arc::clone(
-            self.browser_tabs[self.active_browser]
-                .backend
-                .as_ref()
-                .unwrap(),
-        );
-        let patients = self.browser_tabs[self.active_browser].patients.clone();
+        let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
+        let patients = self.browser().patients.clone();
         std::thread::spawn(move || {
             load_registration(backend, reg, patients, tab_id, tx, ctx);
         });
@@ -349,14 +352,18 @@ impl DicomBrowserApp {
         ii: usize,
         ctx: &egui::Context,
     ) {
-        let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+        let Some(_backend) = self.browser().backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return;
         };
-        let patient = &self.browser_tabs[self.active_browser].patients[pi];
-        let study = &patient.studies[si];
-        let series = &study.series[ri];
-        let instance = &series.instances[ii];
+        let (Some(study), Some(series), Some(instance)) = (
+            self.browser().study(pi, si),
+            self.browser().series(pi, si, ri),
+            self.browser().instance(pi, si, ri, ii),
+        ) else {
+            self.tree_node_gone();
+            return;
+        };
 
         let target = crate::backend::InstanceRef::new(
             &study.study_instance_uid,
@@ -379,6 +386,11 @@ impl DicomBrowserApp {
             return;
         }
 
+        let Some(diff_source) = self.make_diff_source(pi, si, ri, ii) else {
+            self.tree_node_gone();
+            return;
+        };
+
         let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
             group: self.patient_group(pi),
@@ -387,7 +399,7 @@ impl DicomBrowserApp {
             content: TabContent::Attribute {
                 sop_uid: sop_uid.clone(),
                 path: std::path::PathBuf::new(),
-                diff_source: self.make_diff_source(pi, si, ri, ii),
+                diff_source: diff_source.clone(),
                 specialized_view: SpecializedViewAction::for_instance(
                     &modality,
                     &target.sop_class_uid,
@@ -402,13 +414,8 @@ impl DicomBrowserApp {
 
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
-        let backend = Arc::clone(
-            self.browser_tabs[self.active_browser]
-                .backend
-                .as_ref()
-                .unwrap(),
-        );
-        let edit_store = self.browser_tabs[self.active_browser].edit_backend.clone();
+        let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
+        let edit_store = self.browser().edit_backend.clone();
         std::thread::spawn(move || {
             let (result, raw) = retrieve_for_view(&*backend, &target);
             let edit_path = crate::app::attr_edit::locate_for_edit(edit_store.as_ref(), &target);
@@ -432,7 +439,7 @@ impl DicomBrowserApp {
         ctx: &egui::Context,
     ) {
         let sop_uid = target.sop_uid.clone();
-        if self.browser_tabs[self.active_browser].backend.is_none() {
+        if self.browser().backend.is_none() {
             self.status = "No active backend".to_owned();
             return;
         }
@@ -464,12 +471,7 @@ impl DicomBrowserApp {
                         instance: target.clone(),
                         label: diff_label,
                     },
-                    backend: Arc::clone(
-                        self.browser_tabs[self.active_browser]
-                            .backend
-                            .as_ref()
-                            .unwrap(),
-                    ),
+                    backend: Arc::clone(self.browser().backend.as_ref().unwrap()),
                     group: self.patient_group(pi),
                 },
                 specialized_view: SpecializedViewAction::for_instance(
@@ -486,13 +488,8 @@ impl DicomBrowserApp {
 
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
-        let backend = Arc::clone(
-            self.browser_tabs[self.active_browser]
-                .backend
-                .as_ref()
-                .unwrap(),
-        );
-        let edit_store = self.browser_tabs[self.active_browser].edit_backend.clone();
+        let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
+        let edit_store = self.browser().edit_backend.clone();
         let series_desc = modality.clone();
         std::thread::spawn(move || {
             let (result, raw) = retrieve_for_view(&*backend, &target);
@@ -519,35 +516,23 @@ impl DicomBrowserApp {
         use crate::app::types::PendingNavigation;
         // Fast path: instance is already in the in-memory tree.
         let mut found = false;
-        'outer: for (pi, patient) in self.browser_tabs[self.active_browser]
-            .patients
-            .iter()
-            .enumerate()
-        {
+        'outer: for (pi, patient) in self.browser().patients.iter().enumerate() {
             for (si, study) in patient.studies.iter().enumerate() {
                 for (ri, series) in study.series.iter().enumerate() {
                     for (ii, inst) in series.instances.iter().enumerate() {
                         if inst.sop_instance_uid == sop_uid {
-                            self.browser_tabs[self.active_browser].selection =
-                                crate::ui::tree_view::TreeSelection {
-                                    patient_idx: Some(pi),
-                                    study_idx: Some(si),
-                                    series_idx: Some(ri),
-                                    instance_idx: Some(ii),
-                                };
-                            self.browser_tabs[self.active_browser]
-                                .tree_state
-                                .patients_open[pi] = true;
-                            self.browser_tabs[self.active_browser]
-                                .tree_state
-                                .studies_open[pi][si] = true;
-                            self.browser_tabs[self.active_browser]
-                                .tree_state
-                                .series_open[pi][si][ri] = true;
-                            self.browser_tabs[self.active_browser]
-                                .tree_state
-                                .scroll_to_selection = crate::ui::tree_view::PendingScroll::Center;
-                            self.browser_tabs[self.active_browser]
+                            self.browser_mut().selection = crate::ui::tree_view::TreeSelection {
+                                patient_idx: Some(pi),
+                                study_idx: Some(si),
+                                series_idx: Some(ri),
+                                instance_idx: Some(ii),
+                            };
+                            self.browser_mut().tree_state.patients_open[pi] = true;
+                            self.browser_mut().tree_state.studies_open[pi][si] = true;
+                            self.browser_mut().tree_state.series_open[pi][si][ri] = true;
+                            self.browser_mut().tree_state.scroll_to_selection =
+                                crate::ui::tree_view::PendingScroll::Center;
+                            self.browser_mut()
                                 .tree_state
                                 .refs_open
                                 .insert((pi, si, ri, ii), true);
@@ -565,10 +550,7 @@ impl DicomBrowserApp {
             // sequence; look them up from the local DB in that case.
             let (resolved_study, resolved_series) = if !study_uid.is_empty() {
                 (study_uid, (!series_uid.is_empty()).then_some(series_uid))
-            } else if let Some(rb) = self.browser_tabs[self.active_browser]
-                .reference_backend
-                .as_ref()
-            {
+            } else if let Some(rb) = self.browser().reference_backend.as_ref() {
                 match rb.study_series_for_sop(&sop_uid) {
                     Ok(Some((s, r))) => (s, Some(r)),
                     _ => (String::new(), None),
@@ -578,12 +560,11 @@ impl DicomBrowserApp {
             };
 
             if !resolved_study.is_empty() {
-                self.browser_tabs[self.active_browser].pending_navigation =
-                    Some(PendingNavigation::Remote {
-                        study_uid: Some(resolved_study),
-                        series_uid: resolved_series,
-                        sop_uid: Some(sop_uid),
-                    });
+                self.browser_mut().pending_navigation = Some(PendingNavigation::Remote {
+                    study_uid: Some(resolved_study),
+                    series_uid: resolved_series,
+                    sop_uid: Some(sop_uid),
+                });
                 // Kick off the first step immediately rather than waiting for
                 // the next background-task completion.
                 self.try_progress_pending_navigation(self.active_browser, ctx);

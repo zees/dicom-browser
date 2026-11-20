@@ -154,13 +154,15 @@ impl DicomBrowserApp {
         rtstruct: crate::backend::InstanceRef,
         ui: &mut egui::Ui,
     ) {
-        if self.browser_tabs[self.active_browser].backend.is_none() {
+        if self.browser().backend.is_none() {
             self.status = "No active backend".to_owned();
             return;
         }
         let inst = LoadedInstanceRef::of_modality("RTSTRUCT", rtstruct.clone());
         let ss_sop = rtstruct.sop_uid.clone();
-        let tab_id = self.open_rtstruct_viewer(ui, pi, rtstruct);
+        let Some(tab_id) = self.open_rtstruct_viewer(ui, pi, rtstruct) else {
+            return;
+        };
         self.set_loaded_instances(tab_id, vec![inst]);
         self.set_rt_bundle_display_info(tab_id, None, None, Some(&ss_sop));
     }
@@ -173,7 +175,7 @@ impl DicomBrowserApp {
         rt_image_locations: Arc<crate::model::RtImageLocations>,
         ui: &mut egui::Ui,
     ) {
-        if self.browser_tabs[self.active_browser].backend.is_none() {
+        if self.browser().backend.is_none() {
             self.status = "No active backend".to_owned();
             return;
         }
@@ -188,7 +190,9 @@ impl DicomBrowserApp {
             LoadedInstanceRef::of_modality("RTPLAN", plan.clone()),
         ];
         let plan_sop = plan.sop_uid.clone();
-        let tab_id = self.open_rtstruct_viewer(ui, pi, rtstruct);
+        let Some(tab_id) = self.open_rtstruct_viewer(ui, pi, rtstruct) else {
+            return;
+        };
         self.spawn_rtplan_load(ui, plan, tab_id);
         self.set_loaded_instances(tab_id, instances);
         self.set_rt_bundle_display_info(tab_id, Some(&plan_sop), None, None);
@@ -208,7 +212,7 @@ impl DicomBrowserApp {
             rtstruct,
             rt_image_locations,
         } = request;
-        if self.browser_tabs[self.active_browser].backend.is_none() {
+        if self.browser().backend.is_none() {
             self.status = "No active backend".to_owned();
             return;
         }
@@ -277,11 +281,14 @@ impl DicomBrowserApp {
         let plan_sop_for_lookup = plan.as_ref().map(|p| p.sop_uid.clone());
         let as_primary = !has_rtstruct;
 
-        let tab_id = match rtstruct {
+        let opened = match rtstruct {
             // open_rtstruct_viewer spawns thread 1: RTSTRUCT + CT.
             Some(ss) => self.open_rtstruct_viewer(ui, pi, ss),
             // Dose-only bundle: the dose becomes the primary volume.
             None => self.open_dose_viewer(pi, dose.sop_uid.clone(), !initial_selection.is_empty()),
+        };
+        let Some(tab_id) = opened else {
+            return;
         };
 
         // Thread 2: the initial dose set — in parallel with the
@@ -290,12 +297,7 @@ impl DicomBrowserApp {
         if !initial_selection.is_empty() {
             let tx = self.task_tx.clone();
             let ctx = ui.ctx().clone();
-            let backend = Arc::clone(
-                self.browser_tabs[self.active_browser]
-                    .backend
-                    .as_ref()
-                    .unwrap(),
-            );
+            let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
             let selection = initial_selection;
             // With a structure set its CT loads alongside: hold the
             // dose's pixel conversion until the first image is up.
@@ -350,7 +352,7 @@ impl DicomBrowserApp {
         initial_dose_sop_uid: String,
         ui: &mut egui::Ui,
     ) {
-        if self.browser_tabs[self.active_browser].backend.is_none() {
+        if self.browser().backend.is_none() {
             self.status = "No active backend".to_owned();
             return;
         }
@@ -390,8 +392,11 @@ impl DicomBrowserApp {
                 .map(|r| LoadedInstanceRef::of_modality("SEG", r.into())),
         );
 
-        let (tab_id, opened) =
-            self.open_baseline_viewer(ui, pi, &bundle.label, kos, doses.clone(), initial);
+        let Some((tab_id, opened)) =
+            self.open_baseline_viewer(ui, pi, &bundle.label, kos, doses.clone(), initial)
+        else {
+            return;
+        };
         if !opened {
             return;
         }

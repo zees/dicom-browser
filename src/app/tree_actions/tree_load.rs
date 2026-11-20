@@ -12,31 +12,30 @@ use super::super::types::TaskResult;
 
 impl DicomBrowserApp {
     pub(super) fn load_series(&mut self, pi: usize, si: usize, ctx: &egui::Context) {
-        if self.browser_tabs[self.active_browser].patients[pi].studies[si].load_state
-            == LoadState::Loading
-        {
+        let Some(study) = self.browser().study(pi, si) else {
+            self.tree_node_gone();
+            return;
+        };
+        if study.load_state == LoadState::Loading {
             return; // already in flight
         }
-        let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+        let uid = study.study_instance_uid.clone();
+        let Some(_backend) = self.browser().backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return;
         };
-        self.browser_tabs[self.active_browser].patients[pi].studies[si].load_state =
-            LoadState::Loading;
-        let uid = self.browser_tabs[self.active_browser].patients[pi].studies[si]
-            .study_instance_uid
-            .clone();
-        let browser_id = self.browser_tabs[self.active_browser].id;
-        let query_gen = self.browser_tabs[self.active_browser].query_generation;
+        if let Some(study) = self.browser_mut().study_mut(pi, si) {
+            study.load_state = LoadState::Loading;
+        }
+        let browser_id = self.browser().id;
+        let query_gen = self.browser().query_generation;
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
-        let backend = Arc::clone(
-            self.browser_tabs[self.active_browser]
-                .backend
-                .as_ref()
-                .unwrap(),
-        );
-        let study = StudyKey::of(&self.browser_tabs[self.active_browser].patients, pi, si);
+        let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
+        // Validated at the top of this call.
+        let Some(study) = StudyKey::of(&self.browser().patients, pi, si) else {
+            return;
+        };
         std::thread::spawn(move || {
             let tx_item = tx.clone();
             let ctx_item = ctx.clone();
@@ -60,37 +59,35 @@ impl DicomBrowserApp {
     }
 
     pub(super) fn load_instances(&mut self, pi: usize, si: usize, ri: usize, ctx: &egui::Context) {
-        if self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri].load_state
-            == LoadState::Loading
-        {
+        let (Some(study), Some(series)) = (
+            self.browser().study(pi, si),
+            self.browser().series(pi, si, ri),
+        ) else {
+            self.tree_node_gone();
+            return;
+        };
+        if series.load_state == LoadState::Loading {
             return; // already in flight
         }
-        let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+        let study_uid = study.study_instance_uid.clone();
+        let series_uid = series.series_instance_uid.clone();
+        let modality = series.modality.clone();
+        let Some(_backend) = self.browser().backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return;
         };
-        self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri].load_state =
-            LoadState::Loading;
-        let study_uid = self.browser_tabs[self.active_browser].patients[pi].studies[si]
-            .study_instance_uid
-            .clone();
-        let series_uid = self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri]
-            .series_instance_uid
-            .clone();
-        let modality = self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri]
-            .modality
-            .clone();
-        let browser_id = self.browser_tabs[self.active_browser].id;
-        let query_gen = self.browser_tabs[self.active_browser].query_generation;
+        if let Some(series) = self.browser_mut().series_mut(pi, si, ri) {
+            series.load_state = LoadState::Loading;
+        }
+        let browser_id = self.browser().id;
+        let query_gen = self.browser().query_generation;
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
-        let backend = Arc::clone(
-            self.browser_tabs[self.active_browser]
-                .backend
-                .as_ref()
-                .unwrap(),
-        );
-        let study = StudyKey::of(&self.browser_tabs[self.active_browser].patients, pi, si);
+        let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
+        // Validated at the top of this call.
+        let Some(study) = StudyKey::of(&self.browser().patients, pi, si) else {
+            return;
+        };
         std::thread::spawn(move || {
             let result = backend.query_instances(&study_uid, &series_uid, &modality);
             let _ = tx.send(TaskResult::InstancesLoaded {
@@ -113,31 +110,27 @@ impl DicomBrowserApp {
         ii: usize,
         ctx: &egui::Context,
     ) {
-        let Some(backend) = self.browser_tabs[self.active_browser]
-            .reference_backend
-            .clone()
-        else {
+        let Some(backend) = self.browser().reference_backend.clone() else {
             return;
         };
-        let sop_uid = self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri]
-            .instances[ii]
-            .sop_instance_uid
-            .clone();
+        let Some(instance) = self.browser().instance(pi, si, ri, ii) else {
+            self.tree_node_gone();
+            return;
+        };
+        let sop_uid = instance.sop_instance_uid.clone();
         // Skip if already loading or loaded.
-        if let Some(cached) = self.browser_tabs[self.active_browser]
-            .instance_refs
-            .get(&sop_uid)
+        if let Some(cached) = self.browser().instance_refs.get(&sop_uid)
             && (cached.load_state == RefsLoadState::Loading
                 || cached.load_state == RefsLoadState::Loaded)
         {
             return;
         }
-        self.browser_tabs[self.active_browser]
+        self.browser_mut()
             .instance_refs
             .entry(sop_uid.clone())
             .or_default()
             .load_state = RefsLoadState::Loading;
-        let browser_id = self.browser_tabs[self.active_browser].id;
+        let browser_id = self.browser().id;
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {

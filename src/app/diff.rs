@@ -17,11 +17,11 @@ impl DicomBrowserApp {
         si: usize,
         ri: usize,
         ii: usize,
-    ) -> DiffSelection {
-        let tab = &self.browser_tabs[self.active_browser];
-        let study = &tab.patients[pi].studies[si];
-        let series = &study.series[ri];
-        let instance = &series.instances[ii];
+    ) -> Option<DiffSelection> {
+        let tab = self.browser();
+        let study = tab.study(pi, si)?;
+        let series = tab.series(pi, si, ri)?;
+        let instance = tab.instance(pi, si, ri, ii)?;
         // Include the connection name so cross-backend diff headers show where
         // each side came from.
         let label = match tab.connection.as_ref().and_then(|c| c.name()) {
@@ -31,7 +31,7 @@ impl DicomBrowserApp {
             ),
             None => format!("{} #{}", series.modality, instance.instance_number),
         };
-        DiffSelection {
+        Some(DiffSelection {
             instance: crate::backend::InstanceRef::new(
                 &study.study_instance_uid,
                 &series.series_instance_uid,
@@ -39,7 +39,7 @@ impl DicomBrowserApp {
                 &instance.sop_class_uid,
             ),
             label,
-        }
+        })
     }
 
     /// A remote diff source for a tree instance in the active browser tab,
@@ -51,17 +51,17 @@ impl DicomBrowserApp {
         si: usize,
         ri: usize,
         ii: usize,
-    ) -> DiffSource {
-        DiffSource::Remote {
-            selection: self.make_diff_selection(pi, si, ri, ii),
+    ) -> Option<DiffSource> {
+        Some(DiffSource::Remote {
+            selection: self.make_diff_selection(pi, si, ri, ii)?,
             backend: Arc::clone(
-                self.browser_tabs[self.active_browser]
+                self.browser()
                     .backend
                     .as_ref()
                     .expect("tree instances exist only with a connected backend"),
             ),
             group: self.patient_group(pi),
-        }
+        })
     }
 
     pub(super) fn find_open_diff_source_by_sop_uid(&self, sop_uid: &str) -> Option<DiffSource> {

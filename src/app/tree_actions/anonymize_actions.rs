@@ -19,12 +19,12 @@ impl DicomBrowserApp {
         ii: Option<usize>,
         ui: &mut egui::Ui,
     ) {
-        let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+        let Some(backend) = self.browser().backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return;
         };
         let backend = Arc::clone(backend);
-        let browser_id = self.browser_tabs[self.active_browser].id;
+        let browser_id = self.browser().id;
         let level = match (si, ri, ii) {
             (None, _, _) => ScopeLevel::Patient,
             (Some(_), None, _) => ScopeLevel::Study,

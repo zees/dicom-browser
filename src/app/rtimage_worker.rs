@@ -41,12 +41,9 @@ impl super::DicomBrowserApp {
         images: Vec<BundleRtImage>,
         ctx: &egui::Context,
     ) {
-        let backend = self.bundle_backend(tab_id).or_else(|| {
-            self.browser_tabs[self.active_browser]
-                .backend
-                .as_ref()
-                .map(Arc::clone)
-        });
+        let backend = self
+            .bundle_backend(tab_id)
+            .or_else(|| self.browser().backend.as_ref().map(Arc::clone));
         let Some(backend) = backend else {
             // Each image fails on its own; the bundle stays usable.
             for img in images {

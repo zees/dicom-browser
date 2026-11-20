@@ -49,7 +49,7 @@ impl DicomBrowserApp {
     /// tab, if one is already open from that browser tab.
     pub(in crate::app) fn find_patient_overview_tab(&self, pi: usize) -> Option<usize> {
         let group = self.patient_group(pi);
-        let browser_id = self.browser_tabs[self.active_browser].id;
+        let browser_id = self.browser().id;
         self.instance_tabs
             .iter()
             .position(|t| overview_rt_bundles(t, &group, browser_id).is_some())
@@ -63,7 +63,7 @@ impl DicomBrowserApp {
         pi: usize,
     ) -> Option<&crate::model::RtBundleState> {
         let group = self.patient_group(pi);
-        let browser_id = self.browser_tabs[self.active_browser].id;
+        let browser_id = self.browser().id;
         self.instance_tabs
             .iter()
             .find_map(|t| overview_rt_bundles(t, &group, browser_id).flatten())

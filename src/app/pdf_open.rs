@@ -23,14 +23,18 @@ impl DicomBrowserApp {
         ii: usize,
         ctx: &egui::Context,
     ) {
-        if self.browser_tabs[self.active_browser].backend.is_none() {
+        if self.browser().backend.is_none() {
             self.status = "No active backend".to_owned();
             return;
         }
-        let modality = self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri]
-            .modality
-            .clone();
-        let source = self.make_diff_source(pi, si, ri, ii);
+        let (Some(series), Some(source)) = (
+            self.browser().series(pi, si, ri),
+            self.make_diff_source(pi, si, ri, ii),
+        ) else {
+            self.tree_node_gone();
+            return;
+        };
+        let modality = series.modality.clone();
         self.open_pdf_view(source, modality, ctx);
     }
 
@@ -201,13 +205,18 @@ impl DicomBrowserApp {
         ii: usize,
         ctx: &egui::Context,
     ) {
-        let Some(backend) = self.browser_tabs[self.active_browser].backend.clone() else {
+        let Some(backend) = self.browser().backend.clone() else {
             self.status = "No active backend".to_owned();
             return;
         };
-        let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
-        let series = &study.series[ri];
-        let instance = &series.instances[ii];
+        let (Some(study), Some(series), Some(instance)) = (
+            self.browser().study(pi, si),
+            self.browser().series(pi, si, ri),
+            self.browser().instance(pi, si, ri, ii),
+        ) else {
+            self.tree_node_gone();
+            return;
+        };
         let study_uid = study.study_instance_uid.clone();
         let series_uid = series.series_instance_uid.clone();
         let sop_uid = instance.sop_instance_uid.clone();

@@ -296,7 +296,7 @@ impl DicomBrowserApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 RichText::new(
-                                    self.browser_tabs[self.active_browser]
+                                    self.browser()
                                         .backend
                                         .as_ref()
                                         .map(|b| b.name())

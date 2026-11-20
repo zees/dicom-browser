@@ -256,10 +256,19 @@ impl DicomBrowserApp {
             .unwrap_or_default()
     }
 
+    /// The browser tab in front (plan-77 phase 3).
+    pub(in crate::app) fn browser(&self) -> &BrowserTab {
+        &self.browser_tabs[self.active_browser]
+    }
+
+    pub(in crate::app) fn browser_mut(&mut self) -> &mut BrowserTab {
+        &mut self.browser_tabs[self.active_browser]
+    }
+
     /// The patient group for a tree patient in the active browser tab. Every
     /// viewer tab opened from the tree is filed under it.
     pub(in crate::app) fn patient_group(&self, pi: usize) -> TabGroup {
-        match self.browser_tabs[self.active_browser].patients.get(pi) {
+        match self.browser().patients.get(pi) {
             Some(p) => TabGroup::of(PatientTag::from_patient(p)),
             None => TabGroup::Unresolved,
         }

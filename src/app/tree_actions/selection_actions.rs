@@ -25,13 +25,16 @@ impl DicomBrowserApp {
         ri: Option<usize>,
         ui: &mut egui::Ui,
     ) {
-        let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+        let Some(backend) = self.browser().backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return;
         };
         let backend = Arc::clone(backend);
-        let browser_id = self.browser_tabs[self.active_browser].id;
-        let seeded = self.seed_scope(pi, si, ri, None, "Select", SCOPE_TREE_SALT);
+        let browser_id = self.browser().id;
+        let Some(seeded) = self.seed_scope(pi, si, ri, None, "Select", SCOPE_TREE_SALT) else {
+            self.tree_node_gone();
+            return;
+        };
         let (cancel, rx) = spawn_scope_fetch(
             Arc::clone(&backend),
             seeded.scope,
@@ -60,7 +63,7 @@ impl DicomBrowserApp {
     /// checked (plan-67 §7). Like search results, the tree is copied out of
     /// the browser model as UIDs, with nothing left to query.
     pub(super) fn handle_open_multi_selection(&mut self) {
-        let tab = &self.browser_tabs[self.active_browser];
+        let tab = self.browser();
         let Some(backend) = tab.backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return;
@@ -72,7 +75,11 @@ impl DicomBrowserApp {
         let backend = Arc::clone(backend);
         let browser_id = tab.id;
         let tree = picked_tree(&tab.patients, pi, &picks, SCOPE_TREE_SALT);
-        let (_, patient_label) = scope_labels(&tab.patients[pi], None, None, None, "");
+        let Some(patient) = tab.patient(pi) else {
+            self.tree_node_gone();
+            return;
+        };
+        let (_, patient_label) = scope_labels(patient, None, None, None, "");
         let n = picks.len();
         let viewer =
             SelectionTab::picked(format!("{n} picked instance(s) of {patient_label}"), tree);

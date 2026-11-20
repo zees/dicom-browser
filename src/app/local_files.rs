@@ -387,7 +387,7 @@ impl DicomBrowserApp {
         // blank.
         if let [path] = dropped_paths.as_slice()
             && path.is_dir()
-            && self.browser_tabs[self.active_browser].backend.is_some()
+            && self.browser().backend.is_some()
         {
             self.new_browser_tab();
         }

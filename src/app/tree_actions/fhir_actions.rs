@@ -6,7 +6,7 @@ impl DicomBrowserApp {
     /// Used both to gate the "Create Notification" menu item and to resolve the
     /// target server for the created subscription.
     pub(in crate::app) fn active_fhir_config(&self) -> Option<crate::config::FhirConfig> {
-        let tab = &self.browser_tabs[self.active_browser];
+        let tab = self.browser();
         // Only when a backend is actually connected.
         tab.backend.as_ref()?;
         match tab.connection.as_ref() {
@@ -25,7 +25,7 @@ impl DicomBrowserApp {
             self.status = "Create Notification requires an active FHIR connection.".to_owned();
             return;
         };
-        let Some(patient) = self.browser_tabs[self.active_browser].patients.get(pi) else {
+        let Some(patient) = self.browser().patients.get(pi) else {
             return;
         };
 
@@ -113,7 +113,8 @@ impl DicomBrowserApp {
 
         // Preferred path: the raw ImagingStudy is already cached in the backend
         // from when the study tree was populated. Open the tab fully loaded.
-        if let Some(resource) = self.browser_tabs[self.active_browser]
+        if let Some(resource) = self
+            .browser()
             .backend
             .as_ref()
             .and_then(|b| b.fhir_imaging_study(&study_uid))
@@ -206,7 +207,8 @@ fn extract_imaging_study(
 
 impl DicomBrowserApp {
     pub(super) fn view_imaging_study(&mut self, pi: usize, si: usize, ctx: &egui::Context) {
-        if let Some(uid) = self.browser_tabs[self.active_browser]
+        if let Some(uid) = self
+            .browser()
             .patients
             .get(pi)
             .and_then(|p| p.studies.get(si))

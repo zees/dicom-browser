@@ -56,16 +56,24 @@ impl DicomBrowserApp {
         si: usize,
         ri: usize,
         ii: usize,
-    ) -> crate::backend::InstanceRef {
-        let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
-        let series = &study.series[ri];
-        let instance = &series.instances[ii];
-        crate::backend::InstanceRef::new(
+    ) -> Option<crate::backend::InstanceRef> {
+        let tab = self.browser();
+        let study = tab.study(pi, si)?;
+        let series = tab.series(pi, si, ri)?;
+        let instance = tab.instance(pi, si, ri, ii)?;
+        Some(crate::backend::InstanceRef::new(
             &study.study_instance_uid,
             &series.series_instance_uid,
             &instance.sop_instance_uid,
             &instance.sop_class_uid,
-        )
+        ))
+    }
+
+    /// A tree action named a node that is no longer there: the tree was
+    /// re-queried or reloaded between the click and now. The action is
+    /// dropped, as when no backend is connected.
+    pub(in crate::app) fn tree_node_gone(&mut self) {
+        self.status = "That item is no longer in the tree — it was refreshed.".to_owned();
     }
 
     /// Process all tree actions produced by `tree_view::show_tree` in a single frame.
@@ -82,7 +90,10 @@ impl DicomBrowserApp {
                     self.open_remote_pdf_externally(pi, si, ri, ii, ui.ctx());
                 }
                 TreeAction::SelectDiffBase(pi, si, ri, ii) => {
-                    let base = self.make_diff_source(pi, si, ri, ii);
+                    let Some(base) = self.make_diff_source(pi, si, ri, ii) else {
+                        self.tree_node_gone();
+                        continue;
+                    };
                     self.status = format!("Diff file A selected: {}", base.label());
                     self.diff_base = Some(base);
                 }
@@ -91,11 +102,17 @@ impl DicomBrowserApp {
                         self.status = "No diff file A selected yet. Right-click an instance and choose 'Set as Diff File A'.".to_owned();
                         continue;
                     };
-                    let right = self.make_diff_source(pi, si, ri, ii);
+                    let Some(right) = self.make_diff_source(pi, si, ri, ii) else {
+                        self.tree_node_gone();
+                        continue;
+                    };
                     self.open_diff_between(base, right, ui.ctx());
                 }
                 TreeAction::CompareWithOpenFile(pi, si, ri, ii, open_sop_uid) => {
-                    let right = self.make_diff_source(pi, si, ri, ii);
+                    let Some(right) = self.make_diff_source(pi, si, ri, ii) else {
+                        self.tree_node_gone();
+                        continue;
+                    };
 
                     if let Some(left) = self.find_open_diff_source_by_sop_uid(&open_sop_uid) {
                         self.open_diff_between(left, right, ui.ctx());
@@ -262,22 +279,21 @@ impl DicomBrowserApp {
         ri: Option<usize>,
         ii: Option<usize>,
     ) {
-        self.browser_tabs[self.active_browser].search.active = true;
+        self.browser_mut().search.active = true;
         // Move keyboard focus into the search field so the user can
         // start typing immediately once the panel opens.
-        self.browser_tabs[self.active_browser].search.focus_request = true;
+        self.browser_mut().search.focus_request = true;
         // Select the node the search was opened on so both the displayed
         // attributes and the search scope (derived from the selection at
         // search time) reflect it.
-        self.browser_tabs[self.active_browser].selection = TreeSelection {
+        self.browser_mut().selection = TreeSelection {
             patient_idx: Some(pi),
             study_idx: si,
             series_idx: ri,
             instance_idx: ii,
         };
         self.show_structure_view = true;
-        self.browser_tabs[self.active_browser].structure_view_content =
-            StructureViewContent::QueryAttributes;
+        self.browser_mut().structure_view_content = StructureViewContent::QueryAttributes;
     }
 
     pub(super) fn open_trans_move(
@@ -288,7 +304,7 @@ impl DicomBrowserApp {
         ii: Option<usize>,
     ) {
         if let Some(spec) = self.build_trans_move_spec(pi, si, ri, ii) {
-            let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+            let Some(backend) = self.browser().backend.as_ref() else {
                 self.status = "No active backend to move from.".to_owned();
                 return;
             };

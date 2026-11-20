@@ -476,7 +476,7 @@ impl DicomBrowserApp {
         // A restored bundle tab lists its registered image sets once the
         // patient's overview, opened from this browser tab, has read them.
         if matches!(recipe.kind, TabKind::Rtstruct | TabKind::RtDose) {
-            let browser_id = self.browser_tabs[self.active_browser].id;
+            let browser_id = self.browser().id;
             self.attach_bundle_image_sets(tab_id, browser_id);
         }
         Some(tab_id)
@@ -671,9 +671,7 @@ impl DicomBrowserApp {
         label: &str,
         ctx: &egui::Context,
     ) -> TabId {
-        let reference_backend = self.browser_tabs[self.active_browser]
-            .reference_backend
-            .clone();
+        let reference_backend = self.browser().reference_backend.clone();
         let key = format!("KOS:{}", kos.sop_uid);
         let (tab_id, tx, ctx) = self.push_mpr_shell(key, label, ctx);
         std::thread::spawn(move || {

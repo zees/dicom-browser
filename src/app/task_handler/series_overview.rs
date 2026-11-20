@@ -149,12 +149,16 @@ impl DicomBrowserApp {
         else {
             return; // tree rebuilt under us
         };
-        if tab.patients[pi].studies[si].load_state != LoadState::NotLoaded {
+        let n = series.len();
+        let Some(study) = tab.study_mut(pi, si) else {
+            return;
+        };
+        if study.load_state != LoadState::NotLoaded {
             return;
         }
-        tab.tree_state.series_open[pi][si] = vec![false; series.len()];
-        tab.patients[pi].studies[si].series = series;
-        tab.patients[pi].studies[si].load_state = LoadState::Loaded;
+        study.series = series;
+        study.load_state = LoadState::Loaded;
+        tab.tree_state.series_open[pi][si] = vec![false; n];
     }
 
     pub(super) fn on_series_overview_query_done(

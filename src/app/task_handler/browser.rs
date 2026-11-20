@@ -812,7 +812,11 @@ impl DicomBrowserApp {
                 tab.read_during_scan.remove(&uid); // no longer in the tree
                 continue;
             };
-            let study = &tab.patients[pi].studies[si];
+            // Field-level, not `tab.study()`: `read_during_scan` is mutated
+            // below while the study is still borrowed.
+            let Some(study) = tab.patients.get(pi).and_then(|p| p.studies.get(si)) else {
+                continue;
+            };
             let busy = study.load_state == crate::backend::LoadState::Loading
                 || study
                     .series
@@ -831,7 +835,9 @@ impl DicomBrowserApp {
                 .filter(|s| s.load_state == crate::backend::LoadState::Loaded)
                 .map(|s| s.series_instance_uid.clone())
                 .collect();
-            jobs.push((StudyKey::of(&tab.patients, pi, si), loaded_series));
+            if let Some(key) = StudyKey::of(&tab.patients, pi, si) {
+                jobs.push((key, loaded_series));
+            }
         }
         if jobs.is_empty() {
             return;
@@ -1047,9 +1053,12 @@ impl DicomBrowserApp {
             return;
         };
         let tab = &mut self.browser_tabs[bi];
-        tab.patients[pi].studies[si].series.push(series);
+        let Some(study) = tab.study_mut(pi, si) else {
+            return;
+        };
+        study.series.push(series);
+        let loaded = study.series.len();
         tab.tree_state.series_open[pi][si].push(false);
-        let loaded = tab.patients[pi].studies[si].series.len();
         self.status = format!("{}Loading series... ({loaded})", self.tab_status_prefix(bi));
     }
 
@@ -1079,15 +1088,18 @@ impl DicomBrowserApp {
         };
         match result {
             Ok(()) => {
-                let n = self.browser_tabs[bi].patients[pi].studies[si].series.len();
-                self.browser_tabs[bi].patients[pi].studies[si].load_state =
-                    crate::backend::LoadState::Loaded;
+                let Some(study) = self.browser_tabs[bi].study_mut(pi, si) else {
+                    return;
+                };
+                study.load_state = crate::backend::LoadState::Loaded;
+                let n = study.series.len();
                 self.status = format!("{}{}", self.tab_status_prefix(bi), series_load_report(n));
                 self.try_progress_pending_navigation(bi, ui.ctx());
             }
             Err(e) => {
-                self.browser_tabs[bi].patients[pi].studies[si].load_state =
-                    crate::backend::LoadState::Error(e.to_string());
+                if let Some(study) = self.browser_tabs[bi].study_mut(pi, si) {
+                    study.load_state = crate::backend::LoadState::Error(e.to_string());
+                }
                 let msg = e.to_string();
                 if bi != self.active_browser || !self.try_open_tls_prompt_for_current_error(&msg) {
                     self.status =
@@ -1131,7 +1143,9 @@ impl DicomBrowserApp {
         match result {
             Ok(mut instances) => {
                 let n = instances.len();
-                let series = &mut self.browser_tabs[bi].patients[pi].studies[si].series[ri];
+                let Some(series) = self.browser_tabs[bi].series_mut(pi, si, ri) else {
+                    return;
+                };
                 crate::backend::sort_instances(&mut instances, &series.modality);
                 series.instances = instances;
                 series.load_state = crate::backend::LoadState::Loaded;
@@ -1173,8 +1187,9 @@ impl DicomBrowserApp {
                         }
                     }
                 } else {
-                    self.browser_tabs[bi].patients[pi].studies[si].series[ri].load_state =
-                        crate::backend::LoadState::Error(e.to_string());
+                    if let Some(series) = self.browser_tabs[bi].series_mut(pi, si, ri) {
+                        series.load_state = crate::backend::LoadState::Error(e.to_string());
+                    }
                     let msg = e.to_string();
                     if bi != self.active_browser
                         || !self.try_open_tls_prompt_for_current_error(&msg)
@@ -1290,7 +1305,10 @@ fn restore_mark_ancestors(tab: &mut crate::app::browser_tab::BrowserTab, study: 
     let Some((pi, si)) = study.resolve(&tab.patients) else {
         return;
     };
-    let any_marked = tab.patients[pi].studies[si]
+    let Some(node) = tab.patients.get(pi).and_then(|p| p.studies.get(si)) else {
+        return;
+    };
+    let any_marked = node
         .series
         .iter()
         .any(|s| tab.changed_series.contains(&s.series_instance_uid));

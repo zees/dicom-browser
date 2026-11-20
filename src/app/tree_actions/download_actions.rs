@@ -22,7 +22,7 @@ impl DicomBrowserApp {
         ii: Option<usize>,
         ctx: &egui::Context,
     ) {
-        let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+        let Some(backend) = self.browser().backend.as_ref() else {
             self.status = "No active backend to download from.".to_owned();
             return;
         };

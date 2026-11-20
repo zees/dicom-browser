@@ -125,7 +125,10 @@ impl DicomBrowserApp {
             return;
         };
         let study_uid = study.study_instance_uid.clone();
-        let patient_id = self.browser_tabs[bi].patients[pi].patient_id.clone();
+        let Some(patient) = self.browser_tabs[bi].patient(pi) else {
+            return;
+        };
+        let patient_id = patient.patient_id.clone();
         self.start_scoped_reload(bi, patient_id, Some(study_uid), ctx);
     }
 

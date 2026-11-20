@@ -77,6 +77,15 @@ impl DicomBrowserApp {
         let scope_si = self.browser_tabs[tab_idx].search.scope_si;
         let scope_ri = self.browser_tabs[tab_idx].search.scope_ri;
         let scope_ii = self.browser_tabs[tab_idx].search.scope_ii;
+        let Some(patient) = self.browser_tabs[tab_idx]
+            .has_node(pi, scope_si, scope_ri, scope_ii)
+            .then(|| self.browser_tabs[tab_idx].patient(pi))
+            .flatten()
+        else {
+            self.browser_tabs[tab_idx].search.running = false;
+            self.status = "The search scope is no longer in the tree.".to_owned();
+            return;
+        };
 
         // Instance-level scope: instance already in tree, no C-FIND needed.
         if scope_ii.is_some() {
@@ -90,25 +99,23 @@ impl DicomBrowserApp {
 
         if let (Some(si), Some(ri)) = (scope_si, scope_ri) {
             // Series-level scope.
-            if self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri].load_state
-                != LoadState::Loaded
-                && self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri].load_state
-                    != LoadState::Loading
-            {
+            let state = &patient.studies[si].series[ri].load_state;
+            if *state != LoadState::Loaded && *state != LoadState::Loading {
                 needs_load.push((si, ri));
             }
         } else {
             // Study-level or patient-level scope: iterate all visible series.
             let si_range: Vec<usize> = match scope_si {
                 Some(si) => vec![si],
-                None => (0..self.browser_tabs[tab_idx].patients[pi].studies.len()).collect(),
+                None => (0..patient.studies.len()).collect(),
             };
+            let mut series_loads = Vec::new();
             for si in si_range {
-                match self.browser_tabs[tab_idx].patients[pi].studies[si].load_state {
+                let study = &patient.studies[si];
+                match study.load_state {
                     LoadState::Loaded => {
-                        let study = &self.browser_tabs[tab_idx].patients[pi].studies[si];
-                        for ri in 0..study.series.len() {
-                            let state = &study.series[ri].load_state;
+                        for (ri, series) in study.series.iter().enumerate() {
+                            let state = &series.load_state;
                             if *state != LoadState::Loaded && *state != LoadState::Loading {
                                 needs_load.push((si, ri));
                             }
@@ -122,10 +129,11 @@ impl DicomBrowserApp {
                     // the user never expanded): load it as part of the search.
                     // The instance-level queries follow in
                     // `on_search_series_loaded` once the list arrives.
-                    LoadState::NotLoaded | LoadState::Error(_) => {
-                        self.spawn_search_series_load(tab_idx, pi, si, ctx);
-                    }
+                    LoadState::NotLoaded | LoadState::Error(_) => series_loads.push(si),
                 }
+            }
+            for si in series_loads {
+                self.spawn_search_series_load(tab_idx, pi, si, ctx);
             }
         }
 
@@ -154,21 +162,22 @@ impl DicomBrowserApp {
         si: usize,
         ctx: &egui::Context,
     ) {
+        let Some(study) = StudyKey::of(&self.browser_tabs[tab_idx].patients, pi, si) else {
+            return;
+        };
+        let Some(node) = self.browser_tabs[tab_idx].study_mut(pi, si) else {
+            return;
+        };
+        node.load_state = LoadState::Loading;
+        node.series.clear();
+        let uid = node.study_instance_uid.clone();
         self.browser_tabs[tab_idx].search.pending_series += 1;
-        self.browser_tabs[tab_idx].patients[pi].studies[si].load_state = LoadState::Loading;
-        self.browser_tabs[tab_idx].patients[pi].studies[si]
-            .series
-            .clear();
         self.browser_tabs[tab_idx].tree_state.series_open[pi][si].clear();
-        let uid = self.browser_tabs[tab_idx].patients[pi].studies[si]
-            .study_instance_uid
-            .clone();
         let browser_id = self.browser_tabs[tab_idx].id;
         let query_gen = self.browser_tabs[tab_idx].query_generation;
         let tx = self.task_tx.clone();
         let ctx_clone = ctx.clone();
         let backend = Arc::clone(self.browser_tabs[tab_idx].backend.as_ref().unwrap());
-        let study = StudyKey::of(&self.browser_tabs[tab_idx].patients, pi, si);
         std::thread::spawn(move || {
             let tx_item = tx.clone();
             let ctx_item = ctx_clone.clone();
@@ -200,23 +209,24 @@ impl DicomBrowserApp {
         generation: u64,
         ctx: &egui::Context,
     ) {
-        self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri].load_state =
-            LoadState::Loading;
-        let study_uid = self.browser_tabs[tab_idx].patients[pi].studies[si]
-            .study_instance_uid
-            .clone();
-        let series_uid = self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri]
-            .series_instance_uid
-            .clone();
-        let modality = self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri]
-            .modality
-            .clone();
+        let Some(study) = StudyKey::of(&self.browser_tabs[tab_idx].patients, pi, si) else {
+            return;
+        };
+        let Some(node) = self.browser_tabs[tab_idx].study_mut(pi, si) else {
+            return;
+        };
+        let study_uid = node.study_instance_uid.clone();
+        let Some(series) = node.series.get_mut(ri) else {
+            return;
+        };
+        series.load_state = LoadState::Loading;
+        let series_uid = series.series_instance_uid.clone();
+        let modality = series.modality.clone();
         let browser_id = self.browser_tabs[tab_idx].id;
         let query_gen = self.browser_tabs[tab_idx].query_generation;
         let tx = self.task_tx.clone();
         let ctx_clone = ctx.clone();
         let backend = Arc::clone(self.browser_tabs[tab_idx].backend.as_ref().unwrap());
-        let study = StudyKey::of(&self.browser_tabs[tab_idx].patients, pi, si);
         std::thread::spawn(move || {
             let result = backend.query_instances(&study_uid, &series_uid, &modality);
             let _ = tx.send(TaskResult::InstancesLoaded {
@@ -259,13 +269,12 @@ impl DicomBrowserApp {
 
         let generation = self.browser_tabs[tab_idx].search.generation;
         let mut needs_load: Vec<usize> = Vec::new();
-        for ri in 0..self.browser_tabs[tab_idx].patients[pi].studies[si]
-            .series
-            .len()
-        {
-            let state = &self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri].load_state;
-            if *state != LoadState::Loaded && *state != LoadState::Loading {
-                needs_load.push(ri);
+        if let Some(study) = self.browser_tabs[tab_idx].study(pi, si) {
+            for (ri, series) in study.series.iter().enumerate() {
+                let state = &series.load_state;
+                if *state != LoadState::Loaded && *state != LoadState::Loading {
+                    needs_load.push(ri);
+                }
             }
         }
         self.browser_tabs[tab_idx].search.pending += needs_load.len();
@@ -312,18 +321,13 @@ impl DicomBrowserApp {
         }
         // The scope is positional; if the tree shrank under it, there is
         // nothing trustworthy to mark.
-        let scope_valid = tab.patients.get(tab.search.scope_pi).is_some_and(|p| {
-            tab.search.scope_si.is_none_or(|si| {
-                p.studies.get(si).is_some_and(|st| {
-                    tab.search.scope_ri.is_none_or(|ri| {
-                        st.series.get(ri).is_some_and(|se| {
-                            tab.search.scope_ii.is_none_or(|ii| ii < se.instances.len())
-                        })
-                    })
-                })
-            })
-        });
-        if !scope_valid {
+        let (pi, si, ri, ii) = (
+            tab.search.scope_pi,
+            tab.search.scope_si,
+            tab.search.scope_ri,
+            tab.search.scope_ii,
+        );
+        if !tab.has_node(pi, si, ri, ii) {
             return;
         }
 
@@ -367,17 +371,22 @@ impl DicomBrowserApp {
 
         // Patient-level attributes only live on the patient node for backends
         // that don't repeat them in every study response (e.g. filesystem).
-        if hit((pi, None, None, None), &tab.patients[pi].attributes) {
+        // Checked above with `has_node`; the positions below stay inside it.
+        // Field-level: `hit` holds `search_marks` mutably.
+        let Some(patient) = tab.patients.get(pi) else {
+            return;
+        };
+        if hit((pi, None, None, None), &patient.attributes) {
             patient_hits.insert(pi);
         }
 
         let si_range: Vec<usize> = match scope_si {
             Some(si) => vec![si],
-            None => (0..tab.patients[pi].studies.len()).collect(),
+            None => (0..patient.studies.len()).collect(),
         };
 
         for si in si_range {
-            let study = &tab.patients[pi].studies[si];
+            let study = &patient.studies[si];
             let mut study_hit = hit((pi, Some(si), None, None), &study.attributes);
 
             let ri_range: Vec<usize> = match (scope_si, scope_ri) {
@@ -386,7 +395,7 @@ impl DicomBrowserApp {
             };
 
             for ri in ri_range {
-                let series = &tab.patients[pi].studies[si].series[ri];
+                let series = &study.series[ri];
                 let mut series_hit = hit((pi, Some(si), Some(ri), None), &series.attributes);
 
                 let ii_range: Vec<usize> = match (scope_si, scope_ri, scope_ii) {

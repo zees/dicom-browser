@@ -23,15 +23,19 @@ impl DicomBrowserApp {
         ri: Option<usize>,
         ii: Option<usize>,
     ) -> Option<TransMoveSpec> {
-        let backend = self.browser_tabs[self.active_browser].backend.as_ref()?;
+        let backend = self.browser().backend.as_ref()?;
+        // Checked once for the whole scope: the indexing below stays in it.
+        if !self.browser().has_node(pi, si, ri, ii) {
+            return None;
+        }
         let source_label = format!(
             "{} — {}",
             backend.name(),
-            self.build_scope_label(pi, si, ri, ii)
+            self.build_scope_label(pi, si, ri, ii)?
         );
 
-        let tab = &self.browser_tabs[self.active_browser];
-        let patient = &tab.patients[pi];
+        let tab = self.browser();
+        let patient = tab.patient(pi)?;
         // A node selects everything below it (`All`, carrying what is already
         // loaded); only an instance node is a proper subset of its series.
         let studies = match (si, ri, ii) {
@@ -75,34 +79,30 @@ impl DicomBrowserApp {
         si: Option<usize>,
         ri: Option<usize>,
         ii: Option<usize>,
-    ) -> String {
-        let patient = &self.browser_tabs[self.active_browser].patients[pi];
-        match (si, ri, ii) {
+    ) -> Option<String> {
+        let tab = self.browser();
+        Some(match (si, ri, ii) {
             (Some(si), Some(ri), Some(ii)) => {
-                let inst = &patient.studies[si].series[ri].instances[ii];
+                let inst = tab.instance(pi, si, ri, ii)?;
                 format!("Instance #{}", inst.instance_number)
             }
             (Some(si), Some(ri), None) => {
-                let s = &patient.studies[si].series[ri];
+                let s = tab.series(pi, si, ri)?;
                 format!("[{}] {}", s.modality, s.series_description)
             }
             (Some(si), None, _) => {
-                let study = &patient.studies[si];
+                let study = tab.study(pi, si)?;
                 format!("Study {}", study.study_date)
             }
-            _ => format!("Patient {}", patient.patient_name),
-        }
+            _ => format!("Patient {}", tab.patient(pi)?.patient_name),
+        })
     }
 
     pub(super) fn build_trans_move_spec_for_selection(
         &self,
         selection: &DiffSelection,
     ) -> Option<TransMoveSpec> {
-        for (pi, patient) in self.browser_tabs[self.active_browser]
-            .patients
-            .iter()
-            .enumerate()
-        {
+        for (pi, patient) in self.browser().patients.iter().enumerate() {
             for (si, study) in patient.studies.iter().enumerate() {
                 if study.study_instance_uid != selection.instance.study_uid {
                     continue;

@@ -354,7 +354,7 @@ impl DicomBrowserApp {
                 group,
                 ..
             } => {
-                if self.browser_tabs[self.active_browser].backend.is_none() {
+                if self.browser().backend.is_none() {
                     self.status = "No active backend".to_owned();
                     return;
                 }
@@ -489,7 +489,7 @@ impl DicomBrowserApp {
         inst: crate::ui::mpr_viewer::LoadedInstanceRef,
         ctx: &egui::Context,
     ) {
-        if self.browser_tabs[self.active_browser].backend.is_none() {
+        if self.browser().backend.is_none() {
             self.status = "No active backend".to_owned();
             return;
         }
@@ -529,12 +529,7 @@ impl DicomBrowserApp {
                         instance: inst.instance.clone(),
                         label: diff_label,
                     },
-                    backend: std::sync::Arc::clone(
-                        self.browser_tabs[self.active_browser]
-                            .backend
-                            .as_ref()
-                            .unwrap(),
-                    ),
+                    backend: std::sync::Arc::clone(self.browser().backend.as_ref().unwrap()),
                     group,
                 },
                 specialized_view: super::super::types::SpecializedViewAction::for_instance(
@@ -550,13 +545,8 @@ impl DicomBrowserApp {
         self.show_viewer = true;
         let tx = self.task_tx.clone();
         let ctx2 = ctx.clone();
-        let backend = std::sync::Arc::clone(
-            self.browser_tabs[self.active_browser]
-                .backend
-                .as_ref()
-                .unwrap(),
-        );
-        let edit_store = self.browser_tabs[self.active_browser].edit_backend.clone();
+        let backend = std::sync::Arc::clone(self.browser().backend.as_ref().unwrap());
+        let edit_store = self.browser().edit_backend.clone();
         let series_desc = inst.modality.clone();
         std::thread::spawn(move || {
             let (result, raw) =
@@ -581,11 +571,7 @@ impl DicomBrowserApp {
         indices: Vec<usize>,
         ctx: &egui::Context,
     ) {
-        let Some(backend) = self.browser_tabs[self.active_browser]
-            .backend
-            .as_ref()
-            .map(std::sync::Arc::clone)
-        else {
+        let Some(backend) = self.browser().backend.as_ref().map(std::sync::Arc::clone) else {
             self.status = "No active backend".to_owned();
             return;
         };
@@ -660,16 +646,28 @@ impl DicomBrowserApp {
             .map(|t| parse_tag_string(&t.tag))
             .collect();
         let scope_req = match request.scope {
-            ExtractionScope::Study { pi, si } => ScopeRequest::Study {
-                study_uid: self.browser_tabs[self.active_browser].patients[pi].studies[si]
-                    .study_instance_uid
-                    .clone(),
-            },
+            // The extraction tab kept these positions since it opened: the
+            // tree may have been refreshed since.
+            ExtractionScope::Study { pi, si } => {
+                let Some(study) = self.browser().study(pi, si) else {
+                    self.tree_node_gone();
+                    return;
+                };
+                ScopeRequest::Study {
+                    study_uid: study.study_instance_uid.clone(),
+                }
+            }
             ExtractionScope::Series { pi, si, ri } => {
-                let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
+                let (Some(study), Some(series)) = (
+                    self.browser().study(pi, si),
+                    self.browser().series(pi, si, ri),
+                ) else {
+                    self.tree_node_gone();
+                    return;
+                };
                 ScopeRequest::Series {
                     study_uid: study.study_instance_uid.clone(),
-                    series_uid: study.series[ri].series_instance_uid.clone(),
+                    series_uid: series.series_instance_uid.clone(),
                 }
             }
         };

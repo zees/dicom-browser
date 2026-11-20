@@ -315,7 +315,7 @@ Updated as phases land.
 | Longest function (lines) | 1,245 | < 450 — dispatchers ≤ 185 after phase 2 |
 | Functions > 300 lines | 19 | < 10 |
 | `allow(clippy::too_many_arguments)` | 74 (72 at phase-0 commit) | < 40 — 54 after phase 1 |
-| `browser_tabs[self.active_browser]` | 186 | < 10 |
+| `browser_tabs[self.active_browser]` | 186 | < 10 — 4 after phase 3 |
 | `fn prim_str` definitions | 17 | 1 |
 | Local `TAG_*` constants | 820 | < 60 |
 | `ui → app` references | 13 | 0 |
@@ -351,6 +351,24 @@ Updated as phases land.
   inner loops, in `NavigateToSop`, use `break 'outer`). Dispatchers after:
   `handle_tree_actions` 185 lines, `handle_tab_actions` 127, `ui` 28 — the
   first two are the `match` alone.
+
+- **Phase 3.** `browser()` / `browser_mut()` on the app; `patient`, `study`,
+  `series`, `instance` (+ `_mut` for the first three — nothing needed
+  `instance_mut`) and `has_node(pi, si?, ri?, ii?)` on `BrowserTab`.
+  `browser_tabs[self.active_browser]` is left in the two accessor bodies and
+  two split-borrow sites in `shell/tab_actions.rs` (a backend borrowed while
+  `self` is mutated). A stale position sets the status line
+  (`tree_node_gone`) and drops the action; for it the MPR openers return
+  `Option<TabId>`, and `make_diff_source`, `seed_scope`,
+  `build_scope_label`, `StudyKey::of` return `Option`. Scope actions
+  (locator, delete, trans-move, seed, search) check the whole scope once with
+  `has_node` and then index inside it. `.patients[pi]` remains only in
+  `tree_update.rs` (15×): that is the tree's own merge code iterating its own
+  positions within one call, like the accessors themselves.
+  Found on the way, for phase 5: the Extract Data tab
+  (`ExtractionScope { pi, si, ri }`) and the running search
+  (`search.scope_pi/si/ri/ii`) hold positions across frames. Both are now
+  guarded (`tree_node_gone` / `has_node`), not yet re-keyed by UID.
 
 ## 8. Not planned: workspace crates
 

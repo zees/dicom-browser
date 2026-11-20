@@ -519,7 +519,7 @@ impl DicomBrowserApp {
 
     /// The global address bar always shows the active tab's connection.
     fn sync_address_bar_to_active_tab(&mut self) {
-        let addr = self.browser_tabs[self.active_browser].address.clone();
+        let addr = self.browser().address.clone();
         self.address_bar.current = addr.clone();
         self.address_bar.editing = addr;
         self.address_bar.search.clear();
@@ -1085,11 +1085,16 @@ impl DicomBrowserApp {
         self.browser_tabs[tab_idx].tree_state.patients_open[pi] = true;
         self.browser_tabs[tab_idx].tree_state.studies_open[pi][si] = true;
 
-        if self.browser_tabs[tab_idx].patients[pi].studies[si].load_state == LoadState::NotLoaded {
-            let uid = self.browser_tabs[tab_idx].patients[pi].studies[si]
-                .study_instance_uid
-                .clone();
-            self.browser_tabs[tab_idx].patients[pi].studies[si].load_state = LoadState::Loading;
+        // `(pi, si)` was found just above, in this same call.
+        let Some(study_key) = StudyKey::of(&self.browser_tabs[tab_idx].patients, pi, si) else {
+            return;
+        };
+        let Some(study) = self.browser_tabs[tab_idx].study_mut(pi, si) else {
+            return;
+        };
+        if study.load_state == LoadState::NotLoaded {
+            let uid = study.study_instance_uid.clone();
+            study.load_state = LoadState::Loading;
             let browser_id = self.browser_tabs[tab_idx].id;
             let query_gen = self.browser_tabs[tab_idx].query_generation;
             let tx = self.task_tx.clone();
@@ -1100,7 +1105,7 @@ impl DicomBrowserApp {
                     .expect("backend should exist"),
             );
             let ctx = ctx.clone();
-            let study = StudyKey::of(&self.browser_tabs[tab_idx].patients, pi, si);
+            let study = study_key;
             std::thread::spawn(move || {
                 let tx_item = tx.clone();
                 let ctx_item = ctx.clone();
@@ -1124,7 +1129,7 @@ impl DicomBrowserApp {
             return;
         }
 
-        if self.browser_tabs[tab_idx].patients[pi].studies[si].load_state == LoadState::Loading {
+        if study.load_state == LoadState::Loading {
             return;
         }
 
@@ -1134,7 +1139,7 @@ impl DicomBrowserApp {
             return;
         };
 
-        let Some(ri) = self.browser_tabs[tab_idx].patients[pi].studies[si]
+        let Some(ri) = study
             .series
             .iter()
             .position(|series| series.series_instance_uid == target_series_uid)
@@ -1147,20 +1152,18 @@ impl DicomBrowserApp {
         self.browser_tabs[tab_idx].selection.series_idx = Some(ri);
         self.browser_tabs[tab_idx].tree_state.series_open[pi][si][ri] = true;
 
-        if self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri].load_state
-            == LoadState::NotLoaded
-        {
-            let study_uid = self.browser_tabs[tab_idx].patients[pi].studies[si]
-                .study_instance_uid
-                .clone();
-            let series_uid = self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri]
-                .series_instance_uid
-                .clone();
-            let modality = self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri]
-                .modality
-                .clone();
-            self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri].load_state =
-                LoadState::Loading;
+        let Some(study) = self.browser_tabs[tab_idx].study_mut(pi, si) else {
+            return;
+        };
+        let study_uid = study.study_instance_uid.clone();
+        // `ri` is a position in this same study, taken just above.
+        let Some(series) = study.series.get_mut(ri) else {
+            return;
+        };
+        if series.load_state == LoadState::NotLoaded {
+            let series_uid = series.series_instance_uid.clone();
+            let modality = series.modality.clone();
+            series.load_state = LoadState::Loading;
             let browser_id = self.browser_tabs[tab_idx].id;
             let query_gen = self.browser_tabs[tab_idx].query_generation;
             let tx = self.task_tx.clone();
@@ -1171,7 +1174,7 @@ impl DicomBrowserApp {
                     .expect("backend should exist"),
             );
             let ctx = ctx.clone();
-            let study = StudyKey::of(&self.browser_tabs[tab_idx].patients, pi, si);
+            let study = study_key;
             std::thread::spawn(move || {
                 let result = backend.query_instances(&study_uid, &series_uid, &modality);
                 let _ = tx.send(TaskResult::InstancesLoaded {
@@ -1187,9 +1190,7 @@ impl DicomBrowserApp {
             return;
         }
 
-        if self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri].load_state
-            == LoadState::Loading
-        {
+        if series.load_state == LoadState::Loading {
             return;
         }
 
@@ -1199,7 +1200,7 @@ impl DicomBrowserApp {
             return;
         };
 
-        let Some(ii) = self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri]
+        let Some(ii) = series
             .instances
             .iter()
             .position(|inst| inst.sop_instance_uid == target_sop_uid)
@@ -1216,9 +1217,15 @@ impl DicomBrowserApp {
             .refs_open
             .insert((pi, si, ri, ii), true);
 
-        let study = &self.browser_tabs[tab_idx].patients[pi].studies[si];
-        let series = &study.series[ri];
-        let instance = &series.instances[ii];
+        let tab = &self.browser_tabs[tab_idx];
+        let (Some(patient), Some(study), Some(series), Some(instance)) = (
+            tab.patient(pi),
+            tab.study(pi, si),
+            tab.series(pi, si, ri),
+            tab.instance(pi, si, ri, ii),
+        ) else {
+            return;
+        };
         let target = crate::backend::InstanceRef::new(
             &study.study_instance_uid,
             &series.series_instance_uid,
@@ -1229,9 +1236,7 @@ impl DicomBrowserApp {
         let modality = series.modality.clone();
         let series_desc = series.series_description.clone();
         let inst_num = instance.instance_number.clone();
-        let group = TabGroup::of(PatientTag::from_patient(
-            &self.browser_tabs[tab_idx].patients[pi],
-        ));
+        let group = TabGroup::of(PatientTag::from_patient(patient));
 
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid),

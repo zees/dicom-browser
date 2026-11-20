@@ -60,12 +60,15 @@ impl DicomBrowserApp {
         salt: &'static str,
         ui: &mut egui::Ui,
     ) -> Option<ScopeOpen> {
-        let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+        let Some(backend) = self.browser().backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return None;
         };
         let backend = Arc::clone(backend);
-        let seeded = self.seed_scope(pi, si, ri, ii, prefix, salt);
+        let Some(seeded) = self.seed_scope(pi, si, ri, ii, prefix, salt) else {
+            self.tree_node_gone();
+            return None;
+        };
         self.start_scope_fetch(backend, seeded, salt, ui.ctx())
     }
 
@@ -116,8 +119,12 @@ impl DicomBrowserApp {
         ii: Option<usize>,
         prefix: &str,
         salt: &'static str,
-    ) -> SeededScope {
-        let patient = &self.browser_tabs[self.active_browser].patients[pi];
+    ) -> Option<SeededScope> {
+        // Checked once for the whole scope: the indexing below stays in it.
+        if !self.browser().has_node(pi, si, ri, ii) {
+            return None;
+        }
+        let patient = self.browser().patient(pi)?;
         let patient_name = patient.patient_name.clone();
         let patient_id = patient.patient_id.clone();
 
@@ -217,12 +224,12 @@ impl DicomBrowserApp {
             }
         };
 
-        SeededScope {
+        Some(SeededScope {
             tree,
             scope,
             tab_label,
             context_label,
-        }
+        })
     }
 }
 

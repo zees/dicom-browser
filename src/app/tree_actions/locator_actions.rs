@@ -11,7 +11,15 @@ impl DicomBrowserApp {
     ) {
         use crate::config::Connection;
 
-        let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
+        // Checked once for the whole scope: the indexing below stays in it.
+        if !self.browser().has_node(pi, Some(si), ri, ii) {
+            self.tree_node_gone();
+            return;
+        }
+        let Some(study) = self.browser().study(pi, si) else {
+            self.tree_node_gone();
+            return;
+        };
         let study_uid = study.study_instance_uid.clone();
 
         let nav_path = match (ri, ii) {
@@ -72,11 +80,16 @@ impl DicomBrowserApp {
         ii: usize,
         ctx: &egui::Context,
     ) {
-        let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
-        let series = &study.series[ri];
-        let instance = &series.instances[ii];
+        let (Some(study), Some(series), Some(instance)) = (
+            self.browser().study(pi, si),
+            self.browser().series(pi, si, ri),
+            self.browser().instance(pi, si, ri, ii),
+        ) else {
+            self.tree_node_gone();
+            return;
+        };
 
-        let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+        let Some(backend) = self.browser().backend.as_ref() else {
             return;
         };
 
@@ -114,11 +127,16 @@ impl DicomBrowserApp {
         ri: usize,
         ii: usize,
     ) {
-        let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
-        let series = &study.series[ri];
-        let instance = &series.instances[ii];
+        let (Some(study), Some(series), Some(instance)) = (
+            self.browser().study(pi, si),
+            self.browser().series(pi, si, ri),
+            self.browser().instance(pi, si, ri, ii),
+        ) else {
+            self.tree_node_gone();
+            return;
+        };
 
-        let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+        let Some(backend) = self.browser().backend.as_ref() else {
             return;
         };
 
