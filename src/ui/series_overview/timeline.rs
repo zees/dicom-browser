@@ -661,7 +661,15 @@ fn show_event(
         );
         let mut no_scroll = false;
         for tree in trees {
-            show_tree(ui, tree, by_uid, &own_uids, &mut no_scroll, REG_INDENT, sink);
+            show_tree(
+                ui,
+                tree,
+                by_uid,
+                &own_uids,
+                &mut no_scroll,
+                REG_INDENT,
+                sink,
+            );
             ui.add_space(REG_TREE_GAP);
         }
         if trees.is_empty() {

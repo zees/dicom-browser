@@ -178,8 +178,7 @@ impl HeaderIndex {
                 _ => Part::Length,
             },
             HeaderKind::Element {
-                explicit_vr: false,
-                ..
+                explicit_vr: false, ..
             } => {
                 if rel < 4 {
                     Part::Tag
@@ -200,7 +199,9 @@ impl HeaderIndex {
     /// The distinct parts of the headers that overlap `range`, in [`Part`]
     /// order — what a legend for that range shows.
     pub fn parts_in(&self, range: Range<usize>) -> Vec<Part> {
-        let start = self.entries.partition_point(|e| e.offset + e.len <= range.start);
+        let start = self
+            .entries
+            .partition_point(|e| e.offset + e.len <= range.start);
         let mut parts = std::collections::BTreeSet::new();
         for e in self.entries[start..]
             .iter()
@@ -934,11 +935,7 @@ mod tests {
     fn undefined_lengths() -> InMemDicomObject {
         use dicom_core::Length;
         use dicom_core::value::PixelFragmentSequence;
-        let item = InMemDicomObject::from_element_iter([DataElement::new(
-            ROI_NAME,
-            VR::LO,
-            "PTV",
-        )]);
+        let item = InMemDicomObject::from_element_iter([DataElement::new(ROI_NAME, VR::LO, "PTV")]);
         // dicom-rs writes the item with an undefined length as well.
         let seq = DataSetSequence::new(vec![item], Length::UNDEFINED);
         InMemDicomObject::from_element_iter([
@@ -994,7 +991,10 @@ mod tests {
             }
             let pixel = layout.span(&AttrPath::element(&[], PIXEL_DATA)).unwrap();
             assert_eq!(pixel.end, bytes.len());
-            assert_eq!(layout.leaf_values().last(), Some(&(pixel.offset + 12..pixel.end)));
+            assert_eq!(
+                layout.leaf_values().last(),
+                Some(&(pixel.offset + 12..pixel.end))
+            );
         }
     }
 
@@ -1021,11 +1021,15 @@ mod tests {
 
         // The sequence: long header with reserved bytes, then an item.
         let seq = layout.span(&AttrPath::element(&[], ROI_SEQ)).unwrap();
-        let parts: Vec<_> = (seq.offset..seq.offset + 12).map(|o| h.part_at(o)).collect();
+        let parts: Vec<_> = (seq.offset..seq.offset + 12)
+            .map(|o| h.part_at(o))
+            .collect();
         assert_eq!(
             parts,
-            [Tag, Tag, Tag, Tag, Vr, Vr, Reserved, Reserved, Length, Length, Length, Length]
-                .map(Some)
+            [
+                Tag, Tag, Tag, Tag, Vr, Vr, Reserved, Reserved, Length, Length, Length, Length
+            ]
+            .map(Some)
         );
         let item = layout.span(&AttrPath::item(&[], ROI_SEQ, 0)).unwrap();
         for o in item.offset..item.offset + 8 {
@@ -1046,12 +1050,19 @@ mod tests {
         assert_eq!(h.part_at(bot + 8), None);
         assert_eq!(
             h.parts_in(0..bytes.len()),
-            [Preamble, Magic, Tag, Vr, Reserved, Length, ItemHeader, Delimiter, FragmentHeader]
+            [
+                Preamble,
+                Magic,
+                Tag,
+                Vr,
+                Reserved,
+                Length,
+                ItemHeader,
+                Delimiter,
+                FragmentHeader
+            ]
         );
-        assert_eq!(
-            h.parts_in(pid.offset..pid.end),
-            [Tag, Vr, Length]
-        );
+        assert_eq!(h.parts_in(pid.offset..pid.end), [Tag, Vr, Length]);
     }
 
     #[test]

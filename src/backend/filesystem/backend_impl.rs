@@ -4,10 +4,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use rusqlite::params;
 use uuid::Uuid;
 
+use crate::dicomhelper::raw_bytes::{RawInstance, RawOrigin};
 use dicom_core::Tag;
 use dicom_core::value::Value as DicomValue;
 use dicom_object::DefaultDicomObject;
-use crate::dicomhelper::raw_bytes::{RawInstance, RawOrigin};
 
 use log::{debug, error, info, warn};
 

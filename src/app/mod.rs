@@ -4,7 +4,6 @@ use std::sync::mpsc::{self, Receiver};
 use eframe::CreationContext;
 
 mod anonymize_worker;
-mod shell;
 mod attr_edit;
 mod browser_tab;
 mod bundle_image_sets;
@@ -42,6 +41,7 @@ mod search_results;
 mod seg_worker;
 mod series_overview;
 mod series_worker;
+mod shell;
 mod tab_ids;
 mod tabs;
 mod task_handler;

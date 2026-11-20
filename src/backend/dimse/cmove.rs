@@ -286,10 +286,17 @@ impl DimseBackend {
     ) -> Result<(), BackendError> {
         let t_total = std::time::Instant::now();
         let mut received = 0usize;
-        let end = self.do_cmove(study_uid, series_uid, None, false, on_total, &mut |obj, _| {
-            received += 1;
-            on_instance(obj);
-        })?;
+        let end = self.do_cmove(
+            study_uid,
+            series_uid,
+            None,
+            false,
+            on_total,
+            &mut |obj, _| {
+                received += 1;
+                on_instance(obj);
+            },
+        )?;
         info!(
             "C-MOVE SERIES {series_uid} DONE: {received} instances, {}, total={:.0}ms",
             end.describe(),
@@ -995,7 +1002,8 @@ fn handle_cmove_scp_connection(
                         let raw = keep_bytes
                             .then(|| part10_with_meta(obj.meta(), &store_data))
                             .and_then(|r| {
-                                r.map_err(|e| warn!("[C-MOVE SCP] bytes not kept: {e}")).ok()
+                                r.map_err(|e| warn!("[C-MOVE SCP] bytes not kept: {e}"))
+                                    .ok()
                             })
                             .map(Bytes::from);
                         (obj, raw)

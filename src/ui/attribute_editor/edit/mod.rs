@@ -379,7 +379,10 @@ impl AttributeEditorDialog {
         let request = self.edit.request.take();
         // A save replaces the file: drop the hex view's mapping first, or
         // Windows refuses the replace (plan-74). It maps again afterwards.
-        if matches!(request, Some(EditRequest::Save | EditRequest::SaveOverwrite)) {
+        if matches!(
+            request,
+            Some(EditRequest::Save | EditRequest::SaveOverwrite)
+        ) {
             self.release_hex_bytes();
         }
         request

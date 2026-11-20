@@ -21,9 +21,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use egui::{
-    Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
-};
+use egui::{Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use crate::dicomhelper::datetime::format_dicom_datetime;
 use crate::model::timeline::{days_apart, format_days_apart};
@@ -549,7 +547,9 @@ mod tests {
                     parent: (i > 0).then_some(0),
                     to_parent: Vec::new(),
                     cross: if i + 1 == n {
-                        (0..cross_on_last).map(|k| (format!("x{k}"), Vec::new())).collect()
+                        (0..cross_on_last)
+                            .map(|k| (format!("x{k}"), Vec::new()))
+                            .collect()
                     } else {
                         Vec::new()
                     },

@@ -108,7 +108,10 @@ impl AttributeEditorDialog {
         if state.view_mode == ViewMode::Hex
             && matches!(state.hex, HexState::Idle | HexState::Waiting)
         {
-            let unsaved_edits = self.file.as_ref().is_some_and(|f| !f.pending_ops().is_empty());
+            let unsaved_edits = self
+                .file
+                .as_ref()
+                .is_some_and(|f| !f.pending_ops().is_empty());
             state.hex = match self.hex_pane.status() {
                 _ if self.edit.saving => HexState::Waiting,
                 BytesStatus::Ready(raw) => {

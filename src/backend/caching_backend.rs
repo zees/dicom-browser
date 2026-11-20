@@ -402,10 +402,9 @@ impl DicomBackend for CachingBackend {
             sop_class_uid,
         );
         match raw.as_ref().and_then(RawInstance::full_bytes) {
-            Some(bytes) => {
-                self.cache
-                    .store_bytes(&self.archive_key, meta, &obj, bytes.clone())
-            }
+            Some(bytes) => self
+                .cache
+                .store_bytes(&self.archive_key, meta, &obj, bytes.clone()),
             None => self.cache.store_object(&self.archive_key, meta, &obj),
         }
         Ok((obj, raw))

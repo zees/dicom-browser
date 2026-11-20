@@ -35,11 +35,7 @@ mod tests {
             VR::UI,
             "1.2.840.10008.5.1.4.1.1.2",
         ));
-        obj.put(DataElement::new(
-            Tag(0x0008, 0x0018),
-            VR::UI,
-            "1.2.3.2",
-        ));
+        obj.put(DataElement::new(Tag(0x0008, 0x0018), VR::UI, "1.2.3.2"));
         // Numeric UIDs only: dicom-object (0.10.1+) refuses to read a meta UID
         // with any other character.
         // `with_exact_meta`: a meta that disagrees with the data set, as a file
