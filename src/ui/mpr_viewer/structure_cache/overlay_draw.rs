@@ -1,17 +1,21 @@
 use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2};
 
 use crate::config::{ContourCapture, ContourDisplay};
-use crate::model::{Cursor3D, Structure3D};
+use crate::model::{Cursor3D, Structure3D, VolumeGeometry};
 
 use super::super::geometry::{dot3, scale3};
+use super::super::reference_check::{ContourPlacement, ReferenceCheck};
 use super::super::structure_mesh::intersect_mesh_with_oblique_plane;
 use super::super::types::{ContourViewSettings, HoveredVertex, Plane, StructureMaskCache};
 use super::basis::{PlaneBasis, map_plane_mm_to_screen, project_uv};
 use super::depth_shade::{depth_scale_mm, ghost_stroke, ghost_subdivisions, view_depth_sign};
 use super::raw_contour::{
-    GhostSegment, RawVertexKind, axial_capture_tolerance_mm, fallback_intersect_segments,
-    raw_contour_segments, raw_contour_vertices,
+    AxialSlot, GhostSegment, RawVertexKind, axial_capture_tolerance_mm,
+    fallback_intersect_segments, raw_contour_segments_on, raw_contour_vertices_on,
 };
+
+/// Colour of the BRTO reference-check mark on a flagged contour.
+const FLAG_COLOR: Color32 = Color32::from_rgb(255, 150, 0);
 
 /// Stroke width of a structure's contour lines, and the thicker width used for
 /// the hovered structure. Raw-mode vertex end-circles use the same widths so a
@@ -71,7 +75,7 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
     plane: Plane,
     cursor: Cursor3D,
     _target_dims: (usize, usize, usize),
-    (dz, dy, dx): (f32, f32, f32),
+    geom: &VolumeGeometry,
     target_iop: Option<[f32; 6]>,
     origin: Pos2,
     scale: f32,
@@ -85,16 +89,32 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
     // Display-mm predicate of the defacing preview (plan-57 §5.3): segments
     // whose midpoint it removes are not drawn. Display only.
     deface_clip: Option<&dyn Fn([f32; 3]) -> bool>,
+    // BRTO reference check (plan-76 §3.4) and whether unreferenced contours
+    // count as failures.
+    reference: Option<&ReferenceCheck>,
+    flag_unreferenced: bool,
 ) -> OverlayHover {
     if structures.is_empty() {
         return OverlayHover::default();
     }
+    let (dy, dx) = (geom.row_mm(), geom.col_mm());
+    let axial_slot = cursor.axial_index();
+    // The displayed slot's distance to its nearer neighbour: the slab a slot
+    // owns on a non-uniform axis, `dz` on a uniform one.
+    let slot_gap = geom.slot_gap_mm(axial_slot);
 
     // Voxel-grid offset of the current slice along the viewport's fixed axis.
+    // Axially that is the displayed acquired slice's own position.
     let plane_mm = match plane {
-        Plane::Axial => cursor.z * dz,
+        Plane::Axial => geom.slot_to_mm(axial_slot as f32),
         Plane::Coronal => cursor.y * dy,
         Plane::Sagittal => cursor.x * dx,
+    };
+    let slot_for = |si: usize| {
+        matches!(plane, Plane::Axial).then(|| AxialSlot {
+            slot: axial_slot,
+            placements: reference.and_then(|r| r.placements(si)),
+        })
     };
     let basis = PlaneBasis::for_plane(plane, target_iop);
 
@@ -132,12 +152,12 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
             // the perpendicular path ignores it.
             let axial_tol = axial_capture_tolerance_mm(
                 cg,
-                dz,
+                slot_gap,
                 basis.fixed,
                 settings.capture,
                 settings.capture_mm,
             );
-            let raw = raw_contour_segments(cg, plane, plane_mm, axial_tol, &basis);
+            let raw = raw_contour_segments_on(cg, plane, plane_mm, axial_tol, &basis, slot_for(si));
             // The shading ramp is normalised to how far this ROI's ghost
             // actually reaches off-plane on this slice, so a gentle tilt gets
             // the same full dark→light spread as a steep one.
@@ -172,7 +192,7 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
             )
         } else if let Some(cg) = structure.contour_geometry() {
             (
-                fallback_intersect_segments(cg, plane, cursor, (dz, dy, dx), &basis),
+                fallback_intersect_segments(cg, plane, cursor, geom, &basis),
                 Vec::new(),
                 Vec::new(),
                 0.0,
@@ -286,6 +306,32 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
         }
     }
 
+    // ── 3b. BRTO reference check: mark flagged contours on this slice ──────
+    if matches!(settings.display, ContourDisplay::Raw)
+        && matches!(plane, Plane::Axial)
+        && let Some(reference) = reference
+    {
+        draw_reference_flags(
+            painter,
+            structures,
+            reference,
+            flag_unreferenced,
+            axial_slot,
+            plane_mm,
+            |cg| {
+                axial_capture_tolerance_mm(
+                    cg,
+                    slot_gap,
+                    basis.fixed,
+                    settings.capture,
+                    settings.capture_mm,
+                )
+            },
+            &basis,
+            &to_screen,
+        );
+    }
+
     // ── 4. Raw-mode vertex dots + per-vertex tooltip ───────────────────────
     // The raw-vertex routine draws a *combined* tooltip (color + name +
     // volume + mm coordinates) when the cursor is on a vertex dot, so we
@@ -299,7 +345,9 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
                 structures,
                 plane,
                 plane_mm,
-                (dz, dy, dx),
+                (slot_gap, dy, dx),
+                axial_slot,
+                reference,
                 &basis,
                 origin,
                 scale,
@@ -456,13 +504,71 @@ fn draw_roi_hover_tooltip(
     );
 }
 
+/// Mark every flagged contour drawn on this axial slice with a warning glyph
+/// at its first recorded point: contours placed here by reference that lie off
+/// their image, and slab-captured ones whose reference is missing (or absent,
+/// when the user asked to flag that).
+#[allow(clippy::too_many_arguments)]
+fn draw_reference_flags(
+    painter: &egui::Painter,
+    structures: &[Structure3D],
+    reference: &ReferenceCheck,
+    flag_unreferenced: bool,
+    slot: usize,
+    plane_mm: f32,
+    slab_tol: impl Fn(&crate::model::ContourGeometry) -> f32,
+    basis: &PlaneBasis,
+    to_screen: &impl Fn([f32; 2]) -> Pos2,
+) {
+    for (si, structure) in structures.iter().enumerate() {
+        let (Some(cg), Some(placements)) = (structure.contour_geometry(), reference.placements(si))
+        else {
+            continue;
+        };
+        if !structure.visible {
+            continue;
+        }
+        let tol = slab_tol(cg);
+        for (k, placement) in placements.iter().enumerate() {
+            if !placement.is_flagged(flag_unreferenced) {
+                continue;
+            }
+            let Some(contour) = cg.contours.get(k).filter(|c| !c.is_empty()) else {
+                continue;
+            };
+            let shown_here = match placement {
+                ContourPlacement::OnSlot { z, .. } => *z == slot,
+                _ => contour
+                    .iter()
+                    .any(|p| (dot3(*p, basis.fixed) - plane_mm).abs() <= tol),
+            };
+            if !shown_here {
+                continue;
+            }
+            let at = to_screen(project_uv(contour[0], basis));
+            painter.circle_filled(at, 7.0, Color32::from_black_alpha(180));
+            painter.text(
+                at,
+                egui::Align2::CENTER_CENTER,
+                "!",
+                FontId::proportional(11.0),
+                FLAG_COLOR,
+            );
+            painter.circle_stroke(at, 7.0, Stroke::new(1.5, FLAG_COLOR));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_raw_vertex_dots_and_tooltip(
     painter: &egui::Painter,
     structures: &[Structure3D],
     plane: Plane,
     plane_mm: f32,
+    // `(axial slot gap, dy, dx)`: see `axial_capture_tolerance_mm`.
     spacing: (f32, f32, f32),
+    axial_slot: usize,
+    reference: Option<&ReferenceCheck>,
     basis: &PlaneBasis,
     origin: Pos2,
     scale: f32,
@@ -508,7 +614,11 @@ fn draw_raw_vertex_dots_and_tooltip(
             },
             structure.color,
         );
-        for vertex in raw_contour_vertices(cg, plane, plane_mm, axial_tol, basis) {
+        let slot = matches!(plane, Plane::Axial).then(|| AxialSlot {
+            slot: axial_slot,
+            placements: reference.and_then(|r| r.placements(si)),
+        });
+        for vertex in raw_contour_vertices_on(cg, plane, plane_mm, axial_tol, basis, slot) {
             let in_plane = project_uv(vertex.pos, basis);
             let screen =
                 map_plane_mm_to_screen(in_plane[0], in_plane[1], origin, scale, v_flip, phys_h);

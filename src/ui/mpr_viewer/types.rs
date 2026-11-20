@@ -312,7 +312,9 @@ use super::structure_mesh::StructureMesh;
 
 pub(super) struct StructureMaskCache {
     pub(super) dims: (usize, usize, usize), // (nz, ny, nx)
-    pub(super) spacing: (f32, f32, f32),    // (dz, dy, dx)
+    /// `(finest dz, dy, dx)` the meshes were built at — a resolution, never a
+    /// position (`VolumeGeometry::resolution_hint_mm`).
+    pub(super) resolution_mm: (f32, f32, f32),
     pub(super) per_structure: Vec<Option<Arc<StructureMesh>>>,
 }
 

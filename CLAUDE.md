@@ -84,6 +84,15 @@ the UI thread on network/disk.
   slices* setting on, a one-slice gap holds a neighbour's pixels
   (`ImageVolume::fill_single_slice_gaps`) but is still `Copied`, never `Instance` —
   nothing may attribute a copied slice to the instance it was copied from.
+  And Z positions come from `ImageVolume::geometry` (`VolumeGeometry`), never
+  `z · dz`: the slice axis may be non-uniform (plan-76 — a stack acquired in 5 / 3 /
+  5 mm zones keeps one slot per image at its own IPP). Convert with `slot_to_mm` /
+  `mm_to_slot` / `voxel_to_patient` / `patient_to_voxel`; `uniform_step_mm()` is
+  `None` on such an axis and must be handled. `finest_step_mm()` /
+  `resolution_hint_mm()` are resolution hints for grids built in patient mm, never
+  positions. Consumers that need a uniform lattice (marching cubes, DVH) use
+  `ImageVolume::uniform_resampled()` — a derived volume, never displayed as acquired.
+  Reformats are drawn on `VolumeGeometry::reformat_raster()`.
 - **`Structure3D.geometry`** is either `Contours` (RTSTRUCT) or `VoxelMask` (SEG);
   downstream code must handle both — they reconstruct into the same mesh type.
 - **Viewer tabs are addressed across frames by `TabId`, never by position.**

@@ -301,8 +301,10 @@ pub(super) enum TaskResult {
     SeriesViewerDone {
         tab_id: TabId,
     },
-    /// Physical voxel spacing extracted from the first decoded instance.
-    /// Tuple: (slice_distance_mm, row_spacing_mm, col_spacing_mm).
+    /// *Header* spacing of the first decoded instance — SpacingBetweenSlices /
+    /// SliceThickness and PixelSpacing: `(slice_mm, row_mm, col_mm)`. Input to
+    /// `ImageVolume::build` only, which measures the slice axis from the
+    /// positions and reports a disagreement (plan-76); never a position.
     SeriesViewerSpacing {
         tab_id: TabId,
         spacing_mm: (f32, f32, f32),

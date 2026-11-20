@@ -1,6 +1,6 @@
 # Plan 76 — Non-uniform slice axis: slice positions from the IPP, never interpolated
 
-Status: **proposal**.
+Status: **implemented** (see §7 for what differs from the steps below).
 
 ## Goal
 
@@ -393,3 +393,45 @@ warning; disabled features say why (step 1).
    **Decided: no.**
 4. Plan-62 (shear): revisit with per-slot origins (§3.1) instead of
    de-shearing by resampling. **Deferred**, not part of this plan.
+
+## 7. Implementation notes
+
+- **Steps 1–4 in one pass.** `ImageVolume::spacing` was removed outright and every
+  consumer migrated, so there was no deprecation phase and no feature had to be
+  disabled in between (§4 step 1's "refuse" option is unused).
+- **What counts as uniform.** A stack is `Uniform` only if every slice lies within
+  0.05 mm of the fitted grid (`UNIFORM_RESIDUAL_MM` in `slice_lattice.rs`). IPP
+  rounding jitter passes. Alternating 4.8 / 5.2 mm steps don't, so those slices keep
+  their measured positions. A lattice with gaps whose slices sit off the grid keeps
+  its blank slots *and* its positions (gap slots spread between their neighbours).
+  An over-budget gap now gives one slot per image at its position instead of
+  consecutive stacking.
+- **Axial plane.** Overlays (contours, markers, geometry tools) on the native plane
+  now use the *displayed* slot's position, `slot_to_mm(cursor.axial_index())`,
+  instead of the fractional `cursor.z · dz`. The dose layer already did this. On a
+  uniform axis this changes only a cursor left between slices (after a drag on a
+  reformat), where the overlays used to sit off the shown image.
+- **Capture slab.** `axial_capture_tolerance_mm` keeps its signature. Its `dz` is
+  now `VolumeGeometry::slot_gap_mm(slot)`, the distance to the nearer neighbour,
+  which equals `dz` on a uniform axis.
+- **RT Dose.** An uneven `GridFrameOffsetVector` is no longer resampled: the frames
+  keep their offsets (`Positions`). The dose wash samples it directly (its map is
+  affine in mm along the normal). DVH, conformity, isodose and the 3D iso surfaces
+  use `ImageVolume::uniform_resampled()`, a derived uniform grid at the finest step,
+  linear in mm, instead of per-slot weights.
+- **SEG.** The mask grid step is measured from the frame planes; the header hint is
+  used only for a single plane. Uneven frame stacks are gridded at a step that
+  evenly divides the span and is no coarser than the finest gap. Each frame fills
+  the grid planes of its own band, so values are repeated, never interpolated, and
+  no zone leaves holes.
+- **BRTO check** (`ui/mpr_viewer/reference_check.rs`): computed once per change of
+  volume, structures or slot UIDs. Flagged contours get a "!" mark on the axial
+  view, and the ROI pane lists them per ROI; clicking one jumps to its slice. The
+  pane also has the opt-in "flag contours without an image reference" toggle.
+  Contours whose referenced instance is missing keep slab capture, so they stay
+  visible.
+- **Status line.** There is a "Slices" row in the sidebar summary, and the header /
+  non-uniform notice is shown in the viewer's warning banner.
+- **Not done:** the phantom *variable spacing* export fixture (§5). The series path
+  is covered by synthetic-frame tests in `image_volume.rs` / `slice_lattice.rs`
+  instead.

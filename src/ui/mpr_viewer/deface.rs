@@ -291,14 +291,14 @@ struct View {
 
 impl View {
     fn new(viewer: &MprViewer, plane: Plane, t: ViewportTransform) -> Self {
-        let (dz, dy, dx) = viewer
-            .volume
-            .as_ref()
-            .map(|v| v.spacing)
-            .unwrap_or((1.0, 1.0, 1.0));
+        let geom = viewer.volume.as_ref().map(|v| &v.geometry);
+        let (dy, dx) = geom.map_or((1.0, 1.0), |g| (g.row_mm(), g.col_mm()));
         let c = viewer.cursor;
+        let axial_mm = geom.map_or(c.axial_index() as f32, |g| {
+            g.slot_to_mm(c.axial_index() as f32)
+        });
         let (axes, w) = match plane {
-            Plane::Axial => ((0, 1, 2), c.axial_index() as f32 * dz),
+            Plane::Axial => ((0, 1, 2), axial_mm),
             Plane::Coronal => ((0, 2, 1), c.coronal_index() as f32 * dy),
             Plane::Sagittal => ((1, 2, 0), c.sagittal_index() as f32 * dx),
         };
@@ -708,11 +708,11 @@ pub(super) fn draw_overlay_3d(
     let (Some(frame), Some(vol)) = (viewer.deface_frame(), viewer.volume.as_ref()) else {
         return;
     };
-    let (dz, dy, dx) = vol.spacing;
+    let geom = &vol.geometry;
     let ext = [
-        (vol.cols().saturating_sub(1)) as f64 * dx as f64,
-        (vol.rows().saturating_sub(1)) as f64 * dy as f64,
-        (vol.n_slices().saturating_sub(1)) as f64 * dz as f64,
+        (vol.cols().saturating_sub(1)) as f64 * geom.col_mm() as f64,
+        (vol.rows().saturating_sub(1)) as f64 * geom.row_mm() as f64,
+        geom.span_mm() as f64,
     ];
     let to_screen = |p: [f64; 3]| project(frame.point_to_patient(p).map(|v| v as f32));
 
@@ -910,13 +910,15 @@ impl MprViewer {
 /// units: −1000 HU for CT, no signal (0) otherwise — as the writer fills.
 fn masked_copy(base: &ImageVolume, spec: &DefaceSpec, iop: [f64; 6]) -> ImageVolume {
     let (nz, ny, nx) = (base.n_slices(), base.rows(), base.cols());
-    let (dz, dy, dx) = base.spacing;
+    let geom = &base.geometry;
+    let slice_offsets: Vec<f64> = (0..nz).map(|z| geom.slot_to_mm(z as f32) as f64).collect();
     let mask = preview_mask(
         spec,
         base.origin.map(f64::from),
         iop,
-        (dz as f64, dy as f64, dx as f64),
-        (nz, ny, nx),
+        (geom.row_mm() as f64, geom.col_mm() as f64),
+        &slice_offsets,
+        (ny, nx),
     );
     let air = if base
         .modality
@@ -933,15 +935,7 @@ fn masked_copy(base: &ImageVolume, spec: &DefaceSpec, iop: [f64; 6]) -> ImageVol
             *v = air;
         }
     }
-    ImageVolume {
-        data,
-        spacing: base.spacing,
-        origin: base.origin,
-        iop: base.iop,
-        modality: base.modality.clone(),
-        slice_source: base.slice_source.clone(),
-        mr: base.mr,
-    }
+    base.with_data(data)
 }
 
 // ---------------------------------------------------------------------------
@@ -952,7 +946,8 @@ fn masked_copy(base: &ImageVolume, spec: &DefaceSpec, iop: [f64; 6]) -> ImageVol
 /// threshold — −500 HU on CT, an Otsu split otherwise.
 fn body_points(vol: &ImageVolume) -> Vec<[f64; 3]> {
     let (nz, ny, nx) = (vol.n_slices(), vol.rows(), vol.cols());
-    let (dz, dy, dx) = vol.spacing;
+    let geom = &vol.geometry;
+    let (dy, dx) = (geom.row_mm(), geom.col_mm());
     let ct = vol
         .modality
         .as_deref()
@@ -972,7 +967,7 @@ fn body_points(vol: &ImageVolume) -> Vec<[f64; 3]> {
                     out.push([
                         x as f64 * dx as f64,
                         y as f64 * dy as f64,
-                        z as f64 * dz as f64,
+                        geom.slot_to_mm(z as f32) as f64,
                     ]);
                 }
             }
@@ -1100,11 +1095,15 @@ impl MprViewer {
         self.volume
             .as_ref()
             .map(|v| {
-                let (dz, dy, dx) = v.spacing;
+                let g = &v.geometry;
+                // Centre of the slice image's extent (half a slot beyond the
+                // outer slices, like the image).
+                let (lo, _) = g.slot_bounds_mm(0);
+                let (_, hi) = g.slot_bounds_mm(v.n_slices().saturating_sub(1));
                 [
-                    v.cols() as f64 * dx as f64 / 2.0,
-                    v.rows() as f64 * dy as f64 / 2.0,
-                    v.n_slices() as f64 * dz as f64 / 2.0,
+                    v.cols() as f64 * g.col_mm() as f64 / 2.0,
+                    v.rows() as f64 * g.row_mm() as f64 / 2.0,
+                    ((lo + hi) / 2.0) as f64,
                 ]
             })
             .unwrap_or([0.0; 3])

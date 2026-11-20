@@ -348,15 +348,13 @@ mod tests {
                 }
             }
         }
-        ImageVolume {
+        ImageVolume::uniform(
             data,
-            spacing: (1.0, 1.0, 1.0),
-            origin: [0.0, 0.0, 0.0],
-            iop: None,
-            modality: Some("MR".to_owned()),
-            slice_source: None,
-            mr: None,
-        }
+            (1.0, 1.0, 1.0),
+            [0.0, 0.0, 0.0],
+            None,
+            Some("MR".to_owned()),
+        )
     }
 
     /// Distance of a vertex from the phantom centre in mm (origin is zero and

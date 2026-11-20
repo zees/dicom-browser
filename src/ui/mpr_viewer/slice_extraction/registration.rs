@@ -5,6 +5,7 @@ use crate::model::{Cursor3D, ImageVolume};
 use super::super::geometry::{cross3, dot3};
 use super::super::types::Plane;
 use super::params::RegOverlayParams;
+use super::{ReformatPixels, nearest_acquired_slot};
 
 // ── Internal helpers ─────────────────────────────────────────────────────────
 
@@ -40,6 +41,7 @@ pub(super) fn reg_sample_bilinear(vol: &ImageVolume, z: usize, c: f32, r: f32) -
 ///    secondary patient coords; no mapping = no secondary data
 /// 3. Looks up the secondary voxel via bilinear interpolation
 /// 4. Composites blue (primary) and amber (secondary) using the blend weight
+#[allow(clippy::too_many_arguments)]
 pub(super) fn extract_slice_image_overlay(
     vol: &ImageVolume,
     primary_iop: [f32; 6],
@@ -47,6 +49,7 @@ pub(super) fn extract_slice_image_overlay(
     plane: Plane,
     primary_wc: f64,
     primary_ww: f64,
+    interpolate: bool,
     ov: &RegOverlayParams,
 ) -> egui::ColorImage {
     // ── Extract the primary slice data ────────────────────────────────────────
@@ -58,30 +61,26 @@ pub(super) fn extract_slice_image_overlay(
             (r, c, s.as_slice().unwrap_or(&[]).to_vec())
         }
         Plane::Coronal => {
-            let s = vol.coronal_slice(cursor.coronal_index());
+            let s = vol.coronal_reformat(cursor.coronal_index(), interpolate);
             (s.shape()[0], s.shape()[1], s.into_raw_vec_and_offset().0)
         }
         Plane::Sagittal => {
-            let s = vol.sagittal_slice(cursor.sagittal_index());
+            let s = vol.sagittal_reformat(cursor.sagittal_index(), interpolate);
             (s.shape()[0], s.shape()[1], s.into_raw_vec_and_offset().0)
         }
     };
 
-    // ── Primary geometry ──────────────────────────────────────────────────────
-    let (dz, dy, dx) = vol.spacing;
-    let origin = vol.origin;
-    let col_dir = [primary_iop[0], primary_iop[1], primary_iop[2]]; // direction of increasing col
-    let row_dir = [primary_iop[3], primary_iop[4], primary_iop[5]]; // direction of increasing row
-    let normal = cross3(col_dir, row_dir);
+    // ── Primary geometry: output pixel → patient mm ───────────────────────────
+    let pixels_at = ReformatPixels::new(vol, primary_iop, cursor, plane);
 
     // ── Secondary geometry ────────────────────────────────────────────────────
     let sec_iop = ov.secondary_iop;
     let sec_col_dir = [sec_iop[0], sec_iop[1], sec_iop[2]];
     let sec_row_dir = [sec_iop[3], sec_iop[4], sec_iop[5]];
     let sec_normal = cross3(sec_col_dir, sec_row_dir);
-    let (sec_dz, sec_dy, sec_dx) = ov.secondary_vol.spacing;
+    let sec_geom = &ov.secondary_vol.geometry;
+    let (sec_dy, sec_dx) = (sec_geom.row_mm(), sec_geom.col_mm());
     let sec_origin = ov.secondary_vol.origin;
-    let sec_nz = ov.secondary_vol.n_slices();
 
     // ── Window/level ─────────────────────────────────────────────────────────
     let p_lower = primary_wc - primary_ww / 2.0;
@@ -95,49 +94,25 @@ pub(super) fn extract_slice_image_overlay(
             let sr = idx / cols; // screen row
             let sc = idx % cols; // screen col
 
-            // Primary voxel coordinates.
-            let (xv, yv, zv) = match plane {
-                Plane::Axial => (sc, sr, cursor.axial_index()),
-                Plane::Coronal => (sc, cursor.coronal_index(), sr),
-                Plane::Sagittal => (cursor.sagittal_index(), sc, sr),
-            };
-
             // Primary HU → normalised intensity.
             let p_hu = primary_data[sr * cols + sc];
             let p_norm = ((p_hu as f64 - p_lower) / p_range).clamp(0.0, 1.0);
 
-            // Primary voxel → patient coordinates.
-            let px = origin[0]
-                + xv as f32 * dx * col_dir[0]
-                + yv as f32 * dy * row_dir[0]
-                + zv as f32 * dz * normal[0];
-            let py = origin[1]
-                + xv as f32 * dx * col_dir[1]
-                + yv as f32 * dy * row_dir[1]
-                + zv as f32 * dz * normal[1];
-            let pz = origin[2]
-                + xv as f32 * dx * col_dir[2]
-                + yv as f32 * dy * row_dir[2]
-                + zv as f32 * dz * normal[2];
+            // Primary output pixel → patient coordinates.
+            let [px, py, pz] = pixels_at.patient(sr, sc);
 
             // Primary patient → secondary patient space (rigid M_inv, or
             // the deformation field). Both sides are patient mm: no
             // MPR-local shift is involved. `None` = no secondary data here.
             let s_norm: f64 = (|| {
                 let [sx, sy, sz] = ov.mapping.map([px, py, pz])?;
-                // Secondary patient → voxel index.
+                // Secondary patient → nearest acquired slice.
                 let sec_off = [sx - sec_origin[0], sy - sec_origin[1], sz - sec_origin[2]];
-                let sec_z = (dot3(sec_off, sec_normal) / sec_dz).round() as isize;
-                if sec_z < 0 || sec_z as usize >= sec_nz {
-                    return None;
-                }
-                let sec_z_us = sec_z as usize;
-                // IPP of this secondary slice (uniformly spaced from origin).
-                let sz_ipp = [
-                    sec_origin[0] + sec_z_us as f32 * sec_dz * sec_normal[0],
-                    sec_origin[1] + sec_z_us as f32 * sec_dz * sec_normal[1],
-                    sec_origin[2] + sec_z_us as f32 * sec_dz * sec_normal[2],
-                ];
+                let (sec_z_us, sec_z_mm) =
+                    nearest_acquired_slot(sec_geom, dot3(sec_off, sec_normal))?;
+                // Position of that secondary slice.
+                let sz_ipp: [f32; 3] =
+                    std::array::from_fn(|k| sec_origin[k] + sec_z_mm * sec_normal[k]);
                 let off2 = [sx - sz_ipp[0], sy - sz_ipp[1], sz - sz_ipp[2]];
                 let sec_c = dot3(off2, sec_col_dir) / sec_dx;
                 let sec_r = dot3(off2, sec_row_dir) / sec_dy;

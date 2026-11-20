@@ -88,23 +88,24 @@ impl MprViewer {
         let col_dir = [iop[0], iop[1], iop[2]];
         let row_dir = [iop[3], iop[4], iop[5]];
         let normal = geometry::cross3(col_dir, row_dir);
-        let (dz, dy, dx) = vol.spacing;
+        let geom = &vol.geometry;
 
         let off = [
             p[0] - vol.origin[0],
             p[1] - vol.origin[1],
             p[2] - vol.origin[2],
         ];
-        let xi = (geometry::dot3(off, col_dir) / dx).round() as isize;
-        let yi = (geometry::dot3(off, row_dir) / dy).round() as isize;
-        let zi = (geometry::dot3(off, normal) / dz).round() as isize;
+        let xi = (geometry::dot3(off, col_dir) / geom.col_mm()).round() as isize;
+        let yi = (geometry::dot3(off, row_dir) / geom.row_mm()).round() as isize;
+        // The acquired slice whose band holds the point.
+        let zi = geom.slot_containing(geometry::dot3(off, normal));
         let nx = vol.cols() as isize;
         let ny = vol.rows() as isize;
-        let nz = vol.n_slices() as isize;
-        let hu = if xi >= 0 && xi < nx && yi >= 0 && yi < ny && zi >= 0 && zi < nz {
-            vol.data[[zi as usize, yi as usize, xi as usize]]
-        } else {
-            0.0
+        let hu = match zi {
+            Some(z) if xi >= 0 && xi < nx && yi >= 0 && yi < ny => {
+                vol.data[[z, yi as usize, xi as usize]]
+            }
+            _ => 0.0,
         };
 
         (hu, self.dose_at_patient(p))
@@ -376,5 +377,51 @@ impl MprViewer {
         let mut plan_markers = self.compute_plan_markers();
         plan_markers.extend(user_markers);
         self.markers = plan_markers;
+    }
+
+    /// Recompute the BRTO reference check (plan-76 §3.4) when anything it is
+    /// computed from changed: the volume, the structures, or the slot UIDs
+    /// (which arrive after the volume).
+    pub(super) fn ensure_reference_check(&mut self) {
+        use super::reference_check::{ReferenceCheck, ReferenceCheckKey, check_structures};
+        let Some(volume) = self.volume.as_ref() else {
+            self.reference_check = None;
+            return;
+        };
+        let key = ReferenceCheckKey {
+            volume: std::sync::Arc::as_ptr(volume) as usize,
+            structure_generation: self.structure_build_generation,
+            structures: self.structures.len(),
+            sop_uids: self.slice_sop_uids.len(),
+        };
+        if self.reference_check.as_ref().is_some_and(|c| c.key == key) {
+            return;
+        }
+        // The plane each slot's instance was acquired in: its measured IPP
+        // offset when known, else where the geometry draws the slot.
+        let offsets = volume.slot_ipp_offsets_mm.as_deref();
+        let geom = &volume.geometry;
+        let per_roi = check_structures(
+            &self.structures,
+            &self.slice_sop_uids,
+            |z| {
+                offsets
+                    .and_then(|o| o.get(z).copied().flatten())
+                    .unwrap_or_else(|| geom.slot_to_mm(z as f32))
+            },
+            volume.slice_normal(),
+        );
+        let flagged: usize = per_roi
+            .iter()
+            .flatten()
+            .map(|p| p.iter().filter(|c| c.is_flagged(false)).count())
+            .sum();
+        if flagged > 0 {
+            log::warn!(
+                "BRTO reference check: {flagged} contour(s) do not lie on their referenced image \
+                 (or reference an image not in this series)"
+            );
+        }
+        self.reference_check = Some(ReferenceCheck { key, per_roi });
     }
 }

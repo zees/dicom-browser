@@ -227,6 +227,11 @@ pub(super) fn compute_conformity(
     mesh_frame_origin: [f32; 3],
     mode: DoseInterpolation,
 ) -> Option<Conformity> {
+    // Derived quantity: sample an uneven dose grid through a uniform
+    // resampling of it (plan-76 §3.5).
+    let resampled = dose.uniform_resampled();
+    let dose = resampled.as_ref().unwrap_or(dose);
+    let spacing = dose.geometry.uniform_spacing()?;
     let dims = Dims {
         nz: dose.n_slices(),
         nr: dose.rows(),
@@ -239,11 +244,11 @@ pub(super) fn compute_conformity(
     let tbox = mesh_index_box(target, dose, &frame)?;
     let levels = [rx_gy, 0.5 * rx_gy];
 
-    let (dz, dy, dx) = dose.spacing;
+    let (dz, dy, dx) = spacing;
     let voxel_mm3 = (dz * dy * dx).abs();
     let f = choose_subdivision(
         target.voxel_mm3,
-        dose.spacing,
+        spacing,
         tbox.voxels(),
         &DvhParams::default(),
     );
@@ -735,15 +740,13 @@ mod tests {
                 }
             }
         }
-        ImageVolume {
+        ImageVolume::uniform(
             data,
-            spacing: (1.0, 1.0, 1.0),
-            origin: [0.0; 3],
-            iop: Some(IDENTITY_IOP),
-            modality: Some("RTDOSE".to_string()),
-            slice_source: None,
-            mr: None,
-        }
+            (1.0, 1.0, 1.0),
+            [0.0; 3],
+            Some(IDENTITY_IOP),
+            Some("RTDOSE".to_string()),
+        )
     }
 
     fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {

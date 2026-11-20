@@ -595,8 +595,9 @@ fn preview_matches_writer() {
         &spec,
         [-4.0, -4.0, 0.0],
         [AXIAL[0], AXIAL[1], AXIAL[2], AXIAL[3], AXIAL[4], AXIAL[5]],
-        (1.0, 1.0, 1.0),
-        (nz, N, N),
+        (1.0, 1.0),
+        &(0..nz).map(|z| z as f64).collect::<Vec<_>>(),
+        (N, N),
     );
     for z in 0..nz {
         for i in 0..N * N {

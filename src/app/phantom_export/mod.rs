@@ -1142,7 +1142,7 @@ mod tests {
                 v.origin
             );
         }
-        let (dz, dy, dx) = v.spacing;
+        let (dz, dy, dx) = v.geometry.uniform_spacing().expect("uniform stack");
         assert!((dz as f64 - g.spacing[2]).abs() < 1e-4, "dz {dz}");
         assert!((dy as f64 - g.spacing[1]).abs() < 1e-4, "dy {dy}");
         assert!((dx as f64 - g.spacing[0]).abs() < 1e-4, "dx {dx}");
@@ -2381,7 +2381,8 @@ mod tests {
                 &phantom.bounds(),
             )
             .1;
-        let (dz, z0) = (v.spacing.0 as f64, v.origin[2] as f64);
+        let dz = v.geometry.uniform_step_mm().expect("uniform stack") as f64;
+        let z0 = v.origin[2] as f64;
         for k in 0..ct_grid.nz() {
             let z = ct_grid.voxel_to_world(DVec3::new(0.0, 0.0, k as f64)).z;
             let frame = (z - z0) / dz;

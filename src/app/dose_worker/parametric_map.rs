@@ -228,17 +228,15 @@ pub(in crate::app) fn decode_dose_pm_object(
     }
     let max_gy = data.iter().fold(0.0_f32, |m, &v| if v > m { v } else { m });
 
-    let volume = ImageVolume {
-        data,
-        spacing: (lattice.step, row_sp, col_sp),
-        origin,
-        iop: Some(iop),
+    let volume = ImageVolume::uniform(
         // Self-identifies as dose, like an RT Dose grid: the 3D pane, isodose
         // and DVH all key on it.
-        modality: Some("RTDOSE".to_owned()),
-        slice_source: None,
-        mr: None,
-    };
+        data,
+        (lattice.step, row_sp, col_sp),
+        origin,
+        Some(iop),
+        Some("RTDOSE".to_owned()),
+    );
     Ok((
         DecodedDose {
             volume: Arc::new(volume),
@@ -519,7 +517,7 @@ pub(in crate::app) mod tests {
         assert_eq!(label, "RTPLAN_DOSE");
         assert_eq!(d.volume.data.dim(), (2, 1, 2));
         assert_eq!(values(&d), [1.0, 2.0, 3.0, 4.0]);
-        assert_eq!(d.volume.spacing, (2.0, 2.0, 1.0));
+        assert_eq!(d.volume.geometry.uniform_spacing(), Some((2.0, 2.0, 1.0)));
         assert_eq!(d.volume.origin, [0.0, 0.0, 0.0]);
         assert_eq!(d.max_gy, 4.0);
         assert_eq!(d.volume.modality.as_deref(), Some("RTDOSE"));
@@ -566,7 +564,7 @@ pub(in crate::app) mod tests {
         // Normal −z: slice 0 is the frame at z = 4, which held 3.
         assert_eq!(d.volume.origin, [0.0, 0.0, 4.0]);
         assert_eq!(values(&d), [3.0, 3.0, 2.0, 2.0, 1.0, 1.0]);
-        assert_eq!(d.volume.spacing.0, 2.0);
+        assert_eq!(d.volume.geometry.uniform_step_mm(), Some(2.0));
     }
 
     /// IOP `[-1,0,0, 0,-1,0]` has normal +z: ascending z frames stay put.
