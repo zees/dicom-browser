@@ -15,7 +15,7 @@ use dicom_core::Tag;
 use log::{info, warn};
 use ndarray::{Array3, Axis, Zip};
 
-use crate::backend::{DicomBackend, RetrieveRef};
+use crate::backend::{DicomBackend, InstanceRef};
 use crate::model::matrix4::{Mat4, invert_4x4, is_identity, transform_point};
 use crate::model::{
     Colormap, DecodedDose, DoseFrame, DosePlacement, ImageVolume, OverlayLayer, RtDoseInfo,
@@ -51,13 +51,9 @@ const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
 /// With a `placement`, a dose in another frame of reference is resampled into
 /// the canvas's through its registration, and one no registration reaches is
 /// not shown (a warning says so) — never drawn in the wrong frame.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn load_dose_overlay(
     backend: Arc<dyn DicomBackend>,
-    study_uid: String,
-    series_uid: String,
-    sop_uid: String,
-    sop_class_uid: String,
+    dose: InstanceRef,
     placement: Option<&DosePlacement>,
     tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
@@ -65,10 +61,7 @@ pub(super) fn load_dose_overlay(
 ) {
     let decoded = decode_dose(
         &backend,
-        &study_uid,
-        &series_uid,
-        &sop_uid,
-        &sop_class_uid,
+        &dose,
         &mut FirstImageGate::open(),
         &DownloadReport {
             tab_id,
@@ -100,7 +93,8 @@ pub(super) fn load_dose_overlay(
                 tab_id,
                 message: format!(
                     "A dose is not shown: its frame of reference is not registered to the \
-                     image.\nDose {sop_uid}, frame of reference {for_uid}"
+                     image.\nDose {}, frame of reference {for_uid}",
+                    dose.sop_uid
                 ),
             });
         }
@@ -152,23 +146,16 @@ pub(super) fn place_dose(
 /// no referenced RTSTRUCT available).  Sends the standard
 /// `SeriesViewerSpacing` / `SeriesViewerIop` / `MprVolumeReady` results so
 /// the existing MPR pipeline handles it without special-casing.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn load_dose_as_primary(
     backend: Arc<dyn DicomBackend>,
-    study_uid: String,
-    series_uid: String,
-    sop_uid: String,
-    sop_class_uid: String,
+    dose: InstanceRef,
     tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
     match decode_dose(
         &backend,
-        &study_uid,
-        &series_uid,
-        &sop_uid,
-        &sop_class_uid,
+        &dose,
         &mut FirstImageGate::open(),
         &DownloadReport {
             tab_id,
@@ -293,10 +280,7 @@ pub(super) fn load_dose_selection(
         } else {
             match decode_dose(
                 &backend,
-                &info.study_uid,
-                &info.series_uid,
-                &info.sop_uid,
-                &info.sop_class_uid,
+                &InstanceRef::from(info),
                 &mut gate,
                 &DownloadReport {
                     tab_id,
@@ -770,23 +754,16 @@ pub(super) struct DecodedObject {
 /// (see [`FirstImageGate`]).
 fn decode_dose(
     backend: &Arc<dyn DicomBackend>,
-    study_uid: &str,
-    series_uid: &str,
-    sop_uid: &str,
-    sop_class_uid: &str,
+    instance: &InstanceRef,
     gate: &mut FirstImageGate,
     report: &DownloadReport,
 ) -> Result<DecodedObject, String> {
+    let (sop_uid, sop_class_uid) = (&instance.sop_uid, &instance.sop_class_uid);
     let t_start = std::time::Instant::now();
     // Shown on the tab while it arrives: a dose can take minutes after the
     // last image over a slow link.
-    let obj = retrieve_reporting(
-        &**backend,
-        &RetrieveRef::new(study_uid, series_uid, sop_uid, sop_class_uid),
-        "RT Dose",
-        report,
-    )
-    .map_err(|e| format!("Could not retrieve RT Dose: {e}"))?;
+    let obj = retrieve_reporting(&**backend, instance, "RT Dose", report)
+        .map_err(|e| format!("Could not retrieve RT Dose: {e}"))?;
     let retrieve_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
     let held = gate.wait();

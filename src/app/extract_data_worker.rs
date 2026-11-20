@@ -3,7 +3,7 @@ use std::sync::Arc;
 use dicom_core::Tag;
 use dicom_core::value::Value as DicomValue;
 
-use crate::backend::{DicomBackend, RetrieveRef};
+use crate::backend::{DicomBackend, InstanceRef};
 use crate::model::extract_data::ExtractRow;
 
 // ---------------------------------------------------------------------------
@@ -76,10 +76,10 @@ pub fn run_extraction(
         // One batch per series (plan-32 §4). Rows are collected with their
         // batch index and sorted afterwards, because the row order is shown to
         // the user and must not depend on which retrieval finished first.
-        let items: Vec<RetrieveRef> = instances
+        let items: Vec<InstanceRef> = instances
             .iter()
             .map(|inst| {
-                RetrieveRef::new(
+                InstanceRef::new(
                     study_uid,
                     series_uid,
                     &inst.sop_instance_uid,

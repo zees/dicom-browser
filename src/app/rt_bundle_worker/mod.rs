@@ -70,7 +70,7 @@ use std::time::{Duration, Instant};
 use log::{debug, error, info, warn};
 
 use crate::backend::{
-    DicomBackend, QueryCancel, RetrieveRef, Series, TransferMeter, is_rtdose, is_rtimage,
+    DicomBackend, InstanceRef, QueryCancel, Series, TransferMeter, is_rtdose, is_rtimage,
     is_rtplan, is_rtstruct,
 };
 use crate::model::rt_bundle::SOP_PARAMETRIC_MAP;
@@ -909,11 +909,11 @@ fn retrieve(
     if sop_uids.is_empty() {
         return;
     }
-    let items: Vec<RetrieveRef> = sop_uids
+    let items: Vec<InstanceRef> = sop_uids
         .iter()
         .filter_map(|sop_uid| {
             let (study_uid, series_uid, sop_class_uid, _) = live.get(sop_uid)?;
-            Some(RetrieveRef::new(
+            Some(InstanceRef::new(
                 study_uid,
                 series_uid,
                 sop_uid,

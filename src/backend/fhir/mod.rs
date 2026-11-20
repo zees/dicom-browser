@@ -226,12 +226,12 @@ impl FhirBackend {
     /// `index` stay meaningful there.
     fn retrieve_by_study(
         &self,
-        items: &[crate::backend::RetrieveRef],
+        items: &[crate::backend::InstanceRef],
         stop_tag: Option<dicom_core::Tag>,
         meter: Option<&crate::backend::TransferMeter>,
         on_instance: &mut dyn FnMut(crate::backend::RetrieveOutcome),
     ) -> Result<(), BackendError> {
-        let mut by_study: BTreeMap<&str, Vec<(usize, crate::backend::RetrieveRef)>> =
+        let mut by_study: BTreeMap<&str, Vec<(usize, crate::backend::InstanceRef)>> =
             BTreeMap::new();
         for (index, item) in items.iter().enumerate() {
             by_study
@@ -241,7 +241,7 @@ impl FhirBackend {
         }
         for (study_uid, group) in by_study {
             let backend = self.dicomweb_for_study(study_uid)?;
-            let group_items: Vec<crate::backend::RetrieveRef> =
+            let group_items: Vec<crate::backend::InstanceRef> =
                 group.iter().map(|(_, item)| item.clone()).collect();
             let mut forward = |out: crate::backend::RetrieveOutcome| {
                 let index = group[out.index].0;
@@ -603,7 +603,7 @@ impl DicomBackend for FhirBackend {
 
     fn get_instance_objects(
         &self,
-        items: &[crate::backend::RetrieveRef],
+        items: &[crate::backend::InstanceRef],
         stop_tag: Option<dicom_core::Tag>,
         on_instance: &mut dyn FnMut(crate::backend::RetrieveOutcome),
     ) -> Result<(), BackendError> {
@@ -612,7 +612,7 @@ impl DicomBackend for FhirBackend {
 
     fn get_instance_objects_metered(
         &self,
-        items: &[crate::backend::RetrieveRef],
+        items: &[crate::backend::InstanceRef],
         stop_tag: Option<dicom_core::Tag>,
         meter: &crate::backend::TransferMeter,
         on_instance: &mut dyn FnMut(crate::backend::RetrieveOutcome),

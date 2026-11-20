@@ -8,7 +8,7 @@ use dicom_core::{Tag, value::Value as DicomValue};
 use dicom_object::{DefaultDicomObject, mem::InMemDicomObject, open_file};
 use log::debug;
 
-use crate::backend::DicomBackend;
+use crate::backend::{DicomBackend, InstanceRef};
 use crate::dicomhelper::datetime::format_dicom_datetime;
 use crate::model::{
     BeamDoseContribution, BeamSummary, DoseRefSummary, DoseReferenceEntry, DoseReferenceOverview,
@@ -154,19 +154,14 @@ struct ControlPointState {
     mlc_leaf_positions_mm: Vec<Option<Vec<f32>>>,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn load_rtplan_into_mpr(
     backend: Arc<dyn DicomBackend>,
-    study_uid: String,
-    series_uid: String,
-    sop_uid: String,
-    sop_class_uid: String,
+    plan_ref: InstanceRef,
     tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
-    let Ok(obj) = backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid)
-    else {
+    let Ok(obj) = backend.get_object(&plan_ref) else {
         ctx.request_repaint();
         return;
     };
@@ -189,19 +184,15 @@ pub(super) fn load_rtplan_into_mpr(
 
 /// Load an RT Plan and parse it for the in-pane MLC Viewer tab. Always emits a
 /// result — `None` on failure — so the tab's loading spinner is cleared.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn load_rtplan_for_mlc_tab(
     backend: Arc<dyn DicomBackend>,
-    study_uid: String,
-    series_uid: String,
-    sop_uid: String,
-    sop_class_uid: String,
+    plan_ref: InstanceRef,
     tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
     let plan = backend
-        .get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid)
+        .get_object(&plan_ref)
         .ok()
         .and_then(|obj| parse_rtplan(&obj))
         .filter(|plan| !plan.beams.is_empty());
@@ -232,19 +223,15 @@ pub(super) fn load_rtplan_for_mlc_tab_from_path(
 /// Load an RT Plan and parse its dose-reference overview for the in-pane
 /// DoseReference Viewer tab. Always emits a result (with an empty overview on
 /// failure) so the tab's loading spinner is cleared.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn load_dose_ref_overview(
     backend: Arc<dyn DicomBackend>,
-    study_uid: String,
-    series_uid: String,
-    sop_uid: String,
-    sop_class_uid: String,
+    plan_ref: InstanceRef,
     tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
     let overview = backend
-        .get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid)
+        .get_object(&plan_ref)
         .ok()
         .and_then(|obj| parse_dose_reference_overview(&obj))
         .unwrap_or_else(|| DoseReferenceOverview {

@@ -258,7 +258,7 @@ impl TransMoveSource {
 
 /// How a shard instance's DICOM object is obtained at send time.
 #[derive(Clone, Debug)]
-pub enum InstanceRef {
+pub enum ShardSource {
     /// Local Part-10 file, opened just before the C-STORE.
     Path(PathBuf),
     /// Retrieved just-in-time from the source backend.
@@ -272,7 +272,7 @@ pub enum InstanceRef {
 
 #[derive(Clone, Debug)]
 pub struct ShardInstance {
-    pub instance_ref: InstanceRef,
+    pub instance_ref: ShardSource,
     /// InstanceNumber, for progress display only.
     pub instance_number: String,
 }
@@ -378,7 +378,7 @@ mod tests {
 
     fn inst(n: usize) -> ShardInstance {
         ShardInstance {
-            instance_ref: InstanceRef::Remote {
+            instance_ref: ShardSource::Remote {
                 study_uid: "1.2.3".to_owned(),
                 series_uid: "1.2.3.4".to_owned(),
                 sop_uid: format!("1.2.3.4.{n}"),

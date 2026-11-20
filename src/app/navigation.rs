@@ -1033,9 +1033,9 @@ impl DicomBrowserApp {
         self.activate_browser_tab(bi);
         self.show_browser = true;
         self.browser_tabs[bi].pending_navigation = Some(PendingNavigation::Remote {
-            study_uid: Some(selection.study_uid),
-            series_uid: Some(selection.series_uid),
-            sop_uid: Some(selection.sop_uid),
+            study_uid: Some(selection.instance.study_uid),
+            series_uid: Some(selection.instance.series_uid),
+            sop_uid: Some(selection.instance.sop_uid),
         });
         self.try_progress_pending_navigation(bi, ctx);
     }
@@ -1219,10 +1219,13 @@ impl DicomBrowserApp {
         let study = &self.browser_tabs[tab_idx].patients[pi].studies[si];
         let series = &study.series[ri];
         let instance = &series.instances[ii];
-        let study_uid = study.study_instance_uid.clone();
-        let series_uid = series.series_instance_uid.clone();
-        let sop_uid = instance.sop_instance_uid.clone();
-        let sop_class_uid = instance.sop_class_uid.clone();
+        let target = crate::backend::InstanceRef::new(
+            &study.study_instance_uid,
+            &series.series_instance_uid,
+            &instance.sop_instance_uid,
+            &instance.sop_class_uid,
+        );
+        let sop_uid = target.sop_uid.clone();
         let modality = series.modality.clone();
         let series_desc = series.series_description.clone();
         let inst_num = instance.instance_number.clone();
@@ -1249,10 +1252,7 @@ impl DicomBrowserApp {
                     path: std::path::PathBuf::new(),
                     diff_source: DiffSource::Remote {
                         selection: DiffSelection {
-                            study_uid: study_uid.clone(),
-                            series_uid: series_uid.clone(),
-                            sop_uid: sop_uid.clone(),
-                            sop_class_uid: sop_class_uid.clone(),
+                            instance: target.clone(),
                             label: format!("{} #{}", series.modality, instance.instance_number),
                         },
                         backend: Arc::clone(
@@ -1265,7 +1265,7 @@ impl DicomBrowserApp {
                     },
                     specialized_view: SpecializedViewAction::for_instance(
                         &modality,
-                        &sop_class_uid,
+                        &target.sop_class_uid,
                     ),
                     viewer: Box::new(AttributeEditorDialog::default()),
                     loading: true,
@@ -1285,19 +1285,8 @@ impl DicomBrowserApp {
             let edit_store = self.browser_tabs[tab_idx].edit_backend.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let (result, raw) = super::tree_actions::retrieve_for_view(
-                    &*backend,
-                    &study_uid,
-                    &series_uid,
-                    &sop_uid,
-                    &sop_class_uid,
-                );
-                let edit_path = super::attr_edit::locate_for_edit(
-                    edit_store.as_ref(),
-                    &study_uid,
-                    &series_uid,
-                    &sop_uid,
-                );
+                let (result, raw) = super::tree_actions::retrieve_for_view(&*backend, &target);
+                let edit_path = super::attr_edit::locate_for_edit(edit_store.as_ref(), &target);
                 let _ = tx.send(TaskResult::InstanceFileReady {
                     series_desc,
                     inst_num,

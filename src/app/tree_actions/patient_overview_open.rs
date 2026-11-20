@@ -256,22 +256,10 @@ impl DicomBrowserApp {
                     ui,
                 );
             }
-            PatientOverviewAction::OpenRegistration {
-                pi,
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-            } => {
+            PatientOverviewAction::OpenRegistration { pi, reg } => {
                 self.handle_series_overview_action(
                     tab_id,
-                    crate::ui::series_overview::SeriesOverviewAction::OpenRegistration {
-                        pi,
-                        study_uid,
-                        series_uid,
-                        sop_uid,
-                        sop_class_uid,
-                    },
+                    crate::ui::series_overview::SeriesOverviewAction::OpenRegistration { pi, reg },
                     ui,
                 );
             }

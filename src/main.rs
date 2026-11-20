@@ -7,6 +7,7 @@ pub mod config;
 pub mod dicom_attribute_lookup;
 pub mod dicomhelper;
 mod instance_cache;
+mod instance_ref_from;
 mod logging;
 pub mod model;
 mod os_identity;

@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicBool, AtomicU16};
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::{
-    BackendError, DicomAttribute, DicomBackend, Instance, InstanceTransfer, LoadState,
-    OnBatchResult, Patient, QueryCancel, RetrieveOutcome, RetrieveRef, Series, Study, StudyQuery,
+    BackendError, DicomAttribute, DicomBackend, Instance, InstanceRef, InstanceTransfer, LoadState,
+    OnBatchResult, Patient, QueryCancel, RetrieveOutcome, Series, Study, StudyQuery,
     StudyQueryObserver, TransferMeter, is_image_modality, is_rtdose, is_rtplan, is_rtstruct,
     run_batch_with, write_scratch_file,
 };
@@ -213,7 +213,7 @@ impl DimseBackend {
     /// neither and receives the instance whole.
     fn retrieve_one(
         &self,
-        item: &RetrieveRef,
+        item: &InstanceRef,
         stop_tag: Option<dicom_core::Tag>,
         transfer: Option<&InstanceTransfer>,
     ) -> Result<DefaultDicomObject, BackendError> {
@@ -246,7 +246,7 @@ impl DimseBackend {
     /// `label` only tags the log lines with the calling path.
     fn do_retrieve_batch(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         label: &str,
         stop_tag: Option<dicom_core::Tag>,
         meter: Option<&TransferMeter>,
@@ -332,10 +332,10 @@ impl DimseBackend {
             return Ok(());
         }
 
-        let items: Vec<RetrieveRef> = instances
+        let items: Vec<InstanceRef> = instances
             .into_iter()
             .map(|inst| {
-                RetrieveRef::new(
+                InstanceRef::new(
                     study_uid,
                     series_uid,
                     inst.sop_instance_uid,
@@ -672,7 +672,7 @@ impl DicomBackend for DimseBackend {
         stop_tag: dicom_core::Tag,
     ) -> Result<DefaultDicomObject, BackendError> {
         self.retrieve_one(
-            &RetrieveRef::new(
+            &InstanceRef::new(
                 study_instance_uid,
                 series_instance_uid,
                 sop_instance_uid,
@@ -734,7 +734,7 @@ impl DicomBackend for DimseBackend {
 
     fn get_instance_objects(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         // C-MOVE receives the whole instance; C-GET honours it (`do_cget`).
         stop_tag: Option<dicom_core::Tag>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
@@ -749,7 +749,7 @@ impl DicomBackend for DimseBackend {
 
     fn get_instance_objects_metered(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<dicom_core::Tag>,
         meter: &TransferMeter,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
@@ -773,7 +773,7 @@ impl DicomBackend for DimseBackend {
     /// scratch file. C-GET keeps the trait's per-instance pool.
     fn get_instance_files(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         on_file: &mut OnBatchResult<'_, std::path::PathBuf>,
     ) {
         match self.config.retrieve_method {

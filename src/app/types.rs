@@ -345,10 +345,7 @@ pub(super) enum TaskResult {
     /// user can jump straight to the DICOM attributes of the current series.
     SeriesViewerNativeRef {
         tab_id: TabId,
-        study_uid:    String,
-        series_uid:   String,
-        sop_uid:      String,
-        sop_class_uid: String,
+        instance:     crate::backend::InstanceRef,
         modality:     String,
         /// The series' FrameOfReferenceUID, read from the same first
         /// instance; empty when it has none (plan-57 §5.1).
@@ -854,7 +851,7 @@ pub(super) enum DiffSource {
 impl DiffSource {
     pub fn sop_uid(&self) -> &str {
         match self {
-            DiffSource::Remote { selection, .. } => &selection.sop_uid,
+            DiffSource::Remote { selection, .. } => &selection.instance.sop_uid,
             DiffSource::Local { sop_uid, .. } => sop_uid,
         }
     }
@@ -1290,9 +1287,6 @@ pub(super) struct ViewerTab {
 
 #[derive(Clone)]
 pub(super) struct DiffSelection {
-    pub study_uid: String,
-    pub series_uid: String,
-    pub sop_uid: String,
-    pub sop_class_uid: String,
+    pub instance: crate::backend::InstanceRef,
     pub label: String,
 }

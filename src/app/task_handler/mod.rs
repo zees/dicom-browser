@@ -288,18 +288,12 @@ impl DicomBrowserApp {
                 }
                 TaskResult::SeriesViewerNativeRef {
                     tab_id,
-                    study_uid,
-                    series_uid,
-                    sop_uid,
-                    sop_class_uid,
+                    instance,
                     modality,
                     frame_of_reference_uid,
                 } => self.on_series_viewer_native_ref(
                     tab_id,
-                    study_uid,
-                    series_uid,
-                    sop_uid,
-                    sop_class_uid,
+                    instance,
                     modality,
                     frame_of_reference_uid,
                 ),

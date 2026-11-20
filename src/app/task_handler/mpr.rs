@@ -185,15 +185,10 @@ impl DicomBrowserApp {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn on_series_viewer_native_ref(
         &mut self,
         tab_id: TabId,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        instance: crate::backend::InstanceRef,
         modality: String,
         frame_of_reference_uid: String,
     ) {
@@ -204,14 +199,7 @@ impl DicomBrowserApp {
             if !frame_of_reference_uid.is_empty() {
                 viewer.deface.frame_of_reference_uid = Some(frame_of_reference_uid);
             }
-            viewer.native_instance_ref = Some(LoadedInstanceRef {
-                label: modality.clone(),
-                modality,
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-            });
+            viewer.native_instance_ref = Some(LoadedInstanceRef::of_modality(&modality, instance));
         }
     }
 

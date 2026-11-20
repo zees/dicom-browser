@@ -33,8 +33,8 @@ use super::activity::{ArchiveActivity, ForegroundGuard, is_background_thread};
 use super::delete::DeleteCapable;
 use super::references::ReferenceQueryable;
 use super::{
-    BackendError, CMovePushCapable, DicomBackend, Instance, Patient, QueryCancel, RetrieveOutcome,
-    RetrieveRef, SendRsCapable, Series, StoreItem, StoreOutcome, StoreShardError, StudyQuery,
+    BackendError, CMovePushCapable, DicomBackend, Instance, InstanceRef, Patient, QueryCancel,
+    RetrieveOutcome, SendRsCapable, Series, StoreItem, StoreOutcome, StoreShardError, StudyQuery,
     StudyQueryObserver,
 };
 
@@ -464,7 +464,7 @@ impl DicomBackend for RecordingBackend {
     // out to fix.
     fn get_instance_objects(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<Tag>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
     ) -> Result<(), BackendError> {
@@ -478,7 +478,7 @@ impl DicomBackend for RecordingBackend {
 
     fn get_instance_objects_metered(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<Tag>,
         meter: &crate::backend::TransferMeter,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
@@ -493,7 +493,7 @@ impl DicomBackend for RecordingBackend {
 
     fn get_instance_files(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         on_file: &mut crate::backend::OnBatchResult<'_, PathBuf>,
     ) {
         let _foreground = self.foreground();

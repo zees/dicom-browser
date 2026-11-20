@@ -172,13 +172,7 @@ impl DicomBrowserApp {
             SeriesOverviewAction::SelectRtBundle(_) => {}
             SeriesOverviewAction::Resume => self.resume_series_overview(tab_id, ui.ctx()),
             SeriesOverviewAction::Rescan => self.rescan_series_overview_for_tab(tab_id, ui.ctx()),
-            SeriesOverviewAction::OpenRegistration {
-                pi,
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-            } => {
+            SeriesOverviewAction::OpenRegistration { pi, reg } => {
                 // `pi` indexes the browser tab this overview was opened from,
                 // so make that tab active first — as card tree actions do.
                 let Some(tab) = self.tab_by_id(tab_id) else {
@@ -192,14 +186,7 @@ impl DicomBrowserApp {
                     return;
                 };
                 self.activate_browser_tab(bi);
-                self.open_registration_view_by_uid(
-                    pi,
-                    study_uid,
-                    series_uid,
-                    sop_uid,
-                    sop_class_uid,
-                    ui.ctx(),
-                );
+                self.open_registration_view_by_uid(pi, reg, ui.ctx());
             }
         }
     }

@@ -276,13 +276,13 @@ impl DicomBrowserApp {
                 Some(TabRecipe {
                     connection_address: origin,
                     kind: TabKind::Series,
-                    study_uid: inst.map(|i| i.study_uid.clone()),
+                    study_uid: inst.map(|i| i.instance.study_uid.clone()),
                     series_uid: Some(
-                        inst.map(|i| i.series_uid.clone())
+                        inst.map(|i| i.instance.series_uid.clone())
                             .unwrap_or_else(|| series_uid.clone()),
                     ),
-                    sop_uid: inst.map(|i| i.sop_uid.clone()),
-                    sop_class_uid: inst.map(|i| i.sop_class_uid.clone()),
+                    sop_uid: inst.map(|i| i.instance.sop_uid.clone()),
+                    sop_class_uid: inst.map(|i| i.instance.sop_class_uid.clone()),
                     reg_sop_uid: None,
                     label: tab.label.clone(),
                     mpr: None,
@@ -381,10 +381,10 @@ impl DicomBrowserApp {
                     .unwrap_or_default();
                 DiffSideRecipe::Remote {
                     connection_address,
-                    study_uid: selection.study_uid.clone(),
-                    series_uid: selection.series_uid.clone(),
-                    sop_uid: selection.sop_uid.clone(),
-                    sop_class_uid: selection.sop_class_uid.clone(),
+                    study_uid: selection.instance.study_uid.clone(),
+                    series_uid: selection.instance.series_uid.clone(),
+                    sop_uid: selection.instance.sop_uid.clone(),
+                    sop_class_uid: selection.instance.sop_class_uid.clone(),
                     label: selection.label.clone(),
                 }
             }
@@ -435,9 +435,10 @@ impl DicomBrowserApp {
             .iter()
             .chain(viewer.native_instance_ref.iter())
             .find(|inst| {
-                match_sop.is_some_and(|s| inst.sop_uid == s)
-                    || match_series.is_some_and(|s| inst.series_uid == s)
-            });
+                match_sop.is_some_and(|s| inst.instance.sop_uid == s)
+                    || match_series.is_some_and(|s| inst.instance.series_uid == s)
+            })
+            .map(|inst| &inst.instance);
 
         let (study_uid, series_uid, sop_uid, sop_class_uid) = match provenance {
             Some(inst) => (
@@ -490,10 +491,10 @@ fn remote_recipe(
         DiffSource::Remote { selection, .. } => Some(TabRecipe {
             connection_address: origin,
             kind,
-            study_uid: Some(selection.study_uid.clone()),
-            series_uid: Some(selection.series_uid.clone()),
-            sop_uid: Some(selection.sop_uid.clone()),
-            sop_class_uid: Some(selection.sop_class_uid.clone()),
+            study_uid: Some(selection.instance.study_uid.clone()),
+            series_uid: Some(selection.instance.series_uid.clone()),
+            sop_uid: Some(selection.instance.sop_uid.clone()),
+            sop_class_uid: Some(selection.instance.sop_class_uid.clone()),
             reg_sop_uid: None,
             label: label.to_owned(),
             mpr: None,

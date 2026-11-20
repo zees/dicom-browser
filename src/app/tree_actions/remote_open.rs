@@ -17,15 +17,17 @@ use super::viewer_open::patient_info_of;
 /// cut for keeping (plan-74). Runs on the worker: the cut scans the bytes.
 pub(in crate::app) fn retrieve_for_view(
     backend: &dyn backend::DicomBackend,
-    study_uid: &str,
-    series_uid: &str,
-    sop_uid: &str,
-    sop_class_uid: &str,
+    instance: &backend::InstanceRef,
 ) -> (
     Result<dicom_object::DefaultDicomObject, backend::BackendError>,
     Option<RawInstance>,
 ) {
-    match backend.get_instance_object_raw(study_uid, series_uid, sop_uid, sop_class_uid) {
+    match backend.get_instance_object_raw(
+        &instance.study_uid,
+        &instance.series_uid,
+        &instance.sop_uid,
+        &instance.sop_class_uid,
+    ) {
         Ok((obj, raw)) => (Ok(obj), raw.map(RawInstance::into_kept)),
         Err(e) => (Err(e), None),
     }
@@ -42,17 +44,17 @@ impl DicomBrowserApp {
             .enumerate()
         {
             for (si, study) in patient.studies.iter().enumerate() {
-                if study.study_instance_uid != selection.study_uid {
+                if study.study_instance_uid != selection.instance.study_uid {
                     continue;
                 }
                 for (ri, series) in study.series.iter().enumerate() {
-                    if series.series_instance_uid != selection.series_uid {
+                    if series.series_instance_uid != selection.instance.series_uid {
                         continue;
                     }
                     if let Some(ii) = series
                         .instances
                         .iter()
-                        .position(|inst| inst.sop_instance_uid == selection.sop_uid)
+                        .position(|inst| inst.sop_instance_uid == selection.instance.sop_uid)
                     {
                         return Some((pi, si, ri, ii));
                     }
@@ -98,14 +100,13 @@ impl DicomBrowserApp {
             self.status = "No active backend".to_owned();
             return;
         };
+        let target = self.tree_instance_ref(pi, si, ri, ii);
         let patient = &self.browser_tabs[self.active_browser].patients[pi];
         let study = &patient.studies[si];
         let series = &study.series[ri];
         let instance = &series.instances[ii];
-        let study_uid = study.study_instance_uid.clone();
-        let series_uid = series.series_instance_uid.clone();
-        let sop_uid = instance.sop_instance_uid.clone();
-        let sop_class_uid = instance.sop_class_uid.clone();
+        let sop_uid = target.sop_uid.clone();
+        let sop_class_uid = target.sop_class_uid.clone();
         let modality = series.modality.clone();
         let series_desc = series.series_description.clone();
         let inst_num = instance.instance_number.clone();
@@ -179,14 +180,8 @@ impl DicomBrowserApp {
         // Only an attribute tab is edited; an SR tab ignores the path.
         let edit_store = self.browser_tabs[self.active_browser].edit_backend.clone();
         std::thread::spawn(move || {
-            let (result, raw) =
-                retrieve_for_view(&*backend, &study_uid, &series_uid, &sop_uid, &sop_class_uid);
-            let edit_path = crate::app::attr_edit::locate_for_edit(
-                edit_store.as_ref(),
-                &study_uid,
-                &series_uid,
-                &sop_uid,
-            );
+            let (result, raw) = retrieve_for_view(&*backend, &target);
+            let edit_path = crate::app::attr_edit::locate_for_edit(edit_store.as_ref(), &target);
             let _ = tx.send(TaskResult::InstanceFileReady {
                 series_desc,
                 inst_num,
@@ -214,10 +209,8 @@ impl DicomBrowserApp {
         let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
         let series = &study.series[ri];
         let instance = &series.instances[ii];
-        let study_uid = study.study_instance_uid.clone();
-        let series_uid = series.series_instance_uid.clone();
-        let sop_uid = instance.sop_instance_uid.clone();
-        let sop_class_uid = instance.sop_class_uid.clone();
+        let target = self.tree_instance_ref(pi, si, ri, ii);
+        let sop_uid = target.sop_uid.clone();
         let series_desc = series.series_description.clone();
         let inst_num = instance.instance_number.clone();
 
@@ -254,8 +247,7 @@ impl DicomBrowserApp {
                 .unwrap(),
         );
         std::thread::spawn(move || {
-            let result =
-                backend.get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid);
+            let result = backend.get_object(&target);
             let _ = tx.send(TaskResult::InstanceFileReady {
                 series_desc,
                 inst_num,
@@ -276,16 +268,8 @@ impl DicomBrowserApp {
         ii: usize,
         ctx: &egui::Context,
     ) {
-        let patient = &self.browser_tabs[self.active_browser].patients[pi];
-        let study = &patient.studies[si];
-        let series = &study.series[ri];
-        let inst = &series.instances[ii];
-
-        let sop_uid = inst.sop_instance_uid.clone();
-        let sop_class_uid = inst.sop_class_uid.clone();
-        let study_uid = study.study_instance_uid.clone();
-        let series_uid = series.series_instance_uid.clone();
-        self.open_registration_view_by_uid(pi, study_uid, series_uid, sop_uid, sop_class_uid, ctx);
+        let reg = self.tree_instance_ref(pi, si, ri, ii);
+        self.open_registration_view_by_uid(pi, reg, ctx);
     }
 
     /// Open a Spatial Registration addressed by UIDs rather than tree indices —
@@ -295,10 +279,7 @@ impl DicomBrowserApp {
     pub(in crate::app) fn open_registration_view_by_uid(
         &mut self,
         pi: usize,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        reg: backend::InstanceRef,
         ctx: &egui::Context,
     ) {
         let Some(_backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
@@ -310,7 +291,7 @@ impl DicomBrowserApp {
         };
 
         let already_open = self.instance_tabs.iter().position(
-            |t| matches!(&t.content, TabContent::Mpr { reg_sop_uid: Some(u), .. } if *u == sop_uid),
+            |t| matches!(&t.content, TabContent::Mpr { reg_sop_uid: Some(u), .. } if *u == reg.sop_uid),
         );
         if let Some(idx) = already_open {
             self.active_tab = idx;
@@ -322,14 +303,9 @@ impl DicomBrowserApp {
         // Record the REG object's own identity as a loaded source instance so a
         // workspace save can recover its study/SOP-class UIDs (which are moved
         // into the worker below and otherwise not retained on the tab).
-        mpr_viewer.loaded_instances.push(LoadedInstanceRef {
-            label: "REG".to_owned(),
-            modality: "REG".to_owned(),
-            study_uid: study_uid.clone(),
-            series_uid: series_uid.clone(),
-            sop_uid: sop_uid.clone(),
-            sop_class_uid: sop_class_uid.clone(),
-        });
+        mpr_viewer
+            .loaded_instances
+            .push(LoadedInstanceRef::of_modality("REG", reg.clone()));
 
         let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
@@ -337,13 +313,13 @@ impl DicomBrowserApp {
             label: "REG".to_owned(),
             detail: None,
             content: TabContent::Mpr {
-                series_uid: series_uid.clone(),
+                series_uid: reg.series_uid.clone(),
                 viewer: Box::new(mpr_viewer),
                 loading: true,
                 total_frames: 0,
                 retrieved_instances: 0,
                 total_instances: 0,
-                reg_sop_uid: Some(sop_uid.clone()),
+                reg_sop_uid: Some(reg.sop_uid.clone()),
             },
         });
         self.active_tab = tab_idx;
@@ -359,17 +335,7 @@ impl DicomBrowserApp {
         );
         let patients = self.browser_tabs[self.active_browser].patients.clone();
         std::thread::spawn(move || {
-            load_registration(
-                backend,
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-                patients,
-                tab_id,
-                tx,
-                ctx,
-            );
+            load_registration(backend, reg, patients, tab_id, tx, ctx);
         });
     }
 }

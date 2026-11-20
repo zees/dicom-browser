@@ -6,7 +6,7 @@ use std::sync::mpsc;
 
 use dicom_object::DefaultDicomObject;
 
-use crate::backend::{BackendError, DicomBackend, RetrieveRef, TransferMeter};
+use crate::backend::{BackendError, DicomBackend, InstanceRef, TransferMeter};
 use crate::model::ObjectDownload;
 
 use super::types::TaskResult;
@@ -26,7 +26,7 @@ pub(super) struct DownloadReport<'a> {
 /// numbers, for as long as the retrieve takes.
 pub(super) fn retrieve_reporting(
     backend: &dyn DicomBackend,
-    item: &RetrieveRef,
+    item: &InstanceRef,
     label: &str,
     report: &DownloadReport,
 ) -> Result<DefaultDicomObject, BackendError> {

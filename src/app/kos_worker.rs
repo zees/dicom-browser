@@ -36,7 +36,7 @@ use dicom_core::Tag;
 use dicom_object::DefaultDicomObject;
 
 use crate::backend::references::ReferenceQueryable;
-use crate::backend::{DicomBackend, RetrieveRef};
+use crate::backend::{DicomBackend, InstanceRef};
 use crate::model::matrix4::identity4;
 use crate::model::{
     DoseFrame, DosePlacement, KosRefInfo, RtDoseInfo, Structure3D, StructureSource,
@@ -133,19 +133,14 @@ enum Mode {
 
 // ── Public entry points ────────────────────────────────────────────────────────
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn load_kos_into_mpr(
     backend: Arc<dyn DicomBackend>,
     reference_backend: Option<Arc<dyn ReferenceQueryable>>,
-    study_uid: String,
-    series_uid: String,
-    sop_uid: String,
-    sop_class_uid: String,
+    kos: InstanceRef,
     tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
-    let kos = RetrieveRef::new(study_uid, series_uid, sop_uid, sop_class_uid);
     load(
         &backend,
         reference_backend.as_deref(),
@@ -167,7 +162,7 @@ pub(super) fn load_kos_into_mpr(
 pub(super) fn load_baseline_into_mpr(
     backend: Arc<dyn DicomBackend>,
     reference_backend: Option<Arc<dyn ReferenceQueryable>>,
-    kos: RetrieveRef,
+    kos: InstanceRef,
     doses: Vec<RtDoseInfo>,
     initial: usize,
     tab_id: TabId,
@@ -193,7 +188,7 @@ pub(super) fn load_baseline_into_mpr(
 fn load(
     backend: &Arc<dyn DicomBackend>,
     reference_backend: Option<&dyn ReferenceQueryable>,
-    kos: &RetrieveRef,
+    kos: &InstanceRef,
     mode: Mode,
     tab_id: TabId,
     tx: &mpsc::Sender<TaskResult>,
@@ -515,10 +510,7 @@ fn load(
         let ru = ref_uids(&d.r, study_uid);
         load_dose_overlay(
             Arc::clone(backend),
-            ru.0,
-            ru.1,
-            ru.2,
-            ru.3,
+            ru,
             Some(&placement),
             tab_id,
             tx.clone(),
@@ -730,16 +722,7 @@ fn build_background(
     // (d) Dose-only KOS: load the first dose as the primary volume.
     if let Some(first) = dose_refs.first() {
         let ru = ref_uids(&first.r, kos_study_uid);
-        load_dose_as_primary(
-            Arc::clone(backend),
-            ru.0,
-            ru.1,
-            ru.2,
-            ru.3,
-            tab_id,
-            tx.clone(),
-            ctx.clone(),
-        );
+        load_dose_as_primary(Arc::clone(backend), ru, tab_id, tx.clone(), ctx.clone());
         return Some(Background {
             origin_mm: first
                 .header
@@ -979,18 +962,13 @@ fn build_alt_bases(
 
 /// (study, series, sop, class) tuple to feed the per-type loaders, falling back
 /// to the KOS's own study UID when the reference didn't carry one.
-fn ref_uids(r: &KosRef, fallback_study: &str) -> (String, String, String, String) {
+fn ref_uids(r: &KosRef, fallback_study: &str) -> InstanceRef {
     let study = if r.study_uid.is_empty() {
-        fallback_study.to_owned()
+        fallback_study
     } else {
-        r.study_uid.clone()
+        &r.study_uid
     };
-    (
-        study,
-        r.series_uid.clone(),
-        r.sop_uid.clone(),
-        r.sop_class_uid.clone(),
-    )
+    InstanceRef::new(study, &r.series_uid, &r.sop_uid, &r.sop_class_uid)
 }
 
 /// Retrieve every referenced object in one batch (plan-32 §4), so a KOS that
@@ -1018,13 +996,7 @@ fn fetch_slots(
     fallback_study: &str,
     stop_tag: Option<Tag>,
 ) -> Vec<Option<DefaultDicomObject>> {
-    let items: Vec<RetrieveRef> = refs
-        .iter()
-        .map(|r| {
-            let (study, series, sop, class) = ref_uids(r, fallback_study);
-            RetrieveRef::new(study, series, sop, class)
-        })
-        .collect();
+    let items: Vec<InstanceRef> = refs.iter().map(|r| ref_uids(r, fallback_study)).collect();
     let mut slots: Vec<Option<DefaultDicomObject>> =
         std::iter::repeat_with(|| None).take(items.len()).collect();
     if items.is_empty() {
@@ -1088,12 +1060,13 @@ fn collect_references(
     );
 
     while let Some(kref) = pending.pop() {
-        let (study, series, sop, class) = ref_uids(&kref, fallback_study_uid);
-        if series.is_empty() {
+        let nested_ref = ref_uids(&kref, fallback_study_uid);
+        let sop = &nested_ref.sop_uid;
+        if nested_ref.series_uid.is_empty() {
             warn!("KOS: cannot expand nested KOS {sop} without a series UID");
             continue;
         }
-        let nested = match backend.get_instance_object(&study, &series, &sop, &class) {
+        let nested = match backend.get_object(&nested_ref) {
             Ok(o) => o,
             Err(e) => {
                 warn!("KOS: nested KOS {sop} unavailable: {e}");
@@ -1101,7 +1074,7 @@ fn collect_references(
             }
         };
         ingest(
-            extract_references(&nested, &sop, ref_backend),
+            extract_references(&nested, sop, ref_backend),
             &mut result,
             &mut seen_sop,
             &mut visited_kos,

@@ -224,7 +224,9 @@ impl DicomBrowserApp {
                         DiffSource::Remote { selection, .. } => {
                             debug!(
                                 "[TAB] Trans-Move requested for remote instance: study={} series={} sop={}",
-                                selection.study_uid, selection.series_uid, selection.sop_uid,
+                                selection.instance.study_uid,
+                                selection.instance.series_uid,
+                                selection.instance.sop_uid,
                             );
                             if let Some(spec) = self.build_trans_move_spec_for_selection(&selection)
                             {
@@ -257,7 +259,9 @@ impl DicomBrowserApp {
                                 );
                                 warn!(
                                     "[TAB] Trans-Move resolve failed: study={} series={} sop={}",
-                                    selection.study_uid, selection.series_uid, selection.sop_uid,
+                                    selection.instance.study_uid,
+                                    selection.instance.series_uid,
+                                    selection.instance.sop_uid,
                                 );
                                 ui.ctx().request_repaint();
                             }
@@ -315,7 +319,7 @@ impl DicomBrowserApp {
                         .map(|t| t.group.clone())
                         .unwrap_or_default();
                     let already_open = self.instance_tabs.iter().position(|t| {
-                        matches!(&t.content, super::super::types::TabContent::Attribute { sop_uid: u, .. } if *u == inst.sop_uid)
+                        matches!(&t.content, super::super::types::TabContent::Attribute { sop_uid: u, .. } if *u == inst.instance.sop_uid)
                     });
                     if let Some(idx) = already_open {
                         self.active_tab = idx;
@@ -323,8 +327,12 @@ impl DicomBrowserApp {
                         continue;
                     }
                     let diff_label = {
-                        let tail_start = inst.sop_uid.len().saturating_sub(8);
-                        format!("{} …{}", inst.modality, &inst.sop_uid[tail_start..])
+                        let tail_start = inst.instance.sop_uid.len().saturating_sub(8);
+                        format!(
+                            "{} …{}",
+                            inst.modality,
+                            &inst.instance.sop_uid[tail_start..]
+                        )
                     };
                     let (tab_idx, tab_id) = self.push_tab(super::super::types::ViewerTabInit {
                         origin_address: self.active_origin_address(),
@@ -332,14 +340,11 @@ impl DicomBrowserApp {
                         label: inst.modality.clone(),
                         detail: None,
                         content: super::super::types::TabContent::Attribute {
-                            sop_uid: inst.sop_uid.clone(),
+                            sop_uid: inst.instance.sop_uid.clone(),
                             path: std::path::PathBuf::new(),
                             diff_source: DiffSource::Remote {
                                 selection: super::super::types::DiffSelection {
-                                    study_uid: inst.study_uid.clone(),
-                                    series_uid: inst.series_uid.clone(),
-                                    sop_uid: inst.sop_uid.clone(),
-                                    sop_class_uid: inst.sop_class_uid.clone(),
+                                    instance: inst.instance.clone(),
                                     label: diff_label,
                                 },
                                 backend: std::sync::Arc::clone(
@@ -353,7 +358,7 @@ impl DicomBrowserApp {
                             specialized_view:
                                 super::super::types::SpecializedViewAction::for_instance(
                                     &inst.modality,
-                                    &inst.sop_class_uid,
+                                    &inst.instance.sop_class_uid,
                                 ),
                             viewer: Box::new(
                                 crate::ui::attribute_editor::AttributeEditorDialog::default(),
@@ -375,18 +380,11 @@ impl DicomBrowserApp {
                     let edit_store = self.browser_tabs[self.active_browser].edit_backend.clone();
                     let series_desc = inst.modality.clone();
                     std::thread::spawn(move || {
-                        let (result, raw) = crate::app::tree_actions::retrieve_for_view(
-                            &*backend,
-                            &inst.study_uid,
-                            &inst.series_uid,
-                            &inst.sop_uid,
-                            &inst.sop_class_uid,
-                        );
+                        let (result, raw) =
+                            crate::app::tree_actions::retrieve_for_view(&*backend, &inst.instance);
                         let edit_path = crate::app::attr_edit::locate_for_edit(
                             edit_store.as_ref(),
-                            &inst.study_uid,
-                            &inst.series_uid,
-                            &inst.sop_uid,
+                            &inst.instance,
                         );
                         let _ = tx.send(super::super::types::TaskResult::InstanceFileReady {
                             series_desc,
@@ -419,10 +417,7 @@ impl DicomBrowserApp {
                             self.open_mlc_viewer(
                                 ui.ctx(),
                                 backend,
-                                sel.study_uid,
-                                sel.series_uid,
-                                sel.sop_uid,
-                                sel.sop_class_uid,
+                                sel.instance,
                                 group,
                                 beam_number,
                             );
@@ -458,14 +453,7 @@ impl DicomBrowserApp {
                                 self.status = "No active backend".to_owned();
                                 continue;
                             }
-                            self.open_dose_ref_viewer(
-                                ui.ctx(),
-                                sel.study_uid,
-                                sel.series_uid,
-                                sel.sop_uid,
-                                sel.sop_class_uid,
-                                group,
-                            );
+                            self.open_dose_ref_viewer(ui.ctx(), sel.instance, group);
                         }
                         // Plans loaded from disk aren't in any backend — open the
                         // file directly by path instead.

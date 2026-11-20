@@ -103,9 +103,9 @@ impl DicomBrowserApp {
                     ..
                 } = diff_source
                 {
-                    selection.sop_uid = new_sop.clone();
-                    selection.study_uid = new_study;
-                    selection.series_uid = new_series;
+                    selection.instance.sop_uid = new_sop.clone();
+                    selection.instance.study_uid = new_study;
+                    selection.instance.series_uid = new_series;
                     *source_group = group;
                 }
                 if let Some(target) = edit {

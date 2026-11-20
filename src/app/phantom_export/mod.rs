@@ -2226,7 +2226,7 @@ mod tests {
     /// slice centres; plan, structure set and dose form one RT bundle.
     #[test]
     fn rt_plan_and_dose_round_trip() {
-        use crate::backend::RetrieveRef;
+        use crate::backend::InstanceRef;
         use crate::model::phantom::{ExportGrid, GridPreset};
         use phantom::glam::Vec3;
 
@@ -2393,7 +2393,7 @@ mod tests {
         // One RT bundle: plan → structure set, dose → plan.
         let uids = &header.uids;
         let at_ref = |series: &str, sop: &str, class: &str| {
-            RetrieveRef::new(&uids.study, series, sop, class)
+            InstanceRef::new(&uids.study, series, sop, class)
         };
         let plan_info = super::super::rt_bundle_worker::plan_info(
             &at_ref(&uids.rtplan_series, &uids.rtplan_sop, RT_PLAN_STORAGE),

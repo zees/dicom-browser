@@ -25,12 +25,11 @@ pub(super) const READ_ONLY_NOT_LOCATED: &str = "its file could not be located in
 /// called on the UI thread: it reads the index.
 pub(super) fn locate_for_edit(
     store: Option<&Arc<dyn EditableStore>>,
-    study_uid: &str,
-    series_uid: &str,
-    sop_uid: &str,
+    instance: &crate::backend::InstanceRef,
 ) -> Option<PathBuf> {
     let store = store?;
-    match store.instance_path(study_uid, series_uid, sop_uid) {
+    let sop_uid = &instance.sop_uid;
+    match store.instance_path(&instance.study_uid, &instance.series_uid, sop_uid) {
         Ok(path) => Some(path),
         Err(e) => {
             log::warn!("[EDIT] cannot locate {sop_uid} for editing: {e}");

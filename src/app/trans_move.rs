@@ -104,17 +104,17 @@ impl DicomBrowserApp {
             .enumerate()
         {
             for (si, study) in patient.studies.iter().enumerate() {
-                if study.study_instance_uid != selection.study_uid {
+                if study.study_instance_uid != selection.instance.study_uid {
                     continue;
                 }
                 for (ri, series) in study.series.iter().enumerate() {
-                    if series.series_instance_uid != selection.series_uid {
+                    if series.series_instance_uid != selection.instance.series_uid {
                         continue;
                     }
                     if let Some(ii) = series
                         .instances
                         .iter()
-                        .position(|inst| inst.sop_instance_uid == selection.sop_uid)
+                        .position(|inst| inst.sop_instance_uid == selection.instance.sop_uid)
                     {
                         return self.build_trans_move_spec(pi, Some(si), Some(ri), Some(ii));
                     }
@@ -293,14 +293,14 @@ impl DicomBrowserApp {
 fn spec_for_selection(selection: &DiffSelection, backend_name: &str) -> TransMoveSpec {
     TransMoveSpec {
         studies: vec![TransMoveStudy {
-            study_uid: selection.study_uid.clone(),
+            study_uid: selection.instance.study_uid.clone(),
             series: StudySeries::Only(vec![TransMoveSeries {
-                series_uid: selection.series_uid.clone(),
+                series_uid: selection.instance.series_uid.clone(),
                 series_label: selection.label.clone(),
                 modality: String::new(),
                 instances: SeriesInstances::Only(vec![TransMoveInstance {
-                    sop_uid: selection.sop_uid.clone(),
-                    sop_class_uid: selection.sop_class_uid.clone(),
+                    sop_uid: selection.instance.sop_uid.clone(),
+                    sop_class_uid: selection.instance.sop_class_uid.clone(),
                     instance_number: String::new(),
                 }]),
             }]),

@@ -9,7 +9,7 @@ use dicom_core::Tag;
 use dicom_object::DefaultDicomObject;
 use dicom_pixeldata::PixelDecoder;
 
-use crate::backend::{DicomBackend, Patient};
+use crate::backend::{DicomBackend, InstanceRef, Patient};
 use crate::model::matrix4::{invert_4x4, is_identity};
 use crate::model::{ImageVolume, RawFrame, RegMapping};
 
@@ -28,29 +28,15 @@ const SOP_REG_DEFORMABLE: &str = "1.2.840.10008.5.1.4.1.1.66.3";
 ///    so the task handler can kick off the primary series loading in parallel.
 /// 2. Loads and spatially sorts the secondary series in this thread.
 /// 3. Sends [`TaskResult::RegSecondaryVolumeReady`] when done.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn load_registration(
     backend: Arc<dyn DicomBackend>,
-    study_uid: String,
-    series_uid: String,
-    sop_uid: String,
-    sop_class_uid: String,
+    reg: InstanceRef,
     patients: Vec<Patient>,
     tab_id: TabId,
     tx: mpsc::Sender<TaskResult>,
     ctx: egui::Context,
 ) {
-    if let Err(e) = do_load(
-        backend,
-        &study_uid,
-        &series_uid,
-        &sop_uid,
-        &sop_class_uid,
-        &patients,
-        tab_id,
-        &tx,
-        &ctx,
-    ) {
+    if let Err(e) = do_load(backend, &reg, &patients, tab_id, &tx, &ctx) {
         let _ = tx.send(TaskResult::RegViewerError { tab_id, error: e });
         ctx.request_repaint();
     }
@@ -80,26 +66,23 @@ struct RegSeqItem {
 // Main loading logic
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn do_load(
     backend: Arc<dyn DicomBackend>,
-    study_uid: &str,
-    series_uid: &str,
-    sop_uid: &str,
-    sop_class_uid: &str,
+    reg: &InstanceRef,
     patients: &[Patient],
     tab_id: TabId,
     tx: &mpsc::Sender<TaskResult>,
     ctx: &egui::Context,
 ) -> Result<(), String> {
+    let study_uid = reg.study_uid.as_str();
     // 1 – Fetch the REG DICOM object.
     let reg_obj = backend
-        .get_instance_object(study_uid, series_uid, sop_uid, sop_class_uid)
+        .get_object(reg)
         .map_err(|e| format!("Failed to retrieve REG instance: {e}"))?;
 
     let class = match read_uid(&reg_obj, Tag(0x0008, 0x0016)) {
         Some(c) => c,
-        None => sop_class_uid.to_owned(),
+        None => reg.sop_class_uid.clone(),
     };
     if class == SOP_REG_DEFORMABLE {
         return do_load_deformable(backend, reg_obj, study_uid, patients, tab_id, tx, ctx);

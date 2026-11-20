@@ -442,22 +442,14 @@ pub enum TreeAction {
     /// User clicked "View" on a bundle whose primary component is an RTSTRUCT.
     ViewRtStructureSetFromBundle {
         pi: usize,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        rtstruct: crate::backend::InstanceRef,
     },
     /// User clicked "View" on a bundle whose primary component is an RT Plan.
     ViewRtPlan {
         pi: usize,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
-        rtstruct_study_uid: Option<String>,
-        rtstruct_series_uid: Option<String>,
-        rtstruct_sop_uid: Option<String>,
-        rtstruct_sop_class_uid: Option<String>,
+        plan: crate::backend::InstanceRef,
+        /// Referenced RT Structure Set (from the same bundle), if present.
+        rtstruct: Option<crate::backend::InstanceRef>,
         /// Where the archive keeps the RT Images the sweep listed. The tab
         /// resolves its plan's DRR references against it once the plan has
         /// loaded (plan-57 §7), for the MLC pane.
@@ -466,28 +458,19 @@ pub enum TreeAction {
     /// User clicked "View" on a bundle whose primary component is an RT Dose.
     ViewRtDose {
         pi: usize,
-        /// Anchor RT Dose instance UIDs (bundle lookup + tab identity). This is
+        /// Anchor RT Dose instance (bundle lookup + tab identity). This is
         /// the first dose of `initial_dose_sop_uids`, or the bundle's first
         /// dose when that list is empty.
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        dose: crate::backend::InstanceRef,
         /// SOP UIDs of the doses to load initially (single dose, or an
         /// auto-summable set of disjoint PLAN tiles). Empty when the bundle's
         /// PLAN doses overlap — then nothing is loaded and the dose selection
         /// dialog opens for the user to decide.
         initial_dose_sop_uids: Vec<String>,
         /// Referenced RT Plan (from the same bundle), if present.
-        rtplan_study_uid: Option<String>,
-        rtplan_series_uid: Option<String>,
-        rtplan_sop_uid: Option<String>,
-        rtplan_sop_class_uid: Option<String>,
+        plan: Option<crate::backend::InstanceRef>,
         /// Referenced RT Structure Set (from the same bundle), if present.
-        rtstruct_study_uid: Option<String>,
-        rtstruct_series_uid: Option<String>,
-        rtstruct_sop_uid: Option<String>,
-        rtstruct_sop_class_uid: Option<String>,
+        rtstruct: Option<crate::backend::InstanceRef>,
         /// Where the archive keeps the RT Images the sweep listed. The tab
         /// resolves its plan's DRR references against it once the plan has
         /// loaded (plan-57 §7), for the MLC pane.
@@ -497,7 +480,7 @@ pub enum TreeAction {
     /// the bundle's doses looked up by its key, the primary dose.
     ViewBaselineBundle {
         pi: usize,
-        kos: crate::backend::RetrieveRef,
+        kos: crate::backend::InstanceRef,
         /// The bundle's key: its primary dose's SOP Instance UID.
         primary_dose_sop_uid: String,
         /// The dose to show first — the primary one, or the one whose node in
@@ -517,10 +500,7 @@ pub enum TreeAction {
     /// (the instance may not be present in the in-memory patient tree).
     OpenInstanceAttributesByUid {
         pi: usize,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        instance: crate::backend::InstanceRef,
         /// Modality string used to label the new tab (e.g. "RTPLAN").
         modality: String,
     },

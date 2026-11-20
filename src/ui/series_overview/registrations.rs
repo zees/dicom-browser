@@ -393,10 +393,12 @@ fn reg_chip(
             {
                 actions.push(SeriesOverviewAction::OpenRegistration {
                     pi,
-                    study_uid: reg.study_uid.clone(),
-                    series_uid: reg.series_uid.clone(),
-                    sop_uid: reg.sop_uid.clone(),
-                    sop_class_uid: reg.sop_class_uid.clone(),
+                    reg: crate::backend::InstanceRef::new(
+                        &reg.study_uid,
+                        &reg.series_uid,
+                        &reg.sop_uid,
+                        &reg.sop_class_uid,
+                    ),
                 });
             }
         }

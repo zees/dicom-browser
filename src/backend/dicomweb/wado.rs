@@ -496,7 +496,7 @@ mod tests {
     use dicom_object::{DefaultDicomObject, FileMetaTableBuilder, InMemDicomObject};
 
     use super::DicomwebBackend;
-    use crate::backend::{DicomBackend, RetrieveRef, TransferMeter};
+    use crate::backend::{DicomBackend, InstanceRef, TransferMeter};
     use crate::config::DicomWebConfig;
 
     const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
@@ -575,7 +575,7 @@ mod tests {
         let mut got = None;
         backend
             .get_instance_objects_metered(
-                &[RetrieveRef::new("1.2", "1.2.3", "1.2.3.4", "")],
+                &[InstanceRef::new("1.2", "1.2.3", "1.2.3.4", "")],
                 Some(stop_tag),
                 &meter,
                 &mut |out| got = Some(out.object),
@@ -766,7 +766,7 @@ mod tests {
         let mut got = None;
         backend
             .get_instance_objects_metered(
-                &[RetrieveRef::new("1.2", "1.2.3", "1.2.3.4", "")],
+                &[InstanceRef::new("1.2", "1.2.3", "1.2.3.4", "")],
                 Some(Tag(0x7FE0, 0x0011)),
                 &meter,
                 &mut |out| got = Some(out.object),

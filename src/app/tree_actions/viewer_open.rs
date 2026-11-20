@@ -34,12 +34,9 @@ impl DicomBrowserApp {
         &mut self,
         ui: &mut egui::Ui,
         pi: usize,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        rtstruct: backend::InstanceRef,
     ) -> TabId {
-        let tab_series_uid = format!("RTSTRUCT:{sop_uid}");
+        let tab_series_uid = format!("RTSTRUCT:{}", rtstruct.sop_uid);
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid),
         );
@@ -81,19 +78,9 @@ impl DicomBrowserApp {
         );
         // A structure set the patient's RT Bundles have scanned lists its
         // images, so they can start arriving before the structure set does.
-        let cached = self.rtstruct_info_for_patient(pi, &sop_uid);
+        let cached = self.rtstruct_info_for_patient(pi, &rtstruct.sop_uid);
         std::thread::spawn(move || {
-            load_rtstruct_into_mpr(
-                backend,
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-                cached,
-                tab_id,
-                tx,
-                ctx,
-            );
+            load_rtstruct_into_mpr(backend, rtstruct, cached, tab_id, tx, ctx);
         });
 
         tab_id
@@ -163,12 +150,9 @@ impl DicomBrowserApp {
         &mut self,
         ui: &mut egui::Ui,
         pi: usize,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        kos: backend::InstanceRef,
     ) -> TabId {
-        let tab_series_uid = format!("KOS:{sop_uid}");
+        let tab_series_uid = format!("KOS:{}", kos.sop_uid);
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == tab_series_uid),
         );
@@ -213,17 +197,7 @@ impl DicomBrowserApp {
             .as_ref()
             .map(Arc::clone);
         std::thread::spawn(move || {
-            load_kos_into_mpr(
-                backend,
-                reference_backend,
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-                tab_id,
-                tx,
-                ctx,
-            );
+            load_kos_into_mpr(backend, reference_backend, kos, tab_id, tx, ctx);
         });
 
         tab_id
@@ -232,13 +206,12 @@ impl DicomBrowserApp {
     /// Open (or focus) the MPR tab of a dose-baseline bundle (plan-73) and spawn
     /// its load. `doses` is the bundle's list, the primary first; `initial`
     /// indexes the dose shown first.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_baseline_viewer(
         &mut self,
         ui: &mut egui::Ui,
         pi: usize,
         label: &str,
-        kos: backend::RetrieveRef,
+        kos: backend::InstanceRef,
         doses: Vec<crate::model::RtDoseInfo>,
         initial: usize,
     ) -> (TabId, bool) {
@@ -350,15 +323,11 @@ impl DicomBrowserApp {
     /// The backend is passed in rather than taken from the active browser tab:
     /// a plan opened from an instance tab fetches from the backend that tab was
     /// opened on, which need not be the one in front now.
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn open_mlc_viewer(
         &mut self,
         ctx: &egui::Context,
         backend: Arc<dyn crate::backend::DicomBackend>,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        plan: backend::InstanceRef,
         // Patient of the plan this was opened from: the tree node's patient, or
         // the originating tab's group when opened from a tab menu.
         group: TabGroup,
@@ -366,7 +335,7 @@ impl DicomBrowserApp {
         preselect_beam: Option<i32>,
     ) -> TabId {
         let already_open = self.instance_tabs.iter().position(
-            |t| matches!(&t.content, TabContent::MlcLeaves { sop_uid: u, .. } if *u == sop_uid),
+            |t| matches!(&t.content, TabContent::MlcLeaves { sop_uid: u, .. } if *u == plan.sop_uid),
         );
         if let Some(idx) = already_open {
             self.active_tab = idx;
@@ -390,7 +359,7 @@ impl DicomBrowserApp {
             label: "MLC".to_owned(),
             detail: None,
             content: TabContent::MlcLeaves {
-                sop_uid: sop_uid.clone(),
+                sop_uid: plan.sop_uid.clone(),
                 viewer,
                 loading: true,
             },
@@ -401,16 +370,7 @@ impl DicomBrowserApp {
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            super::super::rtplan_worker::load_rtplan_for_mlc_tab(
-                backend,
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-                tab_id,
-                tx,
-                ctx,
-            );
+            super::super::rtplan_worker::load_rtplan_for_mlc_tab(backend, plan, tab_id, tx, ctx);
         });
 
         tab_id
@@ -421,15 +381,12 @@ impl DicomBrowserApp {
     pub(in crate::app) fn open_dose_ref_viewer(
         &mut self,
         ctx: &egui::Context,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        plan: backend::InstanceRef,
         // Patient of the plan this was opened from (see `open_mlc_viewer`).
         group: TabGroup,
     ) -> TabId {
         let already_open = self.instance_tabs.iter().position(
-            |t| matches!(&t.content, TabContent::DoseReference { sop_uid: u, .. } if *u == sop_uid),
+            |t| matches!(&t.content, TabContent::DoseReference { sop_uid: u, .. } if *u == plan.sop_uid),
         );
         if let Some(idx) = already_open {
             self.active_tab = idx;
@@ -443,7 +400,7 @@ impl DicomBrowserApp {
             label: "Dose Ref".to_owned(),
             detail: None,
             content: TabContent::DoseReference {
-                sop_uid: sop_uid.clone(),
+                sop_uid: plan.sop_uid.clone(),
                 viewer: Box::new(crate::ui::dose_ref_viewer::DoseRefViewer::default()),
                 loading: true,
             },
@@ -460,16 +417,7 @@ impl DicomBrowserApp {
                 .unwrap(),
         );
         std::thread::spawn(move || {
-            super::super::rtplan_worker::load_dose_ref_overview(
-                backend,
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-                tab_id,
-                tx,
-                ctx,
-            );
+            super::super::rtplan_worker::load_dose_ref_overview(backend, plan, tab_id, tx, ctx);
         });
 
         tab_id
@@ -478,10 +426,7 @@ impl DicomBrowserApp {
     pub(super) fn spawn_rtplan_load(
         &self,
         ui: &egui::Ui,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        plan: backend::InstanceRef,
         tab_id: TabId,
     ) {
         let Some(backend) = self.browser_tabs[self.active_browser]
@@ -494,16 +439,7 @@ impl DicomBrowserApp {
         let tx = self.task_tx.clone();
         let ctx = ui.ctx().clone();
         std::thread::spawn(move || {
-            super::super::rtplan_worker::load_rtplan_into_mpr(
-                backend,
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-                tab_id,
-                tx,
-                ctx,
-            );
+            super::super::rtplan_worker::load_rtplan_into_mpr(backend, plan, tab_id, tx, ctx);
         });
     }
 

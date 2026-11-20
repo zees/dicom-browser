@@ -314,13 +314,29 @@ Updated as phases land.
 | `fmt --check` diffs | 26 | 0 |
 | Longest function (lines) | 1,245 | < 450 |
 | Functions > 300 lines | 19 | < 10 |
-| `allow(clippy::too_many_arguments)` | 74 | < 40 |
+| `allow(clippy::too_many_arguments)` | 74 (72 at phase-0 commit) | < 40 — 54 after phase 1 |
 | `browser_tabs[self.active_browser]` | 186 | < 10 |
 | `fn prim_str` definitions | 17 | 1 |
 | Local `TAG_*` constants | 820 | < 60 |
 | `ui → app` references | 13 | 0 |
 | `MprViewer` fields | 112 | < 50 |
 | Raw `thread::spawn` in `src/app` | ~110 | < 25 |
+
+### Phase notes
+
+- **Phase 0.** Clippy was already clean on `--all-targets`, so the `check`
+  workflow uses `-D warnings` from the start (open point 4 closed).
+- **Phase 1.** `RetrieveRef` was renamed outright (no alias was needed: every
+  user moved in the same commit). The name `InstanceRef` was taken by the
+  plan-10 shard enum in `backend::trans_move`; that enum is now
+  `ShardSource`. The provided trait method is `DicomBackend::get_object`.
+  `From<&RtPlanInfo | RtStructInfo | RtDoseInfo | KosInfo | KosRefInfo>` for
+  `InstanceRef` live in `src/instance_ref_from.rs`, outside both `model` and
+  `backend`, so neither layer starts importing the other. `DiffSelection`
+  also carries an `InstanceRef` now. `too_many_arguments` stopped at 54, not
+  below 45: after the phase only one allowed function still takes a UID
+  quadruple (`backend/dimse/cget.rs`, protocol level); the rest are
+  unrelated (egui painters, workers taking tx/ctx/tab_id …).
 
 ## 8. Not planned: workspace crates
 

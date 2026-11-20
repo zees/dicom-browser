@@ -55,7 +55,7 @@ impl DicomBrowserApp {
                 group,
             } => (selection, backend, group),
         };
-        if let Some(idx) = self.focus_pdf_tab(&selection.sop_uid) {
+        if let Some(idx) = self.focus_pdf_tab(&selection.instance.sop_uid) {
             return Some(self.instance_tabs[idx].id);
         }
         let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
@@ -64,7 +64,7 @@ impl DicomBrowserApp {
             label,
             detail: None,
             content: TabContent::EncapsulatedPdf {
-                sop_uid: selection.sop_uid.clone(),
+                sop_uid: selection.instance.sop_uid.clone(),
                 diff_source: DiffSource::Remote {
                     selection: selection.clone(),
                     backend: Arc::clone(&backend),
@@ -81,10 +81,10 @@ impl DicomBrowserApp {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = backend.get_instance_object(
-                &selection.study_uid,
-                &selection.series_uid,
-                &selection.sop_uid,
-                &selection.sop_class_uid,
+                &selection.instance.study_uid,
+                &selection.instance.series_uid,
+                &selection.instance.sop_uid,
+                &selection.instance.sop_class_uid,
             );
             let _ = tx.send(TaskResult::InstanceFileReady {
                 series_desc: String::new(),

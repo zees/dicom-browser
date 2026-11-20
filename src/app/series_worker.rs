@@ -366,10 +366,12 @@ pub(super) fn decode_series_frames(
                 if !native_ref_sent && !sop_uid.is_empty() {
                     let _ = tx.send(TaskResult::SeriesViewerNativeRef {
                         tab_id,
-                        study_uid: study_uid_for_ref.clone(),
-                        series_uid: series_uid_for_ref.clone(),
-                        sop_uid: sop_uid.clone(),
-                        sop_class_uid: sop_class_uid.clone(),
+                        instance: crate::backend::InstanceRef::new(
+                            &study_uid_for_ref,
+                            &series_uid_for_ref,
+                            &sop_uid,
+                            &sop_class_uid,
+                        ),
                         modality: modality.clone().unwrap_or_default(),
                         frame_of_reference_uid: frame_of_reference_uid.clone(),
                     });

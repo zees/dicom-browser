@@ -19,7 +19,7 @@ use dicom_core::{DataElement, PrimitiveValue, Tag, VR, value::Value as DicomValu
 use dicom_object::InMemDicomObject;
 
 use crate::app::dose_worker::{DosePmRole, dose_pm_role, pm_geometry, rwvm};
-use crate::backend::RetrieveRef;
+use crate::backend::InstanceRef;
 use crate::model::{DoseEncoding, DoseGrid, KosInfo, RtDoseInfo, RtPlanInfo, RtStructInfo};
 use crate::rt_bundle_cache::RtKind;
 
@@ -493,7 +493,7 @@ fn dose_grid(obj: &InMemDicomObject) -> Option<DoseGrid> {
 // to `query_keys`.
 
 /// Bundle-level RTPLAN metadata.
-pub(in crate::app) fn plan_info(item: &RetrieveRef, obj: &InMemDicomObject) -> RtPlanInfo {
+pub(in crate::app) fn plan_info(item: &InstanceRef, obj: &InMemDicomObject) -> RtPlanInfo {
     RtPlanInfo {
         sop_uid: item.sop_uid.clone(),
         study_uid: item.study_uid.clone(),
@@ -509,7 +509,7 @@ pub(in crate::app) fn plan_info(item: &RetrieveRef, obj: &InMemDicomObject) -> R
 }
 
 /// Bundle-level RTSTRUCT metadata.
-pub(in crate::app) fn rtstruct_info(item: &RetrieveRef, obj: &InMemDicomObject) -> RtStructInfo {
+pub(in crate::app) fn rtstruct_info(item: &InstanceRef, obj: &InMemDicomObject) -> RtStructInfo {
     RtStructInfo {
         sop_uid: item.sop_uid.clone(),
         study_uid: item.study_uid.clone(),
@@ -531,7 +531,7 @@ pub(in crate::app) fn rtstruct_info(item: &RetrieveRef, obj: &InMemDicomObject) 
 }
 
 /// Bundle-level RTDOSE metadata.
-pub(in crate::app) fn dose_info(item: &RetrieveRef, obj: &InMemDicomObject) -> RtDoseInfo {
+pub(in crate::app) fn dose_info(item: &InstanceRef, obj: &InMemDicomObject) -> RtDoseInfo {
     // Prefer the top-level Referenced Structure Set Sequence; fall back to a
     // structure-set reference nested in the Plan Overview Sequence (newer
     // composite doses carry the link there).
@@ -569,7 +569,7 @@ pub(in crate::app) fn dose_info(item: &RetrieveRef, obj: &InMemDicomObject) -> R
 /// Every map the sweep reads is kept, the ones that are no dose too — their
 /// `dose_units` and `dose_type` say so ([`RtDoseInfo::is_bundle_dose`]) — so
 /// none is read again on the next open. A DVH cutout keeps its Content Label.
-pub(in crate::app) fn dose_pm_info(item: &RetrieveRef, obj: &InMemDicomObject) -> RtDoseInfo {
+pub(in crate::app) fn dose_pm_info(item: &InstanceRef, obj: &InMemDicomObject) -> RtDoseInfo {
     let role = dose_pm_role(obj);
     let content_label = match &role {
         Some(DosePmRole::Dose { content_label }) => content_label.clone(),
@@ -666,7 +666,7 @@ fn pm_extent_mm(
 /// Bundle-level metadata of a Key Object Selection (plan-73): its title and
 /// date, and its own references (nested KOS are expanded at assembly, over the
 /// KOS the sweep knows).
-pub(in crate::app) fn kos_info(item: &RetrieveRef, obj: &InMemDicomObject) -> KosInfo {
+pub(in crate::app) fn kos_info(item: &InstanceRef, obj: &InMemDicomObject) -> KosInfo {
     let title = seq_items(obj, TAG_CONCEPT_NAME_CODE_SEQ)
         .and_then(<[_]>::first)
         .map(|c| prim_str(c, TAG_CODE_MEANING))
@@ -762,8 +762,8 @@ pub(super) mod tests {
         )])
     }
 
-    fn item() -> RetrieveRef {
-        RetrieveRef::new("ST", "SE", "SOP", "1.2.840.10008.5.1.4.1.1.481.5")
+    fn item() -> InstanceRef {
+        InstanceRef::new("ST", "SE", "SOP", "1.2.840.10008.5.1.4.1.1.481.5")
     }
 
     // -- full synthetic objects, with attributes the builders do not read --

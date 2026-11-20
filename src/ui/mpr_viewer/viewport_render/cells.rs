@@ -740,14 +740,14 @@ pub(super) fn draw_eye_button(
                 .on_hover_text("Open in Attribute Viewer")
                 .clicked()
             {
-                viewer.pending_open_instance = Some(super::super::types::LoadedInstanceRef {
-                    label: native_ref.modality.clone(),
-                    modality: native_ref.modality.clone(),
-                    study_uid: native_ref.study_uid.clone(),
-                    series_uid: native_ref.series_uid.clone(),
-                    sop_class_uid: native_ref.sop_class_uid.clone(),
-                    sop_uid,
-                });
+                viewer.pending_open_instance =
+                    Some(super::super::types::LoadedInstanceRef::of_modality(
+                        &native_ref.modality,
+                        crate::backend::InstanceRef {
+                            sop_uid,
+                            ..native_ref.instance.clone()
+                        },
+                    ));
             }
         }
     }

@@ -23,8 +23,8 @@ use super::scan::{
     open_series_object,
 };
 use crate::backend::{
-    BackendError, DicomAttribute, DicomBackend, Instance, LoadState, Patient, ProgressObserver,
-    QueryCancel, RetrieveOutcome, RetrieveRef, Series, StudyQuery, StudyQueryObserver,
+    BackendError, DicomAttribute, DicomBackend, Instance, InstanceRef, LoadState, Patient,
+    ProgressObserver, QueryCancel, RetrieveOutcome, Series, StudyQuery, StudyQueryObserver,
 };
 use crate::dicomhelper::store_layout::{MAX_STORE_PATH_LEN, PathParts, relative_dirs};
 
@@ -329,7 +329,7 @@ impl DicomBackend for FilesystemBackend {
 
     fn get_instance_objects(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<dicom_core::Tag>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
     ) -> Result<(), BackendError> {

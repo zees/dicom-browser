@@ -223,7 +223,7 @@ impl DicomBrowserApp {
                 TabContent::Mpr { viewer, .. } => viewer
                     .native_instance_ref
                     .as_ref()
-                    .map(|r| r.study_uid.clone()),
+                    .map(|r| r.instance.study_uid.clone()),
                 _ => None,
             })
         else {

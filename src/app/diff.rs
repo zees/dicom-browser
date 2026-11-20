@@ -32,10 +32,12 @@ impl DicomBrowserApp {
             None => format!("{} #{}", series.modality, instance.instance_number),
         };
         DiffSelection {
-            study_uid: study.study_instance_uid.clone(),
-            series_uid: series.series_instance_uid.clone(),
-            sop_uid: instance.sop_instance_uid.clone(),
-            sop_class_uid: instance.sop_class_uid.clone(),
+            instance: crate::backend::InstanceRef::new(
+                &study.study_instance_uid,
+                &series.series_instance_uid,
+                &instance.sop_instance_uid,
+                &instance.sop_class_uid,
+            ),
             label,
         }
     }
@@ -309,10 +311,10 @@ fn load_diff_source(source: &DiffSource) -> Result<(String, DefaultDicomObject),
             // diff may come from different browser tabs / servers.
             let obj = backend
                 .get_instance_object(
-                    &selection.study_uid,
-                    &selection.series_uid,
-                    &selection.sop_uid,
-                    &selection.sop_class_uid,
+                    &selection.instance.study_uid,
+                    &selection.instance.series_uid,
+                    &selection.instance.sop_uid,
+                    &selection.instance.sop_class_uid,
                 )
                 .map_err(|e| format!("Could not retrieve {}: {e}", selection.label))?;
             Ok((selection.label.clone(), obj))

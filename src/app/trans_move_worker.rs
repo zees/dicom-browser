@@ -17,7 +17,7 @@ use std::time::Duration;
 use dicom_object::{DefaultDicomObject, open_file as dicom_open_file};
 
 use crate::backend::trans_move::{
-    InstanceRef, SeriesInstances, Shard, ShardInstance, StudySeries, TransMoveInstance,
+    SeriesInstances, Shard, ShardInstance, ShardSource, StudySeries, TransMoveInstance,
     TransMoveSeries, TransMoveSource, TransMoveSpec, TransMoveStudy, TransMoveTransport,
     TransMoveUpdate, chunk_into_shards, phase_label,
 };
@@ -162,10 +162,10 @@ fn fetch_shard_item(
         Err("cancelled".to_owned())
     } else {
         match &si.instance_ref {
-            InstanceRef::Path(path) => {
+            ShardSource::Path(path) => {
                 dicom_open_file(path).map_err(|e| format!("open {}: {e}", path.display()))
             }
-            InstanceRef::Remote {
+            ShardSource::Remote {
                 study_uid,
                 series_uid,
                 sop_uid,
@@ -363,8 +363,8 @@ fn build_shards(
                                 .as_ref()
                                 .and_then(|paths| paths.get(&i.sop_uid))
                             {
-                                Some(path) => InstanceRef::Path(path.clone()),
-                                None => InstanceRef::Remote {
+                                Some(path) => ShardSource::Path(path.clone()),
+                                None => ShardSource::Remote {
                                     study_uid: study.study_uid.clone(),
                                     series_uid: series.series_uid.clone(),
                                     sop_uid: i.sop_uid,
@@ -404,7 +404,7 @@ fn build_shards(
                             let item = (
                                 sop_class_uid,
                                 ShardInstance {
-                                    instance_ref: InstanceRef::Path(inst.path.clone()),
+                                    instance_ref: ShardSource::Path(inst.path.clone()),
                                     instance_number: inst.instance_number.clone(),
                                 },
                             );

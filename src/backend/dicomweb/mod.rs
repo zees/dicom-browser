@@ -21,8 +21,8 @@ use reqwest::blocking::Client;
 use serde::Deserialize;
 
 use super::{
-    BackendError, DicomBackend, Instance, LoadState, Patient, QueryCancel, RetrieveOutcome,
-    RetrieveRef, SendRsCapable, Series, StudyQuery, StudyQueryObserver, TRANSFER_ABORTED,
+    BackendError, DicomBackend, Instance, InstanceRef, LoadState, Patient, QueryCancel,
+    RetrieveOutcome, SendRsCapable, Series, StudyQuery, StudyQueryObserver, TRANSFER_ABORTED,
     TransferMeter, is_image_modality, is_rtdose, is_rtplan, is_rtstruct,
 };
 use crate::config::{DicomWebConfig, InstanceEncoding, RtMetadataQuery};
@@ -135,7 +135,7 @@ impl DicomwebBackend {
     /// `meter`, when given, is fed every body as it arrives.
     fn retrieve_batch(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<dicom_core::Tag>,
         meter: Option<&TransferMeter>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
@@ -528,7 +528,7 @@ impl DicomBackend for DicomwebBackend {
 
     fn get_instance_objects(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<dicom_core::Tag>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
     ) -> Result<(), BackendError> {
@@ -537,7 +537,7 @@ impl DicomBackend for DicomwebBackend {
 
     fn get_instance_objects_metered(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<dicom_core::Tag>,
         meter: &TransferMeter,
         on_instance: &mut dyn FnMut(RetrieveOutcome),

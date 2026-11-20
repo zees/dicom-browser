@@ -56,6 +56,26 @@ fn per_instance_view_action(
 }
 
 impl DicomBrowserApp {
+    /// The address of the tree instance at `(pi, si, ri, ii)` in the active
+    /// browser tab.
+    pub(in crate::app) fn tree_instance_ref(
+        &self,
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+    ) -> crate::backend::InstanceRef {
+        let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
+        let series = &study.series[ri];
+        let instance = &series.instances[ii];
+        crate::backend::InstanceRef::new(
+            &study.study_instance_uid,
+            &series.series_instance_uid,
+            &instance.sop_instance_uid,
+            &instance.sop_class_uid,
+        )
+    }
+
     /// Process all tree actions produced by `tree_view::show_tree` in a single frame.
     pub(super) fn handle_tree_actions(&mut self, actions: Vec<TreeAction>, ui: &mut egui::Ui) {
         for action in actions {
@@ -364,32 +384,14 @@ impl DicomBrowserApp {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
-                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
-                    let study = &patient.studies[si];
-                    let series = &study.series[ri];
-                    let instance = &series.instances[ii];
-                    let (study_uid, series_uid, sop_uid, sop_class_uid) = (
-                        study.study_instance_uid.clone(),
-                        series.series_instance_uid.clone(),
-                        instance.sop_instance_uid.clone(),
-                        instance.sop_class_uid.clone(),
-                    );
+                    let plan = self.tree_instance_ref(pi, si, ri, ii);
                     let backend = Arc::clone(
                         self.browser_tabs[self.active_browser]
                             .backend
                             .as_ref()
                             .unwrap(),
                     );
-                    self.open_mlc_viewer(
-                        ui.ctx(),
-                        backend,
-                        study_uid,
-                        series_uid,
-                        sop_uid,
-                        sop_class_uid,
-                        self.patient_group(pi),
-                        None,
-                    );
+                    self.open_mlc_viewer(ui.ctx(), backend, plan, self.patient_group(pi), None);
                     self.status = "Loading MLC leaves…".to_owned();
                 }
                 TreeAction::ViewDoseReferences { pi, si, ri, ii } => {
@@ -397,24 +399,8 @@ impl DicomBrowserApp {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
-                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
-                    let study = &patient.studies[si];
-                    let series = &study.series[ri];
-                    let instance = &series.instances[ii];
-                    let (study_uid, series_uid, sop_uid, sop_class_uid) = (
-                        study.study_instance_uid.clone(),
-                        series.series_instance_uid.clone(),
-                        instance.sop_instance_uid.clone(),
-                        instance.sop_class_uid.clone(),
-                    );
-                    self.open_dose_ref_viewer(
-                        ui.ctx(),
-                        study_uid,
-                        series_uid,
-                        sop_uid,
-                        sop_class_uid,
-                        self.patient_group(pi),
-                    );
+                    let plan = self.tree_instance_ref(pi, si, ri, ii);
+                    self.open_dose_ref_viewer(ui.ctx(), plan, self.patient_group(pi));
                     self.status = "Loading dose references…".to_owned();
                 }
                 TreeAction::ViewRtStructureSet(pi, si, ri, ii) => {
@@ -422,24 +408,8 @@ impl DicomBrowserApp {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
-                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
-                    let study = &patient.studies[si];
-                    let series = &study.series[ri];
-                    let instance = &series.instances[ii];
-                    let (study_uid, series_uid, sop_uid, sop_class_uid) = (
-                        study.study_instance_uid.clone(),
-                        series.series_instance_uid.clone(),
-                        instance.sop_instance_uid.clone(),
-                        instance.sop_class_uid.clone(),
-                    );
-                    self.open_rtstruct_viewer(
-                        ui,
-                        pi,
-                        study_uid,
-                        series_uid,
-                        sop_uid,
-                        sop_class_uid,
-                    );
+                    let rtstruct = self.tree_instance_ref(pi, si, ri, ii);
+                    self.open_rtstruct_viewer(ui, pi, rtstruct);
                 }
                 TreeAction::ViewSegmentation(pi, si, ri, _ii) => {
                     if self.browser_tabs[self.active_browser].backend.is_none() {
@@ -485,14 +455,7 @@ impl DicomBrowserApp {
                         encoding: crate::model::DoseEncoding::RtDose,
                         content_label: String::new(),
                     };
-                    let loaded_instance = LoadedInstanceRef {
-                        label: "RTDOSE".to_owned(),
-                        modality: "RTDOSE".to_owned(),
-                        study_uid: dose.study_uid.clone(),
-                        series_uid: dose.series_uid.clone(),
-                        sop_uid: dose.sop_uid.clone(),
-                        sop_class_uid: dose.sop_class_uid.clone(),
-                    };
+                    let loaded_instance = LoadedInstanceRef::of_modality("RTDOSE", (&dose).into());
                     let tab_id = self.open_dose_viewer(pi, dose.sop_uid.clone(), true);
                     self.set_loaded_instances(tab_id, vec![loaded_instance]);
 
@@ -525,71 +488,31 @@ impl DicomBrowserApp {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
-                    let patient = &self.browser_tabs[self.active_browser].patients[pi];
-                    let study = &patient.studies[si];
-                    let series = &study.series[ri];
-                    let instance = &series.instances[ii];
-                    let (study_uid, series_uid, sop_uid, sop_class_uid) = (
-                        study.study_instance_uid.clone(),
-                        series.series_instance_uid.clone(),
-                        instance.sop_instance_uid.clone(),
-                        instance.sop_class_uid.clone(),
-                    );
-                    self.open_kos_viewer(ui, pi, study_uid, series_uid, sop_uid, sop_class_uid);
+                    let kos = self.tree_instance_ref(pi, si, ri, ii);
+                    self.open_kos_viewer(ui, pi, kos);
                 }
-                TreeAction::ViewRtStructureSetFromBundle {
-                    pi,
-                    study_uid,
-                    series_uid,
-                    sop_uid,
-                    sop_class_uid,
-                } => {
+                TreeAction::ViewRtStructureSetFromBundle { pi, rtstruct } => {
                     if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
-                    let inst = LoadedInstanceRef {
-                        label: "RTSTRUCT".to_owned(),
-                        modality: "RTSTRUCT".to_owned(),
-                        study_uid: study_uid.clone(),
-                        series_uid: series_uid.clone(),
-                        sop_uid: sop_uid.clone(),
-                        sop_class_uid: sop_class_uid.clone(),
-                    };
-                    let ss_sop = sop_uid.clone();
-                    let tab_id = self.open_rtstruct_viewer(
-                        ui,
-                        pi,
-                        study_uid,
-                        series_uid,
-                        sop_uid,
-                        sop_class_uid,
-                    );
+                    let inst = LoadedInstanceRef::of_modality("RTSTRUCT", rtstruct.clone());
+                    let ss_sop = rtstruct.sop_uid.clone();
+                    let tab_id = self.open_rtstruct_viewer(ui, pi, rtstruct);
                     self.set_loaded_instances(tab_id, vec![inst]);
                     self.set_rt_bundle_display_info(tab_id, None, None, Some(&ss_sop));
                 }
                 TreeAction::ViewRtPlan {
                     pi,
-                    study_uid,
-                    series_uid,
-                    sop_uid,
-                    sop_class_uid,
-                    rtstruct_study_uid,
-                    rtstruct_series_uid,
-                    rtstruct_sop_uid,
-                    rtstruct_sop_class_uid,
+                    plan,
+                    rtstruct,
                     rt_image_locations,
                 } => {
                     if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();
                         continue;
                     }
-                    let (Some(ss_study), Some(ss_series), Some(ss_sop), Some(ss_cls)) = (
-                        rtstruct_study_uid,
-                        rtstruct_series_uid,
-                        rtstruct_sop_uid,
-                        rtstruct_sop_class_uid,
-                    ) else {
+                    let Some(rtstruct) = rtstruct else {
                         self.status =
                             "RT Plan view requires a linked RT Structure Set with image data."
                                 .to_owned();
@@ -597,53 +520,22 @@ impl DicomBrowserApp {
                     };
 
                     let instances = vec![
-                        LoadedInstanceRef {
-                            label: "RTSTRUCT".to_owned(),
-                            modality: "RTSTRUCT".to_owned(),
-                            study_uid: ss_study.clone(),
-                            series_uid: ss_series.clone(),
-                            sop_uid: ss_sop.clone(),
-                            sop_class_uid: ss_cls.clone(),
-                        },
-                        LoadedInstanceRef {
-                            label: "RTPLAN".to_owned(),
-                            modality: "RTPLAN".to_owned(),
-                            study_uid: study_uid.clone(),
-                            series_uid: series_uid.clone(),
-                            sop_uid: sop_uid.clone(),
-                            sop_class_uid: sop_class_uid.clone(),
-                        },
+                        LoadedInstanceRef::of_modality("RTSTRUCT", rtstruct.clone()),
+                        LoadedInstanceRef::of_modality("RTPLAN", plan.clone()),
                     ];
-                    let plan_sop = sop_uid.clone();
-                    let tab_id =
-                        self.open_rtstruct_viewer(ui, pi, ss_study, ss_series, ss_sop, ss_cls);
-                    self.spawn_rtplan_load(
-                        ui,
-                        study_uid,
-                        series_uid,
-                        sop_uid,
-                        sop_class_uid,
-                        tab_id,
-                    );
+                    let plan_sop = plan.sop_uid.clone();
+                    let tab_id = self.open_rtstruct_viewer(ui, pi, rtstruct);
+                    self.spawn_rtplan_load(ui, plan, tab_id);
                     self.set_loaded_instances(tab_id, instances);
                     self.set_rt_bundle_display_info(tab_id, Some(&plan_sop), None, None);
                     self.set_rt_image_locations(tab_id, rt_image_locations);
                 }
                 TreeAction::ViewRtDose {
                     pi,
-                    study_uid,
-                    series_uid,
-                    sop_uid,
-                    sop_class_uid,
+                    dose,
                     initial_dose_sop_uids,
-                    rtplan_study_uid,
-                    rtplan_series_uid,
-                    rtplan_sop_uid,
-                    rtplan_sop_class_uid,
-                    rtstruct_study_uid,
-                    rtstruct_series_uid,
-                    rtstruct_sop_uid,
-                    rtstruct_sop_class_uid,
+                    plan,
+                    rtstruct,
                     rt_image_locations,
                 } => {
                     if self.browser_tabs[self.active_browser].backend.is_none() {
@@ -660,15 +552,15 @@ impl DicomBrowserApp {
                         .and_then(|st| {
                             st.bundles
                                 .iter()
-                                .find(|b| b.doses.iter().any(|d| d.sop_uid == sop_uid))
+                                .find(|b| b.doses.iter().any(|d| d.sop_uid == dose.sop_uid))
                         })
                         .map(|b| b.doses.clone())
                         .unwrap_or_else(|| {
                             vec![RtDoseInfo {
-                                sop_uid: sop_uid.clone(),
-                                study_uid: study_uid.clone(),
-                                series_uid: series_uid.clone(),
-                                sop_class_uid: sop_class_uid.clone(),
+                                sop_uid: dose.sop_uid.clone(),
+                                study_uid: dose.study_uid.clone(),
+                                series_uid: dose.series_uid.clone(),
+                                sop_class_uid: dose.sop_class_uid.clone(),
                                 dose_comment: String::new(),
                                 dose_type: String::new(),
                                 dose_summation_type: String::new(),
@@ -692,76 +584,38 @@ impl DicomBrowserApp {
                             initial_dose_sop_uids.contains(&d.sop_uid)
                                 || (initial_dose_sop_uids.is_empty()
                                     && bundle_doses.len() == 1
-                                    && d.sop_uid == sop_uid)
+                                    && d.sop_uid == dose.sop_uid)
                         })
                         .map(|(i, d)| (i, d.clone()))
                         .collect();
 
-                    let has_rtstruct = matches!(
-                        (
-                            &rtstruct_study_uid,
-                            &rtstruct_series_uid,
-                            &rtstruct_sop_uid,
-                            &rtstruct_sop_class_uid,
-                        ),
-                        (Some(_), Some(_), Some(_), Some(_))
-                    );
+                    let has_rtstruct = rtstruct.is_some();
 
                     // Loaded-instances sidebar list (anchor dose + optional
-                    // RTSTRUCT / RTPLAN), built before the UIDs are moved.
+                    // RTSTRUCT / RTPLAN), built before the refs are moved.
                     let mut instances = Vec::new();
-                    if has_rtstruct {
-                        instances.push(LoadedInstanceRef {
-                            label: "RTSTRUCT".to_owned(),
-                            modality: "RTSTRUCT".to_owned(),
-                            study_uid: rtstruct_study_uid.clone().unwrap(),
-                            series_uid: rtstruct_series_uid.clone().unwrap(),
-                            sop_uid: rtstruct_sop_uid.clone().unwrap(),
-                            sop_class_uid: rtstruct_sop_class_uid.clone().unwrap(),
-                        });
+                    if let Some(ss) = &rtstruct {
+                        instances.push(LoadedInstanceRef::of_modality("RTSTRUCT", ss.clone()));
                     }
-                    instances.push(LoadedInstanceRef {
-                        label: "RTDOSE".to_owned(),
-                        modality: "RTDOSE".to_owned(),
-                        study_uid: study_uid.clone(),
-                        series_uid: series_uid.clone(),
-                        sop_uid: sop_uid.clone(),
-                        sop_class_uid: sop_class_uid.clone(),
-                    });
-                    if let (Some(ps), Some(pr), Some(pp), Some(pc)) = (
-                        rtplan_study_uid.as_ref(),
-                        rtplan_series_uid.as_ref(),
-                        rtplan_sop_uid.as_ref(),
-                        rtplan_sop_class_uid.as_ref(),
-                    ) {
-                        instances.push(LoadedInstanceRef {
-                            label: "RTPLAN".to_owned(),
-                            modality: "RTPLAN".to_owned(),
-                            study_uid: ps.clone(),
-                            series_uid: pr.clone(),
-                            sop_uid: pp.clone(),
-                            sop_class_uid: pc.clone(),
-                        });
+                    instances.push(LoadedInstanceRef::of_modality("RTDOSE", dose.clone()));
+                    if let Some(p) = &plan {
+                        instances.push(LoadedInstanceRef::of_modality("RTPLAN", p.clone()));
                     }
 
                     // Capture UIDs for bundle lookup before moves.
-                    let dose_sop_for_lookup = sop_uid.clone();
-                    let plan_sop_for_lookup = rtplan_sop_uid.as_deref().map(str::to_owned);
+                    let dose_sop_for_lookup = dose.sop_uid.clone();
+                    let plan_sop_for_lookup = plan.as_ref().map(|p| p.sop_uid.clone());
                     let as_primary = !has_rtstruct;
 
-                    let tab_id = if has_rtstruct {
+                    let tab_id = match rtstruct {
                         // open_rtstruct_viewer spawns thread 1: RTSTRUCT + CT.
-                        self.open_rtstruct_viewer(
-                            ui,
-                            pi,
-                            rtstruct_study_uid.unwrap(),
-                            rtstruct_series_uid.unwrap(),
-                            rtstruct_sop_uid.unwrap(),
-                            rtstruct_sop_class_uid.unwrap(),
-                        )
-                    } else {
+                        Some(ss) => self.open_rtstruct_viewer(ui, pi, ss),
                         // Dose-only bundle: the dose becomes the primary volume.
-                        self.open_dose_viewer(pi, sop_uid.clone(), !initial_selection.is_empty())
+                        None => self.open_dose_viewer(
+                            pi,
+                            dose.sop_uid.clone(),
+                            !initial_selection.is_empty(),
+                        ),
                     };
 
                     // Thread 2: the initial dose set — in parallel with the
@@ -804,20 +658,8 @@ impl DicomBrowserApp {
                         });
                     }
 
-                    if let (Some(plan_study), Some(plan_series), Some(plan_sop), Some(plan_cls)) = (
-                        rtplan_study_uid,
-                        rtplan_series_uid,
-                        rtplan_sop_uid,
-                        rtplan_sop_class_uid,
-                    ) {
-                        self.spawn_rtplan_load(
-                            ui,
-                            plan_study,
-                            plan_series,
-                            plan_sop,
-                            plan_cls,
-                            tab_id,
-                        );
+                    if let Some(plan) = plan {
+                        self.spawn_rtplan_load(ui, plan, tab_id);
                     }
                     self.set_loaded_instances(tab_id, instances);
                     self.set_rt_bundle_display_info(
@@ -870,37 +712,21 @@ impl DicomBrowserApp {
                     let initial_sop = doses[initial].sop_uid.clone();
 
                     // Loaded-instances sidebar: the KOS, the doses' maps, the SEGs.
-                    let instance = |label: &str, modality: &str, r: &crate::model::KosRefInfo| {
-                        LoadedInstanceRef {
-                            label: label.to_owned(),
-                            modality: modality.to_owned(),
-                            study_uid: r.study_uid.clone(),
-                            series_uid: r.series_uid.clone(),
-                            sop_uid: r.sop_uid.clone(),
-                            sop_class_uid: r.sop_class_uid.clone(),
-                        }
-                    };
-                    let mut instances = vec![LoadedInstanceRef {
-                        label: "KO".to_owned(),
-                        modality: "KO".to_owned(),
-                        study_uid: kos.study_uid.clone(),
-                        series_uid: kos.series_uid.clone(),
-                        sop_uid: kos.sop_uid.clone(),
-                        sop_class_uid: kos.sop_class_uid.clone(),
-                    }];
-                    instances.extend(doses.iter().map(|d| LoadedInstanceRef {
-                        label: if d.content_label.is_empty() {
-                            "Dose".to_owned()
+                    let mut instances = vec![LoadedInstanceRef::of_modality("KO", kos.clone())];
+                    instances.extend(doses.iter().map(|d| {
+                        let label = if d.content_label.is_empty() {
+                            "Dose"
                         } else {
-                            d.content_label.clone()
-                        },
-                        modality: "RT".to_owned(),
-                        study_uid: d.study_uid.clone(),
-                        series_uid: d.series_uid.clone(),
-                        sop_uid: d.sop_uid.clone(),
-                        sop_class_uid: d.sop_class_uid.clone(),
+                            d.content_label.as_str()
+                        };
+                        LoadedInstanceRef::new(label, "RT", d.into())
                     }));
-                    instances.extend(baseline.segs.iter().map(|r| instance("SEG", "SEG", r)));
+                    instances.extend(
+                        baseline
+                            .segs
+                            .iter()
+                            .map(|r| LoadedInstanceRef::of_modality("SEG", r.into())),
+                    );
 
                     let (tab_id, opened) = self.open_baseline_viewer(
                         ui,
@@ -939,10 +765,13 @@ impl DicomBrowserApp {
                     let series = &study.series[ri];
                     let instance = &series.instances[ii];
 
-                    let sop_uid = instance.sop_instance_uid.clone();
-                    let sop_class_uid = instance.sop_class_uid.clone();
-                    let study_uid = study.study_instance_uid.clone();
-                    let series_uid = series.series_instance_uid.clone();
+                    let target = crate::backend::InstanceRef::new(
+                        &study.study_instance_uid,
+                        &series.series_instance_uid,
+                        &instance.sop_instance_uid,
+                        &instance.sop_class_uid,
+                    );
+                    let sop_uid = target.sop_uid.clone();
                     let series_desc = series.series_description.clone();
                     let inst_num = instance.instance_number.clone();
                     let modality = series.modality.clone();
@@ -968,7 +797,7 @@ impl DicomBrowserApp {
                             diff_source: self.make_diff_source(pi, si, ri, ii),
                             specialized_view: SpecializedViewAction::for_instance(
                                 &modality,
-                                &sop_class_uid,
+                                &target.sop_class_uid,
                             ),
                             viewer: Box::new(AttributeEditorDialog::default()),
                             loading: true,
@@ -988,19 +817,9 @@ impl DicomBrowserApp {
                     );
                     let edit_store = self.browser_tabs[self.active_browser].edit_backend.clone();
                     std::thread::spawn(move || {
-                        let (result, raw) = remote_open::retrieve_for_view(
-                            &*backend,
-                            &study_uid,
-                            &series_uid,
-                            &sop_uid,
-                            &sop_class_uid,
-                        );
-                        let edit_path = crate::app::attr_edit::locate_for_edit(
-                            edit_store.as_ref(),
-                            &study_uid,
-                            &series_uid,
-                            &sop_uid,
-                        );
+                        let (result, raw) = remote_open::retrieve_for_view(&*backend, &target);
+                        let edit_path =
+                            crate::app::attr_edit::locate_for_edit(edit_store.as_ref(), &target);
                         let _ = tx.send(TaskResult::InstanceFileReady {
                             series_desc,
                             inst_num,
@@ -1014,12 +833,10 @@ impl DicomBrowserApp {
                 }
                 TreeAction::OpenInstanceAttributesByUid {
                     pi,
-                    study_uid,
-                    series_uid,
-                    sop_uid,
-                    sop_class_uid,
+                    instance: target,
                     modality,
                 } => {
+                    let sop_uid = target.sop_uid.clone();
                     if self.browser_tabs[self.active_browser].backend.is_none() {
                         self.status = "No active backend".to_owned();
                         continue;
@@ -1049,10 +866,7 @@ impl DicomBrowserApp {
                             path: std::path::PathBuf::new(),
                             diff_source: DiffSource::Remote {
                                 selection: DiffSelection {
-                                    study_uid: study_uid.clone(),
-                                    series_uid: series_uid.clone(),
-                                    sop_uid: sop_uid.clone(),
-                                    sop_class_uid: sop_class_uid.clone(),
+                                    instance: target.clone(),
                                     label: diff_label,
                                 },
                                 backend: Arc::clone(
@@ -1065,7 +879,7 @@ impl DicomBrowserApp {
                             },
                             specialized_view: SpecializedViewAction::for_instance(
                                 &modality,
-                                &sop_class_uid,
+                                &target.sop_class_uid,
                             ),
                             viewer: Box::new(AttributeEditorDialog::default()),
                             loading: true,
@@ -1086,19 +900,9 @@ impl DicomBrowserApp {
                     let edit_store = self.browser_tabs[self.active_browser].edit_backend.clone();
                     let series_desc = modality.clone();
                     std::thread::spawn(move || {
-                        let (result, raw) = remote_open::retrieve_for_view(
-                            &*backend,
-                            &study_uid,
-                            &series_uid,
-                            &sop_uid,
-                            &sop_class_uid,
-                        );
-                        let edit_path = crate::app::attr_edit::locate_for_edit(
-                            edit_store.as_ref(),
-                            &study_uid,
-                            &series_uid,
-                            &sop_uid,
-                        );
+                        let (result, raw) = remote_open::retrieve_for_view(&*backend, &target);
+                        let edit_path =
+                            crate::app::attr_edit::locate_for_edit(edit_store.as_ref(), &target);
                         let _ = tx.send(TaskResult::InstanceFileReady {
                             series_desc,
                             inst_num: String::new(),

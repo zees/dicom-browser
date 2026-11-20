@@ -22,12 +22,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::backend::DicomBackend;
+use crate::backend::{DicomBackend, InstanceRef};
 use crate::config::{Connection, FileSystemConfig};
 use crate::ui::attribute_editor::AttributeEditorDialog;
 use crate::ui::mpr_viewer::{LoadedInstanceRef, MprViewer, PatientInfo};
 use crate::ui::sr_viewer::SrViewer;
-use crate::workspace::{DiffSideRecipe, MprState, TabKind, Workspace};
+use crate::workspace::{DiffSideRecipe, MprState, TabKind, TabRecipe, Workspace};
 
 use super::DicomBrowserApp;
 use super::browser_tab::BrowserTab;
@@ -534,42 +534,36 @@ impl DicomBrowserApp {
             TabKind::Series => {
                 Some(self.ws_open_series(backend, study, series, &recipe.label, ctx))
             }
-            TabKind::Rtstruct => {
-                let sop = recipe.sop_uid.clone()?;
-                let sop_class = recipe.sop_class_uid.clone().unwrap_or_default();
-                Some(self.ws_open_rtstruct(
-                    backend,
-                    study,
-                    series,
-                    sop,
-                    sop_class,
-                    &recipe.label,
-                    ctx,
-                ))
-            }
             TabKind::Seg => Some(self.ws_open_seg(backend, study, series, &recipe.label, ctx)),
-            TabKind::Reg => {
-                let sop = recipe.sop_uid.clone()?;
-                let sop_class = recipe.sop_class_uid.clone().unwrap_or_default();
-                Some(self.ws_open_reg(backend, study, series, sop, sop_class, &recipe.label, ctx))
-            }
-            TabKind::RtDose => {
-                let sop = recipe.sop_uid.clone()?;
-                let sop_class = recipe.sop_class_uid.clone().unwrap_or_default();
-                Some(self.ws_open_dose(backend, study, series, sop, sop_class, &recipe.label, ctx))
-            }
-            TabKind::Kos => {
-                let sop = recipe.sop_uid.clone()?;
-                let sop_class = recipe.sop_class_uid.clone().unwrap_or_default();
-                Some(self.ws_open_kos(backend, study, series, sop, sop_class, &recipe.label, ctx))
-            }
+            _ => self.ws_open_instance_kind(recipe, backend, study, series, ctx),
+        }
+    }
+
+    /// The tab kinds addressed by one instance: they need the recipe's SOP
+    /// Instance UID, and are skipped (`None`) without one.
+    fn ws_open_instance_kind(
+        &mut self,
+        recipe: &TabRecipe,
+        backend: Arc<dyn DicomBackend>,
+        study: String,
+        series: String,
+        ctx: &egui::Context,
+    ) -> Option<TabId> {
+        let instance = InstanceRef::new(
+            study,
+            series,
+            recipe.sop_uid.clone()?,
+            recipe.sop_class_uid.clone().unwrap_or_default(),
+        );
+        match recipe.kind {
+            TabKind::Rtstruct => Some(self.ws_open_rtstruct(backend, instance, &recipe.label, ctx)),
+            TabKind::Reg => Some(self.ws_open_reg(backend, instance, &recipe.label, ctx)),
+            TabKind::RtDose => Some(self.ws_open_dose(backend, instance, &recipe.label, ctx)),
+            TabKind::Kos => Some(self.ws_open_kos(backend, instance, &recipe.label, ctx)),
             TabKind::Attribute if recipe.pdf_preview => {
                 let source = DiffSource::Remote {
                     selection: DiffSelection {
-                        study_uid: study,
-                        series_uid: series,
-                        sop_uid: recipe.sop_uid.clone()?,
-                        sop_class_uid: recipe.sop_class_uid.clone().unwrap_or_default(),
+                        instance,
                         label: recipe.label.clone(),
                     },
                     backend,
@@ -577,20 +571,13 @@ impl DicomBrowserApp {
                 };
                 self.open_pdf_view(source, recipe.label.clone(), ctx)
             }
-            TabKind::Attribute | TabKind::Sr => {
-                let sop = recipe.sop_uid.clone()?;
-                let sop_class = recipe.sop_class_uid.clone().unwrap_or_default();
-                Some(self.ws_open_remote_instance(
-                    recipe.kind,
-                    backend,
-                    study,
-                    series,
-                    sop,
-                    sop_class,
-                    &recipe.label,
-                    ctx,
-                ))
-            }
+            TabKind::Attribute | TabKind::Sr => Some(self.ws_open_remote_instance(
+                recipe.kind,
+                backend,
+                instance,
+                &recipe.label,
+                ctx,
+            )),
             // Not persisted by save (see workspace_ops.rs); unreachable in practice.
             _ => None,
         }
@@ -645,29 +632,18 @@ impl DicomBrowserApp {
         tab_id
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn ws_open_rtstruct(
         &mut self,
         backend: Arc<dyn DicomBackend>,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        rtstruct: InstanceRef,
         label: &str,
         ctx: &egui::Context,
     ) -> TabId {
-        let (tab_id, tx, ctx) = self.push_mpr_shell(format!("RTSTRUCT:{sop_uid}"), label, ctx);
+        let key = format!("RTSTRUCT:{}", rtstruct.sop_uid);
+        let (tab_id, tx, ctx) = self.push_mpr_shell(key, label, ctx);
         std::thread::spawn(move || {
             super::rtstruct_worker::load_rtstruct_into_mpr(
-                backend,
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-                None,
-                tab_id,
-                tx,
-                ctx,
+                backend, rtstruct, None, tab_id, tx, ctx,
             );
         });
         tab_id
@@ -688,33 +664,20 @@ impl DicomBrowserApp {
         tab_id
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn ws_open_kos(
         &mut self,
         backend: Arc<dyn DicomBackend>,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        kos: InstanceRef,
         label: &str,
         ctx: &egui::Context,
     ) -> TabId {
         let reference_backend = self.browser_tabs[self.active_browser]
             .reference_backend
             .clone();
-        let (tab_id, tx, ctx) = self.push_mpr_shell(format!("KOS:{sop_uid}"), label, ctx);
+        let key = format!("KOS:{}", kos.sop_uid);
+        let (tab_id, tx, ctx) = self.push_mpr_shell(key, label, ctx);
         std::thread::spawn(move || {
-            super::kos_worker::load_kos_into_mpr(
-                backend,
-                reference_backend,
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-                tab_id,
-                tx,
-                ctx,
-            );
+            super::kos_worker::load_kos_into_mpr(backend, reference_backend, kos, tab_id, tx, ctx);
         });
         tab_id
     }
@@ -748,10 +711,7 @@ impl DicomBrowserApp {
                 };
                 Some(DiffSource::Remote {
                     selection: DiffSelection {
-                        study_uid: study_uid.clone(),
-                        series_uid: series_uid.clone(),
-                        sop_uid: sop_uid.clone(),
-                        sop_class_uid: sop_class_uid.clone(),
+                        instance: InstanceRef::new(study_uid, series_uid, sop_uid, sop_class_uid),
                         label: label.clone(),
                     },
                     backend,
@@ -780,41 +740,24 @@ impl DicomBrowserApp {
     /// Re-open an RTDose-only tab from UIDs: the single dose becomes the primary
     /// MPR volume via `load_dose_as_primary`. A multi-dose composite selection is
     /// not reconstructed here — the anchor dose is loaded (see workspace docs).
-    #[allow(clippy::too_many_arguments)]
     fn ws_open_dose(
         &mut self,
         backend: Arc<dyn DicomBackend>,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        dose: InstanceRef,
         label: &str,
         ctx: &egui::Context,
     ) -> TabId {
-        let (tab_id, tx, ctx) = self.push_mpr_shell(format!("RTDOSE:{sop_uid}"), label, ctx);
+        let key = format!("RTDOSE:{}", dose.sop_uid);
+        let (tab_id, tx, ctx) = self.push_mpr_shell(key, label, ctx);
         if let Some(tab) = self.tab_by_id_mut(tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
-            viewer.loaded_instances.push(LoadedInstanceRef {
-                label: "RTDOSE".to_owned(),
-                modality: "RTDOSE".to_owned(),
-                study_uid: study_uid.clone(),
-                series_uid: series_uid.clone(),
-                sop_uid: sop_uid.clone(),
-                sop_class_uid: sop_class_uid.clone(),
-            });
+            viewer
+                .loaded_instances
+                .push(LoadedInstanceRef::of_modality("RTDOSE", dose.clone()));
         }
         std::thread::spawn(move || {
-            super::dose_worker::load_dose_as_primary(
-                backend,
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-                tab_id,
-                tx,
-                ctx,
-            );
+            super::dose_worker::load_dose_as_primary(backend, dose, tab_id, tx, ctx);
         });
         tab_id
     }
@@ -823,28 +766,19 @@ impl DicomBrowserApp {
     /// `open_remote_registration_view`). `load_registration` resolves the
     /// referenced series' studies from the REG object itself (`series_to_study`),
     /// so it tolerates the empty patient list passed here.
-    #[allow(clippy::too_many_arguments)]
     fn ws_open_reg(
         &mut self,
         backend: Arc<dyn DicomBackend>,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        reg: InstanceRef,
         label: &str,
         ctx: &egui::Context,
     ) -> TabId {
         let mut viewer = MprViewer::new(PatientInfo::default());
         // Mirror the interactive open: record the REG identity so a later save
         // can recover it again.
-        viewer.loaded_instances.push(LoadedInstanceRef {
-            label: "REG".to_owned(),
-            modality: "REG".to_owned(),
-            study_uid: study_uid.clone(),
-            series_uid: series_uid.clone(),
-            sop_uid: sop_uid.clone(),
-            sop_class_uid: sop_class_uid.clone(),
-        });
+        viewer
+            .loaded_instances
+            .push(LoadedInstanceRef::of_modality("REG", reg.clone()));
 
         let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
@@ -852,13 +786,13 @@ impl DicomBrowserApp {
             label: label.to_owned(),
             detail: None,
             content: TabContent::Mpr {
-                series_uid: series_uid.clone(),
+                series_uid: reg.series_uid.clone(),
                 viewer: Box::new(viewer),
                 loading: true,
                 total_frames: 0,
                 retrieved_instances: 0,
                 total_instances: 0,
-                reg_sop_uid: Some(sop_uid.clone()),
+                reg_sop_uid: Some(reg.sop_uid.clone()),
             },
         });
         self.active_tab = tab_idx;
@@ -867,17 +801,7 @@ impl DicomBrowserApp {
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            super::reg_worker::load_registration(
-                backend,
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-                Vec::new(),
-                tab_id,
-                tx,
-                ctx,
-            );
+            super::reg_worker::load_registration(backend, reg, Vec::new(), tab_id, tx, ctx);
         });
         tab_id
     }
@@ -885,23 +809,18 @@ impl DicomBrowserApp {
     /// Re-open an attribute or structured-report tab from UIDs (tree-independent
     /// variant of `open_remote_instance_view`). Builds the diff source directly
     /// and spawns the same instance fetch the interactive path uses.
-    #[allow(clippy::too_many_arguments)]
     fn ws_open_remote_instance(
         &mut self,
         kind: TabKind,
         backend: Arc<dyn DicomBackend>,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        instance: InstanceRef,
         label: &str,
         ctx: &egui::Context,
     ) -> TabId {
+        let sop_uid = instance.sop_uid.clone();
+        let sop_class_uid = instance.sop_class_uid.clone();
         let selection = DiffSelection {
-            study_uid: study_uid.clone(),
-            series_uid: series_uid.clone(),
-            sop_uid: sop_uid.clone(),
-            sop_class_uid: sop_class_uid.clone(),
+            instance: instance.clone(),
             label: label.to_owned(),
         };
         let diff_source = DiffSource::Remote {
@@ -945,13 +864,7 @@ impl DicomBrowserApp {
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let (result, raw) = super::tree_actions::retrieve_for_view(
-                &*backend,
-                &study_uid,
-                &series_uid,
-                &sop_uid,
-                &sop_class_uid,
-            );
+            let (result, raw) = super::tree_actions::retrieve_for_view(&*backend, &instance);
             let _ = tx.send(TaskResult::InstanceFileReady {
                 series_desc: String::new(),
                 inst_num: String::new(),
