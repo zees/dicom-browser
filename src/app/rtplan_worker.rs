@@ -19,87 +19,27 @@ use crate::model::{
 
 use super::types::TaskResult;
 use crate::dicomhelper::read::prim_str;
+use dicom_dictionary_std::tags;
 
-const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
-const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
-const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
-const TAG_PATIENT_BIRTH_DATE: Tag = Tag(0x0010, 0x0030);
-const TAG_PATIENT_SEX: Tag = Tag(0x0010, 0x0040);
-const TAG_RT_PLAN_LABEL: Tag = Tag(0x300A, 0x0002);
-const TAG_RT_PLAN_NAME: Tag = Tag(0x300A, 0x0003);
-const TAG_RT_PLAN_DESCRIPTION: Tag = Tag(0x300A, 0x0004);
-const TAG_RT_PLAN_DATE: Tag = Tag(0x300A, 0x0006);
-const TAG_RT_PLAN_TIME: Tag = Tag(0x300A, 0x0007);
-const TAG_TREATMENT_PROTOCOLS: Tag = Tag(0x300A, 0x0009);
-/// Retired, and still written by older planning systems.
+/// Treatment Sites (300A,000B). Retired, and still written by older planning
+/// systems; the dictionary only has a deprecated name for it.
 const TAG_TREATMENT_SITES: Tag = Tag(0x300A, 0x000B);
-const TAG_TREATMENT_SITE: Tag = Tag(0x3010, 0x0077);
-const TAG_TREATMENT_SITE_CODE_SEQ: Tag = Tag(0x3010, 0x0078);
-const TAG_CODE_VALUE: Tag = Tag(0x0008, 0x0100);
-const TAG_CODING_SCHEME_DESIGNATOR: Tag = Tag(0x0008, 0x0102);
-const TAG_CODE_MEANING: Tag = Tag(0x0008, 0x0104);
-const TAG_BEAM_SEQ: Tag = Tag(0x300A, 0x00B0);
-const TAG_BEAM_NUMBER: Tag = Tag(0x300A, 0x00C0);
-const TAG_BEAM_NAME: Tag = Tag(0x300A, 0x00C2);
-const TAG_BEAM_DESCRIPTION: Tag = Tag(0x300A, 0x00C3);
-const TAG_TREATMENT_MACHINE_NAME: Tag = Tag(0x300A, 0x00B2);
-const TAG_BEAM_TYPE: Tag = Tag(0x300A, 0x00C4);
-const TAG_TREATMENT_DELIVERY_TYPE: Tag = Tag(0x300A, 0x00CE);
-const TAG_SOURCE_AXIS_DISTANCE: Tag = Tag(0x300A, 0x00B4);
-const TAG_BEAM_LIMITING_DEVICE_SEQ: Tag = Tag(0x300A, 0x00B6);
-const TAG_RT_BEAM_LIMITING_DEVICE_TYPE: Tag = Tag(0x300A, 0x00B8);
-const TAG_NUMBER_OF_LEAF_JAW_PAIRS: Tag = Tag(0x300A, 0x00BC);
-const TAG_LEAF_POSITION_BOUNDARIES: Tag = Tag(0x300A, 0x00BE);
-const TAG_CONTROL_POINT_SEQ: Tag = Tag(0x300A, 0x0111);
-const TAG_CONTROL_POINT_INDEX: Tag = Tag(0x300A, 0x0112);
-const TAG_BEAM_LIMITING_DEVICE_POSITION_SEQ: Tag = Tag(0x300A, 0x011A);
-const TAG_LEAF_JAW_POSITIONS: Tag = Tag(0x300A, 0x011C);
-const TAG_GANTRY_ANGLE: Tag = Tag(0x300A, 0x011E);
-const TAG_GANTRY_ROTATION_DIRECTION: Tag = Tag(0x300A, 0x011F);
-const TAG_BEAM_LIMITING_DEVICE_ANGLE: Tag = Tag(0x300A, 0x0120);
-const TAG_PATIENT_SUPPORT_ANGLE: Tag = Tag(0x300A, 0x0122);
-const TAG_ISOCENTER_POSITION: Tag = Tag(0x300A, 0x012C);
-const TAG_CUMULATIVE_METERSET_WEIGHT: Tag = Tag(0x300A, 0x0134);
-const TAG_FINAL_CUMULATIVE_METERSET_WEIGHT: Tag = Tag(0x300A, 0x010E);
-const TAG_BEAM_METERSET: Tag = Tag(0x300A, 0x0086);
-const TAG_PRIMARY_DOSIMETER_UNIT: Tag = Tag(0x300A, 0x00B3);
-const TAG_RADIATION_TYPE: Tag = Tag(0x300A, 0x00C6);
-const TAG_NOMINAL_BEAM_ENERGY: Tag = Tag(0x300A, 0x0114);
 
 // ── RT Ion Plan (C.8.8.25) ───────────────────────────────────────────────────
 // An RT Ion Plan renames the beam-level sequences but fills them with the same
 // attributes, so every reader below asks for the photon tag and then this one.
-const TAG_ION_BEAM_SEQ: Tag = Tag(0x300A, 0x03A2);
-const TAG_ION_BEAM_LIMITING_DEVICE_SEQ: Tag = Tag(0x300A, 0x03A4);
-const TAG_ION_CONTROL_POINT_SEQ: Tag = Tag(0x300A, 0x03A8);
-/// VirtualSourceAxisDistances — FL, VM 2 (X, Y). Ion beams carry this instead
-/// of SourceAxisDistance: the scanning magnets give each axis its own source.
-const TAG_VIRTUAL_SOURCE_AXIS_DISTANCES: Tag = Tag(0x300A, 0x030A);
 
-const BEAM_SEQS: [Tag; 2] = [TAG_BEAM_SEQ, TAG_ION_BEAM_SEQ];
-const CONTROL_POINT_SEQS: [Tag; 2] = [TAG_CONTROL_POINT_SEQ, TAG_ION_CONTROL_POINT_SEQ];
+const BEAM_SEQS: [Tag; 2] = [tags::BEAM_SEQUENCE, tags::ION_BEAM_SEQUENCE];
+const CONTROL_POINT_SEQS: [Tag; 2] = [
+    tags::CONTROL_POINT_SEQUENCE,
+    tags::ION_CONTROL_POINT_SEQUENCE,
+];
 const BEAM_LIMITING_DEVICE_SEQS: [Tag; 2] = [
-    TAG_BEAM_LIMITING_DEVICE_SEQ,
-    TAG_ION_BEAM_LIMITING_DEVICE_SEQ,
+    tags::BEAM_LIMITING_DEVICE_SEQUENCE,
+    tags::ION_BEAM_LIMITING_DEVICE_SEQUENCE,
 ];
 
 // ── Enhanced RT Beam Limiting Device module (plan 28) ────────────────────────
-/// EnhancedRTBeamLimitingDeviceSequence — beam-level geometry.
-const TAG_ENHANCED_BLD_SEQ: Tag = Tag(0x3008, 0x00A1);
-/// EnhancedRTBeamLimitingOpeningSequence — per control point.
-const TAG_ENHANCED_BLD_OPENING_SEQ: Tag = Tag(0x3008, 0x00A2);
-/// EnhancedRTBeamLimitingDeviceDefinitionFlag — `YES` switches the route.
-const TAG_ENHANCED_BLD_FLAG: Tag = Tag(0x3008, 0x00A3);
-const TAG_DEVICE_INDEX: Tag = Tag(0x3010, 0x0039);
-const TAG_DEVICE_LABEL: Tag = Tag(0x3010, 0x002D);
-const TAG_DEVICE_TYPE_CODE_SEQ: Tag = Tag(0x3010, 0x002E);
-const TAG_BLD_PROXIMAL_DISTANCE: Tag = Tag(0x300A, 0x0642);
-const TAG_BEAM_MODIFIER_ORIENTATION_ANGLE: Tag = Tag(0x300A, 0x0645);
-const TAG_PARALLEL_DELIMITER_DEVICE_SEQ: Tag = Tag(0x300A, 0x0647);
-const TAG_PARALLEL_DELIMITER_BOUNDARIES: Tag = Tag(0x300A, 0x0649);
-const TAG_PARALLEL_DELIMITER_OPENING_MODE: Tag = Tag(0x300A, 0x064E);
-const TAG_REFERENCED_DEVICE_INDEX: Tag = Tag(0x300A, 0x0607);
-const TAG_PARALLEL_DELIMITER_POSITIONS: Tag = Tag(0x300A, 0x064A);
 
 /// DCM code value of *Leaf Pairs* in DeviceTypeCodeSequence.
 const CODE_LEAF_PAIRS: &str = "130331";
@@ -107,39 +47,6 @@ const CODE_LEAF_PAIRS: &str = "130331";
 const CODE_JAW_PAIR: &str = "130330";
 
 // ── Dose Reference / Fraction Scheme tags (DoseReference Viewer) ──────────────
-const TAG_DOSE_REFERENCE_SEQ: Tag = Tag(0x300A, 0x0010);
-const TAG_DOSE_REFERENCE_NUMBER: Tag = Tag(0x300A, 0x0012);
-const TAG_DOSE_REFERENCE_UID: Tag = Tag(0x300A, 0x0013);
-const TAG_DOSE_REFERENCE_STRUCTURE_TYPE: Tag = Tag(0x300A, 0x0014);
-const TAG_DOSE_REFERENCE_DESCRIPTION: Tag = Tag(0x300A, 0x0016);
-const TAG_DOSE_REFERENCE_POINT_COORDINATES: Tag = Tag(0x300A, 0x0018);
-const TAG_DOSE_REFERENCE_TYPE: Tag = Tag(0x300A, 0x0020);
-const TAG_DELIVERY_MAXIMUM_DOSE: Tag = Tag(0x300A, 0x0023);
-const TAG_TARGET_MINIMUM_DOSE: Tag = Tag(0x300A, 0x0025);
-const TAG_TARGET_PRESCRIPTION_DOSE: Tag = Tag(0x300A, 0x0026);
-const TAG_TARGET_MAXIMUM_DOSE: Tag = Tag(0x300A, 0x0027);
-const TAG_DOSE_VALUE_PURPOSE: Tag = Tag(0x300A, 0x061D);
-const TAG_DOSE_VALUE_INTERPRETATION: Tag = Tag(0x300A, 0x068B);
-const TAG_REFERENCED_ROI_NUMBER: Tag = Tag(0x3006, 0x0084);
-const TAG_REFERENCED_STRUCTURE_SET_SEQ: Tag = Tag(0x300C, 0x0060);
-const TAG_REFERENCED_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
-const TAG_REFERENCED_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
-/// Per beam: plan → DRR.
-const TAG_REF_REFERENCE_IMAGE_SEQ: Tag = Tag(0x300C, 0x0042);
-const TAG_PATIENT_SETUP_SEQ: Tag = Tag(0x300A, 0x0180);
-const TAG_PATIENT_SETUP_NUMBER: Tag = Tag(0x300A, 0x0182);
-const TAG_PATIENT_POSITION: Tag = Tag(0x0018, 0x5100);
-const TAG_REFERENCED_PATIENT_SETUP_NUMBER: Tag = Tag(0x300C, 0x006A);
-const TAG_FRACTION_GROUP_SEQ: Tag = Tag(0x300A, 0x0070);
-const TAG_FRACTION_GROUP_NUMBER: Tag = Tag(0x300A, 0x0071);
-const TAG_NUMBER_OF_FRACTIONS_PLANNED: Tag = Tag(0x300A, 0x0078);
-const TAG_REFERENCED_BEAM_SEQ: Tag = Tag(0x300C, 0x0004);
-const TAG_REFERENCED_BEAM_NUMBER: Tag = Tag(0x300C, 0x0006);
-const TAG_BEAM_DOSE: Tag = Tag(0x300A, 0x0084);
-const TAG_REFERENCED_DOSE_REFERENCE_UID: Tag = Tag(0x300A, 0x0083);
-const TAG_REFERENCED_DOSE_REFERENCE_SEQ: Tag = Tag(0x300C, 0x0050);
-const TAG_REFERENCED_DOSE_REFERENCE_NUMBER: Tag = Tag(0x300C, 0x0051);
-const TAG_CUMULATIVE_DOSE_REFERENCE_COEFFICIENT: Tag = Tag(0x300A, 0x010C);
 
 #[derive(Clone, Default)]
 struct ControlPointState {
@@ -275,8 +182,8 @@ pub(super) fn parse_dose_reference_overview(
     obj: &InMemDicomObject,
 ) -> Option<DoseReferenceOverview> {
     let plan_label = {
-        let label = prim_str(obj, TAG_RT_PLAN_LABEL);
-        let name = prim_str(obj, TAG_RT_PLAN_NAME);
+        let label = prim_str(obj, tags::RT_PLAN_LABEL);
+        let name = prim_str(obj, tags::RT_PLAN_NAME);
         if !label.is_empty() {
             label
         } else if !name.is_empty() {
@@ -287,7 +194,7 @@ pub(super) fn parse_dose_reference_overview(
     };
 
     // 1. Dose Reference Sequence → entries + lookups.
-    let dr_elem = obj.element(TAG_DOSE_REFERENCE_SEQ).ok()?;
+    let dr_elem = obj.element(tags::DOSE_REFERENCE_SEQUENCE).ok()?;
     let DicomValue::Sequence(dr_seq) = dr_elem.value() else {
         return None;
     };
@@ -297,10 +204,10 @@ pub(super) fn parse_dose_reference_overview(
     let mut uid_to_number: HashMap<String, i32> = HashMap::new();
 
     for item in dr_seq.items() {
-        let Some(number) = item_i32(item, TAG_DOSE_REFERENCE_NUMBER) else {
+        let Some(number) = item_i32(item, tags::DOSE_REFERENCE_NUMBER) else {
             continue;
         };
-        let uid = item_str(item, TAG_DOSE_REFERENCE_UID);
+        let uid = item_str(item, tags::DOSE_REFERENCE_UID);
         number_to_idx.insert(number, references.len());
         if !uid.is_empty() {
             uid_to_number.insert(uid.clone(), number);
@@ -308,17 +215,17 @@ pub(super) fn parse_dose_reference_overview(
         references.push(DoseReferenceEntry {
             number,
             uid,
-            structure_type: item_str(item, TAG_DOSE_REFERENCE_STRUCTURE_TYPE),
-            description: item_str(item, TAG_DOSE_REFERENCE_DESCRIPTION),
-            referenced_roi_number: item_i32(item, TAG_REFERENCED_ROI_NUMBER),
-            point_coordinates: item_vec3(item, TAG_DOSE_REFERENCE_POINT_COORDINATES),
-            ref_type: item_str(item, TAG_DOSE_REFERENCE_TYPE),
-            target_prescription_dose: item_f32(item, TAG_TARGET_PRESCRIPTION_DOSE),
-            target_min_dose: item_f32(item, TAG_TARGET_MINIMUM_DOSE),
-            target_max_dose: item_f32(item, TAG_TARGET_MAXIMUM_DOSE),
-            delivery_maximum_dose: item_f32(item, TAG_DELIVERY_MAXIMUM_DOSE),
-            dose_value_purpose: item_str(item, TAG_DOSE_VALUE_PURPOSE),
-            dose_value_interpretation: item_str(item, TAG_DOSE_VALUE_INTERPRETATION),
+            structure_type: item_str(item, tags::DOSE_REFERENCE_STRUCTURE_TYPE),
+            description: item_str(item, tags::DOSE_REFERENCE_DESCRIPTION),
+            referenced_roi_number: item_i32(item, tags::REFERENCED_ROI_NUMBER),
+            point_coordinates: item_vec3(item, tags::DOSE_REFERENCE_POINT_COORDINATES),
+            ref_type: item_str(item, tags::DOSE_REFERENCE_TYPE),
+            target_prescription_dose: item_f32(item, tags::TARGET_PRESCRIPTION_DOSE),
+            target_min_dose: item_f32(item, tags::TARGET_MINIMUM_DOSE),
+            target_max_dose: item_f32(item, tags::TARGET_MAXIMUM_DOSE),
+            delivery_maximum_dose: item_f32(item, tags::DELIVERY_MAXIMUM_DOSE),
+            dose_value_purpose: item_str(item, tags::DOSE_VALUE_PURPOSE),
+            dose_value_interpretation: item_str(item, tags::DOSE_VALUE_INTERPRETATION),
             calculated_dose: None,
             contributions: Vec::new(),
         });
@@ -334,24 +241,24 @@ pub(super) fn parse_dose_reference_overview(
     let mut beam_coeffs: HashMap<i32, HashMap<i32, f32>> = HashMap::new();
 
     for beam in first_sequence(obj, &BEAM_SEQS).unwrap_or_default() {
-        let Some(beam_number) = item_i32(beam, TAG_BEAM_NUMBER) else {
+        let Some(beam_number) = item_i32(beam, tags::BEAM_NUMBER) else {
             continue;
         };
-        beam_names.insert(beam_number, item_str(beam, TAG_BEAM_NAME));
+        beam_names.insert(beam_number, item_str(beam, tags::BEAM_NAME));
 
         let mut coeffs: HashMap<i32, f32> = HashMap::new();
         for cp in first_sequence(beam, &CONTROL_POINT_SEQS).unwrap_or_default() {
-            let Ok(rdr_elem) = cp.element(TAG_REFERENCED_DOSE_REFERENCE_SEQ) else {
+            let Ok(rdr_elem) = cp.element(tags::REFERENCED_DOSE_REFERENCE_SEQUENCE) else {
                 continue;
             };
             let DicomValue::Sequence(rdr_seq) = rdr_elem.value() else {
                 continue;
             };
             for rdr in rdr_seq.items() {
-                let Some(dr_num) = item_i32(rdr, TAG_REFERENCED_DOSE_REFERENCE_NUMBER) else {
+                let Some(dr_num) = item_i32(rdr, tags::REFERENCED_DOSE_REFERENCE_NUMBER) else {
                     continue;
                 };
-                if let Some(coeff) = item_f32(rdr, TAG_CUMULATIVE_DOSE_REFERENCE_COEFFICIENT) {
+                if let Some(coeff) = item_f32(rdr, tags::CUMULATIVE_DOSE_REFERENCE_COEFFICIENT) {
                     // Keep the largest (i.e. final) coefficient per reference.
                     let slot = coeffs.entry(dr_num).or_insert(coeff);
                     if coeff > *slot {
@@ -364,40 +271,40 @@ pub(super) fn parse_dose_reference_overview(
     }
 
     // 3 + 4. Fraction Group Sequence → resolve coeff(b, d) and push contributions.
-    if let Ok(elem) = obj.element(TAG_FRACTION_GROUP_SEQ)
+    if let Ok(elem) = obj.element(tags::FRACTION_GROUP_SEQUENCE)
         && let DicomValue::Sequence(seq) = elem.value()
     {
         for fg in seq.items() {
-            let fg_number = item_i32(fg, TAG_FRACTION_GROUP_NUMBER).unwrap_or_default();
-            let fractions = item_i32(fg, TAG_NUMBER_OF_FRACTIONS_PLANNED).unwrap_or(0);
+            let fg_number = item_i32(fg, tags::FRACTION_GROUP_NUMBER).unwrap_or_default();
+            let fractions = item_i32(fg, tags::NUMBER_OF_FRACTIONS_PLANNED).unwrap_or(0);
 
             // Fallback 3: the group references exactly one dose reference.
-            let group_single_dr =
-                fg.element(TAG_REFERENCED_DOSE_REFERENCE_SEQ)
-                    .ok()
-                    .and_then(|e| match e.value() {
-                        DicomValue::Sequence(s) => {
-                            let nums: Vec<i32> = s
-                                .items()
-                                .iter()
-                                .filter_map(|it| item_i32(it, TAG_REFERENCED_DOSE_REFERENCE_NUMBER))
-                                .collect();
-                            (nums.len() == 1).then(|| nums[0])
-                        }
-                        _ => None,
-                    });
+            let group_single_dr = fg
+                .element(tags::REFERENCED_DOSE_REFERENCE_SEQUENCE)
+                .ok()
+                .and_then(|e| match e.value() {
+                    DicomValue::Sequence(s) => {
+                        let nums: Vec<i32> = s
+                            .items()
+                            .iter()
+                            .filter_map(|it| item_i32(it, tags::REFERENCED_DOSE_REFERENCE_NUMBER))
+                            .collect();
+                        (nums.len() == 1).then(|| nums[0])
+                    }
+                    _ => None,
+                });
 
-            let Ok(rb_elem) = fg.element(TAG_REFERENCED_BEAM_SEQ) else {
+            let Ok(rb_elem) = fg.element(tags::REFERENCED_BEAM_SEQUENCE) else {
                 continue;
             };
             let DicomValue::Sequence(rb_seq) = rb_elem.value() else {
                 continue;
             };
             for rb in rb_seq.items() {
-                let Some(beam_number) = item_i32(rb, TAG_REFERENCED_BEAM_NUMBER) else {
+                let Some(beam_number) = item_i32(rb, tags::REFERENCED_BEAM_NUMBER) else {
                     continue;
                 };
-                let Some(beam_dose) = item_f32(rb, TAG_BEAM_DOSE) else {
+                let Some(beam_dose) = item_f32(rb, tags::BEAM_DOSE) else {
                     continue;
                 };
                 let beam_name = beam_names.get(&beam_number).cloned().unwrap_or_default();
@@ -422,7 +329,7 @@ pub(super) fn parse_dose_reference_overview(
                 }
 
                 // Priority 2: beam-level Referenced Dose Reference UID.
-                let ref_dr_uid = item_str(rb, TAG_REFERENCED_DOSE_REFERENCE_UID);
+                let ref_dr_uid = item_str(rb, tags::REFERENCED_DOSE_REFERENCE_UID);
                 if let Some(&dr_num) = uid_to_number
                     .get(&ref_dr_uid)
                     .filter(|_| !ref_dr_uid.is_empty())
@@ -472,8 +379,8 @@ pub(super) fn parse_dose_reference_overview(
     Some(DoseReferenceOverview {
         plan_label,
         plan_datetime: format_dicom_datetime(
-            &prim_str(obj, TAG_RT_PLAN_DATE),
-            &prim_str(obj, TAG_RT_PLAN_TIME),
+            &prim_str(obj, tags::RT_PLAN_DATE),
+            &prim_str(obj, tags::RT_PLAN_TIME),
         ),
         references,
     })
@@ -508,8 +415,8 @@ fn push_contribution(
 }
 
 pub(super) fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
-    let plan_label = prim_str(obj, TAG_RT_PLAN_LABEL);
-    let plan_name = prim_str(obj, TAG_RT_PLAN_NAME);
+    let plan_label = prim_str(obj, tags::RT_PLAN_LABEL);
+    let plan_name = prim_str(obj, tags::RT_PLAN_NAME);
     let label = if !plan_label.is_empty() {
         plan_label
     } else if !plan_name.is_empty() {
@@ -530,25 +437,28 @@ pub(super) fn parse_rtplan(obj: &DefaultDicomObject) -> Option<RtPlan> {
 
     Some(RtPlan {
         label,
-        description: prim_str(obj, TAG_RT_PLAN_DESCRIPTION),
+        description: prim_str(obj, tags::RT_PLAN_DESCRIPTION),
         site: parse_plan_site(obj),
-        sop_instance_uid: prim_str(obj, TAG_SOP_INSTANCE_UID),
+        sop_instance_uid: prim_str(obj, tags::SOP_INSTANCE_UID),
         datetime: format_dicom_datetime(
-            &prim_str(obj, TAG_RT_PLAN_DATE),
-            &prim_str(obj, TAG_RT_PLAN_TIME),
+            &prim_str(obj, tags::RT_PLAN_DATE),
+            &prim_str(obj, tags::RT_PLAN_TIME),
         ),
         beams,
         patient: PlanPatient {
-            name: prim_str(obj, TAG_PATIENT_NAME),
-            id: prim_str(obj, TAG_PATIENT_ID),
-            birth_date: prim_str(obj, TAG_PATIENT_BIRTH_DATE),
-            sex: prim_str(obj, TAG_PATIENT_SEX),
+            name: prim_str(obj, tags::PATIENT_NAME),
+            id: prim_str(obj, tags::PATIENT_ID),
+            birth_date: prim_str(obj, tags::PATIENT_BIRTH_DATE),
+            sex: prim_str(obj, tags::PATIENT_SEX),
         },
         dose_ref_points: parse_dose_ref_points(obj),
         prescription_targets: parse_prescription_targets(obj),
-        referenced_structure_set_uid: first_sequence_item(obj, TAG_REFERENCED_STRUCTURE_SET_SEQ)
-            .map(|item| item_str(&item, TAG_REFERENCED_SOP_INSTANCE_UID))
-            .filter(|uid| !uid.is_empty()),
+        referenced_structure_set_uid: first_sequence_item(
+            obj,
+            tags::REFERENCED_STRUCTURE_SET_SEQUENCE,
+        )
+        .map(|item| item_str(&item, tags::REFERENCED_SOP_INSTANCE_UID))
+        .filter(|uid| !uid.is_empty()),
     })
 }
 
@@ -570,32 +480,33 @@ pub(super) fn plan_detail(obj: &InMemDicomObject) -> RtPlanDetail {
     // Beam number → (meterset, Gy per fraction), first group that names it.
     let mut fraction_groups = Vec::new();
     let mut beam_use: HashMap<i32, (Option<f32>, Option<f32>)> = HashMap::new();
-    for fg in first_sequence(obj, &[TAG_FRACTION_GROUP_SEQ]).unwrap_or_default() {
+    for fg in first_sequence(obj, &[tags::FRACTION_GROUP_SEQUENCE]).unwrap_or_default() {
         let mut beam_numbers = Vec::new();
-        for rb in first_sequence(fg, &[TAG_REFERENCED_BEAM_SEQ]).unwrap_or_default() {
-            let Some(n) = item_i32(rb, TAG_REFERENCED_BEAM_NUMBER) else {
+        for rb in first_sequence(fg, &[tags::REFERENCED_BEAM_SEQUENCE]).unwrap_or_default() {
+            let Some(n) = item_i32(rb, tags::REFERENCED_BEAM_NUMBER) else {
                 continue;
             };
             beam_numbers.push(n);
-            beam_use
-                .entry(n)
-                .or_insert((item_f32(rb, TAG_BEAM_METERSET), item_f32(rb, TAG_BEAM_DOSE)));
+            beam_use.entry(n).or_insert((
+                item_f32(rb, tags::BEAM_METERSET),
+                item_f32(rb, tags::BEAM_DOSE),
+            ));
         }
         fraction_groups.push(FractionGroupSummary {
-            number: item_i32(fg, TAG_FRACTION_GROUP_NUMBER).unwrap_or_default(),
-            fractions_planned: item_i32(fg, TAG_NUMBER_OF_FRACTIONS_PLANNED),
+            number: item_i32(fg, tags::FRACTION_GROUP_NUMBER).unwrap_or_default(),
+            fractions_planned: item_i32(fg, tags::NUMBER_OF_FRACTIONS_PLANNED),
             beam_numbers,
         });
     }
 
-    let is_ion = first_sequence(obj, &[TAG_BEAM_SEQ]).is_none()
-        && first_sequence(obj, &[TAG_ION_BEAM_SEQ]).is_some();
+    let is_ion = first_sequence(obj, &[tags::BEAM_SEQUENCE]).is_none()
+        && first_sequence(obj, &[tags::ION_BEAM_SEQUENCE]).is_some();
     let beam_items = first_sequence(obj, &BEAM_SEQS);
     let beams = beam_items
         .unwrap_or_default()
         .iter()
         .map(|beam| {
-            let number = item_i32(beam, TAG_BEAM_NUMBER).unwrap_or_default();
+            let number = item_i32(beam, tags::BEAM_NUMBER).unwrap_or_default();
             let cps = first_sequence(beam, &CONTROL_POINT_SEQS).unwrap_or_default();
             let first = cps.first();
             let at_first = |tag| first.and_then(|cp| item_f32(cp, tag));
@@ -604,36 +515,36 @@ pub(super) fn plan_detail(obj: &InMemDicomObject) -> RtPlanDetail {
             let gantry_end = cps
                 .iter()
                 .rev()
-                .find_map(|cp| item_f32(cp, TAG_GANTRY_ANGLE));
+                .find_map(|cp| item_f32(cp, tags::GANTRY_ANGLE));
             let (meterset, beam_dose_gy) = beam_use.get(&number).copied().unwrap_or_default();
             BeamSummary {
                 number,
-                name: item_str(beam, TAG_BEAM_NAME),
-                description: item_str(beam, TAG_BEAM_DESCRIPTION),
-                delivery_type: item_str(beam, TAG_TREATMENT_DELIVERY_TYPE),
-                beam_type: item_str(beam, TAG_BEAM_TYPE),
-                radiation_type: item_str(beam, TAG_RADIATION_TYPE),
+                name: item_str(beam, tags::BEAM_NAME),
+                description: item_str(beam, tags::BEAM_DESCRIPTION),
+                delivery_type: item_str(beam, tags::TREATMENT_DELIVERY_TYPE),
+                beam_type: item_str(beam, tags::BEAM_TYPE),
+                radiation_type: item_str(beam, tags::RADIATION_TYPE),
                 energy: cps
                     .iter()
-                    .find_map(|cp| item_f32(cp, TAG_NOMINAL_BEAM_ENERGY)),
-                machine: item_str(beam, TAG_TREATMENT_MACHINE_NAME),
-                gantry_start_deg: at_first(TAG_GANTRY_ANGLE),
+                    .find_map(|cp| item_f32(cp, tags::NOMINAL_BEAM_ENERGY)),
+                machine: item_str(beam, tags::TREATMENT_MACHINE_NAME),
+                gantry_start_deg: at_first(tags::GANTRY_ANGLE),
                 gantry_end_deg: gantry_end,
                 rotation: first
-                    .map(|cp| item_str(cp, TAG_GANTRY_ROTATION_DIRECTION))
+                    .map(|cp| item_str(cp, tags::GANTRY_ROTATION_DIRECTION))
                     .unwrap_or_default(),
-                collimator_deg: at_first(TAG_BEAM_LIMITING_DEVICE_ANGLE),
-                couch_deg: at_first(TAG_PATIENT_SUPPORT_ANGLE),
+                collimator_deg: at_first(tags::BEAM_LIMITING_DEVICE_ANGLE),
+                couch_deg: at_first(tags::PATIENT_SUPPORT_ANGLE),
                 control_points: cps.len(),
                 meterset,
-                meterset_unit: item_str(beam, TAG_PRIMARY_DOSIMETER_UNIT),
+                meterset_unit: item_str(beam, tags::PRIMARY_DOSIMETER_UNIT),
                 beam_dose_gy,
             }
         })
         .collect();
 
     RtPlanDetail {
-        description: prim_str(obj, TAG_RT_PLAN_DESCRIPTION),
+        description: prim_str(obj, tags::RT_PLAN_DESCRIPTION),
         fraction_groups,
         dose_refs,
         beams,
@@ -658,22 +569,23 @@ pub(super) fn plan_image_refs(obj: &InMemDicomObject) -> Vec<RtPlanImageRef> {
         .filter_map(|&tag| first_sequence(obj, &[tag]))
         .flatten()
     {
-        let Some(images) = first_sequence(beam, &[TAG_REF_REFERENCE_IMAGE_SEQ]) else {
+        let Some(images) = first_sequence(beam, &[tags::REFERENCED_REFERENCE_IMAGE_SEQUENCE])
+        else {
             continue;
         };
-        let Some(beam_number) = item_i32(beam, TAG_BEAM_NUMBER) else {
+        let Some(beam_number) = item_i32(beam, tags::BEAM_NUMBER) else {
             log::warn!("[rtplan] beam with reference images but no usable Beam Number; skipped");
             continue;
         };
         for image in images {
-            let sop_uid = item_str(image, TAG_REFERENCED_SOP_INSTANCE_UID);
+            let sop_uid = item_str(image, tags::REFERENCED_SOP_INSTANCE_UID);
             if sop_uid.is_empty() || refs.iter().any(|r| r.sop_uid == sop_uid) {
                 continue;
             }
             refs.push(RtPlanImageRef {
                 beam_number,
                 sop_uid,
-                sop_class_uid: item_str(image, TAG_REFERENCED_SOP_CLASS_UID),
+                sop_class_uid: item_str(image, tags::REFERENCED_SOP_CLASS_UID),
             });
         }
     }
@@ -691,9 +603,9 @@ fn parse_plan_site(obj: &DefaultDicomObject) -> PlanSite {
     // backslash. Left as-is: every consumer tokenises, and a backslash is not
     // part of a word.
     let text: Vec<String> = [
-        TAG_TREATMENT_SITE,
+        tags::TREATMENT_SITE,
         TAG_TREATMENT_SITES,
-        TAG_TREATMENT_PROTOCOLS,
+        tags::TREATMENT_PROTOCOLS,
     ]
     .iter()
     .map(|&tag| prim_str(obj, tag))
@@ -701,7 +613,7 @@ fn parse_plan_site(obj: &DefaultDicomObject) -> PlanSite {
     .collect();
 
     let codes: Vec<PlanSiteCode> = obj
-        .element_opt(TAG_TREATMENT_SITE_CODE_SEQ)
+        .element_opt(tags::TREATMENT_SITE_CODE_SEQUENCE)
         .ok()
         .flatten()
         .and_then(|elem| match elem.value() {
@@ -712,9 +624,9 @@ fn parse_plan_site(obj: &DefaultDicomObject) -> PlanSite {
             items
                 .iter()
                 .map(|item| PlanSiteCode {
-                    scheme: item_str(item, TAG_CODING_SCHEME_DESIGNATOR),
-                    value: item_str(item, TAG_CODE_VALUE),
-                    meaning: item_str(item, TAG_CODE_MEANING),
+                    scheme: item_str(item, tags::CODING_SCHEME_DESIGNATOR),
+                    value: item_str(item, tags::CODE_VALUE),
+                    meaning: item_str(item, tags::CODE_MEANING),
                 })
                 .filter(|c| !c.value.is_empty() || !c.meaning.is_empty())
                 .collect()
@@ -836,11 +748,12 @@ enum MlcSource {
 }
 
 fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
-    let beam_name = item_str(obj, TAG_BEAM_NAME);
+    let beam_name = item_str(obj, tags::BEAM_NAME);
 
     // The flag is a claim; the data is the evidence. When it says YES but the
     // enhanced sequence is absent or unusable we fall back to the classic route.
-    let claims_enhanced = item_str(obj, TAG_ENHANCED_BLD_FLAG).eq_ignore_ascii_case("YES");
+    let claims_enhanced = item_str(obj, tags::ENHANCED_RT_BEAM_LIMITING_DEVICE_DEFINITION_FLAG)
+        .eq_ignore_ascii_case("YES");
     let enhanced = claims_enhanced
         .then(|| parse_enhanced_mlc(obj, &beam_name))
         .flatten();
@@ -890,17 +803,17 @@ fn parse_beam(obj: &InMemDicomObject) -> Option<RtPlanBeam> {
     }
 
     Some(RtPlanBeam {
-        number: item_i32(obj, TAG_BEAM_NUMBER).unwrap_or_default(),
+        number: item_i32(obj, tags::BEAM_NUMBER).unwrap_or_default(),
         source_axis_distance_mm: source_axis_distance(obj, &beam_name),
         primary_dosimeter_unit: primary_dosimeter_unit(obj, &beam_name),
         name: beam_name,
-        description: item_str(obj, TAG_BEAM_DESCRIPTION),
-        treatment_machine_name: item_str(obj, TAG_TREATMENT_MACHINE_NAME),
-        beam_type: item_str(obj, TAG_BEAM_TYPE),
-        treatment_delivery_type: item_str(obj, TAG_TREATMENT_DELIVERY_TYPE),
+        description: item_str(obj, tags::BEAM_DESCRIPTION),
+        treatment_machine_name: item_str(obj, tags::TREATMENT_MACHINE_NAME),
+        beam_type: item_str(obj, tags::BEAM_TYPE),
+        treatment_delivery_type: item_str(obj, tags::TREATMENT_DELIVERY_TYPE),
         mlc: mlc_definition,
         control_points,
-        final_cumulative_meterset_weight: item_f32(obj, TAG_FINAL_CUMULATIVE_METERSET_WEIGHT),
+        final_cumulative_meterset_weight: item_f32(obj, tags::FINAL_CUMULATIVE_METERSET_WEIGHT),
         // Filled in by `attach_fraction_group_data`: these live in the fraction
         // group, not on the beam.
         beam_meterset: None,
@@ -931,33 +844,33 @@ fn parse_control_points(
     let mut dropped_devices = 0usize;
 
     for item in first_sequence(obj, &CONTROL_POINT_SEQS).unwrap_or_default() {
-        if let Some(value) = item_f32(item, TAG_GANTRY_ANGLE) {
+        if let Some(value) = item_f32(item, tags::GANTRY_ANGLE) {
             state.gantry_angle_deg = value;
         }
         {
-            let dir = item_str(item, TAG_GANTRY_ROTATION_DIRECTION);
+            let dir = item_str(item, tags::GANTRY_ROTATION_DIRECTION);
             if !dir.is_empty() {
                 state.gantry_rotation_direction = dir;
             }
         }
-        if let Some(value) = item_f32(item, TAG_BEAM_LIMITING_DEVICE_ANGLE) {
+        if let Some(value) = item_f32(item, tags::BEAM_LIMITING_DEVICE_ANGLE) {
             state.collimator_angle_deg = value;
         }
-        if let Some(value) = item_f32(item, TAG_PATIENT_SUPPORT_ANGLE) {
+        if let Some(value) = item_f32(item, tags::PATIENT_SUPPORT_ANGLE) {
             state.patient_support_angle_deg = value;
         }
-        if let Some(value) = item_vec3(item, TAG_ISOCENTER_POSITION) {
+        if let Some(value) = item_vec3(item, tags::ISOCENTER_POSITION) {
             state.isocenter_mm = Some(value);
         }
 
         match source {
             MlcSource::Classic { by_type } => {
-                if let Ok(pos_elem) = item.element(TAG_BEAM_LIMITING_DEVICE_POSITION_SEQ)
+                if let Ok(pos_elem) = item.element(tags::BEAM_LIMITING_DEVICE_POSITION_SEQUENCE)
                     && let DicomValue::Sequence(pos_seq) = pos_elem.value()
                 {
                     for pos_item in pos_seq.items() {
-                        let device_type = item_str(pos_item, TAG_RT_BEAM_LIMITING_DEVICE_TYPE);
-                        let positions = item_float_values(pos_item, TAG_LEAF_JAW_POSITIONS);
+                        let device_type = item_str(pos_item, tags::RT_BEAM_LIMITING_DEVICE_TYPE);
+                        let positions = item_float_values(pos_item, tags::LEAF_JAW_POSITIONS);
                         match device_type.as_str() {
                             "X" | "ASYMX" if positions.len() >= 2 => {
                                 state.jaws_x_mm = Some(sorted_pair(positions[0], positions[1]));
@@ -982,15 +895,17 @@ fn parse_control_points(
                 }
             }
             MlcSource::Enhanced { by_index } => {
-                if let Ok(open_elem) = item.element(TAG_ENHANCED_BLD_OPENING_SEQ)
+                if let Ok(open_elem) =
+                    item.element(tags::ENHANCED_RT_BEAM_LIMITING_OPENING_SEQUENCE)
                     && let DicomValue::Sequence(open_seq) = open_elem.value()
                 {
                     for open in open_seq.items() {
-                        let positions = item_float_values(open, TAG_PARALLEL_DELIMITER_POSITIONS);
+                        let positions =
+                            item_float_values(open, tags::PARALLEL_RT_BEAM_DELIMITER_POSITIONS);
                         if positions.is_empty() {
                             continue;
                         }
-                        let role = item_i32(open, TAG_REFERENCED_DEVICE_INDEX)
+                        let role = item_i32(open, tags::REFERENCED_DEVICE_INDEX)
                             .and_then(|i| by_index.get(&i).copied());
                         match role {
                             Some(DeviceRole::Mlc(l)) if l < n_layers => {
@@ -1016,9 +931,9 @@ fn parse_control_points(
         // control point of a beam that has them, and inheriting a stale value
         // would fabricate a zero-meterset segment.
         control_points.push(RtControlPoint {
-            index: item_i32(item, TAG_CONTROL_POINT_INDEX).unwrap_or(control_points.len() as i32)
+            index: item_i32(item, tags::CONTROL_POINT_INDEX).unwrap_or(control_points.len() as i32)
                 as usize,
-            cumulative_meterset_weight: item_f32(item, TAG_CUMULATIVE_METERSET_WEIGHT),
+            cumulative_meterset_weight: item_f32(item, tags::CUMULATIVE_METERSET_WEIGHT),
             cumulative_dose_ref_coeff: max_dose_ref_coeff(item),
             gantry_angle_deg: state.gantry_angle_deg,
             gantry_rotation_direction: state.gantry_rotation_direction.clone(),
@@ -1076,12 +991,12 @@ fn parse_classic_mlc(
     // (axis, suffix, device type, boundaries)
     let mut found: Vec<(char, Option<u32>, String, Vec<f32>)> = Vec::new();
     for item in items {
-        let device_type = item_str(item, TAG_RT_BEAM_LIMITING_DEVICE_TYPE);
+        let device_type = item_str(item, tags::RT_BEAM_LIMITING_DEVICE_TYPE);
         let Some((axis, suffix)) = split_mlc_type(&device_type) else {
             continue;
         };
-        let boundaries = item_float_values(item, TAG_LEAF_POSITION_BOUNDARIES);
-        let pair_count = item_i32(item, TAG_NUMBER_OF_LEAF_JAW_PAIRS).unwrap_or_default();
+        let boundaries = item_float_values(item, tags::LEAF_POSITION_BOUNDARIES);
+        let pair_count = item_i32(item, tags::NUMBER_OF_LEAF_JAW_PAIRS).unwrap_or_default();
         if boundaries.is_empty() || boundaries.len() <= pair_count as usize {
             continue;
         }
@@ -1176,7 +1091,9 @@ fn parse_enhanced_mlc(
     obj: &InMemDicomObject,
     beam_name: &str,
 ) -> Option<(RtMlcDefinition, HashMap<i32, DeviceRole>)> {
-    let elem = obj.element(TAG_ENHANCED_BLD_SEQ).ok()?;
+    let elem = obj
+        .element(tags::ENHANCED_RT_BEAM_LIMITING_DEVICE_SEQUENCE)
+        .ok()?;
     let DicomValue::Sequence(seq) = elem.value() else {
         return None;
     };
@@ -1186,14 +1103,14 @@ fn parse_enhanced_mlc(
     let mut mlc: Vec<(i32, RtMlcLayer)> = Vec::new();
 
     for item in seq.items() {
-        let Some(device_index) = item_i32(item, TAG_DEVICE_INDEX) else {
+        let Some(device_index) = item_i32(item, tags::DEVICE_INDEX) else {
             debug!("[rtplan] beam '{beam_name}': enhanced device without (3010,0039); skipped");
             continue;
         };
-        let label = item_str(item, TAG_DEVICE_LABEL);
+        let label = item_str(item, tags::DEVICE_LABEL);
         let code = device_type_code(item);
-        let angle = item_f32(item, TAG_BEAM_MODIFIER_ORIENTATION_ANGLE).unwrap_or(0.0);
-        let delimiter = first_sequence_item(item, TAG_PARALLEL_DELIMITER_DEVICE_SEQ);
+        let angle = item_f32(item, tags::BEAM_MODIFIER_ORIENTATION_ANGLE).unwrap_or(0.0);
+        let delimiter = first_sequence_item(item, tags::PARALLEL_RT_BEAM_DELIMITER_DEVICE_SEQUENCE);
 
         let is_mlc = match code.as_deref() {
             Some(CODE_LEAF_PAIRS) => true,
@@ -1231,7 +1148,7 @@ fn parse_enhanced_mlc(
             );
             continue;
         };
-        let mode = item_str(&delimiter, TAG_PARALLEL_DELIMITER_OPENING_MODE);
+        let mode = item_str(&delimiter, tags::PARALLEL_RT_BEAM_DELIMITER_OPENING_MODE);
         if !mode.is_empty() && !mode.eq_ignore_ascii_case("VARIABLE") {
             log::warn!(
                 "[rtplan] beam '{beam_name}': MLC device {device_index} ('{label}') \
@@ -1240,7 +1157,7 @@ fn parse_enhanced_mlc(
             );
             continue;
         }
-        let boundaries = item_float_values(&delimiter, TAG_PARALLEL_DELIMITER_BOUNDARIES);
+        let boundaries = item_float_values(&delimiter, tags::PARALLEL_RT_BEAM_DELIMITER_BOUNDARIES);
         if boundaries.len() < 2 {
             log::warn!(
                 "[rtplan] beam '{beam_name}': MLC device {device_index} ('{label}') \
@@ -1270,7 +1187,10 @@ fn parse_enhanced_mlc(
                 },
                 leaf_boundaries_mm: boundaries,
                 travel_angle_deg: angle,
-                proximal_distance_mm: item_f32(item, TAG_BLD_PROXIMAL_DISTANCE),
+                proximal_distance_mm: item_f32(
+                    item,
+                    tags::RT_BEAM_LIMITING_DEVICE_PROXIMAL_DISTANCE,
+                ),
             },
         ));
     }
@@ -1319,8 +1239,8 @@ fn parse_enhanced_mlc(
 
 /// Code Value (0008,0100) of the first DeviceTypeCodeSequence (3010,002E) item.
 fn device_type_code(item: &InMemDicomObject) -> Option<String> {
-    let code = first_sequence_item(item, TAG_DEVICE_TYPE_CODE_SEQ)?;
-    let v = item_str(&code, TAG_CODE_VALUE);
+    let code = first_sequence_item(item, tags::DEVICE_TYPE_CODE_SEQUENCE)?;
+    let v = item_str(&code, tags::CODE_VALUE);
     (!v.is_empty()).then_some(v)
 }
 
@@ -1342,10 +1262,12 @@ fn first_sequence<'a>(obj: &'a InMemDicomObject, tags: &[Tag]) -> Option<&'a [In
 /// two virtual sources (one per scanning magnet) are typically within a few
 /// percent of each other, so their mean is the honest single-point reading.
 fn source_axis_distance(obj: &InMemDicomObject, beam_name: &str) -> Option<f32> {
-    if let Some(sad) = item_f32(obj, TAG_SOURCE_AXIS_DISTANCE) {
+    if let Some(sad) = item_f32(obj, tags::SOURCE_AXIS_DISTANCE) {
         return Some(sad);
     }
-    let virtual_sads = item_float_values(obj, TAG_VIRTUAL_SOURCE_AXIS_DISTANCES);
+    // FL, VM 2 (X, Y). Ion beams carry this instead of SourceAxisDistance: the
+    // scanning magnets give each axis its own source.
+    let virtual_sads = item_float_values(obj, tags::VIRTUAL_SOURCE_AXIS_DISTANCES);
     if virtual_sads.is_empty() {
         return None;
     }
@@ -1362,7 +1284,7 @@ fn source_axis_distance(obj: &InMemDicomObject, beam_name: &str) -> Option<f32> 
 /// it may be `NP`. An unknown value is `None`, so the meterset stays relative
 /// instead of being labelled with a unit it is not in.
 fn primary_dosimeter_unit(obj: &InMemDicomObject, beam_name: &str) -> Option<DosimeterUnit> {
-    let raw = item_str(obj, TAG_PRIMARY_DOSIMETER_UNIT);
+    let raw = item_str(obj, tags::PRIMARY_DOSIMETER_UNIT);
     if raw.is_empty() {
         return Some(DosimeterUnit::Mu);
     }
@@ -1465,13 +1387,13 @@ fn cross_check_encodings(
 /// references; the largest is the one that tracks the beam's own progress, which
 /// is the same convention `parse_dose_reference_overview` uses.
 fn max_dose_ref_coeff(cp: &InMemDicomObject) -> Option<f32> {
-    let elem = cp.element(TAG_REFERENCED_DOSE_REFERENCE_SEQ).ok()?;
+    let elem = cp.element(tags::REFERENCED_DOSE_REFERENCE_SEQUENCE).ok()?;
     let DicomValue::Sequence(seq) = elem.value() else {
         return None;
     };
     seq.items()
         .iter()
-        .filter_map(|it| item_f32(it, TAG_CUMULATIVE_DOSE_REFERENCE_COEFFICIENT))
+        .filter_map(|it| item_f32(it, tags::CUMULATIVE_DOSE_REFERENCE_COEFFICIENT))
         .fold(None, |acc: Option<f32>, v| {
             Some(acc.map_or(v, |a| a.max(v)))
         })
@@ -1485,7 +1407,7 @@ fn max_dose_ref_coeff(cp: &InMemDicomObject) -> Option<f32> {
 /// itself. A beam referenced from several fraction groups keeps the first one
 /// seen; splitting a beam across groups is not something the viewer models.
 fn attach_fraction_group_data(obj: &DefaultDicomObject, beams: &mut [RtPlanBeam]) {
-    let Ok(elem) = obj.element(TAG_FRACTION_GROUP_SEQ) else {
+    let Ok(elem) = obj.element(tags::FRACTION_GROUP_SEQUENCE) else {
         return;
     };
     let DicomValue::Sequence(seq) = elem.value() else {
@@ -1502,20 +1424,20 @@ fn attach_fraction_group_data(obj: &DefaultDicomObject, beams: &mut [RtPlanBeam]
 
     let mut by_number: HashMap<i32, FractionUse> = HashMap::new();
     for fg in seq.items() {
-        let fractions = item_i32(fg, TAG_NUMBER_OF_FRACTIONS_PLANNED);
-        let Ok(rb_elem) = fg.element(TAG_REFERENCED_BEAM_SEQ) else {
+        let fractions = item_i32(fg, tags::NUMBER_OF_FRACTIONS_PLANNED);
+        let Ok(rb_elem) = fg.element(tags::REFERENCED_BEAM_SEQUENCE) else {
             continue;
         };
         let DicomValue::Sequence(rb_seq) = rb_elem.value() else {
             continue;
         };
         for rb in rb_seq.items() {
-            let Some(number) = item_i32(rb, TAG_REFERENCED_BEAM_NUMBER) else {
+            let Some(number) = item_i32(rb, tags::REFERENCED_BEAM_NUMBER) else {
                 continue;
             };
             by_number.entry(number).or_insert(FractionUse {
-                meterset: item_f32(rb, TAG_BEAM_METERSET),
-                dose_gy: item_f32(rb, TAG_BEAM_DOSE),
+                meterset: item_f32(rb, tags::BEAM_METERSET),
+                dose_gy: item_f32(rb, tags::BEAM_DOSE),
                 fractions,
             });
         }
@@ -1542,14 +1464,14 @@ fn attach_fraction_group_data(obj: &DefaultDicomObject, beams: &mut [RtPlanBeam]
 /// positions is a coin toss on the patient's left and right.
 fn attach_patient_positions(obj: &DefaultDicomObject, beams: &mut [RtPlanBeam]) {
     let mut by_setup: HashMap<i32, PatientPosition> = HashMap::new();
-    if let Ok(elem) = obj.element(TAG_PATIENT_SETUP_SEQ)
+    if let Ok(elem) = obj.element(tags::PATIENT_SETUP_SEQUENCE)
         && let DicomValue::Sequence(seq) = elem.value()
     {
         for item in seq.items() {
-            let Some(number) = item_i32(item, TAG_PATIENT_SETUP_NUMBER) else {
+            let Some(number) = item_i32(item, tags::PATIENT_SETUP_NUMBER) else {
                 continue;
             };
-            let raw = item_str(item, TAG_PATIENT_POSITION);
+            let raw = item_str(item, tags::PATIENT_POSITION);
             match PatientPosition::parse(&raw) {
                 Some(position) => {
                     by_setup.insert(number, position);
@@ -1581,8 +1503,8 @@ fn attach_patient_positions(obj: &DefaultDicomObject, beams: &mut [RtPlanBeam]) 
     let mut referenced: HashMap<i32, i32> = HashMap::new();
     for item in first_sequence(obj, &BEAM_SEQS).unwrap_or_default() {
         if let (Some(beam_number), Some(setup_number)) = (
-            item_i32(item, TAG_BEAM_NUMBER),
-            item_i32(item, TAG_REFERENCED_PATIENT_SETUP_NUMBER),
+            item_i32(item, tags::BEAM_NUMBER),
+            item_i32(item, tags::REFERENCED_PATIENT_SETUP_NUMBER),
         ) {
             referenced.insert(beam_number, setup_number);
         }
@@ -1693,12 +1615,12 @@ mod tests {
         point: Option<&[&str]>,
     ) -> InMemDicomObject {
         let mut elems = vec![
-            DataElement::new(TAG_DOSE_REFERENCE_NUMBER, VR::IS, number),
-            DataElement::new(TAG_DOSE_REFERENCE_STRUCTURE_TYPE, VR::CS, structure_type),
-            DataElement::new(TAG_DOSE_REFERENCE_DESCRIPTION, VR::LO, desc),
+            DataElement::new(tags::DOSE_REFERENCE_NUMBER, VR::IS, number),
+            DataElement::new(tags::DOSE_REFERENCE_STRUCTURE_TYPE, VR::CS, structure_type),
+            DataElement::new(tags::DOSE_REFERENCE_DESCRIPTION, VR::LO, desc),
         ];
         if let Some(p) = point {
-            elems.push(ds(TAG_DOSE_REFERENCE_POINT_COORDINATES, p));
+            elems.push(ds(tags::DOSE_REFERENCE_POINT_COORDINATES, p));
         }
         InMemDicomObject::from_element_iter(elems)
     }
@@ -1716,7 +1638,7 @@ mod tests {
     /// A plan carrying nothing but a Dose Reference Sequence.
     fn as_plan(items: Vec<InMemDicomObject>) -> DefaultDicomObject {
         with_plan_meta(InMemDicomObject::from_element_iter(vec![DataElement::new(
-            TAG_DOSE_REFERENCE_SEQ,
+            tags::DOSE_REFERENCE_SEQUENCE,
             VR::SQ,
             DicomValue::Sequence(DataSetSequence::from(items)),
         )]))
@@ -1767,34 +1689,34 @@ mod tests {
     fn a_coordinates_point_carries_the_calculated_dose() {
         let dr_item = dose_ref("7", "COORDINATES", "Ref A", Some(&["1", "2", "3"]));
         let cp = InMemDicomObject::from_element_iter(vec![DataElement::new(
-            TAG_REFERENCED_DOSE_REFERENCE_SEQ,
+            tags::REFERENCED_DOSE_REFERENCE_SEQUENCE,
             VR::SQ,
             DicomValue::Sequence(DataSetSequence::from(vec![
                 InMemDicomObject::from_element_iter(vec![
-                    DataElement::new(TAG_REFERENCED_DOSE_REFERENCE_NUMBER, VR::IS, "7"),
-                    ds(TAG_CUMULATIVE_DOSE_REFERENCE_COEFFICIENT, &["1.0"]),
+                    DataElement::new(tags::REFERENCED_DOSE_REFERENCE_NUMBER, VR::IS, "7"),
+                    ds(tags::CUMULATIVE_DOSE_REFERENCE_COEFFICIENT, &["1.0"]),
                 ]),
             ])),
         )]);
         let beam = InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_BEAM_NUMBER, VR::IS, "1"),
-            DataElement::new(TAG_BEAM_NAME, VR::LO, "B1"),
+            DataElement::new(tags::BEAM_NUMBER, VR::IS, "1"),
+            DataElement::new(tags::BEAM_NAME, VR::LO, "B1"),
             DataElement::new(
-                TAG_CONTROL_POINT_SEQ,
+                tags::CONTROL_POINT_SEQUENCE,
                 VR::SQ,
                 DicomValue::Sequence(DataSetSequence::from(vec![cp])),
             ),
         ]);
         let fg = InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_FRACTION_GROUP_NUMBER, VR::IS, "1"),
-            DataElement::new(TAG_NUMBER_OF_FRACTIONS_PLANNED, VR::IS, "20"),
+            DataElement::new(tags::FRACTION_GROUP_NUMBER, VR::IS, "1"),
+            DataElement::new(tags::NUMBER_OF_FRACTIONS_PLANNED, VR::IS, "20"),
             DataElement::new(
-                TAG_REFERENCED_BEAM_SEQ,
+                tags::REFERENCED_BEAM_SEQUENCE,
                 VR::SQ,
                 DicomValue::Sequence(DataSetSequence::from(vec![
                     InMemDicomObject::from_element_iter(vec![
-                        DataElement::new(TAG_REFERENCED_BEAM_NUMBER, VR::IS, "1"),
-                        ds(TAG_BEAM_DOSE, &["2.5"]),
+                        DataElement::new(tags::REFERENCED_BEAM_NUMBER, VR::IS, "1"),
+                        ds(tags::BEAM_DOSE, &["2.5"]),
                     ]),
                 ])),
             ),
@@ -1802,17 +1724,17 @@ mod tests {
 
         let inner = InMemDicomObject::from_element_iter(vec![
             DataElement::new(
-                TAG_DOSE_REFERENCE_SEQ,
+                tags::DOSE_REFERENCE_SEQUENCE,
                 VR::SQ,
                 DicomValue::Sequence(DataSetSequence::from(vec![dr_item])),
             ),
             DataElement::new(
-                TAG_BEAM_SEQ,
+                tags::BEAM_SEQUENCE,
                 VR::SQ,
                 DicomValue::Sequence(DataSetSequence::from(vec![beam])),
             ),
             DataElement::new(
-                TAG_FRACTION_GROUP_SEQ,
+                tags::FRACTION_GROUP_SEQUENCE,
                 VR::SQ,
                 DicomValue::Sequence(DataSetSequence::from(vec![fg])),
             ),
@@ -1831,12 +1753,12 @@ mod tests {
         let target =
             |number: &str, structure: &str, ty: &str, roi: Option<&str>, rx: Option<&str>| {
                 let mut item = dose_ref(number, structure, "", None);
-                item.put(DataElement::new(TAG_DOSE_REFERENCE_TYPE, VR::CS, ty));
+                item.put(DataElement::new(tags::DOSE_REFERENCE_TYPE, VR::CS, ty));
                 if let Some(roi) = roi {
-                    item.put(DataElement::new(TAG_REFERENCED_ROI_NUMBER, VR::IS, roi));
+                    item.put(DataElement::new(tags::REFERENCED_ROI_NUMBER, VR::IS, roi));
                 }
                 if let Some(rx) = rx {
-                    item.put(ds(TAG_TARGET_PRESCRIPTION_DOSE, &[rx]));
+                    item.put(ds(tags::TARGET_PRESCRIPTION_DOSE, &[rx]));
                 }
                 item
             };
@@ -1867,9 +1789,13 @@ mod tests {
     #[test]
     fn a_plan_without_beams_keeps_its_prescription_targets() {
         let mut item = dose_ref("1", "VOLUME", "Sphere", None);
-        item.put(DataElement::new(TAG_DOSE_REFERENCE_TYPE, VR::CS, "TARGET"));
-        item.put(DataElement::new(TAG_REFERENCED_ROI_NUMBER, VR::IS, "2"));
-        item.put(ds(TAG_TARGET_PRESCRIPTION_DOSE, &["1"]));
+        item.put(DataElement::new(
+            tags::DOSE_REFERENCE_TYPE,
+            VR::CS,
+            "TARGET",
+        ));
+        item.put(DataElement::new(tags::REFERENCED_ROI_NUMBER, VR::IS, "2"));
+        item.put(ds(tags::TARGET_PRESCRIPTION_DOSE, &["1"]));
 
         let plan = parse_rtplan(&as_plan(vec![item])).expect("a beamless plan is still a plan");
         assert!(plan.beams.is_empty());
@@ -1890,30 +1816,30 @@ mod tests {
     /// A `BeamLimitingDeviceSequence` item declaring an MLC device.
     fn bld_mlc(device_type: &str, boundaries: &[&str]) -> InMemDicomObject {
         InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_RT_BEAM_LIMITING_DEVICE_TYPE, VR::CS, device_type),
+            DataElement::new(tags::RT_BEAM_LIMITING_DEVICE_TYPE, VR::CS, device_type),
             DataElement::new(
-                TAG_NUMBER_OF_LEAF_JAW_PAIRS,
+                tags::NUMBER_OF_LEAF_JAW_PAIRS,
                 VR::IS,
                 (boundaries.len() - 1).to_string(),
             ),
-            ds(TAG_LEAF_POSITION_BOUNDARIES, boundaries),
+            ds(tags::LEAF_POSITION_BOUNDARIES, boundaries),
         ])
     }
 
     /// One `BeamLimitingDevicePositionSequence` item.
     fn bld_pos(device_type: &str, positions: &[&str]) -> InMemDicomObject {
         InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_RT_BEAM_LIMITING_DEVICE_TYPE, VR::CS, device_type),
-            ds(TAG_LEAF_JAW_POSITIONS, positions),
+            DataElement::new(tags::RT_BEAM_LIMITING_DEVICE_TYPE, VR::CS, device_type),
+            ds(tags::LEAF_JAW_POSITIONS, positions),
         ])
     }
 
     /// A control point carrying the given classic device-position items.
     fn classic_cp(index: i32, weight: &str, items: Vec<InMemDicomObject>) -> InMemDicomObject {
         InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_CONTROL_POINT_INDEX, VR::IS, index.to_string()),
-            ds(TAG_CUMULATIVE_METERSET_WEIGHT, &[weight]),
-            seq(TAG_BEAM_LIMITING_DEVICE_POSITION_SEQ, items),
+            DataElement::new(tags::CONTROL_POINT_INDEX, VR::IS, index.to_string()),
+            ds(tags::CUMULATIVE_METERSET_WEIGHT, &[weight]),
+            seq(tags::BEAM_LIMITING_DEVICE_POSITION_SEQUENCE, items),
         ])
     }
 
@@ -1929,17 +1855,17 @@ mod tests {
     /// leaf, which is the whole point of the geometry).
     fn vendor_dual_beam() -> InMemDicomObject {
         InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_BEAM_NUMBER, VR::IS, "1"),
-            DataElement::new(TAG_BEAM_NAME, VR::LO, "dual"),
+            DataElement::new(tags::BEAM_NUMBER, VR::IS, "1"),
+            DataElement::new(tags::BEAM_NAME, VR::LO, "dual"),
             seq(
-                TAG_BEAM_LIMITING_DEVICE_SEQ,
+                tags::BEAM_LIMITING_DEVICE_SEQUENCE,
                 vec![
                     bld_mlc("MLCX1", &["-10", "0", "10"]),
                     bld_mlc("MLCX2", &["-5", "5", "15"]),
                 ],
             ),
             seq(
-                TAG_CONTROL_POINT_SEQ,
+                tags::CONTROL_POINT_SEQUENCE,
                 vec![
                     classic_cp(
                         0,
@@ -2012,21 +1938,21 @@ mod tests {
     #[test]
     fn a_conventional_beam_still_reads_as_one_enumerated_layer() {
         let beam = InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_BEAM_NUMBER, VR::IS, "1"),
+            DataElement::new(tags::BEAM_NUMBER, VR::IS, "1"),
             seq(
-                TAG_BEAM_LIMITING_DEVICE_SEQ,
+                tags::BEAM_LIMITING_DEVICE_SEQUENCE,
                 vec![
                     bld_mlc("MLCY", &["-10", "0", "10"]),
                     // A jaw device must not be mistaken for a leaf bank.
                     InMemDicomObject::from_element_iter(vec![DataElement::new(
-                        TAG_RT_BEAM_LIMITING_DEVICE_TYPE,
+                        tags::RT_BEAM_LIMITING_DEVICE_TYPE,
                         VR::CS,
                         "ASYMX",
                     )]),
                 ],
             ),
             seq(
-                TAG_CONTROL_POINT_SEQ,
+                tags::CONTROL_POINT_SEQUENCE,
                 vec![classic_cp(0, "0", vec![bld_pos("MLCY", &BANK1)])],
             ),
         ]);
@@ -2044,13 +1970,13 @@ mod tests {
         // A stray device used to overwrite the single position slot and silently
         // displace a good layer.
         let beam = InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_BEAM_NUMBER, VR::IS, "1"),
+            DataElement::new(tags::BEAM_NUMBER, VR::IS, "1"),
             seq(
-                TAG_BEAM_LIMITING_DEVICE_SEQ,
+                tags::BEAM_LIMITING_DEVICE_SEQUENCE,
                 vec![bld_mlc("MLCX1", &["-10", "0", "10"])],
             ),
             seq(
-                TAG_CONTROL_POINT_SEQ,
+                tags::CONTROL_POINT_SEQUENCE,
                 vec![classic_cp(
                     0,
                     "0",
@@ -2072,9 +1998,9 @@ mod tests {
     #[test]
     fn a_beam_without_any_mlc_has_none() {
         let beam = InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_BEAM_NUMBER, VR::IS, "1"),
+            DataElement::new(tags::BEAM_NUMBER, VR::IS, "1"),
             seq(
-                TAG_CONTROL_POINT_SEQ,
+                tags::CONTROL_POINT_SEQUENCE,
                 vec![classic_cp(0, "0", vec![bld_pos("ASYMX", &["-40", "40"])])],
             ),
         ]);
@@ -2092,24 +2018,27 @@ mod tests {
         // boundaries and no positions, which the rest of the parser could only
         // read as "this beam has no MLC".
         let obj = InMemDicomObject::from_element_iter(vec![
-            ds(TAG_LEAF_POSITION_BOUNDARIES, &["-10", "0", "10"]),
-            fd(TAG_PARALLEL_DELIMITER_BOUNDARIES, &[-10.0, 0.0, 10.0]),
-            fd(TAG_PARALLEL_DELIMITER_POSITIONS, &[-30.5, 30.5]),
+            ds(tags::LEAF_POSITION_BOUNDARIES, &["-10", "0", "10"]),
+            fd(
+                tags::PARALLEL_RT_BEAM_DELIMITER_BOUNDARIES,
+                &[-10.0, 0.0, 10.0],
+            ),
+            fd(tags::PARALLEL_RT_BEAM_DELIMITER_POSITIONS, &[-30.5, 30.5]),
         ]);
         assert_eq!(
-            item_float_values(&obj, TAG_LEAF_POSITION_BOUNDARIES),
+            item_float_values(&obj, tags::LEAF_POSITION_BOUNDARIES),
             vec![-10.0, 0.0, 10.0]
         );
         assert_eq!(
-            item_float_values(&obj, TAG_PARALLEL_DELIMITER_BOUNDARIES),
+            item_float_values(&obj, tags::PARALLEL_RT_BEAM_DELIMITER_BOUNDARIES),
             vec![-10.0, 0.0, 10.0]
         );
         assert_eq!(
-            item_float_values(&obj, TAG_PARALLEL_DELIMITER_POSITIONS),
+            item_float_values(&obj, tags::PARALLEL_RT_BEAM_DELIMITER_POSITIONS),
             vec![-30.5, 30.5]
         );
         // An absent attribute is empty, not an error.
-        assert!(item_float_values(&obj, TAG_LEAF_JAW_POSITIONS).is_empty());
+        assert!(item_float_values(&obj, tags::LEAF_JAW_POSITIONS).is_empty());
     }
 
     // ── RT Ion Plan ──────────────────────────────────────────────────────────
@@ -2121,62 +2050,62 @@ mod tests {
     fn ion_plan() -> DefaultDicomObject {
         let ion_cp = |index: i32, weight: &str, coeff: &str| {
             InMemDicomObject::from_element_iter(vec![
-                DataElement::new(TAG_CONTROL_POINT_INDEX, VR::IS, index.to_string()),
-                ds(TAG_CUMULATIVE_METERSET_WEIGHT, &[weight]),
-                ds(TAG_GANTRY_ANGLE, &["90"]),
+                DataElement::new(tags::CONTROL_POINT_INDEX, VR::IS, index.to_string()),
+                ds(tags::CUMULATIVE_METERSET_WEIGHT, &[weight]),
+                ds(tags::GANTRY_ANGLE, &["90"]),
                 seq(
-                    TAG_BEAM_LIMITING_DEVICE_POSITION_SEQ,
+                    tags::BEAM_LIMITING_DEVICE_POSITION_SEQUENCE,
                     vec![bld_pos("MLCX", &BANK1)],
                 ),
                 seq(
-                    TAG_REFERENCED_DOSE_REFERENCE_SEQ,
+                    tags::REFERENCED_DOSE_REFERENCE_SEQUENCE,
                     vec![InMemDicomObject::from_element_iter(vec![
-                        DataElement::new(TAG_REFERENCED_DOSE_REFERENCE_NUMBER, VR::IS, "1"),
-                        ds(TAG_CUMULATIVE_DOSE_REFERENCE_COEFFICIENT, &[coeff]),
+                        DataElement::new(tags::REFERENCED_DOSE_REFERENCE_NUMBER, VR::IS, "1"),
+                        ds(tags::CUMULATIVE_DOSE_REFERENCE_COEFFICIENT, &[coeff]),
                     ])],
                 ),
             ])
         };
         let beam = InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_BEAM_NUMBER, VR::IS, "1"),
-            DataElement::new(TAG_BEAM_NAME, VR::LO, "G90"),
-            DataElement::new(TAG_REFERENCED_PATIENT_SETUP_NUMBER, VR::IS, "1"),
-            DataElement::new(TAG_PRIMARY_DOSIMETER_UNIT, VR::CS, "NP"),
-            fd(TAG_VIRTUAL_SOURCE_AXIS_DISTANCES, &[2000.0, 2400.0]),
+            DataElement::new(tags::BEAM_NUMBER, VR::IS, "1"),
+            DataElement::new(tags::BEAM_NAME, VR::LO, "G90"),
+            DataElement::new(tags::REFERENCED_PATIENT_SETUP_NUMBER, VR::IS, "1"),
+            DataElement::new(tags::PRIMARY_DOSIMETER_UNIT, VR::CS, "NP"),
+            fd(tags::VIRTUAL_SOURCE_AXIS_DISTANCES, &[2000.0, 2400.0]),
             seq(
-                TAG_ION_BEAM_LIMITING_DEVICE_SEQ,
+                tags::ION_BEAM_LIMITING_DEVICE_SEQUENCE,
                 vec![bld_mlc("MLCX", &["-10", "0", "10"])],
             ),
             seq(
-                TAG_ION_CONTROL_POINT_SEQ,
+                tags::ION_CONTROL_POINT_SEQUENCE,
                 vec![ion_cp(0, "0", "0"), ion_cp(1, "1", "0.4")],
             ),
         ]);
         let fg = InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_FRACTION_GROUP_NUMBER, VR::IS, "1"),
-            DataElement::new(TAG_NUMBER_OF_FRACTIONS_PLANNED, VR::IS, "10"),
+            DataElement::new(tags::FRACTION_GROUP_NUMBER, VR::IS, "1"),
+            DataElement::new(tags::NUMBER_OF_FRACTIONS_PLANNED, VR::IS, "10"),
             seq(
-                TAG_REFERENCED_BEAM_SEQ,
+                tags::REFERENCED_BEAM_SEQUENCE,
                 vec![InMemDicomObject::from_element_iter(vec![
-                    DataElement::new(TAG_REFERENCED_BEAM_NUMBER, VR::IS, "1"),
-                    ds(TAG_BEAM_DOSE, &["2"]),
-                    ds(TAG_BEAM_METERSET, &["150"]),
+                    DataElement::new(tags::REFERENCED_BEAM_NUMBER, VR::IS, "1"),
+                    ds(tags::BEAM_DOSE, &["2"]),
+                    ds(tags::BEAM_METERSET, &["150"]),
                 ])],
             ),
         ]);
         let setup = InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_PATIENT_SETUP_NUMBER, VR::IS, "1"),
-            DataElement::new(TAG_PATIENT_POSITION, VR::CS, "FFS"),
+            DataElement::new(tags::PATIENT_SETUP_NUMBER, VR::IS, "1"),
+            DataElement::new(tags::PATIENT_POSITION, VR::CS, "FFS"),
         ]);
         with_plan_meta(InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_RT_PLAN_LABEL, VR::SH, "Proton"),
+            DataElement::new(tags::RT_PLAN_LABEL, VR::SH, "Proton"),
             seq(
-                TAG_DOSE_REFERENCE_SEQ,
+                tags::DOSE_REFERENCE_SEQUENCE,
                 vec![dose_ref("1", "COORDINATES", "Ref", Some(&["0", "0", "0"]))],
             ),
-            seq(TAG_FRACTION_GROUP_SEQ, vec![fg]),
-            seq(TAG_PATIENT_SETUP_SEQ, vec![setup]),
-            seq(TAG_ION_BEAM_SEQ, vec![beam]),
+            seq(tags::FRACTION_GROUP_SEQUENCE, vec![fg]),
+            seq(tags::PATIENT_SETUP_SEQUENCE, vec![setup]),
+            seq(tags::ION_BEAM_SEQUENCE, vec![beam]),
         ]))
     }
 
@@ -2307,9 +2236,9 @@ mod tests {
         seq(
             tag,
             vec![InMemDicomObject::from_element_iter(vec![
-                DataElement::new(TAG_CODE_VALUE, VR::SH, value),
-                DataElement::new(TAG_CODING_SCHEME_DESIGNATOR, VR::SH, "DCM"),
-                DataElement::new(TAG_CODE_MEANING, VR::LO, meaning),
+                DataElement::new(tags::CODE_VALUE, VR::SH, value),
+                DataElement::new(tags::CODING_SCHEME_DESIGNATOR, VR::SH, "DCM"),
+                DataElement::new(tags::CODE_MEANING, VR::LO, meaning),
             ])],
         )
     }
@@ -2324,19 +2253,23 @@ mod tests {
     ) -> InMemDicomObject {
         InMemDicomObject::from_element_iter(vec![
             DataElement::new(
-                TAG_DEVICE_INDEX,
+                tags::DEVICE_INDEX,
                 VR::US,
                 dicom_core::PrimitiveValue::U16(dicom_core::value::C::from_slice(&[index as u16])),
             ),
-            DataElement::new(TAG_DEVICE_LABEL, VR::LO, label),
-            code_seq(TAG_DEVICE_TYPE_CODE_SEQ, CODE_LEAF_PAIRS, "Leaf Pairs"),
-            fd(TAG_BLD_PROXIMAL_DISTANCE, &[proximal]),
-            fd(TAG_BEAM_MODIFIER_ORIENTATION_ANGLE, &[0.0]),
+            DataElement::new(tags::DEVICE_LABEL, VR::LO, label),
+            code_seq(
+                tags::DEVICE_TYPE_CODE_SEQUENCE,
+                CODE_LEAF_PAIRS,
+                "Leaf Pairs",
+            ),
+            fd(tags::RT_BEAM_LIMITING_DEVICE_PROXIMAL_DISTANCE, &[proximal]),
+            fd(tags::BEAM_MODIFIER_ORIENTATION_ANGLE, &[0.0]),
             seq(
-                TAG_PARALLEL_DELIMITER_DEVICE_SEQ,
+                tags::PARALLEL_RT_BEAM_DELIMITER_DEVICE_SEQUENCE,
                 vec![InMemDicomObject::from_element_iter(vec![
-                    DataElement::new(TAG_PARALLEL_DELIMITER_OPENING_MODE, VR::CS, mode),
-                    fd(TAG_PARALLEL_DELIMITER_BOUNDARIES, boundaries),
+                    DataElement::new(tags::PARALLEL_RT_BEAM_DELIMITER_OPENING_MODE, VR::CS, mode),
+                    fd(tags::PARALLEL_RT_BEAM_DELIMITER_BOUNDARIES, boundaries),
                 ])],
             ),
         ])
@@ -2351,13 +2284,13 @@ mod tests {
     fn enh_jaw(index: i32, label: &str, angle: f64) -> InMemDicomObject {
         InMemDicomObject::from_element_iter(vec![
             DataElement::new(
-                TAG_DEVICE_INDEX,
+                tags::DEVICE_INDEX,
                 VR::US,
                 dicom_core::PrimitiveValue::U16(dicom_core::value::C::from_slice(&[index as u16])),
             ),
-            DataElement::new(TAG_DEVICE_LABEL, VR::LO, label),
-            code_seq(TAG_DEVICE_TYPE_CODE_SEQ, CODE_JAW_PAIR, "Jaw Pair"),
-            fd(TAG_BEAM_MODIFIER_ORIENTATION_ANGLE, &[angle]),
+            DataElement::new(tags::DEVICE_LABEL, VR::LO, label),
+            code_seq(tags::DEVICE_TYPE_CODE_SEQUENCE, CODE_JAW_PAIR, "Jaw Pair"),
+            fd(tags::BEAM_MODIFIER_ORIENTATION_ANGLE, &[angle]),
         ])
     }
 
@@ -2365,19 +2298,19 @@ mod tests {
     fn enh_open(index: i32, positions: &[f64]) -> InMemDicomObject {
         InMemDicomObject::from_element_iter(vec![
             DataElement::new(
-                TAG_REFERENCED_DEVICE_INDEX,
+                tags::REFERENCED_DEVICE_INDEX,
                 VR::US,
                 dicom_core::PrimitiveValue::U16(dicom_core::value::C::from_slice(&[index as u16])),
             ),
-            fd(TAG_PARALLEL_DELIMITER_POSITIONS, positions),
+            fd(tags::PARALLEL_RT_BEAM_DELIMITER_POSITIONS, positions),
         ])
     }
 
     fn enhanced_cp(index: i32, weight: &str, items: Vec<InMemDicomObject>) -> InMemDicomObject {
         InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_CONTROL_POINT_INDEX, VR::IS, index.to_string()),
-            ds(TAG_CUMULATIVE_METERSET_WEIGHT, &[weight]),
-            seq(TAG_ENHANCED_BLD_OPENING_SEQ, items),
+            DataElement::new(tags::CONTROL_POINT_INDEX, VR::IS, index.to_string()),
+            ds(tags::CUMULATIVE_METERSET_WEIGHT, &[weight]),
+            seq(tags::ENHANCED_RT_BEAM_LIMITING_OPENING_SEQUENCE, items),
         ])
     }
 
@@ -2386,11 +2319,15 @@ mod tests {
     /// has it, so the parser must build the whole beam from the enhanced module.
     fn enhanced_dual_beam() -> InMemDicomObject {
         InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_BEAM_NUMBER, VR::IS, "1"),
-            DataElement::new(TAG_BEAM_NAME, VR::LO, "dual"),
-            DataElement::new(TAG_ENHANCED_BLD_FLAG, VR::CS, "YES"),
+            DataElement::new(tags::BEAM_NUMBER, VR::IS, "1"),
+            DataElement::new(tags::BEAM_NAME, VR::LO, "dual"),
+            DataElement::new(
+                tags::ENHANCED_RT_BEAM_LIMITING_DEVICE_DEFINITION_FLAG,
+                VR::CS,
+                "YES",
+            ),
             seq(
-                TAG_ENHANCED_BLD_SEQ,
+                tags::ENHANCED_RT_BEAM_LIMITING_DEVICE_SEQUENCE,
                 vec![
                     enh_jaw(1, "X Jaws", 0.0),
                     enh_jaw(2, "Y Jaws", 90.0),
@@ -2402,7 +2339,7 @@ mod tests {
                 ],
             ),
             seq(
-                TAG_CONTROL_POINT_SEQ,
+                tags::CONTROL_POINT_SEQUENCE,
                 vec![
                     enhanced_cp(
                         0,
@@ -2477,17 +2414,21 @@ mod tests {
     #[test]
     fn a_dangling_referenced_device_index_is_dropped() {
         let beam = InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_BEAM_NUMBER, VR::IS, "1"),
-            DataElement::new(TAG_ENHANCED_BLD_FLAG, VR::CS, "YES"),
+            DataElement::new(tags::BEAM_NUMBER, VR::IS, "1"),
+            DataElement::new(
+                tags::ENHANCED_RT_BEAM_LIMITING_DEVICE_DEFINITION_FLAG,
+                VR::CS,
+                "YES",
+            ),
             seq(
-                TAG_ENHANCED_BLD_SEQ,
+                tags::ENHANCED_RT_BEAM_LIMITING_DEVICE_SEQUENCE,
                 vec![
                     enh_mlc(3, "MLCX1", &[-10.0, 0.0, 10.0], 399.0),
                     enh_mlc(4, "MLCX2", &[-5.0, 5.0, 15.0], 309.0),
                 ],
             ),
             seq(
-                TAG_CONTROL_POINT_SEQ,
+                tags::CONTROL_POINT_SEQUENCE,
                 vec![enhanced_cp(
                     0,
                     "0",
@@ -2518,7 +2459,11 @@ mod tests {
         // the classic route rather than losing the beam's MLC altogether.
         let mut elems: Vec<DataElement<InMemDicomObject>> =
             vendor_dual_beam().into_iter().collect();
-        elems.push(DataElement::new(TAG_ENHANCED_BLD_FLAG, VR::CS, "YES"));
+        elems.push(DataElement::new(
+            tags::ENHANCED_RT_BEAM_LIMITING_DEVICE_DEFINITION_FLAG,
+            VR::CS,
+            "YES",
+        ));
         let mlc = parse_beam(&InMemDicomObject::from_element_iter(elems))
             .expect("beam")
             .mlc
@@ -2533,17 +2478,21 @@ mod tests {
         // positions out differently, so that layer is dropped rather than
         // misread — and the layer beside it survives.
         let beam = InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_BEAM_NUMBER, VR::IS, "1"),
-            DataElement::new(TAG_ENHANCED_BLD_FLAG, VR::CS, "YES"),
+            DataElement::new(tags::BEAM_NUMBER, VR::IS, "1"),
+            DataElement::new(
+                tags::ENHANCED_RT_BEAM_LIMITING_DEVICE_DEFINITION_FLAG,
+                VR::CS,
+                "YES",
+            ),
             seq(
-                TAG_ENHANCED_BLD_SEQ,
+                tags::ENHANCED_RT_BEAM_LIMITING_DEVICE_SEQUENCE,
                 vec![
                     enh_mlc(3, "MLCX1", &[-10.0, 0.0, 10.0], 399.0),
                     enh_mlc_mode(4, "MLCX2", &[-5.0, 5.0, 15.0], 309.0, "FIXED"),
                 ],
             ),
             seq(
-                TAG_CONTROL_POINT_SEQ,
+                tags::CONTROL_POINT_SEQUENCE,
                 vec![enhanced_cp(
                     0,
                     "0",
@@ -2559,7 +2508,7 @@ mod tests {
     #[test]
     fn a_plan_without_a_dose_reference_sequence_yields_no_points() {
         let obj = with_plan_meta(InMemDicomObject::from_element_iter(vec![DataElement::new(
-            TAG_RT_PLAN_LABEL,
+            tags::RT_PLAN_LABEL,
             VR::SH,
             "Plan",
         )]));
@@ -2577,22 +2526,22 @@ mod image_ref_tests {
     fn image_ref_item(sop: &str) -> InMemDicomObject {
         InMemDicomObject::from_element_iter(vec![
             DataElement::new(
-                TAG_REFERENCED_SOP_CLASS_UID,
+                tags::REFERENCED_SOP_CLASS_UID,
                 VR::UI,
                 "1.2.840.10008.5.1.4.1.1.481.1",
             ),
-            DataElement::new(TAG_REFERENCED_SOP_INSTANCE_UID, VR::UI, sop),
+            DataElement::new(tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, sop),
         ])
     }
 
     fn beam_item(number: Option<&str>, images: &[&str]) -> InMemDicomObject {
         let mut elems = Vec::new();
         if let Some(n) = number {
-            elems.push(DataElement::new(TAG_BEAM_NUMBER, VR::IS, n));
+            elems.push(DataElement::new(tags::BEAM_NUMBER, VR::IS, n));
         }
         if !images.is_empty() {
             elems.push(DataElement::new(
-                TAG_REF_REFERENCE_IMAGE_SEQ,
+                tags::REFERENCED_REFERENCE_IMAGE_SEQUENCE,
                 VR::SQ,
                 DicomValue::Sequence(DataSetSequence::from(
                     images.iter().map(|s| image_ref_item(s)).collect::<Vec<_>>(),
@@ -2615,7 +2564,7 @@ mod image_ref_tests {
     #[test]
     fn photon_plan_image_refs_carry_their_beam() {
         let obj = plan_object(
-            TAG_BEAM_SEQ,
+            tags::BEAM_SEQUENCE,
             vec![
                 beam_item(Some("1"), &["DRR1"]),
                 beam_item(Some("2"), &[]),
@@ -2634,7 +2583,10 @@ mod image_ref_tests {
     /// An RT Ion Plan keeps its beams in Ion Beam Sequence.
     #[test]
     fn ion_plan_image_refs_are_read() {
-        let obj = plan_object(TAG_ION_BEAM_SEQ, vec![beam_item(Some("7"), &["DRR7"])]);
+        let obj = plan_object(
+            tags::ION_BEAM_SEQUENCE,
+            vec![beam_item(Some("7"), &["DRR7"])],
+        );
         let refs = plan_image_refs(&obj);
         assert_eq!(refs.len(), 1);
         assert_eq!((refs[0].beam_number, refs[0].sop_uid.as_str()), (7, "DRR7"));
@@ -2645,7 +2597,7 @@ mod image_ref_tests {
     #[test]
     fn plan_image_refs_are_deduplicated_and_need_a_beam_number() {
         let obj = plan_object(
-            TAG_BEAM_SEQ,
+            tags::BEAM_SEQUENCE,
             vec![
                 beam_item(Some("1"), &["DRR"]),
                 beam_item(Some("2"), &["DRR", "DRR2"]),
@@ -2665,7 +2617,7 @@ mod image_ref_tests {
     #[test]
     fn resolving_the_loaded_plan_gives_the_bundle_list() {
         let obj = plan_object(
-            TAG_BEAM_SEQ,
+            tags::BEAM_SEQUENCE,
             vec![
                 beam_item(Some("1"), &["DRR1", "GONE"]),
                 beam_item(Some("2"), &["DRR2"]),
@@ -2711,9 +2663,9 @@ mod detail_tests {
 
     fn dose_ref(number: &str, structure_type: &str, desc: &str) -> InMemDicomObject {
         item(vec![
-            el(TAG_DOSE_REFERENCE_NUMBER, VR::IS, number),
-            el(TAG_DOSE_REFERENCE_STRUCTURE_TYPE, VR::CS, structure_type),
-            el(TAG_DOSE_REFERENCE_DESCRIPTION, VR::LO, desc),
+            el(tags::DOSE_REFERENCE_NUMBER, VR::IS, number),
+            el(tags::DOSE_REFERENCE_STRUCTURE_TYPE, VR::CS, structure_type),
+            el(tags::DOSE_REFERENCE_DESCRIPTION, VR::LO, desc),
         ])
     }
 
@@ -2740,29 +2692,29 @@ mod detail_tests {
         let cp = |gantry: Option<&str>, extra: Vec<DataElement<InMemDicomObject>>| {
             let mut e = vec![];
             if let Some(g) = gantry {
-                e.push(el(TAG_GANTRY_ANGLE, VR::DS, g));
+                e.push(el(tags::GANTRY_ANGLE, VR::DS, g));
             }
             e.extend(extra);
             item(e)
         };
         let arc = item(vec![
-            el(TAG_TREATMENT_MACHINE_NAME, VR::SH, "TrueBeam"),
-            el(TAG_PRIMARY_DOSIMETER_UNIT, VR::CS, "MU"),
-            el(TAG_BEAM_NUMBER, VR::IS, "1"),
-            el(TAG_BEAM_NAME, VR::LO, "ARC1"),
-            el(TAG_BEAM_TYPE, VR::CS, "DYNAMIC"),
-            el(TAG_RADIATION_TYPE, VR::CS, "PHOTON"),
-            el(TAG_TREATMENT_DELIVERY_TYPE, VR::CS, "TREATMENT"),
+            el(tags::TREATMENT_MACHINE_NAME, VR::SH, "TrueBeam"),
+            el(tags::PRIMARY_DOSIMETER_UNIT, VR::CS, "MU"),
+            el(tags::BEAM_NUMBER, VR::IS, "1"),
+            el(tags::BEAM_NAME, VR::LO, "ARC1"),
+            el(tags::BEAM_TYPE, VR::CS, "DYNAMIC"),
+            el(tags::RADIATION_TYPE, VR::CS, "PHOTON"),
+            el(tags::TREATMENT_DELIVERY_TYPE, VR::CS, "TREATMENT"),
             seq(
-                TAG_CONTROL_POINT_SEQ,
+                tags::CONTROL_POINT_SEQUENCE,
                 vec![
                     cp(
                         Some("181"),
                         vec![
-                            el(TAG_NOMINAL_BEAM_ENERGY, VR::DS, "6"),
-                            el(TAG_GANTRY_ROTATION_DIRECTION, VR::CS, "CC"),
-                            el(TAG_BEAM_LIMITING_DEVICE_ANGLE, VR::DS, "30"),
-                            el(TAG_PATIENT_SUPPORT_ANGLE, VR::DS, "0"),
+                            el(tags::NOMINAL_BEAM_ENERGY, VR::DS, "6"),
+                            el(tags::GANTRY_ROTATION_DIRECTION, VR::CS, "CC"),
+                            el(tags::BEAM_LIMITING_DEVICE_ANGLE, VR::DS, "30"),
+                            el(tags::PATIENT_SUPPORT_ANGLE, VR::DS, "0"),
                         ],
                     ),
                     cp(Some("90"), vec![]),
@@ -2772,53 +2724,53 @@ mod detail_tests {
             ),
         ]);
         let setup = item(vec![
-            el(TAG_BEAM_NUMBER, VR::IS, "9"),
-            el(TAG_BEAM_NAME, VR::LO, "kV-AP"),
-            el(TAG_TREATMENT_DELIVERY_TYPE, VR::CS, "SETUP"),
+            el(tags::BEAM_NUMBER, VR::IS, "9"),
+            el(tags::BEAM_NAME, VR::LO, "kV-AP"),
+            el(tags::TREATMENT_DELIVERY_TYPE, VR::CS, "SETUP"),
         ]);
         let rb = |n: &str, mu: &str, gy: &str| {
             item(vec![
-                el(TAG_BEAM_DOSE, VR::DS, gy),
-                el(TAG_BEAM_METERSET, VR::DS, mu),
-                el(TAG_REFERENCED_BEAM_NUMBER, VR::IS, n),
+                el(tags::BEAM_DOSE, VR::DS, gy),
+                el(tags::BEAM_METERSET, VR::DS, mu),
+                el(tags::REFERENCED_BEAM_NUMBER, VR::IS, n),
             ])
         };
         let mut target = dose_ref("1", "VOLUME", "PTV 70");
-        target.put(el(TAG_DOSE_REFERENCE_TYPE, VR::CS, "TARGET"));
-        target.put(el(TAG_TARGET_PRESCRIPTION_DOSE, VR::DS, "70"));
-        target.put(el(TAG_REFERENCED_ROI_NUMBER, VR::IS, "3"));
+        target.put(el(tags::DOSE_REFERENCE_TYPE, VR::CS, "TARGET"));
+        target.put(el(tags::TARGET_PRESCRIPTION_DOSE, VR::DS, "70"));
+        target.put(el(tags::REFERENCED_ROI_NUMBER, VR::IS, "3"));
         let mut oar = dose_ref("2", "VOLUME", "Rectum");
-        oar.put(el(TAG_DOSE_REFERENCE_TYPE, VR::CS, "ORGAN_AT_RISK"));
-        oar.put(el(TAG_REFERENCED_ROI_NUMBER, VR::IS, "9"));
+        oar.put(el(tags::DOSE_REFERENCE_TYPE, VR::CS, "ORGAN_AT_RISK"));
+        oar.put(el(tags::REFERENCED_ROI_NUMBER, VR::IS, "9"));
         item(vec![
-            el(TAG_RT_PLAN_DESCRIPTION, VR::ST, "Prostate VMAT"),
-            seq(TAG_DOSE_REFERENCE_SEQ, vec![target, oar]),
+            el(tags::RT_PLAN_DESCRIPTION, VR::ST, "Prostate VMAT"),
+            seq(tags::DOSE_REFERENCE_SEQUENCE, vec![target, oar]),
             seq(
-                TAG_FRACTION_GROUP_SEQ,
+                tags::FRACTION_GROUP_SEQUENCE,
                 vec![
                     item(vec![
-                        el(TAG_FRACTION_GROUP_NUMBER, VR::IS, "1"),
-                        el(TAG_NUMBER_OF_FRACTIONS_PLANNED, VR::IS, "25"),
-                        seq(TAG_REFERENCED_BEAM_SEQ, vec![rb("1", "245.3", "2")]),
+                        el(tags::FRACTION_GROUP_NUMBER, VR::IS, "1"),
+                        el(tags::NUMBER_OF_FRACTIONS_PLANNED, VR::IS, "25"),
+                        seq(tags::REFERENCED_BEAM_SEQUENCE, vec![rb("1", "245.3", "2")]),
                     ]),
                     item(vec![
-                        el(TAG_FRACTION_GROUP_NUMBER, VR::IS, "2"),
-                        el(TAG_NUMBER_OF_FRACTIONS_PLANNED, VR::IS, "3"),
-                        seq(TAG_REFERENCED_BEAM_SEQ, vec![rb("1", "999", "9")]),
+                        el(tags::FRACTION_GROUP_NUMBER, VR::IS, "2"),
+                        el(tags::NUMBER_OF_FRACTIONS_PLANNED, VR::IS, "3"),
+                        seq(tags::REFERENCED_BEAM_SEQUENCE, vec![rb("1", "999", "9")]),
                     ]),
                 ],
             ),
-            seq(TAG_BEAM_SEQ, vec![arc, setup]),
+            seq(tags::BEAM_SEQUENCE, vec![arc, setup]),
             seq(
-                TAG_REFERENCED_STRUCTURE_SET_SEQ,
+                tags::REFERENCED_STRUCTURE_SET_SEQUENCE,
                 vec![item(vec![el(
-                    TAG_REFERENCED_SOP_INSTANCE_UID,
+                    tags::REFERENCED_SOP_INSTANCE_UID,
                     VR::UI,
                     "SS1",
                 )])],
             ),
             // Past the sweep's stop tag: never read by `plan_detail`.
-            el(Tag(0x300E, 0x0002), VR::CS, "APPROVED"),
+            el(tags::APPROVAL_STATUS, VR::CS, "APPROVED"),
         ])
     }
 
@@ -2870,20 +2822,20 @@ mod detail_tests {
                 .filter(|e| e.header().tag < Tag(0x300C, 0x0061))
                 .cloned(),
         );
-        assert!(partial.element(Tag(0x300E, 0x0002)).is_err());
+        assert!(partial.element(tags::APPROVAL_STATUS).is_err());
         assert_eq!(plan_detail(&partial), plan_detail(&full));
     }
 
     #[test]
     fn a_plan_without_dose_references_or_beams_is_still_a_detail() {
-        let d = plan_detail(&item(vec![el(TAG_RT_PLAN_LABEL, VR::SH, "Brachy")]));
+        let d = plan_detail(&item(vec![el(tags::RT_PLAN_LABEL, VR::SH, "Brachy")]));
         assert!(d.dose_refs.is_empty());
         assert!(d.beams.is_empty());
         assert!(!d.has_beam_sequence);
 
         let ion = item(vec![seq(
-            TAG_ION_BEAM_SEQ,
-            vec![item(vec![el(TAG_BEAM_NUMBER, VR::IS, "1")])],
+            tags::ION_BEAM_SEQUENCE,
+            vec![item(vec![el(tags::BEAM_NUMBER, VR::IS, "1")])],
         )]);
         let d = plan_detail(&ion);
         assert!(d.is_ion && d.has_beam_sequence);

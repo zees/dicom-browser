@@ -15,6 +15,7 @@ use crate::model::{ImageVolume, RawFrame, RegMapping};
 
 use super::deformable_reg::{parse_deformable, series_outside};
 use super::types::TaskResult;
+use dicom_dictionary_std::tags;
 
 const SOP_REG_DEFORMABLE: &str = "1.2.840.10008.5.1.4.1.1.66.3";
 
@@ -80,7 +81,7 @@ fn do_load(
         .get_object(reg)
         .map_err(|e| format!("Failed to retrieve REG instance: {e}"))?;
 
-    let class = match read_uid(&reg_obj, Tag(0x0008, 0x0016)) {
+    let class = match read_uid(&reg_obj, tags::SOP_CLASS_UID) {
         Some(c) => c,
         None => reg.sop_class_uid.clone(),
     };
@@ -324,22 +325,17 @@ fn decode_reg_series(
 }
 
 fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, String> {
-    if obj
-        .element_opt(Tag(0x7FE0, 0x0010))
-        .ok()
-        .flatten()
-        .is_none()
-    {
+    if obj.element_opt(tags::PIXEL_DATA).ok().flatten().is_none() {
         return Err("Instance has no pixel data".to_owned());
     }
 
     let window_center = obj
-        .element_opt(Tag(0x0028, 0x1050))
+        .element_opt(tags::WINDOW_CENTER)
         .ok()
         .flatten()
         .and_then(|e| e.to_float64().ok());
     let window_width = obj
-        .element_opt(Tag(0x0028, 0x1051))
+        .element_opt(tags::WINDOW_WIDTH)
         .ok()
         .flatten()
         .and_then(|e| e.to_float64().ok());
@@ -349,13 +345,13 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
     };
 
     let slope = obj
-        .element_opt(Tag(0x0028, 0x1053))
+        .element_opt(tags::RESCALE_SLOPE)
         .ok()
         .flatten()
         .and_then(|e| e.to_float64().ok())
         .unwrap_or(1.0);
     let intercept = obj
-        .element_opt(Tag(0x0028, 0x1052))
+        .element_opt(tags::RESCALE_INTERCEPT)
         .ok()
         .flatten()
         .and_then(|e| e.to_float64().ok())
@@ -363,7 +359,7 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
 
     // ImagePositionPatient (0020,0032)
     let image_position: Option<[f32; 3]> = obj
-        .element_opt(Tag(0x0020, 0x0032))
+        .element_opt(tags::IMAGE_POSITION_PATIENT)
         .ok()
         .flatten()
         .and_then(|e| e.strings().ok())
@@ -376,7 +372,7 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
 
     // ImageOrientationPatient (0020,0037)
     let image_orientation: Option<[f32; 6]> = obj
-        .element_opt(Tag(0x0020, 0x0037))
+        .element_opt(tags::IMAGE_ORIENTATION_PATIENT)
         .ok()
         .flatten()
         .and_then(|e| e.strings().ok())
@@ -391,7 +387,7 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
 
     // PixelSpacing (0028,0030)
     let pixel_spacing = obj
-        .element_opt(Tag(0x0028, 0x0030))
+        .element_opt(tags::PIXEL_SPACING)
         .ok()
         .flatten()
         .and_then(|e| e.strings().ok());
@@ -404,7 +400,7 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
         .unwrap_or((1.0, 1.0));
 
     let slice_thickness = obj
-        .element_opt(Tag(0x0018, 0x0050))
+        .element_opt(tags::SLICE_THICKNESS)
         .ok()
         .flatten()
         .and_then(|e| e.to_float64().ok())
@@ -412,7 +408,7 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
         .unwrap_or(1.0);
     // A magnitude: some scanners write a negative spacing (see series_worker).
     let dz = obj
-        .element_opt(Tag(0x0018, 0x0088))
+        .element_opt(tags::SPACING_BETWEEN_SLICES)
         .ok()
         .flatten()
         .and_then(|e| e.to_float64().ok())
@@ -481,7 +477,7 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
     // DICOM Modality (0008,0060) so the secondary volume self-describes when
     // it eventually reaches MprViewer::apply_volume.
     let modality = obj
-        .element_opt(Tag(0x0008, 0x0060))
+        .element_opt(tags::MODALITY)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok().map(|s| s.trim().to_ascii_uppercase()))
@@ -490,7 +486,7 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
     // FrameOfReferenceUID (0020,0052) — needed to place this series in a
     // registration graph relative to other image sets.
     let frame_of_reference_uid = obj
-        .element_opt(Tag(0x0020, 0x0052))
+        .element_opt(tags::FRAME_OF_REFERENCE_UID)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
@@ -673,7 +669,7 @@ fn scan_ref_series_seq(
     series_to_study: &mut HashMap<String, String>,
 ) {
     for series_item in items {
-        let Some(series_uid) = read_uid(series_item, Tag(0x0020, 0x000E)) else {
+        let Some(series_uid) = read_uid(series_item, tags::SERIES_INSTANCE_UID) else {
             continue;
         };
         if let Some(study) = study_uid {
@@ -681,14 +677,14 @@ fn scan_ref_series_seq(
                 .entry(series_uid.clone())
                 .or_insert_with(|| study.to_owned());
         }
-        let Ok(ref_inst_elem) = series_item.element(Tag(0x0008, 0x114A)) else {
+        let Ok(ref_inst_elem) = series_item.element(tags::REFERENCED_INSTANCE_SEQUENCE) else {
             continue;
         };
         let DicomValue::Sequence(ref_inst_seq) = ref_inst_elem.value() else {
             continue;
         };
         for inst_item in ref_inst_seq.items() {
-            if let Some(sop_uid) = read_uid(inst_item, Tag(0x0008, 0x1155)) {
+            if let Some(sop_uid) = read_uid(inst_item, tags::REFERENCED_SOP_INSTANCE_UID) {
                 sop_to_series.insert(sop_uid, series_uid.clone());
             }
         }
@@ -706,7 +702,7 @@ pub(in crate::app) fn build_reference_maps(
     let mut series_to_study: HashMap<String, String> = HashMap::new();
 
     // Same-study references — study UID is the REG object's own study.
-    if let Ok(elem) = obj.element(Tag(0x0008, 0x1115))
+    if let Ok(elem) = obj.element(tags::REFERENCED_SERIES_SEQUENCE)
         && let DicomValue::Sequence(seq) = elem.value()
     {
         scan_ref_series_seq(
@@ -718,12 +714,12 @@ pub(in crate::app) fn build_reference_maps(
     }
 
     // Cross-study references — study UID is explicit in each (0008,1200) item.
-    if let Ok(elem) = obj.element(Tag(0x0008, 0x1200))
+    if let Ok(elem) = obj.element(tags::STUDIES_CONTAINING_OTHER_REFERENCED_INSTANCES_SEQUENCE)
         && let DicomValue::Sequence(studies_seq) = elem.value()
     {
         for study_item in studies_seq.items() {
-            let study_uid = read_uid(study_item, Tag(0x0020, 0x000D));
-            if let Ok(ref_elem) = study_item.element(Tag(0x0008, 0x1115))
+            let study_uid = read_uid(study_item, tags::STUDY_INSTANCE_UID);
+            if let Ok(ref_elem) = study_item.element(tags::REFERENCED_SERIES_SEQUENCE)
                 && let DicomValue::Sequence(ref_seq) = ref_elem.value()
             {
                 scan_ref_series_seq(
@@ -746,7 +742,7 @@ fn parse_registration_sequence(
     let (sop_to_series, series_to_study) = build_reference_maps(obj, reg_study_uid);
 
     let reg_elem = obj
-        .element(Tag(0x0070, 0x0308))
+        .element(tags::REGISTRATION_SEQUENCE)
         .map_err(|_| "No Registration Sequence (0070,0308) found".to_owned())?;
 
     let DicomValue::Sequence(reg_seq) = reg_elem.value() else {
@@ -786,7 +782,7 @@ fn parse_reg_seq_item(
 ) -> Result<RegSeqItem, String> {
     let series_uid = {
         let ref_elem = item
-            .element(Tag(0x0008, 0x1140))
+            .element(tags::REFERENCED_IMAGE_SEQUENCE)
             .map_err(|_| "No Referenced Image Sequence (0008,1140) in reg item".to_owned())?;
         let DicomValue::Sequence(ref_seq) = ref_elem.value() else {
             return Err("(0008,1140) is not a sequence".to_owned());
@@ -796,7 +792,7 @@ fn parse_reg_seq_item(
             return Err("Referenced Image Sequence is empty".to_owned());
         }
         let sop_uid = ref_items[0]
-            .element(Tag(0x0008, 0x1155))
+            .element(tags::REFERENCED_SOP_INSTANCE_UID)
             .ok()
             .and_then(|e| {
                 let s = e.to_str().unwrap_or_default().trim().to_owned();
@@ -812,7 +808,7 @@ fn parse_reg_seq_item(
 
     let matrix = {
         let mat_reg_seq_elem = item
-            .element(Tag(0x0070, 0x0309))
+            .element(tags::MATRIX_REGISTRATION_SEQUENCE)
             .map_err(|_| "No Matrix Registration Sequence (0070,0309)".to_owned())?;
         let DicomValue::Sequence(mat_reg_seq) = mat_reg_seq_elem.value() else {
             return Err("(0070,0309) is not a sequence".to_owned());
@@ -824,7 +820,7 @@ fn parse_reg_seq_item(
         let mat_reg_item = &mat_reg_items[0];
 
         let matrix_type = mat_reg_item
-            .element(Tag(0x0070, 0x030C))
+            .element(tags::FRAME_OF_REFERENCE_TRANSFORMATION_MATRIX_TYPE)
             .ok()
             .and_then(|e| {
                 let s = e.to_str().unwrap_or_default().trim().to_owned();
@@ -839,7 +835,7 @@ fn parse_reg_seq_item(
         }
 
         let mat_seq_elem = mat_reg_item
-            .element(Tag(0x0070, 0x030A))
+            .element(tags::MATRIX_SEQUENCE)
             .map_err(|_| "No Matrix Sequence (0070,030A)".to_owned())?;
         let DicomValue::Sequence(mat_seq) = mat_seq_elem.value() else {
             return Err("(0070,030A) is not a sequence".to_owned());
@@ -850,7 +846,7 @@ fn parse_reg_seq_item(
         }
 
         let mat_elem = mat_items[0]
-            .element(Tag(0x3006, 0x00C6))
+            .element(tags::FRAME_OF_REFERENCE_TRANSFORMATION_MATRIX)
             .map_err(|_| "No Frame of Reference Transformation Matrix (0006,00C6)".to_owned())?;
 
         let raw = mat_elem.to_str().unwrap_or_default().into_owned();

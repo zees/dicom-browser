@@ -11,7 +11,6 @@ use crate::app::types::TabId;
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 
-use dicom_core::Tag;
 use log::{info, warn};
 use ndarray::{Array3, Axis, Zip};
 
@@ -24,21 +23,9 @@ use crate::model::{
 
 use super::object_download::{DownloadReport, retrieve_reporting};
 use super::types::TaskResult;
+use dicom_dictionary_std::tags;
 
 // ── DICOM tags ────────────────────────────────────────────────────────────────
-const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
-const TAG_COLS: Tag = Tag(0x0028, 0x0011);
-const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
-const TAG_BITS_ALLOCATED: Tag = Tag(0x0028, 0x0100);
-const TAG_PIXEL_REPRESENTATION: Tag = Tag(0x0028, 0x0103);
-const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
-const TAG_IMAGE_POSITION: Tag = Tag(0x0020, 0x0032);
-const TAG_IMAGE_ORIENTATION: Tag = Tag(0x0020, 0x0037);
-const TAG_DOSE_GRID_SCALING: Tag = Tag(0x3004, 0x000E);
-const TAG_GRID_FRAME_OFFSET_VEC: Tag = Tag(0x3004, 0x000C);
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
-const TAG_DOSE_COMMENT: Tag = Tag(0x3004, 0x0006);
-const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
 
 // ── Public entry points ───────────────────────────────────────────────────────
 
@@ -786,7 +773,7 @@ fn decode_dose(
         t_pixels.elapsed().as_secs_f64() * 1000.0
     );
     let frame_of_reference_uid = obj
-        .element_opt(TAG_FRAME_OF_REFERENCE_UID)
+        .element_opt(tags::FRAME_OF_REFERENCE_UID)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok())
@@ -806,32 +793,32 @@ pub(super) fn decode_dose_object(
 ) -> Result<(DecodedDose, String), String> {
     // ── Geometry tags ─────────────────────────────────────────────────────────
     let rows = obj
-        .element_opt(TAG_ROWS)
+        .element_opt(tags::ROWS)
         .ok()
         .flatten()
         .and_then(|e| e.to_int::<u32>().ok())
         .ok_or("Missing Rows tag")? as usize;
     let cols = obj
-        .element_opt(TAG_COLS)
+        .element_opt(tags::COLUMNS)
         .ok()
         .flatten()
         .and_then(|e| e.to_int::<u32>().ok())
         .ok_or("Missing Columns tag")? as usize;
     let nframes = obj
-        .element_opt(TAG_NUMBER_OF_FRAMES)
+        .element_opt(tags::NUMBER_OF_FRAMES)
         .ok()
         .flatten()
         .and_then(|e| e.to_int::<u32>().ok())
         .unwrap_or(1) as usize;
     let bits = obj
-        .element_opt(TAG_BITS_ALLOCATED)
+        .element_opt(tags::BITS_ALLOCATED)
         .ok()
         .flatten()
         .and_then(|e| e.to_int::<u16>().ok())
         .unwrap_or(32);
 
     let iop: [f32; 6] = obj
-        .element_opt(TAG_IMAGE_ORIENTATION)
+        .element_opt(tags::IMAGE_ORIENTATION_PATIENT)
         .ok()
         .flatten()
         .and_then(|e| e.strings().ok())
@@ -848,7 +835,7 @@ pub(super) fn decode_dose_object(
         .unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
 
     let origin: [f32; 3] = obj
-        .element_opt(TAG_IMAGE_POSITION)
+        .element_opt(tags::IMAGE_POSITION_PATIENT)
         .ok()
         .flatten()
         .and_then(|e| e.strings().ok())
@@ -861,7 +848,7 @@ pub(super) fn decode_dose_object(
         .unwrap_or([0.0, 0.0, 0.0]);
 
     let (row_sp, col_sp) = obj
-        .element_opt(TAG_PIXEL_SPACING)
+        .element_opt(tags::PIXEL_SPACING)
         .ok()
         .flatten()
         .and_then(|e| e.strings().ok())
@@ -874,7 +861,7 @@ pub(super) fn decode_dose_object(
 
     // GridFrameOffsetVector: per-frame offsets along the dose-grid normal (mm).
     let offsets: Vec<f32> = obj
-        .element_opt(TAG_GRID_FRAME_OFFSET_VEC)
+        .element_opt(tags::GRID_FRAME_OFFSET_VECTOR)
         .ok()
         .flatten()
         .and_then(|e| e.strings().ok())
@@ -893,14 +880,14 @@ pub(super) fn decode_dose_object(
 
     // DoseGridScaling: stored integer → Gy.
     let scaling = obj
-        .element_opt(TAG_DOSE_GRID_SCALING)
+        .element_opt(tags::DOSE_GRID_SCALING)
         .ok()
         .flatten()
         .and_then(|e| e.to_float64().ok())
         .unwrap_or(1.0) as f32;
 
     let dose_comment = obj
-        .element_opt(TAG_DOSE_COMMENT)
+        .element_opt(tags::DOSE_COMMENT)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok())
@@ -911,13 +898,13 @@ pub(super) fn decode_dose_object(
     // Borrowed when the value is held as bytes, as it normally is; this used to
     // copy the whole pixel payload (~100 MB for a plan dose) unconditionally.
     let signed = obj
-        .element_opt(TAG_PIXEL_REPRESENTATION)
+        .element_opt(tags::PIXEL_REPRESENTATION)
         .ok()
         .flatten()
         .and_then(|e| e.to_int::<u16>().ok())
         == Some(1);
     let pixel_data = obj
-        .element_opt(TAG_PIXEL_DATA)
+        .element_opt(tags::PIXEL_DATA)
         .ok()
         .flatten()
         .ok_or("Missing PixelData tag")?;

@@ -18,6 +18,7 @@ use super::object_download::{DownloadReport, retrieve_reporting};
 use super::series_worker::decode_instance;
 use super::types::TaskResult;
 use crate::dicomhelper::read::prim_str;
+use dicom_dictionary_std::tags;
 
 /// Advance the retrieve counter and publish it. Every reference — retrieved,
 /// unresolvable or undecodable — bumps it exactly once, so the readout stays
@@ -35,34 +36,6 @@ fn bump_retrieve_progress(
         total,
     });
 }
-
-const TAG_STRUCTURE_SET_LABEL: Tag = Tag(0x3006, 0x0002);
-const TAG_REF_FRAME_OF_REF_SEQ: Tag = Tag(0x3006, 0x0010);
-const TAG_RT_REF_STUDY_SEQ: Tag = Tag(0x3006, 0x0012);
-const TAG_RT_REF_SERIES_SEQ: Tag = Tag(0x3006, 0x0014);
-const TAG_CONTOUR_IMAGE_SEQ: Tag = Tag(0x3006, 0x0016);
-const TAG_SOURCE_PIXEL_PLANES_CHARACTERISTICS_SEQ: Tag = Tag(0x3006, 0x004A);
-const TAG_STRUCTURE_SET_ROI_SEQ: Tag = Tag(0x3006, 0x0020);
-const TAG_ROI_NUMBER: Tag = Tag(0x3006, 0x0022);
-const TAG_ROI_NAME: Tag = Tag(0x3006, 0x0026);
-const TAG_ROI_DISPLAY_COLOR: Tag = Tag(0x3006, 0x002A);
-const TAG_ROI_GENERATION_ALGORITHM: Tag = Tag(0x3006, 0x0036);
-const TAG_ROI_CONTOUR_SEQ: Tag = Tag(0x3006, 0x0039);
-const TAG_RT_ROI_OBSERVATIONS_SEQ: Tag = Tag(0x3006, 0x0080);
-const TAG_CONTOUR_SEQ: Tag = Tag(0x3006, 0x0040);
-const TAG_CONTOUR_GEOMETRIC_TYPE: Tag = Tag(0x3006, 0x0042);
-const TAG_CONTOUR_DATA: Tag = Tag(0x3006, 0x0050);
-const TAG_REF_ROI_NUMBER: Tag = Tag(0x3006, 0x0084);
-const TAG_RT_ROI_INTERPRETED_TYPE: Tag = Tag(0x3006, 0x00A4);
-const TAG_REF_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
-const TAG_REF_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
-const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
-const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
-const TAG_IMAGE_ORIENTATION_PATIENT: Tag = Tag(0x0020, 0x0037);
-const TAG_IMAGE_POSITION_PATIENT: Tag = Tag(0x0020, 0x0032);
-const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
-const TAG_SPACING_BETWEEN_SLICES: Tag = Tag(0x0018, 0x0088);
-const TAG_SLICE_THICKNESS: Tag = Tag(0x0018, 0x0050);
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct ReferencedImage {
@@ -643,7 +616,7 @@ pub(super) fn decode_reference_images(
 
         if frame_of_reference_uid.is_none() {
             frame_of_reference_uid = img_obj
-                .element_opt(Tag(0x0020, 0x0052))
+                .element_opt(tags::FRAME_OF_REFERENCE_UID)
                 .ok()
                 .flatten()
                 .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
@@ -820,17 +793,17 @@ fn parse_rtstruct_with(obj: &DefaultDicomObject, keep_unreferenced: bool) -> Par
         allow_unreferenced_contours,
     );
     let ss_label = obj
-        .element_opt(TAG_STRUCTURE_SET_LABEL)
+        .element_opt(tags::STRUCTURE_SET_LABEL)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok())
         .map(|s| s.trim().to_owned())
         .unwrap_or_default();
 
-    let sop_uid = prim_str(obj, TAG_SOP_INSTANCE_UID);
-    let frame_of_reference_uid = sequence(obj, TAG_REF_FRAME_OF_REF_SEQ)
+    let sop_uid = prim_str(obj, tags::SOP_INSTANCE_UID);
+    let frame_of_reference_uid = sequence(obj, tags::REFERENCED_FRAME_OF_REFERENCE_SEQUENCE)
         .first()
-        .map(|item| prim_str(item, Tag(0x0020, 0x0052)))
+        .map(|item| prim_str(item, tags::FRAME_OF_REFERENCE_UID))
         .unwrap_or_default();
 
     ParsedRtStruct {
@@ -940,7 +913,7 @@ fn parse_sampling_geometry(obj: &DefaultDicomObject) -> Option<SamplingGeometry>
 
 fn parse_sampling_geometry_from_item(item_with_seq: &InMemDicomObject) -> Option<SamplingGeometry> {
     let elem = item_with_seq
-        .element(TAG_SOURCE_PIXEL_PLANES_CHARACTERISTICS_SEQ)
+        .element(tags::SOURCE_PIXEL_PLANES_CHARACTERISTICS_SEQUENCE)
         .ok()?;
     let DicomValue::Sequence(seq) = elem.value() else {
         return None;
@@ -948,7 +921,7 @@ fn parse_sampling_geometry_from_item(item_with_seq: &InMemDicomObject) -> Option
     let item = seq.items().first()?;
 
     let image_orientation = item
-        .element(TAG_IMAGE_ORIENTATION_PATIENT)
+        .element(tags::IMAGE_ORIENTATION_PATIENT)
         .ok()
         .and_then(|e| e.strings().ok())
         .and_then(|v| {
@@ -963,7 +936,7 @@ fn parse_sampling_geometry_from_item(item_with_seq: &InMemDicomObject) -> Option
         });
 
     let image_position = item
-        .element(TAG_IMAGE_POSITION_PATIENT)
+        .element(tags::IMAGE_POSITION_PATIENT)
         .ok()
         .and_then(|e| e.strings().ok())
         .and_then(|v| {
@@ -975,7 +948,7 @@ fn parse_sampling_geometry_from_item(item_with_seq: &InMemDicomObject) -> Option
         });
 
     let pixel_spacing = item
-        .element(TAG_PIXEL_SPACING)
+        .element(tags::PIXEL_SPACING)
         .ok()
         .and_then(|e| e.strings().ok())
         .and_then(|v| {
@@ -987,13 +960,13 @@ fn parse_sampling_geometry_from_item(item_with_seq: &InMemDicomObject) -> Option
 
     // A magnitude: some scanners write a negative spacing.
     let slice_spacing = item
-        .element(TAG_SPACING_BETWEEN_SLICES)
+        .element(tags::SPACING_BETWEEN_SLICES)
         .ok()
         .and_then(|e| e.to_float32().ok())
         .map(f32::abs)
         .filter(|v| v.is_finite() && *v > 0.0)
         .or_else(|| {
-            item.element(TAG_SLICE_THICKNESS)
+            item.element(tags::SLICE_THICKNESS)
                 .ok()
                 .and_then(|e| e.to_float32().ok())
         });
@@ -1008,7 +981,7 @@ fn parse_sampling_geometry_from_item(item_with_seq: &InMemDicomObject) -> Option
 }
 
 fn has_roi_level_source_pixel_planes(obj: &DefaultDicomObject) -> bool {
-    let Ok(roi_contour_elem) = obj.element(TAG_ROI_CONTOUR_SEQ) else {
+    let Ok(roi_contour_elem) = obj.element(tags::ROI_CONTOUR_SEQUENCE) else {
         return false;
     };
     let DicomValue::Sequence(roi_contour_seq) = roi_contour_elem.value() else {
@@ -1017,7 +990,7 @@ fn has_roi_level_source_pixel_planes(obj: &DefaultDicomObject) -> bool {
 
     roi_contour_seq.items().iter().any(|roi_item| {
         roi_item
-            .element(TAG_SOURCE_PIXEL_PLANES_CHARACTERISTICS_SEQ)
+            .element(tags::SOURCE_PIXEL_PLANES_CHARACTERISTICS_SEQUENCE)
             .ok()
             .is_some()
     })
@@ -1030,7 +1003,7 @@ pub(crate) fn parse_referenced_images(obj: &InMemDicomObject) -> Vec<ReferencedI
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
-    let Ok(fof_elem) = obj.element(TAG_REF_FRAME_OF_REF_SEQ) else {
+    let Ok(fof_elem) = obj.element(tags::REFERENCED_FRAME_OF_REFERENCE_SEQUENCE) else {
         return out;
     };
     let DicomValue::Sequence(fof_seq) = fof_elem.value() else {
@@ -1038,7 +1011,7 @@ pub(crate) fn parse_referenced_images(obj: &InMemDicomObject) -> Vec<ReferencedI
     };
 
     for fof_item in fof_seq.items() {
-        let Ok(study_elem) = fof_item.element(TAG_RT_REF_STUDY_SEQ) else {
+        let Ok(study_elem) = fof_item.element(tags::RT_REFERENCED_STUDY_SEQUENCE) else {
             continue;
         };
         let DicomValue::Sequence(study_seq) = study_elem.value() else {
@@ -1046,9 +1019,9 @@ pub(crate) fn parse_referenced_images(obj: &InMemDicomObject) -> Vec<ReferencedI
         };
 
         for study_item in study_seq.items() {
-            let study_instance_uid = prim_str(study_item, TAG_REF_SOP_INSTANCE_UID);
+            let study_instance_uid = prim_str(study_item, tags::REFERENCED_SOP_INSTANCE_UID);
 
-            let Ok(series_elem) = study_item.element(TAG_RT_REF_SERIES_SEQ) else {
+            let Ok(series_elem) = study_item.element(tags::RT_REFERENCED_SERIES_SEQUENCE) else {
                 continue;
             };
             let DicomValue::Sequence(series_seq) = series_elem.value() else {
@@ -1056,9 +1029,9 @@ pub(crate) fn parse_referenced_images(obj: &InMemDicomObject) -> Vec<ReferencedI
             };
 
             for series_item in series_seq.items() {
-                let series_instance_uid = prim_str(series_item, TAG_SERIES_INSTANCE_UID);
+                let series_instance_uid = prim_str(series_item, tags::SERIES_INSTANCE_UID);
 
-                let Ok(contour_img_elem) = series_item.element(TAG_CONTOUR_IMAGE_SEQ) else {
+                let Ok(contour_img_elem) = series_item.element(tags::CONTOUR_IMAGE_SEQUENCE) else {
                     continue;
                 };
                 let DicomValue::Sequence(contour_img_seq) = contour_img_elem.value() else {
@@ -1066,11 +1039,11 @@ pub(crate) fn parse_referenced_images(obj: &InMemDicomObject) -> Vec<ReferencedI
                 };
 
                 for img_item in contour_img_seq.items() {
-                    let sop_instance_uid = prim_str(img_item, TAG_REF_SOP_INSTANCE_UID);
+                    let sop_instance_uid = prim_str(img_item, tags::REFERENCED_SOP_INSTANCE_UID);
                     if sop_instance_uid.is_empty() || !seen.insert(sop_instance_uid.clone()) {
                         continue;
                     }
-                    let sop_class_uid = prim_str(img_item, TAG_REF_SOP_CLASS_UID);
+                    let sop_class_uid = prim_str(img_item, tags::REFERENCED_SOP_CLASS_UID);
                     out.push(ReferencedImage {
                         sop_instance_uid,
                         sop_class_uid,
@@ -1094,24 +1067,26 @@ pub(crate) fn parse_referenced_images(obj: &InMemDicomObject) -> Vec<ReferencedI
 /// An ROI the other sequences do not mention keeps an empty type and no colour.
 pub(crate) fn struct_detail(obj: &InMemDicomObject) -> RtStructDetail {
     let types = parse_roi_type_map(obj);
-    let colors: HashMap<i32, [u8; 3]> = sequence(obj, TAG_ROI_CONTOUR_SEQ)
+    let colors: HashMap<i32, [u8; 3]> = sequence(obj, tags::ROI_CONTOUR_SEQUENCE)
         .iter()
         .filter_map(|item| {
-            let n = prim_str(item, TAG_REF_ROI_NUMBER).parse::<i32>().ok()?;
+            let n = prim_str(item, tags::REFERENCED_ROI_NUMBER)
+                .parse::<i32>()
+                .ok()?;
             let c = parse_roi_color(item)?;
             Some((n, [c.r(), c.g(), c.b()]))
         })
         .collect();
-    let rois = sequence(obj, TAG_STRUCTURE_SET_ROI_SEQ)
+    let rois = sequence(obj, tags::STRUCTURE_SET_ROI_SEQUENCE)
         .iter()
         .filter_map(|item| {
-            let number = prim_str(item, TAG_ROI_NUMBER).parse::<i32>().ok()?;
+            let number = prim_str(item, tags::ROI_NUMBER).parse::<i32>().ok()?;
             Some(RoiSummary {
                 number,
-                name: prim_str(item, TAG_ROI_NAME),
+                name: prim_str(item, tags::ROI_NAME),
                 interpreted_type: types.get(&number).cloned().unwrap_or_default(),
                 color: colors.get(&number).copied(),
-                generation_algorithm: prim_str(item, TAG_ROI_GENERATION_ALGORITHM),
+                generation_algorithm: prim_str(item, tags::ROI_GENERATION_ALGORITHM),
             })
         })
         .collect();
@@ -1129,7 +1104,7 @@ fn sequence(obj: &InMemDicomObject, tag: Tag) -> &[InMemDicomObject] {
 fn parse_roi_name_map(obj: &InMemDicomObject) -> HashMap<i32, String> {
     let mut map = HashMap::new();
 
-    let Ok(roi_elem) = obj.element(TAG_STRUCTURE_SET_ROI_SEQ) else {
+    let Ok(roi_elem) = obj.element(tags::STRUCTURE_SET_ROI_SEQUENCE) else {
         return map;
     };
     let DicomValue::Sequence(roi_seq) = roi_elem.value() else {
@@ -1137,8 +1112,8 @@ fn parse_roi_name_map(obj: &InMemDicomObject) -> HashMap<i32, String> {
     };
 
     for roi_item in roi_seq.items() {
-        let roi_number = prim_str(roi_item, TAG_ROI_NUMBER).parse::<i32>().ok();
-        let roi_name = prim_str(roi_item, TAG_ROI_NAME);
+        let roi_number = prim_str(roi_item, tags::ROI_NUMBER).parse::<i32>().ok();
+        let roi_name = prim_str(roi_item, tags::ROI_NAME);
         if let Some(n) = roi_number {
             map.insert(n, roi_name);
         }
@@ -1150,7 +1125,7 @@ fn parse_roi_name_map(obj: &InMemDicomObject) -> HashMap<i32, String> {
 fn parse_roi_type_map(obj: &InMemDicomObject) -> HashMap<i32, String> {
     let mut map = HashMap::new();
 
-    let Ok(obs_elem) = obj.element(TAG_RT_ROI_OBSERVATIONS_SEQ) else {
+    let Ok(obs_elem) = obj.element(tags::RTROI_OBSERVATIONS_SEQUENCE) else {
         return map;
     };
     let DicomValue::Sequence(obs_seq) = obs_elem.value() else {
@@ -1158,8 +1133,10 @@ fn parse_roi_type_map(obj: &InMemDicomObject) -> HashMap<i32, String> {
     };
 
     for obs_item in obs_seq.items() {
-        let roi_number = prim_str(obs_item, TAG_REF_ROI_NUMBER).parse::<i32>().ok();
-        let roi_type = prim_str(obs_item, TAG_RT_ROI_INTERPRETED_TYPE);
+        let roi_number = prim_str(obs_item, tags::REFERENCED_ROI_NUMBER)
+            .parse::<i32>()
+            .ok();
+        let roi_type = prim_str(obs_item, tags::RTROI_INTERPRETED_TYPE);
         if let Some(n) = roi_number {
             map.insert(n, roi_type);
         }
@@ -1177,7 +1154,7 @@ fn parse_structures(
 ) -> Vec<ParsedStructure> {
     let mut out = Vec::new();
 
-    let Ok(roi_contour_elem) = obj.element(TAG_ROI_CONTOUR_SEQ) else {
+    let Ok(roi_contour_elem) = obj.element(tags::ROI_CONTOUR_SEQUENCE) else {
         return out;
     };
     let DicomValue::Sequence(roi_contour_seq) = roi_contour_elem.value() else {
@@ -1185,7 +1162,7 @@ fn parse_structures(
     };
 
     for roi_item in roi_contour_seq.items() {
-        let roi_number = prim_str(roi_item, TAG_REF_ROI_NUMBER)
+        let roi_number = prim_str(roi_item, tags::REFERENCED_ROI_NUMBER)
             .parse::<i32>()
             .unwrap_or(-1);
         let name = roi_name_map
@@ -1211,7 +1188,7 @@ fn parse_structures(
         let roi_sampling_geometry = parse_sampling_geometry_from_item(roi_item)
             .or_else(|| fallback_sampling_geometry.clone());
 
-        let Ok(contour_elem) = roi_item.element(TAG_CONTOUR_SEQ) else {
+        let Ok(contour_elem) = roi_item.element(tags::CONTOUR_SEQUENCE) else {
             warn!("RTSTRUCT: skipping {roi_label}: missing ContourSequence (3006,0040)");
             continue;
         };
@@ -1225,7 +1202,7 @@ fn parse_structures(
         let mut skipped_too_short = 0usize;
         let allow_missing_ref_for_roi = allow_unreferenced_contours
             || roi_item
-                .element(TAG_SOURCE_PIXEL_PLANES_CHARACTERISTICS_SEQ)
+                .element(tags::SOURCE_PIXEL_PLANES_CHARACTERISTICS_SEQUENCE)
                 .ok()
                 .is_some();
         for contour_item in contour_seq.items() {
@@ -1291,7 +1268,7 @@ fn parse_structures(
 }
 
 fn parse_contour_ref_sop(contour_item: &InMemDicomObject) -> String {
-    let Ok(img_elem) = contour_item.element(TAG_CONTOUR_IMAGE_SEQ) else {
+    let Ok(img_elem) = contour_item.element(tags::CONTOUR_IMAGE_SEQUENCE) else {
         return String::new();
     };
     let DicomValue::Sequence(img_seq) = img_elem.value() else {
@@ -1300,7 +1277,7 @@ fn parse_contour_ref_sop(contour_item: &InMemDicomObject) -> String {
     let Some(first_item) = img_seq.items().first() else {
         return String::new();
     };
-    prim_str(first_item, TAG_REF_SOP_INSTANCE_UID)
+    prim_str(first_item, tags::REFERENCED_SOP_INSTANCE_UID)
 }
 
 /// Contour Geometric Type (3006,0042), leniently: missing or unknown values
@@ -1309,7 +1286,7 @@ fn parse_contour_geometric_type(
     contour_item: &InMemDicomObject,
     roi_label: &str,
 ) -> ContourGeometricType {
-    let value = prim_str(contour_item, TAG_CONTOUR_GEOMETRIC_TYPE);
+    let value = prim_str(contour_item, tags::CONTOUR_GEOMETRIC_TYPE);
     if value.is_empty() {
         return ContourGeometricType::ClosedPlanar;
     }
@@ -1323,7 +1300,7 @@ fn parse_contour_geometric_type(
 
 fn parse_contour_points(contour_item: &InMemDicomObject) -> Vec<[f32; 3]> {
     let mut out = Vec::new();
-    let Ok(elem) = contour_item.element(TAG_CONTOUR_DATA) else {
+    let Ok(elem) = contour_item.element(tags::CONTOUR_DATA) else {
         return out;
     };
 
@@ -1346,7 +1323,7 @@ fn parse_contour_points(contour_item: &InMemDicomObject) -> Vec<[f32; 3]> {
 }
 
 fn parse_roi_color(roi_item: &InMemDicomObject) -> Option<Color32> {
-    let elem = roi_item.element(TAG_ROI_DISPLAY_COLOR).ok()?;
+    let elem = roi_item.element(tags::ROI_DISPLAY_COLOR).ok()?;
     let vals: Vec<u8> = elem
         .strings()
         .ok()?
@@ -1601,23 +1578,19 @@ mod tests {
     /// A decodable 2×2 CT slice.
     fn ct_slice(sop: &str, instance_number: u16) -> DefaultDicomObject {
         let obj = InMemDicomObject::from_element_iter([
-            elem(Tag(0x0008, 0x0016), VR::UI, CT_CLASS),
-            elem(TAG_SOP_INSTANCE_UID, VR::UI, sop),
-            elem(Tag(0x0008, 0x0060), VR::CS, "CT"),
-            elem(Tag(0x0020, 0x0013), VR::IS, &instance_number.to_string()),
-            us(Tag(0x0028, 0x0002), 1),
-            elem(Tag(0x0028, 0x0004), VR::CS, "MONOCHROME2"),
-            us(Tag(0x0028, 0x0010), 2),
-            us(Tag(0x0028, 0x0011), 2),
-            us(Tag(0x0028, 0x0100), 16),
-            us(Tag(0x0028, 0x0101), 16),
-            us(Tag(0x0028, 0x0102), 15),
-            us(Tag(0x0028, 0x0103), 0),
-            DataElement::new(
-                Tag(0x7FE0, 0x0010),
-                VR::OW,
-                PrimitiveValue::from(vec![0u8; 8]),
-            ),
+            elem(tags::SOP_CLASS_UID, VR::UI, CT_CLASS),
+            elem(tags::SOP_INSTANCE_UID, VR::UI, sop),
+            elem(tags::MODALITY, VR::CS, "CT"),
+            elem(tags::INSTANCE_NUMBER, VR::IS, &instance_number.to_string()),
+            us(tags::SAMPLES_PER_PIXEL, 1),
+            elem(tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME2"),
+            us(tags::ROWS, 2),
+            us(tags::COLUMNS, 2),
+            us(tags::BITS_ALLOCATED, 16),
+            us(tags::BITS_STORED, 16),
+            us(tags::HIGH_BIT, 15),
+            us(tags::PIXEL_REPRESENTATION, 0),
+            DataElement::new(tags::PIXEL_DATA, VR::OW, PrimitiveValue::from(vec![0u8; 8])),
         ]);
         with_meta(obj, CT_CLASS, sop)
     }
@@ -1628,25 +1601,30 @@ mod tests {
             .iter()
             .map(|sop| {
                 InMemDicomObject::from_element_iter([
-                    elem(TAG_REF_SOP_CLASS_UID, VR::UI, CT_CLASS),
-                    elem(TAG_REF_SOP_INSTANCE_UID, VR::UI, sop),
+                    elem(tags::REFERENCED_SOP_CLASS_UID, VR::UI, CT_CLASS),
+                    elem(tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, sop),
                 ])
             })
             .collect();
         let series = InMemDicomObject::from_element_iter([
-            elem(TAG_SERIES_INSTANCE_UID, VR::UI, CT_SERIES),
-            sq(TAG_CONTOUR_IMAGE_SEQ, contour_images),
+            elem(tags::SERIES_INSTANCE_UID, VR::UI, CT_SERIES),
+            sq(tags::CONTOUR_IMAGE_SEQUENCE, contour_images),
         ]);
         let study = InMemDicomObject::from_element_iter([
-            elem(TAG_REF_SOP_INSTANCE_UID, VR::UI, STUDY),
-            sq(TAG_RT_REF_SERIES_SEQ, vec![series]),
+            elem(tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, STUDY),
+            sq(tags::RT_REFERENCED_SERIES_SEQUENCE, vec![series]),
         ]);
-        let frame_of_ref =
-            InMemDicomObject::from_element_iter([sq(TAG_RT_REF_STUDY_SEQ, vec![study])]);
+        let frame_of_ref = InMemDicomObject::from_element_iter([sq(
+            tags::RT_REFERENCED_STUDY_SEQUENCE,
+            vec![study],
+        )]);
         let obj = InMemDicomObject::from_element_iter([
-            elem(TAG_SOP_INSTANCE_UID, VR::UI, SS_SOP),
-            elem(TAG_STRUCTURE_SET_LABEL, VR::SH, "SS"),
-            sq(TAG_REF_FRAME_OF_REF_SEQ, vec![frame_of_ref]),
+            elem(tags::SOP_INSTANCE_UID, VR::UI, SS_SOP),
+            elem(tags::STRUCTURE_SET_LABEL, VR::SH, "SS"),
+            sq(
+                tags::REFERENCED_FRAME_OF_REFERENCE_SEQUENCE,
+                vec![frame_of_ref],
+            ),
         ]);
         with_meta(obj, RTSTRUCT_CLASS, SS_SOP)
     }
@@ -1947,13 +1925,13 @@ mod tests {
     fn contour_geometric_type_is_parsed_per_contour() {
         let contour = |geometric_type: Option<&str>| {
             let image = InMemDicomObject::from_element_iter([
-                elem(TAG_REF_SOP_CLASS_UID, VR::UI, CT_CLASS),
-                elem(TAG_REF_SOP_INSTANCE_UID, VR::UI, "1.2.3.ct.1"),
+                elem(tags::REFERENCED_SOP_CLASS_UID, VR::UI, CT_CLASS),
+                elem(tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, "1.2.3.ct.1"),
             ]);
             let mut item = InMemDicomObject::from_element_iter([
-                sq(TAG_CONTOUR_IMAGE_SEQ, vec![image]),
+                sq(tags::CONTOUR_IMAGE_SEQUENCE, vec![image]),
                 DataElement::new(
-                    TAG_CONTOUR_DATA,
+                    tags::CONTOUR_DATA,
                     VR::DS,
                     PrimitiveValue::Strs(
                         ["0", "0", "0", "10", "0", "0", "10", "10", "0"]
@@ -1964,14 +1942,14 @@ mod tests {
                 ),
             ]);
             if let Some(t) = geometric_type {
-                item.put(elem(TAG_CONTOUR_GEOMETRIC_TYPE, VR::CS, t));
+                item.put(elem(tags::CONTOUR_GEOMETRIC_TYPE, VR::CS, t));
             }
             item
         };
         let roi = InMemDicomObject::from_element_iter([
-            elem(TAG_REF_ROI_NUMBER, VR::IS, "1"),
+            elem(tags::REFERENCED_ROI_NUMBER, VR::IS, "1"),
             sq(
-                TAG_CONTOUR_SEQ,
+                tags::CONTOUR_SEQUENCE,
                 vec![
                     contour(Some("CLOSEDPLANAR_XOR")),
                     contour(Some("OPEN_PLANAR")),
@@ -1981,8 +1959,8 @@ mod tests {
             ),
         ]);
         let obj = InMemDicomObject::from_element_iter([
-            elem(TAG_SOP_INSTANCE_UID, VR::UI, SS_SOP),
-            sq(TAG_ROI_CONTOUR_SEQ, vec![roi]),
+            elem(tags::SOP_INSTANCE_UID, VR::UI, SS_SOP),
+            sq(tags::ROI_CONTOUR_SEQUENCE, vec![roi]),
         ]);
         let structures =
             structures_from_rtstruct_standalone(&with_meta(obj, RTSTRUCT_CLASS, SS_SOP));
@@ -2012,9 +1990,9 @@ mod tests {
     fn struct_detail_joins_names_types_and_colours_by_roi_number() {
         let roi = |n: &str, name: &str, alg: &str| {
             InMemDicomObject::from_element_iter(vec![
-                elem(TAG_ROI_NUMBER, VR::IS, n),
-                elem(TAG_ROI_NAME, VR::LO, name),
-                elem(TAG_ROI_GENERATION_ALGORITHM, VR::CS, alg),
+                elem(tags::ROI_NUMBER, VR::IS, n),
+                elem(tags::ROI_NAME, VR::LO, name),
+                elem(tags::ROI_GENERATION_ALGORITHM, VR::CS, alg),
             ])
         };
         // One value per component, as a file parsed off disk carries an IS
@@ -2023,22 +2001,22 @@ mod tests {
             let values = rgb.iter().map(|v| (*v).to_owned()).collect();
             InMemDicomObject::from_element_iter(vec![
                 DataElement::new(
-                    TAG_ROI_DISPLAY_COLOR,
+                    tags::ROI_DISPLAY_COLOR,
                     VR::IS,
                     PrimitiveValue::Strs(dicom_core::value::C::from_vec(values)),
                 ),
-                elem(TAG_REF_ROI_NUMBER, VR::IS, n),
+                elem(tags::REFERENCED_ROI_NUMBER, VR::IS, n),
             ])
         };
         let obs = |n: &str, ty: &str| {
             InMemDicomObject::from_element_iter(vec![
-                elem(TAG_REF_ROI_NUMBER, VR::IS, n),
-                elem(TAG_RT_ROI_INTERPRETED_TYPE, VR::CS, ty),
+                elem(tags::REFERENCED_ROI_NUMBER, VR::IS, n),
+                elem(tags::RTROI_INTERPRETED_TYPE, VR::CS, ty),
             ])
         };
         let obj = InMemDicomObject::from_element_iter(vec![
             sq(
-                TAG_STRUCTURE_SET_ROI_SEQ,
+                tags::STRUCTURE_SET_ROI_SEQUENCE,
                 vec![
                     roi("3", "PTV_70", "MANUAL"),
                     roi("9", "Rectum", ""),
@@ -2046,14 +2024,14 @@ mod tests {
                 ],
             ),
             sq(
-                TAG_ROI_CONTOUR_SEQ,
+                tags::ROI_CONTOUR_SEQUENCE,
                 vec![
                     contour("9", ["255", "0", "0"]),
                     contour("3", ["0", "128", "255"]),
                 ],
             ),
             sq(
-                TAG_RT_ROI_OBSERVATIONS_SEQ,
+                tags::RTROI_OBSERVATIONS_SEQUENCE,
                 vec![obs("3", "PTV"), obs("9", "ORGAN")],
             ),
         ]);
@@ -2084,7 +2062,7 @@ mod tests {
         // are still there; header-only, they are not.
         let header_only = InMemDicomObject::from_element_iter(
             obj.iter()
-                .filter(|e| e.header().tag < TAG_ROI_CONTOUR_SEQ)
+                .filter(|e| e.header().tag < tags::ROI_CONTOUR_SEQUENCE)
                 .cloned(),
         );
         assert!(

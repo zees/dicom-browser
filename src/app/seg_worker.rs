@@ -30,36 +30,11 @@ use crate::model::{
 use super::series_worker::decode_instance;
 use super::types::TaskResult;
 use crate::dicomhelper::read::{int_at, prim_str, sequence_items};
+use dicom_dictionary_std::tags;
 
 // ── DICOM tags ────────────────────────────────────────────────────────────────
-const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
-const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
-const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
-const TAG_COLS: Tag = Tag(0x0028, 0x0011);
-const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
-const TAG_BITS_ALLOCATED: Tag = Tag(0x0028, 0x0100);
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
 
 const TS_RLE_LOSSLESS: &str = "1.2.840.10008.1.2.5";
-
-const TAG_SEGMENTATION_TYPE: Tag = Tag(0x0062, 0x0001);
-const TAG_SEGMENT_SEQ: Tag = Tag(0x0062, 0x0002);
-const TAG_SEGMENT_NUMBER: Tag = Tag(0x0062, 0x0004);
-const TAG_SEGMENT_LABEL: Tag = Tag(0x0062, 0x0005);
-const TAG_RECOMMENDED_DISPLAY_CIELAB: Tag = Tag(0x0062, 0x000D);
-const TAG_MAX_FRACTIONAL_VALUE: Tag = Tag(0x0062, 0x000E);
-const TAG_SEGMENT_IDENTIFICATION_SEQ: Tag = Tag(0x0062, 0x000A);
-const TAG_REFERENCED_SEGMENT_NUMBER: Tag = Tag(0x0062, 0x000B);
-
-const TAG_SHARED_FG_SEQ: Tag = Tag(0x5200, 0x9229);
-const TAG_PER_FRAME_FG_SEQ: Tag = Tag(0x5200, 0x9230);
-
-const TAG_REFERENCED_SERIES_SEQ: Tag = Tag(0x0008, 0x1115);
-const TAG_STUDIES_CONTAINING_SEQ: Tag = Tag(0x0008, 0x1200);
-const TAG_REFERENCED_INSTANCE_SEQ: Tag = Tag(0x0008, 0x114A);
-const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
-const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
-const TAG_REFERENCED_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
 
 /// Guard against pathological grids (mirrors structure_mesh MAX_SDF_VOXELS).
 const MAX_MASK_VOXELS: usize = 64_000_000;
@@ -104,7 +79,7 @@ pub(super) fn load_seg_into_mpr(
     let mut series_description = String::new();
     for obj in &seg_objects {
         if series_description.is_empty() {
-            series_description = prim_str(obj, TAG_SERIES_DESCRIPTION);
+            series_description = prim_str(obj, tags::SERIES_DESCRIPTION);
         }
         match parse_seg_instance(obj) {
             Ok(parsed) => {
@@ -227,18 +202,20 @@ pub(super) struct ParsedSegInstance {
 // ── SEG instance parsing ─────────────────────────────────────────────────────────
 
 pub(super) fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegInstance, String> {
-    let rows = int_at(obj, TAG_ROWS).ok_or("missing Rows")? as usize;
-    let cols = int_at(obj, TAG_COLS).ok_or("missing Columns")? as usize;
-    let nframes = int_at(obj, TAG_NUMBER_OF_FRAMES).unwrap_or(1) as usize;
-    let bits = int_at(obj, TAG_BITS_ALLOCATED).unwrap_or(1) as usize;
+    let rows = int_at(obj, tags::ROWS).ok_or("missing Rows")? as usize;
+    let cols = int_at(obj, tags::COLUMNS).ok_or("missing Columns")? as usize;
+    let nframes = int_at(obj, tags::NUMBER_OF_FRAMES).unwrap_or(1) as usize;
+    let bits = int_at(obj, tags::BITS_ALLOCATED).unwrap_or(1) as usize;
 
     if rows == 0 || cols == 0 || nframes == 0 {
         return Err("degenerate frame dimensions".to_owned());
     }
 
-    let seg_type = prim_str(obj, TAG_SEGMENTATION_TYPE).to_uppercase();
+    let seg_type = prim_str(obj, tags::SEGMENTATION_TYPE).to_uppercase();
     let fractional = seg_type.contains("FRACTIONAL");
-    let max_fractional = int_at(obj, TAG_MAX_FRACTIONAL_VALUE).unwrap_or(255).max(1) as u32;
+    let max_fractional = int_at(obj, tags::MAXIMUM_FRACTIONAL_VALUE)
+        .unwrap_or(255)
+        .max(1) as u32;
     let expected_bits = if fractional { 8 } else { 1 };
     if bits != expected_bits {
         debug!(
@@ -250,12 +227,12 @@ pub(super) fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegIn
     let segment_meta = parse_segment_metadata(obj);
 
     // Shared functional-group fallbacks (orientation / pixel measures).
-    let shared = seq_item0(obj, TAG_SHARED_FG_SEQ);
+    let shared = seq_item0(obj, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE);
     let shared_iop = shared.as_ref().and_then(seg_geometry::plane_orientation);
     let shared_measures = shared.as_ref().and_then(seg_geometry::pixel_measures);
 
     // Per-frame functional groups: one item per frame.
-    let per_frame = sequence_items(obj, TAG_PER_FRAME_FG_SEQ);
+    let per_frame = sequence_items(obj, tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE);
     if per_frame.len() != nframes {
         debug!(
             "SEG: per-frame functional group count {} != NumberOfFrames {}",
@@ -386,15 +363,15 @@ pub(super) fn parse_seg_instance(obj: &DefaultDicomObject) -> Result<ParsedSegIn
         });
     }
 
-    let seg_study_uid = prim_str(obj, TAG_STUDY_INSTANCE_UID);
+    let seg_study_uid = prim_str(obj, tags::STUDY_INSTANCE_UID);
     let source_series_uids = parse_source_series(obj, &seg_study_uid);
 
     Ok(ParsedSegInstance {
         segments,
         source_series_uids,
-        series_uid: prim_str(obj, TAG_SERIES_INSTANCE_UID),
-        series_description: prim_str(obj, TAG_SERIES_DESCRIPTION),
-        frame_of_reference_uid: prim_str(obj, TAG_FRAME_OF_REFERENCE_UID),
+        series_uid: prim_str(obj, tags::SERIES_INSTANCE_UID),
+        series_description: prim_str(obj, tags::SERIES_DESCRIPTION),
+        frame_of_reference_uid: prim_str(obj, tags::FRAME_OF_REFERENCE_UID),
     })
 }
 
@@ -411,7 +388,7 @@ fn seg_pixel_bytes(
     fractional: bool,
 ) -> Result<Vec<u8>, String> {
     let elem = obj
-        .element_opt(TAG_PIXEL_DATA)
+        .element_opt(tags::PIXEL_DATA)
         .ok()
         .flatten()
         .ok_or("missing PixelData")?;
@@ -716,10 +693,13 @@ fn parse_segment_metadata(
     obj: &DefaultDicomObject,
 ) -> std::collections::HashMap<i32, (String, Color32)> {
     let mut map = std::collections::HashMap::new();
-    for (idx, item) in sequence_items(obj, TAG_SEGMENT_SEQ).iter().enumerate() {
-        let seg_num = int_at(item, TAG_SEGMENT_NUMBER).unwrap_or(idx as i64 + 1) as i32;
+    for (idx, item) in sequence_items(obj, tags::SEGMENT_SEQUENCE)
+        .iter()
+        .enumerate()
+    {
+        let seg_num = int_at(item, tags::SEGMENT_NUMBER).unwrap_or(idx as i64 + 1) as i32;
         let label = {
-            let l = prim_str(item, TAG_SEGMENT_LABEL);
+            let l = prim_str(item, tags::SEGMENT_LABEL);
             if l.is_empty() {
                 format!("Segment {seg_num}")
             } else {
@@ -743,15 +723,15 @@ fn parse_source_series(obj: &DefaultDicomObject, seg_study_uid: &str) -> Vec<Sou
     let mut out: Vec<SourceRef> = Vec::new();
 
     let mut collect = |study_uid: &str, series_item: &InMemDicomObject| {
-        let series_uid = prim_str(series_item, TAG_SERIES_INSTANCE_UID);
+        let series_uid = prim_str(series_item, tags::SERIES_INSTANCE_UID);
         if series_uid.is_empty() {
             return;
         }
-        let ref_instances = sequence_items(series_item, TAG_REFERENCED_INSTANCE_SEQ);
+        let ref_instances = sequence_items(series_item, tags::REFERENCED_INSTANCE_SEQUENCE);
         let count = ref_instances.len();
         let image_like = ref_instances
             .first()
-            .map(|it| is_image_sop_class(&prim_str(it, TAG_REFERENCED_SOP_CLASS_UID)))
+            .map(|it| is_image_sop_class(&prim_str(it, tags::REFERENCED_SOP_CLASS_UID)))
             .unwrap_or(true);
         let candidate = SourceRef {
             study_uid: study_uid.to_owned(),
@@ -765,18 +745,21 @@ fn parse_source_series(obj: &DefaultDicomObject, seg_study_uid: &str) -> Vec<Sou
     };
 
     // Top-level Referenced Series Sequence → same study as the SEG.
-    for series_item in sequence_items(obj, TAG_REFERENCED_SERIES_SEQ) {
+    for series_item in sequence_items(obj, tags::REFERENCED_SERIES_SEQUENCE) {
         collect(seg_study_uid, series_item);
     }
     // Studies Containing Other Referenced Instances Sequence → per-study.
-    for study_item in sequence_items(obj, TAG_STUDIES_CONTAINING_SEQ) {
-        let study_uid = prim_str(study_item, TAG_STUDY_INSTANCE_UID);
+    for study_item in sequence_items(
+        obj,
+        tags::STUDIES_CONTAINING_OTHER_REFERENCED_INSTANCES_SEQUENCE,
+    ) {
+        let study_uid = prim_str(study_item, tags::STUDY_INSTANCE_UID);
         let study_uid = if study_uid.is_empty() {
             seg_study_uid.to_owned()
         } else {
             study_uid
         };
-        for series_item in sequence_items(study_item, TAG_REFERENCED_SERIES_SEQ) {
+        for series_item in sequence_items(study_item, tags::REFERENCED_SERIES_SEQUENCE) {
             collect(&study_uid, series_item);
         }
     }
@@ -1008,12 +991,14 @@ pub(super) fn materialize_segments_placed(
 // ── Functional-group / value helpers ─────────────────────────────────────────────
 
 fn referenced_segment_number(item: &InMemDicomObject) -> Option<i32> {
-    let seq = seq_item0(item, TAG_SEGMENT_IDENTIFICATION_SEQ)?;
-    int_at(&seq, TAG_REFERENCED_SEGMENT_NUMBER).map(|v| v as i32)
+    let seq = seq_item0(item, tags::SEGMENT_IDENTIFICATION_SEQUENCE)?;
+    int_at(&seq, tags::REFERENCED_SEGMENT_NUMBER).map(|v| v as i32)
 }
 
 fn cielab_element(item: &InMemDicomObject) -> Option<(u16, u16, u16)> {
-    let elem = item.element_opt(TAG_RECOMMENDED_DISPLAY_CIELAB).ok()??;
+    let elem = item
+        .element_opt(tags::RECOMMENDED_DISPLAY_CIE_LAB_VALUE)
+        .ok()??;
     let vals = elem.uint16_slice().ok()?;
     Some((*vals.first()?, *vals.get(1)?, *vals.get(2)?))
 }

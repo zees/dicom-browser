@@ -59,6 +59,7 @@ use super::seg_worker::{
 };
 use super::types::{BaseImageSetMsg, TaskResult};
 use crate::dicomhelper::read::prim_str;
+use dicom_dictionary_std::tags;
 
 /// A reference as the KOS gives it.
 type KosRef = KosRefInfo;
@@ -76,7 +77,6 @@ const SOP_KOS: &str = "1.2.840.10008.5.1.4.1.1.88.59"; // Key Object Selection D
 const TAG_STOP_PM_HEADER: Tag = Tag(0x5200, 0x9231);
 /// An image's header up to and including its Frame of Reference UID.
 const TAG_STOP_AFTER_FOR: Tag = Tag(0x0020, 0x0053);
-const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
 
 enum RefKind {
     Image,
@@ -551,7 +551,7 @@ fn route_parametric_maps(
                 debug!("KOS: dose Parametric Map {} ({content_label})", r.sop_uid);
                 out.push(DoseRef {
                     r: r.clone(),
-                    for_uid: prim_str(&header, TAG_FRAME_OF_REFERENCE_UID),
+                    for_uid: prim_str(&header, tags::FRAME_OF_REFERENCE_UID),
                     header: Some(header),
                 });
             }
@@ -887,7 +887,7 @@ fn group_frames_of_reference(
     fetch_slots(backend, &firsts, fallback_study, Some(TAG_STOP_AFTER_FOR))
         .into_iter()
         .map(|h| {
-            h.map(|h| prim_str(&h, TAG_FRAME_OF_REFERENCE_UID))
+            h.map(|h| prim_str(&h, tags::FRAME_OF_REFERENCE_UID))
                 .filter(|f: &String| !f.is_empty())
         })
         .collect()
