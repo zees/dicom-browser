@@ -2421,7 +2421,7 @@ mod tests {
 
         // The dose through the viewer's decoder: the internal grid, and at
         // every voxel centre the last target's dose there.
-        let (decoded, comment) = super::super::dose_worker::decode_dose_object(&dose).unwrap();
+        let (decoded, comment) = crate::dicomhelper::rt::dose::decode_dose_object(&dose).unwrap();
         assert!(comment.ends_with("RTDOSE 4 mm"), "{comment}");
         let v = &decoded.volume;
         assert_eq!(v.data.dim(), (internal.nz(), internal.ny(), internal.nx()));
