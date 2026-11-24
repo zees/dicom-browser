@@ -1475,8 +1475,24 @@ mod tests {
         let settings = settings();
         let (header, masks) = derived(&out, &recipe, &settings);
         let ct = CtSeries::new(&out.hu, &header, &recipe);
-        let seg = seg::build(&header, &ct, &masks, &out.structures).object;
+        let mut seg = seg::build(&header, &ct, &masks, &out.structures).object;
+        pin_software_version(&mut seg);
         assert_eq!(file_hash(&seg), GOLDEN_SEG_SHA256);
+    }
+
+    /// Software Versions (0018,1020) names the crate version, which changes
+    /// with every release; the golden hash was taken at 26.11.0. Pinning it
+    /// keeps the test about the writer, not the version number.
+    fn pin_software_version(obj: &mut DefaultDicomObject) {
+        let mut versions: Vec<String> = obj
+            .element(TAG_SOFTWARE_VERSIONS)
+            .expect("the SEG names its software versions")
+            .to_multi_str()
+            .expect("LO values")
+            .to_vec();
+        assert!(versions[0].starts_with("dicom-browser "), "{versions:?}");
+        versions[0] = "dicom-browser 26.11.0".to_owned();
+        put(obj, TAG_SOFTWARE_VERSIONS, VR::LO, strs(versions));
     }
 
     const GOLDEN_SEG_SHA256: &str =
