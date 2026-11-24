@@ -2,6 +2,7 @@ use dicom_core::Tag;
 use egui::{Align2, Color32, FontId, Pos2, Sense, Stroke, Vec2};
 
 use super::{AttributeRenderer, RenderContext};
+use dicom_dictionary_std::tags;
 
 // ---------------------------------------------------------------------------
 // ContourData  (3006,0050)
@@ -13,9 +14,6 @@ use super::{AttributeRenderer, RenderContext};
 // mirroring the raw-mode contour dots in the MPR viewer.  Ctrl+scroll / pinch
 // zooms about the pointer, dragging pans, double-click refits.  The outline
 // uses the ROIDisplayColor of the enclosing ROI Contour item when present.
-
-const TAG_CONTOUR_DATA: Tag = Tag(0x3006, 0x0050);
-const TAG_ROI_DISPLAY_COLOR: Tag = Tag(0x3006, 0x002A);
 
 /// Outline colour when no enclosing item defines a usable ROIDisplayColor.
 const DEFAULT_LINE_COLOR: Color32 = Color32::from_rgb(90, 170, 250);
@@ -83,7 +81,7 @@ impl AttributeRenderer for ContourDataRenderer {
         30
     }
     fn matches(&self, tag: &Tag, keyword: &str, _vr: &str) -> bool {
-        *tag == TAG_CONTOUR_DATA || keyword == "ContourData"
+        *tag == tags::CONTOUR_DATA || keyword == "ContourData"
     }
 
     fn render(&self, ui: &mut egui::Ui, value: &str, _multiplicity: u32, ctx: &RenderContext) {
@@ -130,7 +128,7 @@ impl AttributeRenderer for ContourDataRenderer {
         };
 
         let roi_color = ctx
-            .enclosing_value(TAG_ROI_DISPLAY_COLOR)
+            .enclosing_value(tags::ROI_DISPLAY_COLOR)
             .and_then(parse_display_color);
         let line_color = roi_color.unwrap_or(DEFAULT_LINE_COLOR);
 

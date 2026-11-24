@@ -31,6 +31,7 @@ use crate::dicomhelper::deident::{
 use crate::model::deface::{DefaceJob, DefaceSpec};
 use crate::ui::attribute_lookup_dialog::AttributeLookupDialog;
 use crate::ui::scope_tree::ScopeTree;
+use dicom_dictionary_std::tags;
 
 mod deface;
 pub use deface::DefineRequest;
@@ -62,13 +63,13 @@ impl ScopeLevel {
 /// Study-level attributes (plan-56 §4): changing one below study scope leaves
 /// the study's other series disagreeing with it.
 const STUDY_LEVEL_TAGS: &[Tag] = &[
-    Tag(0x0020, 0x000D), // StudyInstanceUID
-    Tag(0x0008, 0x0020), // StudyDate
-    Tag(0x0008, 0x0030), // StudyTime
-    Tag(0x0008, 0x1030), // StudyDescription
-    Tag(0x0008, 0x0050), // AccessionNumber
-    Tag(0x0020, 0x0010), // StudyID
-    Tag(0x0008, 0x0090), // ReferringPhysicianName
+    tags::STUDY_INSTANCE_UID,       // StudyInstanceUID
+    tags::STUDY_DATE,               // StudyDate
+    tags::STUDY_TIME,               // StudyTime
+    tags::STUDY_DESCRIPTION,        // StudyDescription
+    tags::ACCESSION_NUMBER,         // AccessionNumber
+    tags::STUDY_ID,                 // StudyID
+    tags::REFERRING_PHYSICIAN_NAME, // ReferringPhysicianName
 ];
 
 /// What the tab asks the app to do this frame.
@@ -2053,20 +2054,20 @@ impl AnonymizeTab {
             out.insert(rule.path.leaf);
         }
         if !matches!(self.config.patient_name, ReplaceMode::Keep) {
-            out.insert(Tag(0x0010, 0x0010));
+            out.insert(tags::PATIENT_NAME);
         }
         if !matches!(self.config.patient_id, ReplaceMode::Keep) {
-            out.insert(Tag(0x0010, 0x0020));
+            out.insert(tags::PATIENT_ID);
         }
         if self.config.birth_date != BirthDateMode::Keep {
-            out.insert(Tag(0x0010, 0x0030));
+            out.insert(tags::PATIENT_BIRTH_DATE);
         }
         if self.config.other_ids {
-            out.insert(Tag(0x0008, 0x0050));
-            out.insert(Tag(0x0020, 0x0010));
+            out.insert(tags::ACCESSION_NUMBER);
+            out.insert(tags::STUDY_ID);
         }
         if !matches!(self.config.dates, DateMode::Keep) {
-            out.insert(Tag(0x0008, 0x0020));
+            out.insert(tags::STUDY_DATE);
         }
         out
     }

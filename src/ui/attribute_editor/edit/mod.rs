@@ -19,6 +19,7 @@ use crate::dicomhelper::dicom_edit::{
     is_binary_vr, strip_item, value_text,
 };
 use crate::dicomhelper::dicom_file::{AttrNode, NodeValue};
+use dicom_dictionary_std::tags;
 
 mod binary;
 mod panel;
@@ -724,7 +725,7 @@ impl AttributeEditorDialog {
         let mut warnings = Vec::new();
         let sop = f
             .obj
-            .get(Tag(0x0008, 0x0018))
+            .get(tags::SOP_INSTANCE_UID)
             .and_then(|e| {
                 e.value()
                     .to_str()

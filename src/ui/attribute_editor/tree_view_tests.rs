@@ -6,6 +6,7 @@ use super::AttributeEditorDialog;
 use super::tree_view::{LaidOutRows, row_scroll_target};
 use dicom_core::value::DataSetSequence;
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, FileMetaTableBuilder, InMemDicomObject};
 use egui::{Rect, pos2, vec2};
 
@@ -16,12 +17,12 @@ const KO: &str = "1.2.840.10008.5.1.4.1.1.88.59";
 fn ko(n: u16) -> DefaultDicomObject {
     let mut obj = InMemDicomObject::new_empty();
     obj.put(DataElement::new(
-        Tag(0x0008, 0x0016),
+        tags::SOP_CLASS_UID,
         VR::UI,
         PrimitiveValue::from(KO),
     ));
     obj.put(DataElement::new(
-        Tag(0x0008, 0x0018),
+        tags::SOP_INSTANCE_UID,
         VR::UI,
         PrimitiveValue::from("1.2.3.1"),
     ));
@@ -35,12 +36,12 @@ fn ko(n: u16) -> DefaultDicomObject {
     let sop = |k: u16| {
         InMemDicomObject::from_element_iter([
             DataElement::new(
-                Tag(0x0008, 0x1150),
+                tags::REFERENCED_SOP_CLASS_UID,
                 VR::UI,
                 PrimitiveValue::from("1.2.840.10008.5.1.4.1.1.2"),
             ),
             DataElement::new(
-                Tag(0x0008, 0x1155),
+                tags::REFERENCED_SOP_INSTANCE_UID,
                 VR::UI,
                 PrimitiveValue::from(format!("1.2.3.{k}")),
             ),
@@ -50,12 +51,12 @@ fn ko(n: u16) -> DefaultDicomObject {
         .map(|s| {
             InMemDicomObject::from_element_iter([
                 DataElement::new(
-                    Tag(0x0020, 0x000E),
+                    tags::SERIES_INSTANCE_UID,
                     VR::UI,
                     PrimitiveValue::from(format!("1.9.{s}")),
                 ),
                 DataElement::new(
-                    Tag(0x0008, 0x1199),
+                    tags::REFERENCED_SOP_SEQUENCE,
                     VR::SQ,
                     DataSetSequence::from((0..25).map(|k| sop(s * 100 + k)).collect::<Vec<_>>()),
                 ),
@@ -63,11 +64,19 @@ fn ko(n: u16) -> DefaultDicomObject {
         })
         .collect();
     let study = InMemDicomObject::from_element_iter([
-        DataElement::new(Tag(0x0020, 0x000D), VR::UI, PrimitiveValue::from("1.8")),
-        DataElement::new(Tag(0x0008, 0x1115), VR::SQ, DataSetSequence::from(series)),
+        DataElement::new(
+            tags::STUDY_INSTANCE_UID,
+            VR::UI,
+            PrimitiveValue::from("1.8"),
+        ),
+        DataElement::new(
+            tags::REFERENCED_SERIES_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(series),
+        ),
     ]);
     obj.put(DataElement::new(
-        Tag(0x0040, 0xA375),
+        tags::CURRENT_REQUESTED_PROCEDURE_EVIDENCE_SEQUENCE,
         VR::SQ,
         DataSetSequence::from(vec![study]),
     ));

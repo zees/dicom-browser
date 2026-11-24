@@ -6,6 +6,7 @@ use crate::dicomhelper::read::{float_at, floats_at, sequence_items, str_at};
 use crate::model::{RawFrame, compute_auto_window, frame_to_color_image};
 use crate::ui::attribute_renderers::RenderContext;
 use dicom_core::Tag;
+use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use egui::{Color32, RichText, Window};
 
@@ -82,7 +83,7 @@ impl AttributeEditorDialog {
     /// Shows one detail dialog; `false` once the user closed it.
     fn show_detail_dialog(&self, ctx: &egui::Context, state: &mut AttributeDetailState) -> bool {
         // Lazy pixel decode.
-        if state.tag == Tag(0x7FE0, 0x0010) && !state.pixel_decode_attempted {
+        if state.tag == tags::PIXEL_DATA && !state.pixel_decode_attempted {
             let obj = self
                 .file
                 .as_ref()
@@ -127,7 +128,7 @@ impl AttributeEditorDialog {
 
         let mut open = true;
 
-        let is_pixel_data = state.tag == Tag(0x7FE0, 0x0010);
+        let is_pixel_data = state.tag == tags::PIXEL_DATA;
         let tag_str = format!("({:04X},{:04X})", state.tag.group(), state.tag.element());
         // The keyword tells several open dialogs apart.
         let title = if state.keyword.is_empty() {
@@ -291,25 +292,6 @@ impl FramePosition {
         std::array::from_fn(|k| self.ipp[k] + c * self.iop[k] + r * self.iop[k + 3])
     }
 }
-
-const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
-const TAG_IPP: Tag = Tag(0x0020, 0x0032);
-const TAG_IOP: Tag = Tag(0x0020, 0x0037);
-const TAG_PLANE_POSITION_SEQ: Tag = Tag(0x0020, 0x9113);
-const TAG_PLANE_ORIENTATION_SEQ: Tag = Tag(0x0020, 0x9116);
-const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
-const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
-const TAG_WINDOW_CENTER: Tag = Tag(0x0028, 0x1050);
-const TAG_WINDOW_WIDTH: Tag = Tag(0x0028, 0x1051);
-const TAG_RESCALE_INTERCEPT: Tag = Tag(0x0028, 0x1052);
-const TAG_RESCALE_SLOPE: Tag = Tag(0x0028, 0x1053);
-const TAG_RESCALE_TYPE: Tag = Tag(0x0028, 0x1054);
-const TAG_PIXEL_MEASURES_SEQ: Tag = Tag(0x0028, 0x9110);
-const TAG_DOSE_UNITS: Tag = Tag(0x3004, 0x0002);
-const TAG_GRID_FRAME_OFFSET_VECTOR: Tag = Tag(0x3004, 0x000C);
-const TAG_DOSE_GRID_SCALING: Tag = Tag(0x3004, 0x000E);
-const TAG_SHARED_FG: Tag = Tag(0x5200, 0x9229);
-const TAG_PER_FRAME_FG: Tag = Tag(0x5200, 0x9230);
 
 /// The frame selector, the zoomable/pannable image with its value tooltip,
 /// and the size/window footer.
@@ -511,7 +493,7 @@ fn decode_pixel_frame_from_obj(
     use dicom_pixeldata::PixelDecoder as _;
 
     let dataset: &InMemDicomObject = obj;
-    let nframes = float_at(dataset, TAG_NUMBER_OF_FRAMES)
+    let nframes = float_at(dataset, tags::NUMBER_OF_FRAMES)
         .map(|n| n.max(1.0) as u32)
         .unwrap_or(1);
     let frame_idx = frame.min(nframes - 1);
@@ -519,17 +501,17 @@ fn decode_pixel_frame_from_obj(
     // RT Dose carries its stored→dose factor as DoseGridScaling rather than
     // a RescaleSlope; treat it as the slope so window and values are in dose.
     let (slope, unit) = match (
-        float_at(dataset, TAG_RESCALE_SLOPE),
-        float_at(dataset, TAG_DOSE_GRID_SCALING),
+        float_at(dataset, tags::RESCALE_SLOPE),
+        float_at(dataset, tags::DOSE_GRID_SCALING),
     ) {
-        (Some(slope), _) => (slope, str_at(dataset, TAG_RESCALE_TYPE)),
-        (None, Some(scaling)) => (scaling, str_at(dataset, TAG_DOSE_UNITS)),
+        (Some(slope), _) => (slope, str_at(dataset, tags::RESCALE_TYPE)),
+        (None, Some(scaling)) => (scaling, str_at(dataset, tags::DOSE_UNITS)),
         (None, None) => (1.0, None),
     };
     let unit = unit.or_else(|| {
-        (str_at(dataset, TAG_MODALITY).as_deref() == Some("CT")).then(|| "HU".to_owned())
+        (str_at(dataset, tags::MODALITY).as_deref() == Some("CT")).then(|| "HU".to_owned())
     });
-    let intercept = float_at(dataset, TAG_RESCALE_INTERCEPT).unwrap_or(0.0);
+    let intercept = float_at(dataset, tags::RESCALE_INTERCEPT).unwrap_or(0.0);
 
     // Decode just the requested frame — stepping through a large
     // (compressed) multi-frame object must not decode all of it each time.
@@ -589,8 +571,8 @@ fn decode_pixel_frame_from_obj(
         }
     };
 
-    let window = float_at(dataset, TAG_WINDOW_CENTER)
-        .zip(float_at(dataset, TAG_WINDOW_WIDTH))
+    let window = float_at(dataset, tags::WINDOW_CENTER)
+        .zip(float_at(dataset, tags::WINDOW_WIDTH))
         .filter(|&(_, ww)| ww > 0.0)
         .unwrap_or_else(|| compute_auto_window(&raw_frame));
 
@@ -624,8 +606,9 @@ fn functional_group_floats(
     macro_seq: Tag,
     tag: Tag,
 ) -> Option<Vec<f64>> {
-    let per_frame = sequence_items(obj, TAG_PER_FRAME_FG).get(frame as usize);
-    let shared = sequence_items(obj, TAG_SHARED_FG).first();
+    let per_frame =
+        sequence_items(obj, tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE).get(frame as usize);
+    let shared = sequence_items(obj, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE).first();
     [per_frame, shared]
         .into_iter()
         .flatten()
@@ -636,21 +619,37 @@ fn functional_group_floats(
 /// groups, or the top-level attributes with the RT Dose GridFrameOffsetVector
 /// applied along the plane normal.
 fn frame_position(obj: &InMemDicomObject, frame: u32) -> Option<FramePosition> {
-    let iop = floats_at(obj, TAG_IOP)
-        .or_else(|| functional_group_floats(obj, frame, TAG_PLANE_ORIENTATION_SEQ, TAG_IOP))?;
-    let spacing = floats_at(obj, TAG_PIXEL_SPACING).or_else(|| {
-        functional_group_floats(obj, frame, TAG_PIXEL_MEASURES_SEQ, TAG_PIXEL_SPACING)
+    let iop = floats_at(obj, tags::IMAGE_ORIENTATION_PATIENT).or_else(|| {
+        functional_group_floats(
+            obj,
+            frame,
+            tags::PLANE_ORIENTATION_SEQUENCE,
+            tags::IMAGE_ORIENTATION_PATIENT,
+        )
+    })?;
+    let spacing = floats_at(obj, tags::PIXEL_SPACING).or_else(|| {
+        functional_group_floats(
+            obj,
+            frame,
+            tags::PIXEL_MEASURES_SEQUENCE,
+            tags::PIXEL_SPACING,
+        )
     })?;
     let iop: [f64; 6] = iop.get(..6)?.try_into().ok()?;
     let spacing = (*spacing.first()?, *spacing.get(1)?);
 
-    let ipp = match functional_group_floats(obj, frame, TAG_PLANE_POSITION_SEQ, TAG_IPP) {
+    let ipp = match functional_group_floats(
+        obj,
+        frame,
+        tags::PLANE_POSITION_SEQUENCE,
+        tags::IMAGE_POSITION_PATIENT,
+    ) {
         Some(ipp) => ipp,
         None => {
-            let mut ipp = floats_at(obj, TAG_IPP)?;
+            let mut ipp = floats_at(obj, tags::IMAGE_POSITION_PATIENT)?;
             // Relative vectors start at 0, absolute ones (axial only) at the
             // IPP z — the difference to the first entry covers both.
-            if let Some(gfov) = floats_at(obj, TAG_GRID_FRAME_OFFSET_VECTOR)
+            if let Some(gfov) = floats_at(obj, tags::GRID_FRAME_OFFSET_VECTOR)
                 && let (Some(first), Some(offset)) = (gfov.first(), gfov.get(frame as usize))
             {
                 let d = offset - first;
