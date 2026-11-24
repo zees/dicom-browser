@@ -590,6 +590,7 @@ impl DicomBackend for DicomwebBackend {
 pub(super) mod tests {
     use super::DicomwebBackend;
     use crate::config::DicomWebConfig;
+    use dicom_dictionary_std::tags;
 
     /// A backend pointed at an address nothing is listening on, so any HTTP
     /// request the probe made would be obvious: it would have to time out.
@@ -656,9 +657,9 @@ pub(super) mod tests {
                 &series.series_instance_uid,
                 &inst.sop_instance_uid,
                 &inst.sop_class_uid,
-                dicom_core::Tag(0x7FE0, 0x0010),
+                tags::PIXEL_DATA,
             )
             .unwrap();
-        assert!(header.get(dicom_core::Tag(0x7FE0, 0x0010)).is_none());
+        assert!(header.get(tags::PIXEL_DATA).is_none());
     }
 }

@@ -10,7 +10,7 @@ mod echo;
 mod pdu;
 
 use dicom_core::value::PrimitiveValue;
-use dicom_core::{DataElement, Tag, VR};
+use dicom_core::{DataElement, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use log::{debug, error, info};
@@ -452,30 +452,30 @@ fn instance_identifier(
     ];
     if is_rtstruct(modality) {
         elems.extend([
-            DataElement::new(Tag(0x3006, 0x0002), VR::LO, ""), // StructureSetLabel
-            DataElement::new(Tag(0x3006, 0x0004), VR::LO, ""), // StructureSetName
-            DataElement::new(Tag(0x3006, 0x0008), VR::DA, ""), // StructureSetDate
-            DataElement::new(Tag(0x3006, 0x0009), VR::TM, ""), // StructureSetTime
+            DataElement::new(tags::STRUCTURE_SET_LABEL, VR::LO, ""), // StructureSetLabel
+            DataElement::new(tags::STRUCTURE_SET_NAME, VR::LO, ""),  // StructureSetName
+            DataElement::new(tags::STRUCTURE_SET_DATE, VR::DA, ""),  // StructureSetDate
+            DataElement::new(tags::STRUCTURE_SET_TIME, VR::TM, ""),  // StructureSetTime
         ]);
     }
     if is_rtplan(modality) {
         elems.extend([
-            DataElement::new(Tag(0x300A, 0x0002), VR::SH, ""), // RTPlanLabel
-            DataElement::new(Tag(0x300A, 0x0003), VR::LO, ""), // RTPlanName
-            DataElement::new(Tag(0x300A, 0x0004), VR::ST, ""), // RTPlanDescription
-            DataElement::new(Tag(0x300A, 0x0006), VR::DA, ""), // RTPlanDate
-            DataElement::new(Tag(0x300A, 0x0007), VR::TM, ""), // RTPlanTime
-            DataElement::new(Tag(0x300A, 0x000A), VR::CS, ""), // PlanIntent
-            DataElement::new(Tag(0x3010, 0x0077), VR::LO, ""), // TreatmentSite
+            DataElement::new(tags::RT_PLAN_LABEL, VR::SH, ""), // RTPlanLabel
+            DataElement::new(tags::RT_PLAN_NAME, VR::LO, ""),  // RTPlanName
+            DataElement::new(tags::RT_PLAN_DESCRIPTION, VR::ST, ""), // RTPlanDescription
+            DataElement::new(tags::RT_PLAN_DATE, VR::DA, ""),  // RTPlanDate
+            DataElement::new(tags::RT_PLAN_TIME, VR::TM, ""),  // RTPlanTime
+            DataElement::new(tags::PLAN_INTENT, VR::CS, ""),   // PlanIntent
+            DataElement::new(tags::TREATMENT_SITE, VR::LO, ""), // TreatmentSite
         ]);
     }
     if is_rtdose(modality) {
         elems.extend([
             DataElement::new(tags::CONTENT_DATE, VR::DA, ""),
             DataElement::new(tags::CONTENT_TIME, VR::TM, ""),
-            DataElement::new(Tag(0x3004, 0x0004), VR::CS, ""), // DoseType
-            DataElement::new(Tag(0x3004, 0x0006), VR::LO, ""), // DoseComment
-            DataElement::new(Tag(0x3004, 0x000A), VR::CS, ""), // DoseSummationType
+            DataElement::new(tags::DOSE_TYPE, VR::CS, ""), // DoseType
+            DataElement::new(tags::DOSE_COMMENT, VR::LO, ""), // DoseComment
+            DataElement::new(tags::DOSE_SUMMATION_TYPE, VR::CS, ""), // DoseSummationType
         ]);
     }
     if is_image_modality(modality) {

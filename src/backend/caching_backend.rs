@@ -32,8 +32,7 @@ use super::{
 };
 use crate::dicomhelper::raw_bytes::{RawInstance, RawOrigin};
 use crate::instance_cache::{CachedEntry, EntryMeta, InstanceCache};
-
-const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
+use dicom_dictionary_std::tags;
 
 /// How many cached files are parsed at once when a batch has several hits.
 const HIT_POOL: usize = 4;
@@ -214,7 +213,7 @@ fn meta_of(item: &InstanceRef) -> EntryMeta {
 }
 
 fn sop_uid_of(obj: &DefaultDicomObject) -> String {
-    obj.element_opt(TAG_SOP_INSTANCE_UID)
+    obj.element_opt(tags::SOP_INSTANCE_UID)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok())

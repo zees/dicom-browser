@@ -474,6 +474,7 @@ mod tests {
     use super::is_encoding_refusal;
     use crate::backend::BackendError;
     use crate::backend::dicomweb::tests::unreachable_backend;
+    use dicom_dictionary_std::tags;
 
     /// The batch's fail-fast recognises a refusal by the hint text, so the two
     /// must not drift apart.
@@ -499,30 +500,24 @@ mod tests {
     use crate::backend::{DicomBackend, InstanceRef, TransferMeter};
     use crate::config::DicomWebConfig;
 
-    const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
-    const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
     const GRID_BYTES: usize = 8 * 1024 * 1024;
 
     /// A Part-10 RT Dose: a few header attributes, then a large grid.
     fn dose_part10(preamble: bool) -> Vec<u8> {
         let obj = InMemDicomObject::from_element_iter([
             DataElement::new(
-                Tag(0x0008, 0x0016),
+                tags::SOP_CLASS_UID,
                 VR::UI,
                 PrimitiveValue::from("1.2.840.10008.5.1.4.1.1.481.2"),
             ),
             DataElement::new(
-                TAG_SOP_INSTANCE_UID,
+                tags::SOP_INSTANCE_UID,
                 VR::UI,
                 PrimitiveValue::from("1.2.3.4"),
             ),
+            DataElement::new(tags::DOSE_TYPE, VR::CS, PrimitiveValue::from("PHYSICAL")),
             DataElement::new(
-                Tag(0x3004, 0x0004),
-                VR::CS,
-                PrimitiveValue::from("PHYSICAL"),
-            ),
-            DataElement::new(
-                TAG_PIXEL_DATA,
+                tags::PIXEL_DATA,
                 VR::OB,
                 PrimitiveValue::from(vec![7u8; GRID_BYTES]),
             ),
@@ -591,13 +586,16 @@ mod tests {
     fn header_only_read_stops_the_transfer_at_the_stop_tag() {
         let (obj, read) = retrieve(
             serve_once(dose_part10(true), "application/dicom"),
-            TAG_PIXEL_DATA,
+            tags::PIXEL_DATA,
         );
         assert_eq!(
-            obj.element(TAG_SOP_INSTANCE_UID).unwrap().to_str().unwrap(),
+            obj.element(tags::SOP_INSTANCE_UID)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "1.2.3.4"
         );
-        assert!(obj.element_opt(TAG_PIXEL_DATA).unwrap().is_none());
+        assert!(obj.element_opt(tags::PIXEL_DATA).unwrap().is_none());
         assert!(
             read < 256 * 1024,
             "read {read} bytes of a {GRID_BYTES}-byte grid"
@@ -610,7 +608,7 @@ mod tests {
             serve_once(dose_part10(true), "application/dicom"),
             Tag(0x7FE0, 0x0011),
         );
-        let grid = obj.element(TAG_PIXEL_DATA).unwrap().to_bytes().unwrap();
+        let grid = obj.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap();
         assert_eq!(grid.len(), GRID_BYTES);
         assert!(read as usize > GRID_BYTES);
     }
@@ -620,10 +618,13 @@ mod tests {
     fn preambleless_body_is_read_too() {
         let (obj, _) = retrieve(
             serve_once(dose_part10(false), "application/dicom"),
-            TAG_PIXEL_DATA,
+            tags::PIXEL_DATA,
         );
         assert_eq!(
-            obj.element(TAG_SOP_INSTANCE_UID).unwrap().to_str().unwrap(),
+            obj.element(tags::SOP_INSTANCE_UID)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "1.2.3.4"
         );
     }
@@ -643,7 +644,7 @@ mod tests {
             ),
             Tag(0x7FE0, 0x0011),
         );
-        let grid = obj.element(TAG_PIXEL_DATA).unwrap().to_bytes().unwrap();
+        let grid = obj.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap();
         assert_eq!(grid.len(), GRID_BYTES);
     }
 
@@ -672,7 +673,10 @@ mod tests {
             .get_instance_object_raw("1.2", "1.2.3", "1.2.3.4", "")
             .unwrap();
         assert_eq!(
-            obj.element(TAG_SOP_INSTANCE_UID).unwrap().to_str().unwrap(),
+            obj.element(tags::SOP_INSTANCE_UID)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "1.2.3.4"
         );
         raw
@@ -730,13 +734,16 @@ mod tests {
     fn multipart_with_a_part_length_is_streamed_and_cut() {
         let (obj, read) = retrieve(
             serve_once(gateway_multipart(dose_part10(true)), GATEWAY_TYPE),
-            TAG_PIXEL_DATA,
+            tags::PIXEL_DATA,
         );
         assert_eq!(
-            obj.element(TAG_SOP_INSTANCE_UID).unwrap().to_str().unwrap(),
+            obj.element(tags::SOP_INSTANCE_UID)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "1.2.3.4"
         );
-        assert!(obj.element_opt(TAG_PIXEL_DATA).unwrap().is_none());
+        assert!(obj.element_opt(tags::PIXEL_DATA).unwrap().is_none());
         assert!(
             read < 256 * 1024,
             "read {read} bytes of a {GRID_BYTES}-byte grid"
@@ -751,7 +758,7 @@ mod tests {
             serve_once(gateway_multipart(dose_part10(false)), GATEWAY_TYPE),
             Tag(0x7FE0, 0x0011),
         );
-        let grid = obj.element(TAG_PIXEL_DATA).unwrap().to_bytes().unwrap();
+        let grid = obj.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap();
         assert_eq!(grid.len(), GRID_BYTES);
     }
 

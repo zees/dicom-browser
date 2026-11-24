@@ -5,7 +5,6 @@ use rusqlite::params;
 use uuid::Uuid;
 
 use crate::dicomhelper::raw_bytes::{RawInstance, RawOrigin};
-use dicom_core::Tag;
 use dicom_object::DefaultDicomObject;
 
 use log::{debug, error, info, warn};
@@ -27,6 +26,7 @@ use crate::backend::{
 };
 use crate::dicomhelper::read::prim_str;
 use crate::dicomhelper::store_layout::{MAX_STORE_PATH_LEN, PathParts, relative_dirs};
+use dicom_dictionary_std::tags;
 
 /// The records matching `query`, grouped into patients carrying study-level
 /// data only — what `query_studies` returns, and what each partial carries.
@@ -513,15 +513,6 @@ impl DicomBackend for FilesystemBackend {
 // Store folder layout (plan-34)
 // ---------------------------------------------------------------------------
 
-const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
-const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
-const TAG_STUDY_DATE: Tag = Tag(0x0008, 0x0020);
-const TAG_STUDY_DESCRIPTION: Tag = Tag(0x0008, 0x1030);
-const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
-const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
-const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
-const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
-
 /// Owned counterpart of [`PathParts`], which borrows. Missing attributes come
 /// back empty and `relative_dirs` falls back to the UID (or `patient`), so a
 /// sparsely-populated object still gets a usable folder.
@@ -539,14 +530,14 @@ struct LayoutParts {
 impl LayoutParts {
     fn from_object(obj: &DefaultDicomObject) -> Self {
         Self {
-            patient_id: prim_str(obj, TAG_PATIENT_ID),
-            patient_name: prim_str(obj, TAG_PATIENT_NAME),
-            study_date: prim_str(obj, TAG_STUDY_DATE),
-            study_description: prim_str(obj, TAG_STUDY_DESCRIPTION),
-            study_uid: prim_str(obj, TAG_STUDY_INSTANCE_UID),
-            modality: prim_str(obj, TAG_MODALITY),
-            series_description: prim_str(obj, TAG_SERIES_DESCRIPTION),
-            series_uid: prim_str(obj, TAG_SERIES_INSTANCE_UID),
+            patient_id: prim_str(obj, tags::PATIENT_ID),
+            patient_name: prim_str(obj, tags::PATIENT_NAME),
+            study_date: prim_str(obj, tags::STUDY_DATE),
+            study_description: prim_str(obj, tags::STUDY_DESCRIPTION),
+            study_uid: prim_str(obj, tags::STUDY_INSTANCE_UID),
+            modality: prim_str(obj, tags::MODALITY),
+            series_description: prim_str(obj, tags::SERIES_DESCRIPTION),
+            series_uid: prim_str(obj, tags::SERIES_INSTANCE_UID),
         }
     }
 

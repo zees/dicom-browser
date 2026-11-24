@@ -27,7 +27,7 @@ use crate::backend::{
     CMovePushCapable, CMovePushProgress, CMovePushScope, DicomBackend, InstanceRef, RetrieveOutcome,
 };
 use crate::config::RetrieveMode;
-use dicom_core::{DataElement, Tag, VR};
+use dicom_core::{DataElement, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use dicom_ul::association::server::{ServerAssociation, ServerAssociationOptions};
@@ -955,7 +955,7 @@ fn handle_cmove_scp_connection(
                     continue 'conn;
                 }
 
-                let move_orig_msg_id = get_u16(&cmd_obj, Tag(0x0000, 0x1031));
+                let move_orig_msg_id = get_u16(&cmd_obj, tags::MOVE_ORIGINATOR_MESSAGE_ID);
                 let sop_class = get_str(&cmd_obj, tags::AFFECTED_SOP_CLASS_UID);
                 let sop_instance = get_str(&cmd_obj, tags::AFFECTED_SOP_INSTANCE_UID);
                 let store_msg_id = get_u16(&cmd_obj, tags::MESSAGE_ID);

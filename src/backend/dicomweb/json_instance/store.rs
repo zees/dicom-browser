@@ -8,10 +8,9 @@ use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use serde_json::Value;
 
 use super::{
-    EXPLICIT_VR_BIG_ENDIAN, ElementPath, OCTET_STREAM, STOW_INLINE_LIMIT,
-    TAG_DOUBLE_FLOAT_PIXEL_DATA, TAG_FLOAT_PIXEL_DATA, TAG_NUMBER_OF_FRAMES, TAG_PIXEL_DATA,
-    media_type_for_ts,
+    EXPLICIT_VR_BIG_ENDIAN, ElementPath, OCTET_STREAM, STOW_INLINE_LIMIT, media_type_for_ts,
 };
+use dicom_dictionary_std::tags;
 
 /// A value taken out of the data set to travel as bulk data.
 enum StowBulk<'a> {
@@ -51,7 +50,7 @@ pub(in super::super) fn encode_stow_json(obj: &DefaultDicomObject) -> Result<Sto
 
     let mut bulk: Vec<(ElementPath, StowBulk<'_>)> = Vec::new();
     let nframes = obj
-        .get(TAG_NUMBER_OF_FRAMES)
+        .get(tags::NUMBER_OF_FRAMES)
         .and_then(|e| e.to_int::<u32>().ok())
         .unwrap_or(1)
         .max(1);
@@ -188,7 +187,7 @@ fn strip_bulk<'a>(
                 let pixel = parent.is_none()
                     && matches!(
                         tag,
-                        TAG_PIXEL_DATA | TAG_FLOAT_PIXEL_DATA | TAG_DOUBLE_FLOAT_PIXEL_DATA
+                        tags::PIXEL_DATA | tags::FLOAT_PIXEL_DATA | tags::DOUBLE_FLOAT_PIXEL_DATA
                     );
                 // `to_bytes` is the in-memory (native) byte order; every
                 // platform this builds for is little endian, as DICOM JSON
