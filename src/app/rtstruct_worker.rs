@@ -1565,6 +1565,68 @@ mod tests {
         )
     }
 
+    /// Plan-77 phase 4: pinned before `parse_referenced_images` moves to
+    /// `dicomhelper::rt`.
+    #[test]
+    fn referenced_images_are_read_in_order_each_once_with_their_study_and_series() {
+        let image = |sop: &str| {
+            InMemDicomObject::from_element_iter([
+                elem(tags::REFERENCED_SOP_CLASS_UID, VR::UI, CT_CLASS),
+                elem(tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, sop),
+            ])
+        };
+        let series = |uid: &str, sops: &[&str]| {
+            InMemDicomObject::from_element_iter([
+                elem(tags::SERIES_INSTANCE_UID, VR::UI, uid),
+                sq(
+                    tags::CONTOUR_IMAGE_SEQUENCE,
+                    sops.iter().map(|s| image(s)).collect(),
+                ),
+            ])
+        };
+        let study = InMemDicomObject::from_element_iter([
+            elem(tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, STUDY),
+            sq(
+                tags::RT_REFERENCED_SERIES_SEQUENCE,
+                vec![
+                    series(CT_SERIES, &["ct.2", "ct.1", "ct.2"]),
+                    series("other", &["x.1", ""]),
+                ],
+            ),
+        ]);
+        let frame = InMemDicomObject::from_element_iter([sq(
+            tags::RT_REFERENCED_STUDY_SEQUENCE,
+            vec![study],
+        )]);
+        let obj = InMemDicomObject::from_element_iter([sq(
+            tags::REFERENCED_FRAME_OF_REFERENCE_SEQUENCE,
+            vec![frame],
+        )]);
+
+        let refs = parse_referenced_images(&obj);
+        let got: Vec<(&str, &str, &str, &str)> = refs
+            .iter()
+            .map(|r| {
+                (
+                    r.study_instance_uid.as_str(),
+                    r.series_instance_uid.as_str(),
+                    r.sop_instance_uid.as_str(),
+                    r.sop_class_uid.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (STUDY, CT_SERIES, "ct.2", CT_CLASS),
+                (STUDY, CT_SERIES, "ct.1", CT_CLASS),
+                (STUDY, "other", "x.1", CT_CLASS),
+            ],
+            "sequence order, duplicates and empty UIDs dropped"
+        );
+        assert!(parse_referenced_images(&InMemDicomObject::new_empty()).is_empty());
+    }
+
     fn with_meta(obj: InMemDicomObject, class: &str, sop: &str) -> DefaultDicomObject {
         let meta = dicom_object::FileMetaTableBuilder::new()
             .media_storage_sop_class_uid(class)
