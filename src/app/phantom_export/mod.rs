@@ -2375,10 +2375,10 @@ mod tests {
         );
 
         // The plan: no beams, one Dose Reference per PTV with its dose.
-        let parsed = super::super::rtplan_worker::parse_rtplan(&plan).expect("a plan");
+        let parsed = crate::dicomhelper::rt::plan::parse_rtplan(&plan).expect("a plan");
         assert!(parsed.beams.is_empty());
         let overview =
-            super::super::rtplan_worker::parse_dose_reference_overview(&plan).expect("references");
+            crate::dicomhelper::rt::plan::parse_dose_reference_overview(&plan).expect("references");
         assert_eq!(overview.plan_label, rtplan::PLAN_LABEL);
         let refs: Vec<(i32, Option<i32>, Option<f32>)> = overview
             .references

@@ -160,7 +160,7 @@ pub(super) fn run(mut p: PreviewPass) {
             Fetch::Done(obj) => {
                 match &job {
                     Job::Plan(plan) => {
-                        let detail = crate::app::rtplan_worker::plan_detail(&obj);
+                        let detail = crate::dicomhelper::rt::plan::plan_detail(&obj);
                         details = collect_detail(
                             &mut p,
                             &plan.sop_uid,

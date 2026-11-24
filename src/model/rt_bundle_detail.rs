@@ -4,7 +4,7 @@
 //! Display summaries, not the viewers' full types: the tree never needs a
 //! control point or a contour, and these are serialised into the RT bundle
 //! cache (`rt_detail`). The builders live next to the parsers they wrap —
-//! `app::rtplan_worker::plan_detail` and `app::rtstruct_worker::struct_detail`
+//! `dicomhelper::rt::plan::plan_detail` and `app::rtstruct_worker::struct_detail`
 //! — so the tree reads the same attributes the viewers do.
 //!
 //! Collected by the RT bundle sweep wherever it holds the full object anyway,

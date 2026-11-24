@@ -939,7 +939,8 @@ fn retrieve(
                     let info = extract::plan_info(out.item, &obj);
                     // `TAG_STOP_RTPLAN` already reads past the dose references,
                     // fraction groups and beams: the tree's detail is free.
-                    let detail = RtObjectDetail::Plan(crate::app::rtplan_worker::plan_detail(&obj));
+                    let detail =
+                        RtObjectDetail::Plan(crate::dicomhelper::rt::plan::plan_detail(&obj));
                     keep_detail(
                         &mut details,
                         &mut work.details,
