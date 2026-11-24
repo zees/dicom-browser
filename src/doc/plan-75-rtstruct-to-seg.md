@@ -270,6 +270,39 @@ clinical file (checks only success and a sane report).
 - Store to DIMSE / DICOMweb / filesystem: the SEG appears as a new series in
   the same study.
 
+## 6a. Implementation notes (phases 1–3)
+
+Done: writer split (`phantom_export/seg.rs`: `write_binary_seg` + phantom
+adapter, golden SHA-256 test), `app/rtstruct_to_seg/` and `src/cli.rs`. Phase 4
+(GUI action) is not started. Where the code departs from the text above:
+
+- **Fallback codes (§2.6 step 4):** CID 7165 has no "Region of interest"
+  concept, so the fallback is *Tissue* / *Tissue* (SCT 85756007), the generic
+  pair the phantom and common SEG tools use. Targets (§2.6 step 3, open point
+  resolved): category DCM 130041 *RT Target*, type SCT 228791009 / 228792002 /
+  228793007 (GTV / CTV / PTV, CID 9534).
+- **TG-263 lookup:** by name against the anatomy ROIs of a built head phantom
+  (`OnceLock`), not by key; targets are left to the interpreted type.
+- **Unreferenced contours:** `parse_rtstruct` drops contours without a Contour
+  Image Sequence. The conversion uses `parse_rtstruct_keeping_unreferenced` so
+  §2.4 rule 2 can place them. The parser also drops one-point contours; the
+  conversion counts them from the raw ROI Contour Sequence as `point`.
+- **Series selection:** the RT Referenced Series Sequence counts even when it
+  lists no images. An RTSTRUCT that references nothing works when exactly one
+  series is given.
+- **`crossing_parity`** is not reused. The scanline in `raster.rs` uses the
+  same half-open parity rule and is tested pixel for pixel against
+  `phantom::contour::inside`.
+- **Windows console:** `AttachConsole` is declared via `extern "system"` like
+  `single_instance.rs` (no `windows-sys` dependency), and it is called only when
+  stderr has no handle (not redirected).
+- **Content Description** (LO, 64 chars) names the RTSTRUCT UID and tolerance
+  when they fit. The full note (UID, label, tolerance, any FoR override) is in
+  Image Comments.
+- **Missing instances:** the SEG grid lists only the instances that are present,
+  so Dimension Index Values count present slices.
+  `SpacingBetweenSlices` is written only for a uniform stack.
+
 ## 7. Open points
 
 - Gateway side: its pipelines deliberately can't start programs, so calling
