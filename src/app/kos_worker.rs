@@ -50,12 +50,10 @@ use super::for_graph::{ForGraph, RegItem, parse_registration_items};
 use super::kos_refs::extract_references;
 use super::reg_worker::build_series_volume;
 use super::rtstruct_worker::{ReferenceOrigin, decode_reference_images, materialize_structures};
-use super::seg_worker::{
-    is_image_sop_class, load_source_volume, materialize_segments_placed, parse_seg_instance,
-    synthesize_empty_volume,
-};
+use super::seg_worker::{load_source_volume, materialize_segments_placed, synthesize_empty_volume};
 use super::types::{BaseImageSetMsg, TaskResult};
 use crate::dicomhelper::read::prim_str;
+use crate::dicomhelper::rt::seg::{is_image_sop_class, parse_seg_instance};
 use crate::dicomhelper::rt::structure_set::{ReferencedImage, parse_rtstruct};
 use dicom_dictionary_std::tags;
 
@@ -274,7 +272,7 @@ fn load(
     dose_refs.extend(route_parametric_maps(backend, &pm_refs, study_uid));
 
     // ── 4. Fetch & parse the SEG / RTSTRUCT / REG objects up-front ─────────
-    let seg_parsed: Vec<super::seg_worker::ParsedSegInstance> =
+    let seg_parsed: Vec<crate::dicomhelper::rt::seg::ParsedSegInstance> =
         fetch_objects(backend, &seg_refs, study_uid, None)
             .into_iter()
             .filter_map(|obj| match parse_seg_instance(&obj) {
@@ -617,7 +615,7 @@ fn build_background(
     kos_origin: &ReferenceOrigin,
     images: &[ReferencedImage],
     struct_parsed: &[crate::dicomhelper::rt::structure_set::ParsedRtStruct],
-    seg_parsed: &[super::seg_worker::ParsedSegInstance],
+    seg_parsed: &[crate::dicomhelper::rt::seg::ParsedSegInstance],
     dose_refs: &[DoseRef],
     tab_id: TabId,
     tx: &mpsc::Sender<TaskResult>,
@@ -835,7 +833,7 @@ fn group_images_by_series(images: &[ReferencedImage]) -> Vec<ImageGroup> {
 fn choose_reference_group(
     groups: &[ImageGroup],
     struct_parsed: &[crate::dicomhelper::rt::structure_set::ParsedRtStruct],
-    seg_parsed: &[super::seg_worker::ParsedSegInstance],
+    seg_parsed: &[crate::dicomhelper::rt::seg::ParsedSegInstance],
 ) -> Option<usize> {
     if groups.is_empty() {
         return None;

@@ -1352,7 +1352,7 @@ mod tests {
         let ct = CtSeries::new(&out.hu, &header, &recipe);
         let seg = reread(&seg::build(&header, &ct, &masks, &out.structures).object);
 
-        let parsed = super::super::seg_worker::parse_seg_instance(&seg).unwrap();
+        let parsed = crate::dicomhelper::rt::seg::parse_seg_instance(&seg).unwrap();
         assert_eq!(parsed.source_series_uids[0].series_uid, header.uids.series);
         let segments = super::super::seg_worker::materialize_segments(
             parsed.segments,
@@ -2259,7 +2259,7 @@ mod tests {
                 "706342009"
             );
         }
-        let parsed = super::super::seg_worker::parse_seg_instance(&seg).unwrap();
+        let parsed = crate::dicomhelper::rt::seg::parse_seg_instance(&seg).unwrap();
         let segments = super::super::seg_worker::materialize_segments(
             parsed.segments,
             [0.0; 3],

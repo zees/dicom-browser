@@ -233,7 +233,8 @@ fn the_written_seg_reads_back_with_the_reported_voxels() {
     let export = phantom_export(&settings(), coarse);
     let conv = convert_export(&export);
     let parsed =
-        crate::app::seg_worker::parse_seg_instance(&reread(&conv.instances[0].object)).unwrap();
+        crate::dicomhelper::rt::seg::parse_seg_instance(&reread(&conv.instances[0].object))
+            .unwrap();
     let segments = crate::app::seg_worker::materialize_segments(
         parsed.segments,
         [0.0; 3],
@@ -593,7 +594,7 @@ fn split_writes_one_instance_per_roi_in_one_series() {
     // The split frames hold the same pixels as the combined SEG's.
     let one = convert(&sample(), &grid(), 0, &Options::default()).unwrap();
     let parse = |o: &DefaultDicomObject| {
-        crate::app::seg_worker::parse_seg_instance(&reread(o))
+        crate::dicomhelper::rt::seg::parse_seg_instance(&reread(o))
             .unwrap()
             .segments
             .len()
