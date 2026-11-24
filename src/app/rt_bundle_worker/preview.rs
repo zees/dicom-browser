@@ -27,6 +27,7 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder};
 use log::debug;
 
+use crate::dicomhelper::read::int_at;
 use crate::model::{DoseColorStop, default_dose_stops};
 
 /// Longest edge of a rendered preview. Matches the card's box so a preview is
@@ -209,10 +210,10 @@ pub fn render_dose_preview(
     obj: &DefaultDicomObject,
     outlines: Option<&StructOutlines>,
 ) -> Result<RenderedPreview, String> {
-    let rows = int_at(obj, TAG_ROWS).ok_or("missing Rows")?;
-    let cols = int_at(obj, TAG_COLS).ok_or("missing Columns")?;
-    let nframes = int_at(obj, TAG_NUMBER_OF_FRAMES).unwrap_or(1).max(1);
-    let bits = int_at(obj, TAG_BITS_ALLOCATED).unwrap_or(32);
+    let rows = u32_at(obj, TAG_ROWS).ok_or("missing Rows")?;
+    let cols = u32_at(obj, TAG_COLS).ok_or("missing Columns")?;
+    let nframes = u32_at(obj, TAG_NUMBER_OF_FRAMES).unwrap_or(1).max(1);
+    let bits = u32_at(obj, TAG_BITS_ALLOCATED).unwrap_or(32);
     if rows == 0 || cols == 0 {
         return Err("dose grid has a zero dimension".to_owned());
     }
@@ -603,14 +604,15 @@ fn encode(rgba: Vec<u8>, w: u32, h: u32) -> Result<RenderedPreview, String> {
 // Small header readers
 // ---------------------------------------------------------------------------
 
-fn int_at(obj: &DefaultDicomObject, tag: Tag) -> Option<u32> {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_int::<u32>().ok())
+/// A non-negative header count (Rows, Columns, …).
+fn u32_at(obj: &DefaultDicomObject, tag: Tag) -> Option<u32> {
+    int_at(obj, tag).and_then(|v| u32::try_from(v).ok())
 }
 
-fn floats_at(obj: &DefaultDicomObject, tag: Tag) -> Vec<f32> {
+/// Every DS value that parses, with the bad ones *skipped* — unlike
+/// `dicomhelper::read::floats_at`, which fails the whole list. A skipped
+/// value shifts the ones after it; kept as it was (plan-77 §7, phase 4).
+fn ds_values_skipping_bad(obj: &DefaultDicomObject, tag: Tag) -> Vec<f32> {
     obj.element_opt(tag)
         .ok()
         .flatten()
@@ -624,7 +626,7 @@ fn floats_at(obj: &DefaultDicomObject, tag: Tag) -> Vec<f32> {
 }
 
 fn pixel_spacing(obj: &DefaultDicomObject) -> (f32, f32) {
-    let v = floats_at(obj, TAG_PIXEL_SPACING);
+    let v = ds_values_skipping_bad(obj, TAG_PIXEL_SPACING);
     match (v.first(), v.get(1)) {
         (Some(&r), Some(&c)) if r > 0.0 && c > 0.0 => (r, c),
         _ => (1.0, 1.0),
@@ -632,7 +634,7 @@ fn pixel_spacing(obj: &DefaultDicomObject) -> (f32, f32) {
 }
 
 fn orientation(obj: &DefaultDicomObject) -> [f32; 6] {
-    let v = floats_at(obj, TAG_IMAGE_ORIENTATION);
+    let v = ds_values_skipping_bad(obj, TAG_IMAGE_ORIENTATION);
     if v.len() >= 6 {
         [v[0], v[1], v[2], v[3], v[4], v[5]]
     } else {
@@ -641,7 +643,7 @@ fn orientation(obj: &DefaultDicomObject) -> [f32; 6] {
 }
 
 fn position(obj: &DefaultDicomObject) -> [f32; 3] {
-    let v = floats_at(obj, TAG_IMAGE_POSITION);
+    let v = ds_values_skipping_bad(obj, TAG_IMAGE_POSITION);
     if v.len() >= 3 {
         [v[0], v[1], v[2]]
     } else {
@@ -650,7 +652,7 @@ fn position(obj: &DefaultDicomObject) -> [f32; 3] {
 }
 
 fn frame_offsets(obj: &DefaultDicomObject) -> Vec<f32> {
-    floats_at(obj, TAG_GRID_FRAME_OFFSET_VEC)
+    ds_values_skipping_bad(obj, TAG_GRID_FRAME_OFFSET_VEC)
 }
 
 #[cfg(test)]

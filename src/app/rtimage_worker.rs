@@ -19,6 +19,7 @@ use crate::backend::DicomBackend;
 use crate::model::{BundleRtImage, RawFrame, RtImage2d, RtImagePlane};
 
 use super::types::TaskResult;
+use crate::dicomhelper::read::{float_at, prim_str};
 
 const TAG_RT_IMAGE_LABEL: Tag = Tag(0x3002, 0x0002);
 const TAG_RT_IMAGE_PLANE: Tag = Tag(0x3002, 0x000C);
@@ -112,15 +113,6 @@ pub(super) fn load_rt_images(
     });
 }
 
-fn float_at(obj: &DefaultDicomObject, tag: Tag) -> Option<f32> {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_float64().ok())
-        .map(|v| v as f32)
-        .filter(|v| v.is_finite())
-}
-
 fn pair_at(obj: &DefaultDicomObject, tag: Tag) -> Option<[f32; 2]> {
     let values: Vec<f32> = obj
         .element_opt(tag)
@@ -135,12 +127,9 @@ fn pair_at(obj: &DefaultDicomObject, tag: Tag) -> Option<[f32; 2]> {
     (values.len() >= 2).then(|| [values[0], values[1]])
 }
 
-fn str_at(obj: &DefaultDicomObject, tag: Tag) -> String {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
-        .unwrap_or_default()
+/// A float read as the geometry wants it: `f32`, and only when finite.
+fn finite_f32(v: Option<f64>) -> Option<f32> {
+    v.map(|v| v as f32).filter(|v| v.is_finite())
 }
 
 /// Frame 1 and the geometry of one RT Image object.
@@ -174,7 +163,7 @@ fn rt_image_from_object(sop_uid: &str, obj: &DefaultDicomObject) -> Result<RtIma
         ),
     };
 
-    let plane = match str_at(obj, TAG_RT_IMAGE_PLANE)
+    let plane = match prim_str(obj, TAG_RT_IMAGE_PLANE)
         .to_ascii_uppercase()
         .as_str()
     {
@@ -198,18 +187,18 @@ fn rt_image_from_object(sop_uid: &str, obj: &DefaultDicomObject) -> Result<RtIma
 
     Ok(RtImage2d {
         sop_uid: sop_uid.to_owned(),
-        label: str_at(obj, TAG_RT_IMAGE_LABEL),
+        label: prim_str(obj, TAG_RT_IMAGE_LABEL),
         rows,
         cols,
         pixels,
-        gantry_angle_deg: float_at(obj, TAG_GANTRY_ANGLE),
-        patient_support_angle_deg: float_at(obj, TAG_PATIENT_SUPPORT_ANGLE),
+        gantry_angle_deg: finite_f32(float_at(obj, TAG_GANTRY_ANGLE)),
+        patient_support_angle_deg: finite_f32(float_at(obj, TAG_PATIENT_SUPPORT_ANGLE)),
         plane,
         position_mm: pair_at(obj, TAG_RT_IMAGE_POSITION),
         pixel_spacing_mm: pair_at(obj, TAG_IMAGE_PLANE_PIXEL_SPACING),
-        sid_mm: float_at(obj, TAG_RT_IMAGE_SID),
-        sad_mm: float_at(obj, TAG_RADIATION_MACHINE_SAD),
-        receptor_angle_deg: float_at(obj, TAG_RECEPTOR_ANGLE).unwrap_or(0.0),
+        sid_mm: finite_f32(float_at(obj, TAG_RT_IMAGE_SID)),
+        sad_mm: finite_f32(float_at(obj, TAG_RADIATION_MACHINE_SAD)),
+        receptor_angle_deg: finite_f32(float_at(obj, TAG_RECEPTOR_ANGLE)).unwrap_or(0.0),
         window,
         invert: monochrome1 ^ negative_sign,
     })

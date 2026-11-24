@@ -18,6 +18,7 @@ use dicom_core::{PrimitiveValue, Tag, value::Value as DicomValue};
 use dicom_object::mem::InMemDicomObject;
 use log::warn;
 
+use crate::dicomhelper::read::{prim_str, sequence_items};
 use crate::model::matrix4::{Mat4, identity4, invert_4x4, is_identity};
 use crate::model::{DeformableInfo, DeformableMapping, DeformationField, DeformationGrid};
 
@@ -365,13 +366,6 @@ fn codes(item: &InMemDicomObject) -> Vec<(String, String)> {
         .collect()
 }
 
-fn sequence_items(item: &InMemDicomObject, tag: Tag) -> &[InMemDicomObject] {
-    match item.element(tag).map(|e| e.value()) {
-        Ok(DicomValue::Sequence(seq)) => seq.items(),
-        _ => &[],
-    }
-}
-
 fn prim(item: &InMemDicomObject, tag: Tag) -> Option<&PrimitiveValue> {
     match item.element(tag).ok()?.value() {
         DicomValue::Primitive(pv) => Some(pv),
@@ -397,12 +391,6 @@ fn numbers(item: &InMemDicomObject, tag: Tag) -> Option<Vec<f64>> {
             .collect(),
     };
     (!v.is_empty()).then_some(v)
-}
-
-fn prim_str(item: &InMemDicomObject, tag: Tag) -> String {
-    prim(item, tag)
-        .map(|pv| pv.to_str().trim().to_owned())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

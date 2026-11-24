@@ -17,6 +17,7 @@ use crate::model::{
 use super::object_download::{DownloadReport, retrieve_reporting};
 use super::series_worker::decode_instance;
 use super::types::TaskResult;
+use crate::dicomhelper::read::prim_str;
 
 /// Advance the retrieve counter and publish it. Every reference — retrieved,
 /// unresolvable or undecodable — bumps it exactly once, so the readout stays
@@ -1359,16 +1360,6 @@ fn parse_roi_color(roi_item: &InMemDicomObject) -> Option<Color32> {
     } else {
         None
     }
-}
-
-fn prim_str(item: &InMemDicomObject, tag: Tag) -> String {
-    item.element(tag)
-        .ok()
-        .and_then(|e| match e.value() {
-            DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
-            _ => None,
-        })
-        .unwrap_or_default()
 }
 
 fn first_gray_image_position(frames: &[crate::model::RawFrame]) -> Option<[f32; 3]> {

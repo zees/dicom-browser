@@ -6,6 +6,7 @@
 //! renderer's job (`model::pdf_doc`), and the system viewer's for anything the
 //! preview cannot show.
 
+use crate::dicomhelper::read::str_at;
 use dicom_core::Tag;
 use dicom_core::value::Value;
 use dicom_object::InMemDicomObject;
@@ -52,8 +53,8 @@ pub fn is_encapsulated_pdf(sop_class_uid: &str, mime: Option<&str>) -> bool {
 
 /// [`is_encapsulated_pdf`] on a whole object.
 pub fn object_is_encapsulated_pdf(obj: &InMemDicomObject) -> bool {
-    let sop_class = prim_str(obj, TAG_SOP_CLASS_UID).unwrap_or_default();
-    is_encapsulated_pdf(&sop_class, prim_str(obj, TAG_MIME_TYPE).as_deref())
+    let sop_class = str_at(obj, TAG_SOP_CLASS_UID).unwrap_or_default();
+    is_encapsulated_pdf(&sop_class, str_at(obj, TAG_MIME_TYPE).as_deref())
 }
 
 /// Take the PDF out of an Encapsulated PDF instance (plan-63 §2).
@@ -65,7 +66,7 @@ pub fn object_is_encapsulated_pdf(obj: &InMemDicomObject) -> bool {
 pub fn extract_pdf(obj: &InMemDicomObject) -> Result<EncapsulatedPdf, String> {
     let mut warnings = Vec::new();
 
-    match prim_str(obj, TAG_MIME_TYPE) {
+    match str_at(obj, TAG_MIME_TYPE) {
         Some(m) if m.eq_ignore_ascii_case(PDF_MIME) => {}
         Some(m) => {
             warn!("[PDF] MIME type of encapsulated document is '{m}', not {PDF_MIME}");
@@ -94,7 +95,7 @@ pub fn extract_pdf(obj: &InMemDicomObject) -> Result<EncapsulatedPdf, String> {
     }
 
     let length =
-        prim_str(obj, TAG_ENCAPSULATED_DOCUMENT_LENGTH).and_then(|s| s.parse::<usize>().ok());
+        str_at(obj, TAG_ENCAPSULATED_DOCUMENT_LENGTH).and_then(|s| s.parse::<usize>().ok());
     match length {
         Some(n) if n > 0 && n <= bytes.len() => bytes.truncate(n),
         Some(n) => {
@@ -119,7 +120,7 @@ pub fn extract_pdf(obj: &InMemDicomObject) -> Result<EncapsulatedPdf, String> {
         warnings.push("The document has no %PDF- header.".to_owned());
     }
 
-    let title = prim_str(obj, TAG_DOCUMENT_TITLE).unwrap_or_else(|| {
+    let title = str_at(obj, TAG_DOCUMENT_TITLE).unwrap_or_else(|| {
         debug!("[PDF] no DocumentTitle");
         String::new()
     });
@@ -127,14 +128,13 @@ pub fn extract_pdf(obj: &InMemDicomObject) -> Result<EncapsulatedPdf, String> {
         .get(TAG_CONCEPT_NAME_CODE_SEQUENCE)
         .and_then(|e| e.items())
         .and_then(|items| items.first())
-        .and_then(|item| prim_str(item, TAG_CODE_MEANING));
-    let burned_in_annotation = prim_str(obj, TAG_BURNED_IN_ANNOTATION).and_then(|s| {
-        match s.to_ascii_uppercase().as_str() {
+        .and_then(|item| str_at(item, TAG_CODE_MEANING));
+    let burned_in_annotation =
+        str_at(obj, TAG_BURNED_IN_ANNOTATION).and_then(|s| match s.to_ascii_uppercase().as_str() {
             "YES" => Some(true),
             "NO" => Some(false),
             _ => None,
-        }
-    });
+        });
 
     Ok(EncapsulatedPdf {
         bytes: std::sync::Arc::new(bytes),
@@ -232,12 +232,6 @@ fn strip_pad(bytes: &mut Vec<u8>) {
 fn has_pdf_header(bytes: &[u8]) -> bool {
     let window = &bytes[..bytes.len().min(HEADER_WINDOW)];
     window.windows(5).any(|w| w == b"%PDF-")
-}
-
-fn prim_str(obj: &InMemDicomObject, tag: Tag) -> Option<String> {
-    let s = obj.get(tag)?.value().to_str().ok()?;
-    let s = s.trim_end_matches('\0').trim();
-    (!s.is_empty()).then(|| s.to_owned())
 }
 
 #[cfg(test)]

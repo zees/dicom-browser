@@ -18,6 +18,7 @@ use crate::model::{
 };
 
 use super::types::TaskResult;
+use crate::dicomhelper::read::prim_str;
 
 const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
 const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
@@ -1603,15 +1604,6 @@ fn attach_patient_positions(obj: &DefaultDicomObject, beams: &mut [RtPlanBeam]) 
             ),
         }
     }
-}
-
-fn prim_str(obj: &InMemDicomObject, tag: Tag) -> String {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_str().ok())
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
 }
 
 fn item_str(obj: &InMemDicomObject, tag: Tag) -> String {

@@ -24,6 +24,7 @@ use std::collections::{HashMap, VecDeque};
 use dicom_core::{Tag, value::Value as DicomValue};
 use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
 
+use crate::dicomhelper::read::prim_str;
 use crate::model::matrix4::{identity4, invert_4x4, mat_mul};
 
 // ── DICOM tags ────────────────────────────────────────────────────────────────
@@ -214,16 +215,6 @@ fn seq_items(item: &InMemDicomObject, tag: Tag) -> Option<&[InMemDicomObject]> {
         DicomValue::Sequence(seq) => Some(seq.items()),
         _ => None,
     }
-}
-
-fn prim_str(item: &InMemDicomObject, tag: Tag) -> String {
-    item.element(tag)
-        .ok()
-        .and_then(|e| match e.value() {
-            DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
-            _ => None,
-        })
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

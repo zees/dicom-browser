@@ -37,6 +37,7 @@ use super::{
     RetrieveOutcome, SendRsCapable, Series, StoreItem, StoreOutcome, StoreShardError, StudyQuery,
     StudyQueryObserver,
 };
+use crate::dicomhelper::read::prim_str;
 
 const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
 const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
@@ -629,15 +630,6 @@ pub fn build_recording_backend(connection: crate::config::Connection) -> Recorde
         edit: built.edit,
         record,
     }
-}
-
-fn prim_str(obj: &DefaultDicomObject, tag: Tag) -> String {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_str().ok())
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

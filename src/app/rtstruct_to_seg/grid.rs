@@ -4,6 +4,7 @@
 use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
 
+use crate::dicomhelper::read::{int_at, prim_str};
 use crate::model::RawFrame;
 
 const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
@@ -42,28 +43,12 @@ pub(crate) struct ImageHeader {
     pub object: InMemDicomObject,
 }
 
-fn prim_str(obj: &InMemDicomObject, tag: Tag) -> String {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_str().ok())
-        .map(|s| s.trim().trim_end_matches('\0').to_owned())
-        .unwrap_or_default()
-}
-
 fn floats(obj: &InMemDicomObject, tag: Tag) -> Vec<f64> {
     obj.element_opt(tag)
         .ok()
         .flatten()
         .and_then(|e| e.to_multi_float64().ok())
         .unwrap_or_default()
-}
-
-fn int_at(obj: &InMemDicomObject, tag: Tag) -> Option<i64> {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_int::<i64>().ok())
 }
 
 impl ImageHeader {

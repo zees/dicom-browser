@@ -20,6 +20,7 @@ use dicom_object::InMemDicomObject;
 
 use crate::app::dose_worker::{DosePmRole, dose_pm_role, pm_geometry, rwvm};
 use crate::backend::InstanceRef;
+use crate::dicomhelper::read::prim_str;
 use crate::model::{DoseEncoding, DoseGrid, KosInfo, RtDoseInfo, RtPlanInfo, RtStructInfo};
 use crate::rt_bundle_cache::RtKind;
 
@@ -281,16 +282,6 @@ fn covers(template: &InMemDicomObject, answer: &InMemDicomObject) -> bool {
 // ---------------------------------------------------------------------------
 // DICOM primitive helpers
 // ---------------------------------------------------------------------------
-
-fn prim_str(obj: &InMemDicomObject, tag: Tag) -> String {
-    obj.element(tag)
-        .ok()
-        .and_then(|e| match e.value() {
-            DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
-            _ => None,
-        })
-        .unwrap_or_default()
-}
 
 fn seq_items(obj: &InMemDicomObject, tag: Tag) -> Option<&[InMemDicomObject]> {
     match obj.element(tag).ok()?.value() {

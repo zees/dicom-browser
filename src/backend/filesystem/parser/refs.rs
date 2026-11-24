@@ -2,6 +2,7 @@ use dicom_core::Tag;
 use dicom_core::value::Value as DicomValue;
 
 use super::record::RefTuple;
+use crate::dicomhelper::read::prim_str;
 
 // ---------------------------------------------------------------------------
 // DICOM tag constants (reference sequences)
@@ -100,16 +101,6 @@ pub(super) fn extract_common_instance_refs(
     use std::collections::HashSet;
     let mut seen: HashSet<String> = HashSet::new();
     let mut result: Vec<RefTuple> = Vec::new();
-
-    fn prim_str(item: &dicom_object::mem::InMemDicomObject, tag: Tag) -> String {
-        item.element(tag)
-            .ok()
-            .and_then(|e| match e.value() {
-                DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
-                _ => None,
-            })
-            .unwrap_or_default()
-    }
 
     // 1. StudiesContainingOtherReferencedInstancesSequence (0008,1200)
     if let Ok(studies_elem) = obj.element(TAG_STUDIES_OTHER_REF_SEQ)
@@ -274,16 +265,6 @@ pub(super) fn extract_plan_overview_refs(obj: &dicom_object::DefaultDicomObject)
     let mut seen: HashSet<String> = HashSet::new();
     let mut result: Vec<RefTuple> = Vec::new();
 
-    fn prim_str(item: &dicom_object::mem::InMemDicomObject, tag: Tag) -> String {
-        item.element(tag)
-            .ok()
-            .and_then(|e| match e.value() {
-                DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
-                _ => None,
-            })
-            .unwrap_or_default()
-    }
-
     let Ok(po_elem) = obj.element(TAG_PLAN_OVERVIEW_SEQ) else {
         return result;
     };
@@ -424,16 +405,6 @@ pub(super) fn extract_sr_content_refs(obj: &dicom_object::DefaultDicomObject) ->
     use std::collections::HashSet;
     let mut seen: HashSet<String> = HashSet::new();
     let mut result: Vec<RefTuple> = Vec::new();
-
-    fn prim_str(item: &dicom_object::mem::InMemDicomObject, tag: Tag) -> String {
-        item.element(tag)
-            .ok()
-            .and_then(|e| match e.value() {
-                DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
-                _ => None,
-            })
-            .unwrap_or_default()
-    }
 
     /// Pull Referenced SOP Class/Instance UID pairs from a Referenced SOP Sequence
     /// (0008,1199) held directly by `item`.

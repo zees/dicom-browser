@@ -29,6 +29,7 @@ use crate::model::{
 
 use super::series_worker::decode_instance;
 use super::types::TaskResult;
+use crate::dicomhelper::read::{int_at, prim_str, sequence_items};
 
 // ── DICOM tags ────────────────────────────────────────────────────────────────
 const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
@@ -765,18 +766,18 @@ fn parse_source_series(obj: &DefaultDicomObject, seg_study_uid: &str) -> Vec<Sou
 
     // Top-level Referenced Series Sequence → same study as the SEG.
     for series_item in sequence_items(obj, TAG_REFERENCED_SERIES_SEQ) {
-        collect(seg_study_uid, &series_item);
+        collect(seg_study_uid, series_item);
     }
     // Studies Containing Other Referenced Instances Sequence → per-study.
     for study_item in sequence_items(obj, TAG_STUDIES_CONTAINING_SEQ) {
-        let study_uid = prim_str(&study_item, TAG_STUDY_INSTANCE_UID);
+        let study_uid = prim_str(study_item, TAG_STUDY_INSTANCE_UID);
         let study_uid = if study_uid.is_empty() {
             seg_study_uid.to_owned()
         } else {
             study_uid
         };
-        for series_item in sequence_items(&study_item, TAG_REFERENCED_SERIES_SEQ) {
-            collect(&study_uid, &series_item);
+        for series_item in sequence_items(study_item, TAG_REFERENCED_SERIES_SEQ) {
+            collect(&study_uid, series_item);
         }
     }
 
@@ -1019,34 +1020,11 @@ fn cielab_element(item: &InMemDicomObject) -> Option<(u16, u16, u16)> {
 
 // ── Generic DICOM read helpers ────────────────────────────────────────────────────
 
-fn sequence_items(obj: &InMemDicomObject, tag: Tag) -> Vec<InMemDicomObject> {
-    match obj.element_opt(tag) {
-        Ok(Some(elem)) => match elem.value() {
-            DicomValue::Sequence(seq) => seq.items().to_vec(),
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
-    }
-}
-
 fn seq_item0(obj: &InMemDicomObject, tag: Tag) -> Option<InMemDicomObject> {
     match obj.element_opt(tag).ok()??.value() {
         DicomValue::Sequence(seq) => seq.items().first().cloned(),
         _ => None,
     }
-}
-
-fn prim_str(obj: &InMemDicomObject, tag: Tag) -> String {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_str().ok())
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
-}
-
-fn int_at(obj: &InMemDicomObject, tag: Tag) -> Option<i64> {
-    obj.element_opt(tag).ok().flatten()?.to_int::<i64>().ok()
 }
 
 fn gray_ipp(frame: &RawFrame) -> Option<[f32; 3]> {

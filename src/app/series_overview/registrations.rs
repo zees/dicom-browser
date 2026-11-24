@@ -16,7 +16,7 @@ use crate::app::types::TabId;
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 
-use dicom_core::{Tag, value::Value as DicomValue};
+use dicom_core::Tag;
 use dicom_object::mem::InMemDicomObject;
 use log::{debug, info, warn};
 
@@ -28,6 +28,7 @@ use crate::app::deformable_reg::{series_outside, split_items};
 use crate::app::for_graph::read_item_matrix;
 use crate::app::reg_worker::build_reference_maps;
 use crate::app::types::TaskResult;
+use crate::dicomhelper::read::{prim_str, sequence_items};
 use crate::model::matrix4::is_identity;
 
 const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
@@ -413,27 +414,11 @@ fn side_of(
     }
 }
 
-fn sequence_items(item: &InMemDicomObject, tag: Tag) -> &[InMemDicomObject] {
-    match item.element(tag).map(|e| e.value()) {
-        Ok(DicomValue::Sequence(seq)) => seq.items(),
-        _ => &[],
-    }
-}
-
-fn prim_str(item: &InMemDicomObject, tag: Tag) -> String {
-    item.element(tag)
-        .ok()
-        .and_then(|e| match e.value() {
-            DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
-            _ => None,
-        })
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use dicom_core::value::DataSetSequence;
+    use dicom_core::value::Value as DicomValue;
     use dicom_core::{DataElement, PrimitiveValue, VR};
 
     const IDENTITY: &str = "1\\0\\0\\0\\0\\1\\0\\0\\0\\0\\1\\0\\0\\0\\0\\1";

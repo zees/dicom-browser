@@ -6,7 +6,6 @@ use uuid::Uuid;
 
 use crate::dicomhelper::raw_bytes::{RawInstance, RawOrigin};
 use dicom_core::Tag;
-use dicom_core::value::Value as DicomValue;
 use dicom_object::DefaultDicomObject;
 
 use log::{debug, error, info, warn};
@@ -26,6 +25,7 @@ use crate::backend::{
     BackendError, DicomAttribute, DicomBackend, Instance, InstanceRef, LoadState, Patient,
     ProgressObserver, QueryCancel, RetrieveOutcome, Series, StudyQuery, StudyQueryObserver,
 };
+use crate::dicomhelper::read::prim_str;
 use crate::dicomhelper::store_layout::{MAX_STORE_PATH_LEN, PathParts, relative_dirs};
 
 /// The records matching `query`, grouped into patients carrying study-level
@@ -521,16 +521,6 @@ const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
 const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
 const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
 const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
-
-fn prim_str(obj: &DefaultDicomObject, tag: Tag) -> String {
-    obj.element(tag)
-        .ok()
-        .and_then(|e| match e.value() {
-            DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
-            _ => None,
-        })
-        .unwrap_or_default()
-}
 
 /// Owned counterpart of [`PathParts`], which borrows. Missing attributes come
 /// back empty and `relative_dirs` falls back to the UID (or `patient`), so a

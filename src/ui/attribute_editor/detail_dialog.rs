@@ -2,6 +2,7 @@ use super::AttributeEditorDialog;
 use super::hex_pane::BytesStatus;
 use super::hex_view::{self, HexState};
 use crate::dicomhelper::dicom_edit::AttrPath;
+use crate::dicomhelper::read::{float_at, floats_at, sequence_items, str_at};
 use crate::model::{RawFrame, compute_auto_window, frame_to_color_image};
 use crate::ui::attribute_renderers::RenderContext;
 use dicom_core::Tag;
@@ -613,37 +614,6 @@ fn decode_pixel_frame_from_obj(
         },
         nframes,
     ))
-}
-
-fn float_at(obj: &InMemDicomObject, tag: Tag) -> Option<f64> {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_float64().ok())
-}
-
-fn floats_at(obj: &InMemDicomObject, tag: Tag) -> Option<Vec<f64>> {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_multi_float64().ok())
-}
-
-fn str_at(obj: &InMemDicomObject, tag: Tag) -> Option<String> {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_str().ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-}
-
-fn sequence_items(obj: &InMemDicomObject, tag: Tag) -> &[InMemDicomObject] {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.items())
-        .unwrap_or(&[])
 }
 
 /// `tag` inside the first item of functional-group macro `macro_seq`, looked

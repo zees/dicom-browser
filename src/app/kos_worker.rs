@@ -58,6 +58,7 @@ use super::seg_worker::{
     synthesize_empty_volume,
 };
 use super::types::{BaseImageSetMsg, TaskResult};
+use crate::dicomhelper::read::prim_str;
 
 /// A reference as the KOS gives it.
 type KosRef = KosRefInfo;
@@ -1012,15 +1013,6 @@ fn fetch_slots(
 fn fail(tx: &mpsc::Sender<TaskResult>, ctx: &egui::Context, tab_id: TabId, error: String) {
     let _ = tx.send(TaskResult::SeriesViewerError { tab_id, error });
     ctx.request_repaint();
-}
-
-fn prim_str(obj: &DefaultDicomObject, tag: Tag) -> String {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_str().ok())
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
 }
 
 // ── Reference extraction ────────────────────────────────────────────────────────

@@ -329,7 +329,7 @@ Updated as phases land.
 | `allow(clippy::too_many_arguments)` | 74 (72 at phase-0 commit) | < 45 after phase 7 — 54 after phase 1 |
 | `get_instance_object` callers in `src/app` | — | 0 — reached in phase 1 |
 | `browser_tabs[self.active_browser]` | 186 | < 10 — 4 after phase 3 |
-| `fn prim_str` definitions | 17 | 1 |
+| `fn prim_str` definitions | 17 (18 by phase 4) | 1 — reached in phase 4 |
 | Local `TAG_*` constants | 820 | < 60 |
 | `ui → app` references | 13 | 0 |
 | `MprViewer` fields | 112 | < 50 |

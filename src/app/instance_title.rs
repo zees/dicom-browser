@@ -15,6 +15,7 @@ use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
 
 use crate::backend::{is_image_modality, is_rtimage, modality_from_sop_class_uid};
 use crate::dicomhelper::datetime::format_dicom_datetime;
+use crate::dicomhelper::read::prim_str;
 
 const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
 const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
@@ -214,15 +215,6 @@ fn join_detail(parts: &[String]) -> String {
         .cloned()
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-fn prim_str(obj: &DefaultDicomObject, tag: Tag) -> String {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_str().ok())
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
 }
 
 fn item_str(item: &InMemDicomObject, tag: Tag) -> String {

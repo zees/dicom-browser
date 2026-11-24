@@ -23,6 +23,7 @@ use crate::model::{DecodedDose, ImageVolume};
 
 use super::{cross3, dose_grid_from_pixels, frame_lattice, normalize3};
 
+use crate::dicomhelper::read::prim_str;
 use crate::model::rt_bundle::PM_LABEL_DVH_CUTOUT as LABEL_DVH_CUTOUT;
 pub(in crate::app) use crate::model::rt_bundle::SOP_PARAMETRIC_MAP;
 
@@ -307,13 +308,6 @@ fn items(obj: &InMemDicomObject, tag: Tag) -> &[InMemDicomObject] {
         Some(DicomValue::Sequence(seq)) => seq.items(),
         _ => &[],
     }
-}
-
-fn prim_str(obj: &InMemDicomObject, tag: Tag) -> String {
-    obj.get(tag)
-        .and_then(|e| e.to_str().ok())
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
 }
 
 fn int(obj: &InMemDicomObject, tag: Tag) -> Option<i64> {
