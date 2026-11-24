@@ -490,7 +490,7 @@ pub(in crate::app) fn rtstruct_info(item: &InstanceRef, obj: &InMemDicomObject) 
         // derive from the full object — it loads the images from this list
         // without waiting for that object. (3006,0010) sorts before the stop
         // tag, so the partial read has it.
-        referenced_images: super::super::rtstruct_worker::parse_referenced_images(obj)
+        referenced_images: crate::dicomhelper::rt::structure_set::parse_referenced_images(obj)
             .into_iter()
             .map(Into::into)
             .collect(),

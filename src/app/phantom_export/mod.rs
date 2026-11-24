@@ -1460,7 +1460,8 @@ mod tests {
                 .object,
         );
 
-        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        let structures =
+            crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(&rts);
         assert_eq!(structures.len(), masks.len());
         let g = &out.hu.grid;
         for (s, m) in structures.iter().zip(&masks) {
@@ -1621,7 +1622,8 @@ mod tests {
                 .unwrap()
                 .object,
         );
-        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        let structures =
+            crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(&rts);
         for name in ["GTV1", "GTV2"] {
             let s = structures.iter().find(|s| s.name == name).expect(name);
             assert_eq!(s.interpreted_type, "GTV", "{name}");
@@ -1865,7 +1867,7 @@ mod tests {
                 }
             }
         }
-        let parsed = super::super::rtstruct_worker::parse_rtstruct(&rts);
+        let parsed = crate::dicomhelper::rt::structure_set::parse_rtstruct(&rts);
         assert_eq!(parsed.referenced_images.len(), ct.len());
         assert!(
             rts.element(tags::SOURCE_SERIES_INFORMATION_SEQUENCE)
@@ -1880,7 +1882,8 @@ mod tests {
         );
 
         // Geometry: through the viewer's parser, on the internal grid.
-        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        let structures =
+            crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(&rts);
         assert_eq!(structures.len(), masks.len());
         for (s, m) in structures.iter().zip(&masks) {
             assert_eq!(s.name, out.structures[m.id as usize - 1].name);
@@ -2031,7 +2034,8 @@ mod tests {
                 .object,
         );
         assert!(text(&rts, tags::SERIES_DESCRIPTION).ends_with("RTSS BRTO 4 mm tilt 15°/-5°/10°"));
-        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        let structures =
+            crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(&rts);
         assert_eq!(structures.len(), masks.len());
         for (s, m) in structures.iter().zip(&masks) {
             assert_contours_match(s, m, &grid);
@@ -2066,7 +2070,8 @@ mod tests {
             text(&sppc[0], tags::IMAGE_ORIENTATION_PATIENT),
             "1\\0\\0\\0\\1\\0"
         );
-        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        let structures =
+            crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(&rts);
         for (s, m) in structures.iter().zip(&internal_masks) {
             assert_contours_match(s, m, &internal);
         }
@@ -2155,7 +2160,8 @@ mod tests {
                 .unwrap()
                 .object,
         );
-        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        let structures =
+            crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(&rts);
         assert_eq!(structures.len(), masks.len());
         for (s, m) in structures.iter().zip(&masks) {
             assert_contours_match(s, m, &grid);
@@ -2281,7 +2287,8 @@ mod tests {
         for tag in [tags::SERIES_INSTANCE_UID, tags::SERIES_DESCRIPTION] {
             assert_eq!(text(source, tag), text(&slice, tag));
         }
-        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        let structures =
+            crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(&rts);
         assert_eq!(structures.len(), 5);
         for (s, m) in structures.iter().zip(&masks) {
             assert_contours_match(s, m, &out.hu.grid);
@@ -2358,7 +2365,7 @@ mod tests {
         let dose = reread(&rtdose::build(&header, &internal, pixels, "4 mm").object);
 
         // ROI types: body EXTERNAL, shapes with a dose PTV, the rest ORGAN.
-        let rois = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        let rois = crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(&rts);
         let types: Vec<(&str, &str)> = rois
             .iter()
             .map(|s| (s.name.as_str(), s.interpreted_type.as_str()))
@@ -2599,7 +2606,8 @@ mod tests {
                 .unwrap()
                 .object,
         );
-        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        let structures =
+            crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(&rts);
         let all_of = |name: &str, kind: ContourGeometricType| {
             let s = structures.iter().find(|s| s.name == name).unwrap();
             let cg = s.contour_geometry().unwrap();

@@ -170,7 +170,7 @@ pub(super) fn run(mut p: PreviewPass) {
                     }
                     Job::Struct(s) => {
                         rendered = render_struct(&mut p, s, &obj);
-                        let detail = crate::app::rtstruct_worker::struct_detail(&obj);
+                        let detail = crate::dicomhelper::rt::structure_set::struct_detail(&obj);
                         details = collect_detail(
                             &mut p,
                             &s.sop_uid,

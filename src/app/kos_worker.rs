@@ -49,16 +49,14 @@ use super::dose_worker::{
 use super::for_graph::{ForGraph, RegItem, parse_registration_items};
 use super::kos_refs::extract_references;
 use super::reg_worker::build_series_volume;
-use super::rtstruct_worker::{
-    ReferenceOrigin, ReferencedImage, decode_reference_images, materialize_structures,
-    parse_rtstruct,
-};
+use super::rtstruct_worker::{ReferenceOrigin, decode_reference_images, materialize_structures};
 use super::seg_worker::{
     is_image_sop_class, load_source_volume, materialize_segments_placed, parse_seg_instance,
     synthesize_empty_volume,
 };
 use super::types::{BaseImageSetMsg, TaskResult};
 use crate::dicomhelper::read::prim_str;
+use crate::dicomhelper::rt::structure_set::{ReferencedImage, parse_rtstruct};
 use dicom_dictionary_std::tags;
 
 /// A reference as the KOS gives it.
@@ -288,7 +286,7 @@ fn load(
             })
             .collect();
 
-    let struct_parsed: Vec<super::rtstruct_worker::ParsedRtStruct> =
+    let struct_parsed: Vec<crate::dicomhelper::rt::structure_set::ParsedRtStruct> =
         fetch_objects(backend, &struct_refs, study_uid, None)
             .into_iter()
             .map(|obj| parse_rtstruct(&obj))
@@ -618,7 +616,7 @@ fn build_background(
     kos_study_uid: &str,
     kos_origin: &ReferenceOrigin,
     images: &[ReferencedImage],
-    struct_parsed: &[super::rtstruct_worker::ParsedRtStruct],
+    struct_parsed: &[crate::dicomhelper::rt::structure_set::ParsedRtStruct],
     seg_parsed: &[super::seg_worker::ParsedSegInstance],
     dose_refs: &[DoseRef],
     tab_id: TabId,
@@ -836,7 +834,7 @@ fn group_images_by_series(images: &[ReferencedImage]) -> Vec<ImageGroup> {
 /// images. Returns `None` when there are no image groups.
 fn choose_reference_group(
     groups: &[ImageGroup],
-    struct_parsed: &[super::rtstruct_worker::ParsedRtStruct],
+    struct_parsed: &[crate::dicomhelper::rt::structure_set::ParsedRtStruct],
     seg_parsed: &[super::seg_worker::ParsedSegInstance],
 ) -> Option<usize> {
     if groups.is_empty() {

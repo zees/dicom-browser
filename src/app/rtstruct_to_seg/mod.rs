@@ -23,8 +23,9 @@ use super::phantom_export::seg::{
     SegContent, SegGeometry, SegSourceSlice, SegmentDescription, SegmentMask, write_binary_seg,
 };
 use super::phantom_export::{MANUFACTURER, SEGMENTATION_STORAGE, finish, put, strs, text};
-use super::rtstruct_worker::{
-    ParsedRtStruct, parse_referenced_images, parse_rtstruct_keeping_unreferenced, struct_detail,
+use super::rtstruct_worker::parse_rtstruct_keeping_unreferenced;
+use crate::dicomhelper::rt::structure_set::{
+    ParsedRtStruct, parse_referenced_images, struct_detail,
 };
 use codes::{CodeMap, codes_for};
 use dicom_dictionary_std::tags;
@@ -248,7 +249,7 @@ fn rois_of(rtstruct: &DefaultDicomObject, parsed: ParsedRtStruct) -> Vec<Roi> {
             .find(|s| s.as_ref().is_some_and(|s| s.roi_number == Some(number)))
             .and_then(Option::take)
     };
-    let source = |s: super::rtstruct_worker::ParsedStructure| {
+    let source = |s: crate::dicomhelper::rt::structure_set::ParsedStructure| {
         s.contours
             .into_iter()
             .map(|c| SourceContour {

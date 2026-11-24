@@ -977,7 +977,7 @@ fn retrieve(
                     }
                     if struct_read_in_full {
                         let detail = RtObjectDetail::Struct(
-                            crate::app::rtstruct_worker::struct_detail(&obj),
+                            crate::dicomhelper::rt::structure_set::struct_detail(&obj),
                         );
                         keep_detail(
                             &mut details,

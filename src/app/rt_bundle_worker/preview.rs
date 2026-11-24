@@ -84,7 +84,8 @@ const DECIMATE_MM: f32 = 1.0;
 /// Reuses the RTSTRUCT parser the viewers use — a preview must not develop its
 /// own opinion about what a contour is.
 pub fn outlines_from_rtstruct(obj: &DefaultDicomObject) -> StructOutlines {
-    let structures = crate::app::rtstruct_worker::structures_from_rtstruct_standalone(obj);
+    let structures =
+        crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(obj);
     let mut rois = Vec::new();
     for st in structures {
         let Some(geom) = st.contour_geometry() else {
