@@ -305,7 +305,7 @@ GUI checks are manual, by the user. Per phase:
    backends implementing it and the caching / recording wrappers forwarding
    it (12 calls, all in `backend/`). Changing the trait would touch those for
    no caller's benefit.
-2. **Where parsers go (phase 4).** `model` must not depend on `dicom-rs` types
+2. **Where parsers go (phase 4).** *Closed: `dicomhelper::rt`* (see §7). `model` must not depend on `dicom-rs` types
    if it is ever to become its own crate (§8). Today 0 `model` files import
    `dicomhelper`, but whether they import `dicom_object` directly was not
    measured. If `model` is to stay DICOM-free, the parsers go to a new
@@ -387,6 +387,36 @@ Updated as phases land.
   (`ExtractionScope { pi, si, ri }`) and the running search
   (`search.scope_pi/si/ri/ii`) hold positions across frames. Both are now
   guarded (`tree_node_gone` / `has_node`), not yet re-keyed by UID.
+
+- **Phase 4, helpers.** `dicomhelper::read` holds one of each. The copies
+  compared (18 `prim_str`, 5 `sequence_items`, 3 `int_at`, 2 each of
+  `float_at`, `floats_at`, `str_at`):
+  - `prim_str`: 14 copies read the same value through different calls
+    (`element_opt` / `element` / `get`; `e.to_str()` vs. matching
+    `Primitive(pv) => pv.to_str()`). Equivalent: dicom-core's
+    `PrimitiveValue::to_str` already strips trailing spaces and NULs and joins
+    multiple values with `\`, and `element.to_str()` is the same call with an
+    error for a sequence. `rtstruct_to_seg/grid.rs` also stripped trailing
+    NULs after `trim()`; `encapsulated_doc.rs` returned `Option` (empty →
+    `None`). **Chosen:** `prim_str -> String`, trimming whitespace *and* NUL at
+    both ends (a superset of every copy; differs from the plain copies only
+    for a value with a leading NUL); `str_at -> Option<String>` for the
+    non-empty case.
+  - `sequence_items`: slice / `Option<slice>` / cloned `Vec`. **Chosen:**
+    slice, empty when absent. The `Option` and `Vec` callers loop the same
+    way over an empty slice.
+  - `int_at`: `i64` and `u32` copies. **Chosen:** `i64`; a narrower caller
+    uses `try_from`, which is `None` exactly where `to_int::<u32>` failed.
+  - `float_at`: `f64`, and an `f32` copy that also dropped non-finite values.
+    **Chosen:** `f64`; that caller converts and filters itself.
+  - `floats_at`: `to_multi_float64` (all-or-nothing, reads binary FL/FD too)
+    vs. `rt_bundle_worker/preview.rs`, which parsed each DS string and
+    *skipped* bad ones. **Chosen:** all-or-nothing, as `Option<Vec<f64>>`: a
+    skipped value shifts every value after it. `preview.rs` keeps its
+    variant, renamed `ds_values_skipping_bad`, so its behaviour is unchanged;
+    whether a malformed orientation should shift there is a separate fix.
+  - Open point 2 is decided by measurement: no `model` file imports a dicom-rs
+    crate today, so the parsers go to `dicomhelper::rt`, not `model`.
 
 ## 8. Not planned: workspace crates
 

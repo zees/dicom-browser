@@ -108,9 +108,15 @@ the UI thread on network/disk.
 
 ## Conventions
 
-- DICOM tags as `const TAG_*: Tag = Tag(0xGGGG, 0xEEEE);` per file; read via the local
-  `prim_str`/`sequence_items`/`int_at` helper pattern. Parse leniently: missing/bad
-  attributes degrade with a `warn!`/`debug!` log, they don't panic.
+- DICOM tags come from `dicom_dictionary_std::tags` (`tags::IMAGE_POSITION_PATIENT`).
+  A local `const TAG_*` only for a private tag or a parse-stop marker, and then
+  defined from the dictionary constant where one exists, never a fresh literal.
+  Read attributes with `dicomhelper::read` (`prim_str`, `str_at`,
+  `sequence_items`, `int_at`, `float_at`, `floats_at`) — don't add a local
+  copy. Parse leniently: missing/bad attributes degrade with a `warn!`/`debug!`
+  log, they don't panic. DICOM parsers that return DICOM-level data live in
+  `dicomhelper` (RT ones in `dicomhelper::rt`), not in the worker files; `model`
+  stays free of dicom-rs.
 - egui: mutate state only after closures return (snapshot + deferred-changes pattern)
   to avoid borrow conflicts; stable widget ids via `id_salt`/`make_persistent_id`.
 
