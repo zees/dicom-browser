@@ -1,6 +1,6 @@
 # Plan 77 — Maintainability: dispatchers, instance references, DICOM reading, viewer state
 
-Status: **phases 0–3 done**; 4–7 open.
+Status: **phases 0–4 done**; 5–7 open.
 
 ## Goal
 
@@ -330,8 +330,8 @@ Updated as phases land.
 | `get_instance_object` callers in `src/app` | — | 0 — reached in phase 1 |
 | `browser_tabs[self.active_browser]` | 186 | < 10 — 4 after phase 3 |
 | `fn prim_str` definitions | 17 (18 by phase 4) | 1 — reached in phase 4 |
-| Local `TAG_*` constants | 820 | < 60 |
-| `ui → app` references | 13 | 0 |
+| Local `TAG_*` constants | 820 (904 by phase 4) | < 60 — 14 after phase 4 |
+| `ui → app` references | 13 | 0 — 8 after phase 4, all allow-listed (`TabId`, `TempDirGuard`, `deface_coverage`) |
 | `MprViewer` fields | 112 | < 50 |
 | Raw `thread::spawn` in `src/app` | ~110 | < 25 |
 
@@ -417,6 +417,39 @@ Updated as phases land.
     whether a malformed orientation should shift there is a separate fix.
   - Open point 2 is decided by measurement: no `model` file imports a dicom-rs
     crate today, so the parsers go to `dicomhelper::rt`, not `model`.
+
+- **Phase 4, tags.** Migrated by script, one commit per group in the plan's
+  order (RT workers, `backend`, `ui`, the rest): 904 local `TAG_*`
+  constants and ~740 inline `Tag(0x…, 0x…)` literals for standard tags
+  became `dicom_dictionary_std::tags::*`; constants other files imported
+  (the shared table in `filesystem/parser/record.rs`, …) went together with
+  their imports. Every replacement maps the same (group, element), so the
+  values are unchanged by construction. Left (14 constants, ~80 literals):
+  private tags; four retired tags whose only dictionary name is
+  `#[deprecated]` (Treatment Sites, Ethnic Group, Attached Contours, Other
+  Patient IDs — a deprecated name fails `-D warnings`); and per-read
+  parse-stop markers. Sentinels more than one read uses live in
+  `dicomhelper::stop_tags` (they had two names before); a per-read marker
+  with the same value is defined from it. `crates/dicom-trace` keeps its own
+  constants (plan 77 does not touch the crates).
+- **Phase 4, parsers.** In `dicomhelper::rt::{plan, structure_set, seg,
+  dose}`. Each move took the dependency closure of the listed functions,
+  computed from the code (not guessed), so more moved than the list named:
+  `parse_dose_reference_overview` with the plan parser, the frame lattice
+  with the dose decoder. No `materialize_*` was in any closure; the
+  patient-mm → MPR-local shift stays in the workers. `rtplan_worker.rs`
+  went from 2,913 to 140 lines, `seg_worker.rs` to 370. The plan and SEG
+  test modules moved with their parsers unchanged; the structure-set and
+  dose test modules mix parser and loader tests and stay in the workers,
+  calling the parsers at their new location. `parse_referenced_images` had
+  no test and got one first. `ui/attribute_editor/rt_panel.rs` calls
+  `dicomhelper` directly now. The parsers use `egui::Color32` for ROI and
+  segment colours, the value type `model` already tolerates.
+- **Phase 4, layering.** `tools/check-layering.sh` rejects `crate::app::` in
+  `src/ui` (doc links excepted). Allow-listed: `TabId`, `TempDirGuard`
+  (as planned) and `deface_coverage`, which is pure coverage logic but reads
+  registrations through `app::for_graph`; both move together later (with
+  phase 5 or 7, or on their own).
 
 ## 8. Not planned: workspace crates
 
