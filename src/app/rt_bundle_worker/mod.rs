@@ -82,13 +82,14 @@ use crate::rt_bundle_cache::{CachedRtScope, DetailRow, PreviewBlob, RtBundleCach
 
 use self::diff::{RtInstanceLookup, ScopeDiff, diff_scope};
 use self::extract::{
-    TAG_STOP_KOS, TAG_STOP_PM_HEADER, TAG_STOP_RTDOSE, TAG_STOP_RTDOSE_HEADER, TAG_STOP_RTPLAN,
-    TAG_STOP_RTSTRUCT, TAG_STOP_RTSTRUCT_HEADER,
+    TAG_STOP_KOS, TAG_STOP_RTDOSE, TAG_STOP_RTDOSE_HEADER, TAG_STOP_RTPLAN, TAG_STOP_RTSTRUCT,
+    TAG_STOP_RTSTRUCT_HEADER,
 };
 #[cfg(test)]
 pub(in crate::app) use self::extract::{dose_info, plan_info, rtstruct_info};
 
 use super::types::{RtBundleUpdate, TaskResult};
+use crate::dicomhelper::stop_tags;
 use dicom_dictionary_std::tags;
 
 /// Minimum gap between two progress updates. Each one re-assembles and
@@ -792,7 +793,7 @@ fn run(req: RtBundleRequest) {
         RtFetchStage::Doses,
         RtKind::Dose,
         &by_modality(|m| m == MODALITY_RT),
-        TAG_STOP_PM_HEADER,
+        stop_tags::PARAMETRIC_MAP_HEADER,
     );
     fetch_stage(
         &mut work,

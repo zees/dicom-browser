@@ -29,11 +29,9 @@ use crate::app::for_graph::read_item_matrix;
 use crate::app::reg_worker::build_reference_maps;
 use crate::app::types::TaskResult;
 use crate::dicomhelper::read::{prim_str, sequence_items};
+use crate::dicomhelper::stop_tags;
 use crate::model::matrix4::is_identity;
 use dicom_dictionary_std::tags;
-
-/// First tag past the frame of reference: a header read for it stops here.
-const TAG_AFTER_FRAME_OF_REFERENCE: Tag = Tag(0x0020, 0x0053);
 
 const SOP_REG_RIGID: &str = "1.2.840.10008.5.1.4.1.1.66.1";
 const SOP_REG_DEFORMABLE: &str = "1.2.840.10008.5.1.4.1.1.66.3";
@@ -214,7 +212,7 @@ fn read_series_frame(backend: &dyn DicomBackend, s: &SeriesRef) -> Result<String
             &s.series_uid,
             &first.sop_instance_uid,
             &first.sop_class_uid,
-            TAG_AFTER_FRAME_OF_REFERENCE,
+            stop_tags::AFTER_FRAME_OF_REFERENCE,
         )
         .map_err(|e| format!("retrieval failed: {e}"))?;
     Ok(prim_str(&obj, tags::FRAME_OF_REFERENCE_UID))

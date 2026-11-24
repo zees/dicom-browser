@@ -97,7 +97,7 @@ pub(super) fn parse_dicom_file(path: &Path, path_str: &str) -> Option<ParsedInst
     // heavy payload is still skipped.
     const TAG_STOP_DEFAULT: Tag = Tag(0x3006, 0x0011); // just past (3006,0010)
     const TAG_STOP_RTPLAN: Tag = tags::TREATMENT_SITE_CODE_SEQUENCE; // just past TreatmentSite (3010,0077)
-    const TAG_STOP_RTREF: Tag = Tag(0x300C, 0x0061); // just past ReferencedStructureSetSequence (300C,0060)
+    const TAG_STOP_RTREF: Tag = crate::dicomhelper::stop_tags::AFTER_REFERENCED_STRUCTURE_SET;
     const TAG_STOP_RTDOSE: Tag = tags::PLAN_OVERVIEW_INDEX; // just past PlanOverviewSequence (300C,0116)
 
     // Read once to the default depth. Modality (0008,0060) sits far before TAG_STOP_DEFAULT,

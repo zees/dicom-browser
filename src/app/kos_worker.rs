@@ -55,6 +55,7 @@ use super::types::{BaseImageSetMsg, TaskResult};
 use crate::dicomhelper::read::prim_str;
 use crate::dicomhelper::rt::seg::{is_image_sop_class, parse_seg_instance};
 use crate::dicomhelper::rt::structure_set::{ReferencedImage, parse_rtstruct};
+use crate::dicomhelper::stop_tags;
 use dicom_dictionary_std::tags;
 
 /// A reference as the KOS gives it.
@@ -67,12 +68,6 @@ const SOP_RTDOSE: &str = "1.2.840.10008.5.1.4.1.1.481.2";
 const SOP_REG_SPATIAL: &str = "1.2.840.10008.5.1.4.1.1.66.1";
 const SOP_REG_DEFORMABLE: &str = "1.2.840.10008.5.1.4.1.1.66.3";
 const SOP_KOS: &str = "1.2.840.10008.5.1.4.1.1.88.59"; // Key Object Selection Document
-
-/// A Parametric Map's header: everything up to the functional groups, which
-/// is all [`dose_pm_role`] and the volume origin need — never the pixels.
-const TAG_STOP_PM_HEADER: Tag = Tag(0x5200, 0x9231);
-/// An image's header up to and including its Frame of Reference UID.
-const TAG_STOP_AFTER_FOR: Tag = Tag(0x0020, 0x0053);
 
 enum RefKind {
     Image,
@@ -539,7 +534,12 @@ fn route_parametric_maps(
     fallback_study: &str,
 ) -> Vec<DoseRef> {
     let mut out = Vec::new();
-    let headers = fetch_slots(backend, pm_refs, fallback_study, Some(TAG_STOP_PM_HEADER));
+    let headers = fetch_slots(
+        backend,
+        pm_refs,
+        fallback_study,
+        Some(stop_tags::PARAMETRIC_MAP_HEADER),
+    );
     for (r, header) in pm_refs.iter().zip(headers) {
         let Some(header) = header else { continue };
         match dose_pm_role(&header) {
@@ -773,7 +773,7 @@ fn build_baseline_background(
             &primary.series_uid,
             &primary.sop_uid,
             &primary.sop_class_uid,
-            TAG_STOP_PM_HEADER,
+            stop_tags::PARAMETRIC_MAP_HEADER,
         )
         .map_err(|e| warn!("KOS: primary dose header unavailable: {e}"))
         .ok();
@@ -880,13 +880,18 @@ fn group_frames_of_reference(
             series_uid: img.series_instance_uid.clone(),
         })
         .collect();
-    fetch_slots(backend, &firsts, fallback_study, Some(TAG_STOP_AFTER_FOR))
-        .into_iter()
-        .map(|h| {
-            h.map(|h| prim_str(&h, tags::FRAME_OF_REFERENCE_UID))
-                .filter(|f: &String| !f.is_empty())
-        })
-        .collect()
+    fetch_slots(
+        backend,
+        &firsts,
+        fallback_study,
+        Some(stop_tags::AFTER_FRAME_OF_REFERENCE),
+    )
+    .into_iter()
+    .map(|h| {
+        h.map(|h| prim_str(&h, tags::FRAME_OF_REFERENCE_UID))
+            .filter(|f: &String| !f.is_empty())
+    })
+    .collect()
 }
 
 /// Build the non-canvas image series into swappable base sets, each placed under

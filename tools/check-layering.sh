@@ -37,6 +37,20 @@ check "ui/ calls a per-backend echo directly — use backend::echo_connection" \
   'backend::(dimse|dicomweb|fhir|filesystem)::echo' \
   src/ui
 
+# ui/ must not reach into app/ (plan-77 phase 4). Allow-listed until they move:
+#   TabId, TempDirGuard     — shared plumbing types (plan-77 §3 phase 4 step 6)
+#   deface_coverage         — pure coverage logic, but it reads registrations
+#                             through app::for_graph; moves when that parser does
+# Doc comments (`//!`, `///`, `//`) may still link to app items.
+hits="$(grep -rnE --include='*.rs' 'crate::app::' src/ui 2>/dev/null \
+  | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' \
+  | grep -vE 'crate::app::(\{(TabId|TempDirGuard)(, *(TabId|TempDirGuard))*\}|(TabId|TempDirGuard)\b|deface_coverage\b)' || true)"
+if [ -n "$hits" ]; then
+  printf '✗ %s\n' "ui/ imports from app/ — move the item to model/dicomhelper, or pass it in"
+  printf '%s\n' "$hits" | sed 's/^/      /'
+  fail=1
+fi
+
 # ── model/ must be egui-widget-free (value types Color32/ColorImage are fine) ─
 check "model/ uses egui widget APIs — rendering belongs in ui" \
   'egui::(Ui|Window|Response|Context|Painter)\b|ui:[[:space:]]*&mut' \

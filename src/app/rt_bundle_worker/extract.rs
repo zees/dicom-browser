@@ -21,6 +21,7 @@ use dicom_object::InMemDicomObject;
 use crate::app::dose_worker::{DosePmRole, dose_pm_role, pm_geometry, rwvm};
 use crate::backend::InstanceRef;
 use crate::dicomhelper::read::prim_str;
+use crate::dicomhelper::stop_tags;
 use crate::model::{DoseEncoding, DoseGrid, KosInfo, RtDoseInfo, RtPlanInfo, RtStructInfo};
 use crate::rt_bundle_cache::RtKind;
 use dicom_dictionary_std::tags;
@@ -71,7 +72,7 @@ pub(super) const TAG_STOP_RTSTRUCT_HEADER: Tag = tags::ROI_CONTOUR_SEQUENCE;
 /// before Beam Sequence (300A,00B0); but (300C,0060) sorts after it, so the
 /// stop tag cannot move up past the beams. RT Plans carry no bulk pixel
 /// payload, so the extra depth is acceptable.
-pub(super) const TAG_STOP_RTPLAN: Tag = Tag(0x300C, 0x0061);
+pub(super) const TAG_STOP_RTPLAN: Tag = stop_tags::AFTER_REFERENCED_STRUCTURE_SET;
 
 /// RTDOSE: read through Pixel Data (7FE0,0010), which also covers Plan Overview
 /// Sequence (300C,0116) — the farthest reference sequence we consult.
@@ -87,11 +88,6 @@ pub(super) const TAG_STOP_RTDOSE: Tag = Tag(0x7FE0, 0x0011);
 /// the grid is then fetched later, in the background, only for the doses a
 /// card shows.
 pub(super) const TAG_STOP_RTDOSE_HEADER: Tag = tags::PIXEL_DATA;
-
-/// Parametric Map header (plan-73): through the Per-frame Functional Groups
-/// (5200,9230), which hold every frame's position — the extent. Everything
-/// else `dose_pm_info` reads comes before; the float pixels (7FE0,0008) after.
-pub(super) const TAG_STOP_PM_HEADER: Tag = Tag(0x5200, 0x9231);
 
 /// Key Object Selection: the whole document — it is small, and its references
 /// (0040,A375 / 0040,A730) are what it is read for.

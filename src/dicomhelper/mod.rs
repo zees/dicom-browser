@@ -14,6 +14,7 @@ pub mod read;
 pub mod rt;
 pub mod seg_geometry;
 pub mod sop_class_lookup;
+pub mod stop_tags;
 pub mod store_layout;
 pub mod vr_definitions;
 pub mod write;
