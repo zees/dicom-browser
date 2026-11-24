@@ -6,18 +6,7 @@ use dicom_object::InMemDicomObject;
 
 use crate::dicomhelper::read::{int_at, prim_str};
 use crate::model::RawFrame;
-
-const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
-const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
-const TAG_SLICE_THICKNESS: Tag = Tag(0x0018, 0x0050);
-const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
-const TAG_IMAGE_POSITION_PATIENT: Tag = Tag(0x0020, 0x0032);
-const TAG_IMAGE_ORIENTATION_PATIENT: Tag = Tag(0x0020, 0x0037);
-const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
-const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
-const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
-const TAG_COLUMNS: Tag = Tag(0x0028, 0x0011);
-const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
+use dicom_dictionary_std::tags;
 
 /// Pixel spacing and orientation cosines must agree to this.
 const GEOMETRY_TOL: f64 = 1e-4;
@@ -55,17 +44,20 @@ impl ImageHeader {
     pub fn from_object(obj: &InMemDicomObject) -> Self {
         let f = |tag, n: usize| Some(floats(obj, tag)).filter(|v| v.len() >= n);
         Self {
-            sop_class_uid: prim_str(obj, TAG_SOP_CLASS_UID),
-            sop_instance_uid: prim_str(obj, TAG_SOP_INSTANCE_UID),
-            series_uid: prim_str(obj, TAG_SERIES_INSTANCE_UID),
-            frame_of_reference_uid: prim_str(obj, TAG_FRAME_OF_REFERENCE_UID),
-            rows: int_at(obj, TAG_ROWS).unwrap_or(0).max(0) as usize,
-            cols: int_at(obj, TAG_COLUMNS).unwrap_or(0).max(0) as usize,
-            frames: int_at(obj, TAG_NUMBER_OF_FRAMES).unwrap_or(1).max(1) as usize,
-            pixel_spacing: f(TAG_PIXEL_SPACING, 2).map(|v| [v[0], v[1]]),
-            iop: f(TAG_IMAGE_ORIENTATION_PATIENT, 6).map(|v| [v[0], v[1], v[2], v[3], v[4], v[5]]),
-            ipp: f(TAG_IMAGE_POSITION_PATIENT, 3).map(|v| [v[0], v[1], v[2]]),
-            slice_thickness: f(TAG_SLICE_THICKNESS, 1).map(|v| v[0]).filter(|t| *t > 0.0),
+            sop_class_uid: prim_str(obj, tags::SOP_CLASS_UID),
+            sop_instance_uid: prim_str(obj, tags::SOP_INSTANCE_UID),
+            series_uid: prim_str(obj, tags::SERIES_INSTANCE_UID),
+            frame_of_reference_uid: prim_str(obj, tags::FRAME_OF_REFERENCE_UID),
+            rows: int_at(obj, tags::ROWS).unwrap_or(0).max(0) as usize,
+            cols: int_at(obj, tags::COLUMNS).unwrap_or(0).max(0) as usize,
+            frames: int_at(obj, tags::NUMBER_OF_FRAMES).unwrap_or(1).max(1) as usize,
+            pixel_spacing: f(tags::PIXEL_SPACING, 2).map(|v| [v[0], v[1]]),
+            iop: f(tags::IMAGE_ORIENTATION_PATIENT, 6)
+                .map(|v| [v[0], v[1], v[2], v[3], v[4], v[5]]),
+            ipp: f(tags::IMAGE_POSITION_PATIENT, 3).map(|v| [v[0], v[1], v[2]]),
+            slice_thickness: f(tags::SLICE_THICKNESS, 1)
+                .map(|v| v[0])
+                .filter(|t| *t > 0.0),
             object: obj.clone(),
         }
     }
@@ -323,19 +315,19 @@ pub(crate) mod tests {
         let mut put = |tag: Tag, vr: VR, v: PrimitiveValue| o.put(DataElement::new(tag, vr, v));
         let ds = |v: &[f64]| PrimitiveValue::Strs(v.iter().map(|x| format!("{x}")).collect());
         put(
-            TAG_SOP_CLASS_UID,
+            tags::SOP_CLASS_UID,
             VR::UI,
             "1.2.840.10008.5.1.4.1.1.2".into(),
         );
-        put(TAG_SOP_INSTANCE_UID, VR::UI, sop.into());
-        put(Tag(0x0020, 0x000D), VR::UI, "1.2.3".into());
-        put(TAG_SERIES_INSTANCE_UID, VR::UI, series.into());
-        put(TAG_FRAME_OF_REFERENCE_UID, VR::UI, "1.2.3.9".into());
-        put(TAG_ROWS, VR::US, PrimitiveValue::from(size.0 as u16));
-        put(TAG_COLUMNS, VR::US, PrimitiveValue::from(size.1 as u16));
-        put(TAG_PIXEL_SPACING, VR::DS, ds(&spacing));
-        put(TAG_IMAGE_ORIENTATION_PATIENT, VR::DS, ds(&iop));
-        put(TAG_IMAGE_POSITION_PATIENT, VR::DS, ds(&ipp));
+        put(tags::SOP_INSTANCE_UID, VR::UI, sop.into());
+        put(tags::STUDY_INSTANCE_UID, VR::UI, "1.2.3".into());
+        put(tags::SERIES_INSTANCE_UID, VR::UI, series.into());
+        put(tags::FRAME_OF_REFERENCE_UID, VR::UI, "1.2.3.9".into());
+        put(tags::ROWS, VR::US, PrimitiveValue::from(size.0 as u16));
+        put(tags::COLUMNS, VR::US, PrimitiveValue::from(size.1 as u16));
+        put(tags::PIXEL_SPACING, VR::DS, ds(&spacing));
+        put(tags::IMAGE_ORIENTATION_PATIENT, VR::DS, ds(&iop));
+        put(tags::IMAGE_POSITION_PATIENT, VR::DS, ds(&ipp));
         o
     }
 

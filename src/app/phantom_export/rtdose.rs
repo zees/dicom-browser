@@ -7,7 +7,7 @@
 //! A tilted or sheared CT does not move it: dose frames are parallel and
 //! stacked along their normal, which a sheared stack is not.
 
-use dicom_core::{PrimitiveValue, Tag, VR};
+use dicom_core::{PrimitiveValue, VR};
 use phantom::glam::DVec3;
 use phantom::{Grid, RoiMask, StructureInfo};
 
@@ -16,31 +16,7 @@ use super::{
     Extra, Header, RT_DOSE_STORAGE, RT_PLAN_STORAGE, RTDOSE_SERIES_NUMBER, ds, finish, put,
     put_seq, sop_ref, strs, text,
 };
-
-const TAG_INSTANCE_NUMBER: Tag = Tag(0x0020, 0x0013);
-const TAG_OPERATORS_NAME: Tag = Tag(0x0008, 0x1070);
-const TAG_SLICE_THICKNESS: Tag = Tag(0x0018, 0x0050);
-const TAG_IMAGE_POSITION_PATIENT: Tag = Tag(0x0020, 0x0032);
-const TAG_IMAGE_ORIENTATION_PATIENT: Tag = Tag(0x0020, 0x0037);
-const TAG_SAMPLES_PER_PIXEL: Tag = Tag(0x0028, 0x0002);
-const TAG_PHOTOMETRIC_INTERPRETATION: Tag = Tag(0x0028, 0x0004);
-const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
-const TAG_FRAME_INCREMENT_POINTER: Tag = Tag(0x0028, 0x0009);
-const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
-const TAG_COLUMNS: Tag = Tag(0x0028, 0x0011);
-const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
-const TAG_BITS_ALLOCATED: Tag = Tag(0x0028, 0x0100);
-const TAG_BITS_STORED: Tag = Tag(0x0028, 0x0101);
-const TAG_HIGH_BIT: Tag = Tag(0x0028, 0x0102);
-const TAG_PIXEL_REPRESENTATION: Tag = Tag(0x0028, 0x0103);
-const TAG_DOSE_UNITS: Tag = Tag(0x3004, 0x0002);
-const TAG_DOSE_TYPE: Tag = Tag(0x3004, 0x0004);
-const TAG_DOSE_COMMENT: Tag = Tag(0x3004, 0x0006);
-const TAG_DOSE_SUMMATION_TYPE: Tag = Tag(0x3004, 0x000A);
-const TAG_GRID_FRAME_OFFSET_VECTOR: Tag = Tag(0x3004, 0x000C);
-const TAG_DOSE_GRID_SCALING: Tag = Tag(0x3004, 0x000E);
-const TAG_REFERENCED_RT_PLAN_SEQ: Tag = Tag(0x300C, 0x0002);
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
+use dicom_dictionary_std::tags;
 
 /// Gy per stored step.
 const DOSE_GRID_SCALING: f64 = 0.001;
@@ -90,94 +66,104 @@ pub(super) fn build(header: &Header, grid: &Grid, pixels: Vec<u16>, grid_name: &
     );
     let o = &mut obj;
     header.put_frame_of_reference(o);
-    put(o, TAG_INSTANCE_NUMBER, VR::IS, text("1"));
-    put(o, TAG_OPERATORS_NAME, VR::PN, text(""));
+    put(o, tags::INSTANCE_NUMBER, VR::IS, text("1"));
+    put(o, tags::OPERATORS_NAME, VR::PN, text(""));
 
     // Image plane: frame k is plane k of the grid.
     let (row, col) = (grid.direction.x_axis, grid.direction.y_axis);
     let ipp = grid.voxel_to_world(DVec3::ZERO);
     put(
         o,
-        TAG_IMAGE_POSITION_PATIENT,
+        tags::IMAGE_POSITION_PATIENT,
         VR::DS,
         strs(ipp.to_array().map(ds)),
     );
     put(
         o,
-        TAG_IMAGE_ORIENTATION_PATIENT,
+        tags::IMAGE_ORIENTATION_PATIENT,
         VR::DS,
         strs([row.x, row.y, row.z, col.x, col.y, col.z].map(ds)),
     );
     put(
         o,
-        TAG_PIXEL_SPACING,
+        tags::PIXEL_SPACING,
         VR::DS,
         strs([ds(grid.spacing[1]), ds(grid.spacing[0])]),
     );
-    put(o, TAG_SLICE_THICKNESS, VR::DS, text(&ds(grid.spacing[2])));
+    put(o, tags::SLICE_THICKNESS, VR::DS, text(&ds(grid.spacing[2])));
 
     // Multi-frame, image pixel.
     put(
         o,
-        TAG_NUMBER_OF_FRAMES,
+        tags::NUMBER_OF_FRAMES,
         VR::IS,
         text(&grid.nz().to_string()),
     );
     put(
         o,
-        TAG_FRAME_INCREMENT_POINTER,
+        tags::FRAME_INCREMENT_POINTER,
         VR::AT,
-        PrimitiveValue::Tags([TAG_GRID_FRAME_OFFSET_VECTOR].into_iter().collect()),
+        PrimitiveValue::Tags([tags::GRID_FRAME_OFFSET_VECTOR].into_iter().collect()),
     );
-    put(o, TAG_SAMPLES_PER_PIXEL, VR::US, PrimitiveValue::from(1u16));
     put(
         o,
-        TAG_PHOTOMETRIC_INTERPRETATION,
+        tags::SAMPLES_PER_PIXEL,
+        VR::US,
+        PrimitiveValue::from(1u16),
+    );
+    put(
+        o,
+        tags::PHOTOMETRIC_INTERPRETATION,
         VR::CS,
         text("MONOCHROME2"),
     );
-    put(o, TAG_ROWS, VR::US, PrimitiveValue::from(grid.ny() as u16));
     put(
         o,
-        TAG_COLUMNS,
+        tags::ROWS,
+        VR::US,
+        PrimitiveValue::from(grid.ny() as u16),
+    );
+    put(
+        o,
+        tags::COLUMNS,
         VR::US,
         PrimitiveValue::from(grid.nx() as u16),
     );
-    put(o, TAG_BITS_ALLOCATED, VR::US, PrimitiveValue::from(16u16));
-    put(o, TAG_BITS_STORED, VR::US, PrimitiveValue::from(16u16));
-    put(o, TAG_HIGH_BIT, VR::US, PrimitiveValue::from(15u16));
+    put(o, tags::BITS_ALLOCATED, VR::US, PrimitiveValue::from(16u16));
+    put(o, tags::BITS_STORED, VR::US, PrimitiveValue::from(16u16));
+    put(o, tags::HIGH_BIT, VR::US, PrimitiveValue::from(15u16));
     put(
         o,
-        TAG_PIXEL_REPRESENTATION,
+        tags::PIXEL_REPRESENTATION,
         VR::US,
         PrimitiveValue::from(0u16),
     );
 
     // RT Dose.
-    put(o, TAG_DOSE_UNITS, VR::CS, text("GY"));
-    put(o, TAG_DOSE_TYPE, VR::CS, text("PHYSICAL"));
-    put(o, TAG_DOSE_COMMENT, VR::LO, text(&description));
-    put(o, TAG_DOSE_SUMMATION_TYPE, VR::CS, text("PLAN"));
+    put(o, tags::DOSE_UNITS, VR::CS, text("GY"));
+    put(o, tags::DOSE_TYPE, VR::CS, text("PHYSICAL"));
+    put(o, tags::DOSE_COMMENT, VR::LO, text(&description));
+    put(o, tags::DOSE_SUMMATION_TYPE, VR::CS, text("PLAN"));
     put(
         o,
-        TAG_GRID_FRAME_OFFSET_VECTOR,
+        tags::GRID_FRAME_OFFSET_VECTOR,
         VR::DS,
         strs((0..grid.nz()).map(|k| ds(k as f64 * grid.spacing[2]))),
     );
     put(
         o,
-        TAG_DOSE_GRID_SCALING,
+        tags::DOSE_GRID_SCALING,
         VR::DS,
         text(&ds(DOSE_GRID_SCALING)),
     );
     put_seq(
         o,
-        TAG_REFERENCED_RT_PLAN_SEQ,
+        tags::REFERENCED_RT_PLAN_SEQUENCE,
         vec![sop_ref(RT_PLAN_STORAGE, &uids.rtplan_sop)],
     );
     put(
         o,
-        TAG_PIXEL_DATA,
+        tags::PIXEL_DATA,
         VR::OW,
         PrimitiveValue::U16(pixels.into()),
     );

@@ -23,55 +23,15 @@ use crate::backend::InstanceRef;
 use crate::dicomhelper::read::prim_str;
 use crate::model::{DoseEncoding, DoseGrid, KosInfo, RtDoseInfo, RtPlanInfo, RtStructInfo};
 use crate::rt_bundle_cache::RtKind;
+use dicom_dictionary_std::tags;
 
 // ---------------------------------------------------------------------------
 // DICOM tag constants
 // ---------------------------------------------------------------------------
 
-const TAG_RT_PLAN_LABEL: Tag = Tag(0x300A, 0x0002);
-const TAG_RT_PLAN_NAME: Tag = Tag(0x300A, 0x0003);
-const TAG_RT_PLAN_DATE: Tag = Tag(0x300A, 0x0006);
-const TAG_RT_PLAN_TIME: Tag = Tag(0x300A, 0x0007);
-const TAG_FRACTION_GROUP_SEQ: Tag = Tag(0x300A, 0x0070);
-const TAG_REF_STRUCT_SET_SEQ: Tag = Tag(0x300C, 0x0060); // RTPLAN → RTSTRUCT
-const TAG_REF_RT_PLAN_SEQ: Tag = Tag(0x300C, 0x0002); // RTDOSE → RTPLAN
-const TAG_STRUCT_SET_LABEL: Tag = Tag(0x3006, 0x0002);
-const TAG_STRUCT_SET_DATE: Tag = Tag(0x3006, 0x0008);
-const TAG_STRUCT_SET_TIME: Tag = Tag(0x3006, 0x0009);
-const TAG_REF_FRAME_OF_REF_SEQ: Tag = Tag(0x3006, 0x0010);
-const TAG_RT_REF_STUDY_SEQ: Tag = Tag(0x3006, 0x0012);
-const TAG_RT_REF_SERIES_SEQ: Tag = Tag(0x3006, 0x0014);
-const TAG_CONTOUR_IMAGE_SEQ: Tag = Tag(0x3006, 0x0016);
-const TAG_STRUCT_SET_ROI_SEQ: Tag = Tag(0x3006, 0x0020);
-const TAG_ROI_NUMBER: Tag = Tag(0x3006, 0x0022);
-const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
-const TAG_DOSE_COMMENT: Tag = Tag(0x3004, 0x0006);
-const TAG_DOSE_TYPE: Tag = Tag(0x3004, 0x0004);
-const TAG_DOSE_SUMMATION_TYPE: Tag = Tag(0x3004, 0x000A);
-const TAG_DOSE_UNITS: Tag = Tag(0x3004, 0x0002);
-const TAG_REF_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
-const TAG_REF_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
-const TAG_PLAN_OVERVIEW_SEQ: Tag = Tag(0x300C, 0x0116); // RTDOSE Plan Overview Sequence
-const TAG_REF_FRACTION_GROUP_SEQ: Tag = Tag(0x300C, 0x0020); // nested in (300C,0002)
-const TAG_REF_BEAM_SEQ: Tag = Tag(0x300C, 0x0004); // nested in (300C,0020) / (300A,0070)
-const TAG_REF_BEAM_NUMBER: Tag = Tag(0x300C, 0x0006);
-const TAG_FRAME_OF_REFERENCE: Tag = Tag(0x0020, 0x0052);
 // RTDOSE grid geometry (all read by the partial read — they sort before the
 // stop tag (300C,0117)):
-const TAG_IMAGE_POSITION: Tag = Tag(0x0020, 0x0032);
-const TAG_IMAGE_ORIENTATION: Tag = Tag(0x0020, 0x0037);
-const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
-const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
-const TAG_COLS: Tag = Tag(0x0028, 0x0011);
-const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
-const TAG_GRID_FRAME_OFFSET_VEC: Tag = Tag(0x3004, 0x000C);
 // Key Object Selection header (plan-73):
-const TAG_CONCEPT_NAME_CODE_SEQ: Tag = Tag(0x0040, 0xA043);
-const TAG_CODE_MEANING: Tag = Tag(0x0008, 0x0104);
-const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
-const TAG_CONTENT_DATE: Tag = Tag(0x0008, 0x0023);
-const TAG_CONTENT_TIME: Tag = Tag(0x0008, 0x0033);
-const TAG_INSTANCE_NUMBER: Tag = Tag(0x0020, 0x0013);
 
 // ---------------------------------------------------------------------------
 // Partial-read stop tags
@@ -103,7 +63,7 @@ pub(super) const TAG_STOP_RTSTRUCT: Tag = Tag(0x3006, 0x0081);
 /// stops the transfer at the stop tag, like [`TAG_STOP_RTDOSE_HEADER`]; the
 /// contours are fetched later, in the background, only for the cards that draw
 /// them.
-pub(super) const TAG_STOP_RTSTRUCT_HEADER: Tag = Tag(0x3006, 0x0039);
+pub(super) const TAG_STOP_RTSTRUCT_HEADER: Tag = tags::ROI_CONTOUR_SEQUENCE;
 
 /// RTPLAN: read through Referenced Structure Set Sequence (300C,0060).
 ///
@@ -126,7 +86,7 @@ pub(super) const TAG_STOP_RTDOSE: Tag = Tag(0x7FE0, 0x0011);
 /// the transfer at the stop tag (`DicomBackend::stop_tag_bounds_transfer`):
 /// the grid is then fetched later, in the background, only for the doses a
 /// card shows.
-pub(super) const TAG_STOP_RTDOSE_HEADER: Tag = Tag(0x7FE0, 0x0010);
+pub(super) const TAG_STOP_RTDOSE_HEADER: Tag = tags::PIXEL_DATA;
 
 /// Parametric Map header (plan-73): through the Per-frame Functional Groups
 /// (5200,9230), which hold every frame's position — the extent. Everything
@@ -172,36 +132,44 @@ fn seq_key(
 /// top-level keys, and sequence keys carrying one item of nested keys. The
 /// same template becomes QIDO-RS `includefield` paths.
 pub(super) fn query_keys(kind: RtKind) -> InMemDicomObject {
-    let ref_sop = || key(TAG_REF_SOP_INSTANCE_UID, VR::UI);
-    let ref_beams = || seq_key(TAG_REF_BEAM_SEQ, [key(TAG_REF_BEAM_NUMBER, VR::IS)]);
+    let ref_sop = || key(tags::REFERENCED_SOP_INSTANCE_UID, VR::UI);
+    let ref_beams = || {
+        seq_key(
+            tags::REFERENCED_BEAM_SEQUENCE,
+            [key(tags::REFERENCED_BEAM_NUMBER, VR::IS)],
+        )
+    };
     let elems = match kind {
         RtKind::Plan => vec![
-            key(TAG_RT_PLAN_LABEL, VR::SH),
-            key(TAG_RT_PLAN_NAME, VR::LO),
-            key(TAG_RT_PLAN_DATE, VR::DA),
-            key(TAG_RT_PLAN_TIME, VR::TM),
-            seq_key(TAG_FRACTION_GROUP_SEQ, [ref_beams()]),
-            seq_key(TAG_REF_STRUCT_SET_SEQ, [ref_sop()]),
+            key(tags::RT_PLAN_LABEL, VR::SH),
+            key(tags::RT_PLAN_NAME, VR::LO),
+            key(tags::RT_PLAN_DATE, VR::DA),
+            key(tags::RT_PLAN_TIME, VR::TM),
+            seq_key(tags::FRACTION_GROUP_SEQUENCE, [ref_beams()]),
+            seq_key(tags::REFERENCED_STRUCTURE_SET_SEQUENCE, [ref_sop()]),
         ],
         RtKind::Struct => vec![
-            key(TAG_STRUCT_SET_LABEL, VR::SH),
-            key(TAG_STRUCT_SET_DATE, VR::DA),
-            key(TAG_STRUCT_SET_TIME, VR::TM),
+            key(tags::STRUCTURE_SET_LABEL, VR::SH),
+            key(tags::STRUCTURE_SET_DATE, VR::DA),
+            key(tags::STRUCTURE_SET_TIME, VR::TM),
             // Only counted; one nested key so the items come back at all.
-            seq_key(TAG_STRUCT_SET_ROI_SEQ, [key(TAG_ROI_NUMBER, VR::IS)]),
             seq_key(
-                TAG_REF_FRAME_OF_REF_SEQ,
+                tags::STRUCTURE_SET_ROI_SEQUENCE,
+                [key(tags::ROI_NUMBER, VR::IS)],
+            ),
+            seq_key(
+                tags::REFERENCED_FRAME_OF_REFERENCE_SEQUENCE,
                 [seq_key(
-                    TAG_RT_REF_STUDY_SEQ,
+                    tags::RT_REFERENCED_STUDY_SEQUENCE,
                     [
                         ref_sop(),
                         seq_key(
-                            TAG_RT_REF_SERIES_SEQ,
+                            tags::RT_REFERENCED_SERIES_SEQUENCE,
                             [
-                                key(TAG_SERIES_INSTANCE_UID, VR::UI),
+                                key(tags::SERIES_INSTANCE_UID, VR::UI),
                                 seq_key(
-                                    TAG_CONTOUR_IMAGE_SEQ,
-                                    [key(TAG_REF_SOP_CLASS_UID, VR::UI), ref_sop()],
+                                    tags::CONTOUR_IMAGE_SEQUENCE,
+                                    [key(tags::REFERENCED_SOP_CLASS_UID, VR::UI), ref_sop()],
                                 ),
                             ],
                         ),
@@ -213,30 +181,33 @@ pub(super) fn query_keys(kind: RtKind) -> InMemDicomObject {
         // too deep a tree to ask an archive for.
         RtKind::Kos => Vec::new(),
         RtKind::Dose => vec![
-            key(TAG_DOSE_COMMENT, VR::LO),
-            key(TAG_DOSE_TYPE, VR::CS),
-            key(TAG_DOSE_SUMMATION_TYPE, VR::CS),
-            key(TAG_DOSE_UNITS, VR::CS),
+            key(tags::DOSE_COMMENT, VR::LO),
+            key(tags::DOSE_TYPE, VR::CS),
+            key(tags::DOSE_SUMMATION_TYPE, VR::CS),
+            key(tags::DOSE_UNITS, VR::CS),
             seq_key(
-                TAG_REF_RT_PLAN_SEQ,
+                tags::REFERENCED_RT_PLAN_SEQUENCE,
                 [
                     ref_sop(),
-                    seq_key(TAG_REF_FRACTION_GROUP_SEQ, [ref_beams()]),
+                    seq_key(tags::REFERENCED_FRACTION_GROUP_SEQUENCE, [ref_beams()]),
                 ],
             ),
-            seq_key(TAG_REF_STRUCT_SET_SEQ, [ref_sop()]),
+            seq_key(tags::REFERENCED_STRUCTURE_SET_SEQUENCE, [ref_sop()]),
             seq_key(
-                TAG_PLAN_OVERVIEW_SEQ,
-                [seq_key(TAG_REF_STRUCT_SET_SEQ, [ref_sop()])],
+                tags::PLAN_OVERVIEW_SEQUENCE,
+                [seq_key(
+                    tags::REFERENCED_STRUCTURE_SET_SEQUENCE,
+                    [ref_sop()],
+                )],
             ),
-            key(TAG_FRAME_OF_REFERENCE, VR::UI),
-            key(TAG_IMAGE_POSITION, VR::DS),
-            key(TAG_IMAGE_ORIENTATION, VR::DS),
-            key(TAG_NUMBER_OF_FRAMES, VR::IS),
-            key(TAG_ROWS, VR::US),
-            key(TAG_COLS, VR::US),
-            key(TAG_PIXEL_SPACING, VR::DS),
-            key(TAG_GRID_FRAME_OFFSET_VEC, VR::DS),
+            key(tags::FRAME_OF_REFERENCE_UID, VR::UI),
+            key(tags::IMAGE_POSITION_PATIENT, VR::DS),
+            key(tags::IMAGE_ORIENTATION_PATIENT, VR::DS),
+            key(tags::NUMBER_OF_FRAMES, VR::IS),
+            key(tags::ROWS, VR::US),
+            key(tags::COLUMNS, VR::US),
+            key(tags::PIXEL_SPACING, VR::DS),
+            key(tags::GRID_FRAME_OFFSET_VECTOR, VR::DS),
         ],
     };
     InMemDicomObject::from_element_iter(elems)
@@ -297,7 +268,7 @@ fn seq_len(obj: &InMemDicomObject, tag: Tag) -> usize {
 /// Extract the first Referenced SOP Instance UID from a flat sequence tag.
 fn first_ref_sop_uid(obj: &InMemDicomObject, seq_tag: Tag) -> Option<String> {
     let item = seq_items(obj, seq_tag)?.first()?;
-    let uid = prim_str(item, TAG_REF_SOP_INSTANCE_UID);
+    let uid = prim_str(item, tags::REFERENCED_SOP_INSTANCE_UID);
     if uid.is_empty() { None } else { Some(uid) }
 }
 
@@ -310,11 +281,11 @@ fn first_ref_sop_uid(obj: &InMemDicomObject, seq_tag: Tag) -> Option<String> {
 /// as a fallback when the top-level reference is absent. Returns the first non-empty
 /// UID found across the Plan Overview items.
 fn plan_overview_ref_rtstruct_uid(obj: &InMemDicomObject) -> Option<String> {
-    seq_items(obj, TAG_PLAN_OVERVIEW_SEQ)?
+    seq_items(obj, tags::PLAN_OVERVIEW_SEQUENCE)?
         .iter()
-        .filter_map(|po_item| seq_items(po_item, TAG_REF_STRUCT_SET_SEQ))
+        .filter_map(|po_item| seq_items(po_item, tags::REFERENCED_STRUCTURE_SET_SEQUENCE))
         .flatten()
-        .map(|ss_item| prim_str(ss_item, TAG_REF_SOP_INSTANCE_UID))
+        .map(|ss_item| prim_str(ss_item, tags::REFERENCED_SOP_INSTANCE_UID))
         .find(|uid| !uid.is_empty())
 }
 
@@ -323,9 +294,13 @@ fn plan_overview_ref_rtstruct_uid(obj: &InMemDicomObject) -> Option<String> {
 fn referenced_beam_numbers(groups: &[InMemDicomObject]) -> impl Iterator<Item = i32> + '_ {
     groups
         .iter()
-        .filter_map(|fg| seq_items(fg, TAG_REF_BEAM_SEQ))
+        .filter_map(|fg| seq_items(fg, tags::REFERENCED_BEAM_SEQUENCE))
         .flatten()
-        .filter_map(|beam| prim_str(beam, TAG_REF_BEAM_NUMBER).parse::<i32>().ok())
+        .filter_map(|beam| {
+            prim_str(beam, tags::REFERENCED_BEAM_NUMBER)
+                .parse::<i32>()
+                .ok()
+        })
 }
 
 /// Referenced Beam Number for a BEAM dose: ReferencedRTPlanSequence (300C,0002)
@@ -333,9 +308,9 @@ fn referenced_beam_numbers(groups: &[InMemDicomObject]) -> impl Iterator<Item = 
 /// (300C,0004) → Referenced Beam Number (300C,0006). Returns the first number
 /// found; `None` when any level is absent (lenient — plenty of doses omit it).
 fn referenced_beam_number(obj: &InMemDicomObject) -> Option<i32> {
-    seq_items(obj, TAG_REF_RT_PLAN_SEQ)?
+    seq_items(obj, tags::REFERENCED_RT_PLAN_SEQUENCE)?
         .iter()
-        .filter_map(|plan_item| seq_items(plan_item, TAG_REF_FRACTION_GROUP_SEQ))
+        .filter_map(|plan_item| seq_items(plan_item, tags::REFERENCED_FRACTION_GROUP_SEQUENCE))
         .find_map(|groups| referenced_beam_numbers(groups).next())
 }
 
@@ -350,7 +325,7 @@ fn referenced_beam_number(obj: &InMemDicomObject) -> Option<i32> {
 /// brachy plan) says nothing about its beams. The overview then shows no
 /// count rather than 0.
 fn num_tx_beams(obj: &InMemDicomObject) -> Option<usize> {
-    let groups = seq_items(obj, TAG_FRACTION_GROUP_SEQ)?;
+    let groups = seq_items(obj, tags::FRACTION_GROUP_SEQUENCE)?;
     let distinct: BTreeSet<i32> = referenced_beam_numbers(groups).collect();
     (!distinct.is_empty()).then_some(distinct.len())
 }
@@ -386,20 +361,20 @@ fn usize_at(obj: &InMemDicomObject, tag: Tag) -> Option<usize> {
 /// half a spacing on every side. `None` when the geometry is missing or
 /// degenerate — callers treat that as "extent unknown".
 fn dose_extent_mm(obj: &InMemDicomObject) -> Option<([f32; 3], [f32; 3])> {
-    let ipp = float_list(obj, TAG_IMAGE_POSITION).filter(|v| v.len() >= 3)?;
-    let spacing = float_list(obj, TAG_PIXEL_SPACING).filter(|v| v.len() >= 2)?;
+    let ipp = float_list(obj, tags::IMAGE_POSITION_PATIENT).filter(|v| v.len() >= 3)?;
+    let spacing = float_list(obj, tags::PIXEL_SPACING).filter(|v| v.len() >= 2)?;
     let (row_sp, col_sp) = (spacing[0], spacing[1]);
-    let rows = usize_at(obj, TAG_ROWS)?;
-    let cols = usize_at(obj, TAG_COLS)?;
+    let rows = usize_at(obj, tags::ROWS)?;
+    let cols = usize_at(obj, tags::COLUMNS)?;
     if rows == 0 || cols == 0 || row_sp <= 0.0 || col_sp <= 0.0 {
         return None;
     }
-    let nframes = usize_at(obj, TAG_NUMBER_OF_FRAMES).unwrap_or(1).max(1);
+    let nframes = usize_at(obj, tags::NUMBER_OF_FRAMES).unwrap_or(1).max(1);
 
     // IOP: first triplet = direction of increasing column index, second =
     // increasing row index (same convention as the MPR viewer). Identity when
     // absent — RT doses are usually axis-aligned.
-    let iop = float_list(obj, TAG_IMAGE_ORIENTATION)
+    let iop = float_list(obj, tags::IMAGE_ORIENTATION_PATIENT)
         .filter(|v| v.len() >= 6)
         .unwrap_or_else(|| vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
     let col_dir = [iop[0], iop[1], iop[2]];
@@ -413,7 +388,8 @@ fn dose_extent_mm(obj: &InMemDicomObject) -> Option<([f32; 3], [f32; 3])> {
     // Per-frame offsets along the normal; a single frame defaults to [0].
     // Taken relative to the first entry: an absolute vector (starting at the
     // IPP's position) would otherwise shift the extent by that position again.
-    let offsets = float_list(obj, TAG_GRID_FRAME_OFFSET_VEC).unwrap_or_else(|| vec![0.0; nframes]);
+    let offsets =
+        float_list(obj, tags::GRID_FRAME_OFFSET_VECTOR).unwrap_or_else(|| vec![0.0; nframes]);
     let off_first = offsets.first().copied().unwrap_or(0.0);
     let (off_lo, off_hi) = offsets
         .iter()
@@ -455,13 +431,13 @@ fn dose_extent_mm(obj: &InMemDicomObject) -> Option<([f32; 3], [f32; 3])> {
 /// Grid size and spacing of an RTDOSE, from the same header attributes as
 /// [`dose_extent_mm`]. `None` without Rows and Columns.
 fn dose_grid(obj: &InMemDicomObject) -> Option<DoseGrid> {
-    let rows = usize_at(obj, TAG_ROWS)? as u32;
-    let cols = usize_at(obj, TAG_COLS)? as u32;
-    let frames = usize_at(obj, TAG_NUMBER_OF_FRAMES).unwrap_or(1).max(1) as u32;
-    let pixel_spacing_mm = float_list(obj, TAG_PIXEL_SPACING)
+    let rows = usize_at(obj, tags::ROWS)? as u32;
+    let cols = usize_at(obj, tags::COLUMNS)? as u32;
+    let frames = usize_at(obj, tags::NUMBER_OF_FRAMES).unwrap_or(1).max(1) as u32;
+    let pixel_spacing_mm = float_list(obj, tags::PIXEL_SPACING)
         .filter(|v| v.len() >= 2)
         .map(|v| [v[0], v[1]]);
-    let slice_step_mm = float_list(obj, TAG_GRID_FRAME_OFFSET_VEC)
+    let slice_step_mm = float_list(obj, tags::GRID_FRAME_OFFSET_VECTOR)
         .filter(|v| v.len() >= 2)
         .map(|v| (v[1] - v[0]).abs());
     Some(DoseGrid {
@@ -490,12 +466,12 @@ pub(in crate::app) fn plan_info(item: &InstanceRef, obj: &InMemDicomObject) -> R
         study_uid: item.study_uid.clone(),
         series_uid: item.series_uid.clone(),
         sop_class_uid: item.sop_class_uid.clone(),
-        plan_label: prim_str(obj, TAG_RT_PLAN_LABEL),
-        plan_name: prim_str(obj, TAG_RT_PLAN_NAME),
-        plan_date: prim_str(obj, TAG_RT_PLAN_DATE),
-        plan_time: prim_str(obj, TAG_RT_PLAN_TIME),
+        plan_label: prim_str(obj, tags::RT_PLAN_LABEL),
+        plan_name: prim_str(obj, tags::RT_PLAN_NAME),
+        plan_date: prim_str(obj, tags::RT_PLAN_DATE),
+        plan_time: prim_str(obj, tags::RT_PLAN_TIME),
         num_tx_beams: num_tx_beams(obj),
-        referenced_rtstruct_uid: first_ref_sop_uid(obj, TAG_REF_STRUCT_SET_SEQ),
+        referenced_rtstruct_uid: first_ref_sop_uid(obj, tags::REFERENCED_STRUCTURE_SET_SEQUENCE),
     }
 }
 
@@ -506,10 +482,10 @@ pub(in crate::app) fn rtstruct_info(item: &InstanceRef, obj: &InMemDicomObject) 
         study_uid: item.study_uid.clone(),
         series_uid: item.series_uid.clone(),
         sop_class_uid: item.sop_class_uid.clone(),
-        ss_label: prim_str(obj, TAG_STRUCT_SET_LABEL),
-        ss_date: prim_str(obj, TAG_STRUCT_SET_DATE),
-        ss_time: prim_str(obj, TAG_STRUCT_SET_TIME),
-        num_rois: seq_len(obj, TAG_STRUCT_SET_ROI_SEQ),
+        ss_label: prim_str(obj, tags::STRUCTURE_SET_LABEL),
+        ss_date: prim_str(obj, tags::STRUCTURE_SET_DATE),
+        ss_time: prim_str(obj, tags::STRUCTURE_SET_TIME),
+        num_rois: seq_len(obj, tags::STRUCTURE_SET_ROI_SEQUENCE),
         // The viewer's own parser, so the list is the one the viewer would
         // derive from the full object — it loads the images from this list
         // without waiting for that object. (3006,0010) sorts before the stop
@@ -526,7 +502,7 @@ pub(in crate::app) fn dose_info(item: &InstanceRef, obj: &InMemDicomObject) -> R
     // Prefer the top-level Referenced Structure Set Sequence; fall back to a
     // structure-set reference nested in the Plan Overview Sequence (newer
     // composite doses carry the link there).
-    let referenced_rtstruct_uid = first_ref_sop_uid(obj, TAG_REF_STRUCT_SET_SEQ)
+    let referenced_rtstruct_uid = first_ref_sop_uid(obj, tags::REFERENCED_STRUCTURE_SET_SEQUENCE)
         .or_else(|| plan_overview_ref_rtstruct_uid(obj));
     let extent_mm = dose_extent_mm(obj);
     if extent_mm.is_none() {
@@ -540,16 +516,16 @@ pub(in crate::app) fn dose_info(item: &InstanceRef, obj: &InMemDicomObject) -> R
         study_uid: item.study_uid.clone(),
         series_uid: item.series_uid.clone(),
         sop_class_uid: item.sop_class_uid.clone(),
-        dose_comment: prim_str(obj, TAG_DOSE_COMMENT),
-        dose_type: prim_str(obj, TAG_DOSE_TYPE),
-        dose_summation_type: prim_str(obj, TAG_DOSE_SUMMATION_TYPE),
-        referenced_plan_uid: first_ref_sop_uid(obj, TAG_REF_RT_PLAN_SEQ),
+        dose_comment: prim_str(obj, tags::DOSE_COMMENT),
+        dose_type: prim_str(obj, tags::DOSE_TYPE),
+        dose_summation_type: prim_str(obj, tags::DOSE_SUMMATION_TYPE),
+        referenced_plan_uid: first_ref_sop_uid(obj, tags::REFERENCED_RT_PLAN_SEQUENCE),
         referenced_rtstruct_uid,
         referenced_beam_number: referenced_beam_number(obj),
-        frame_of_reference_uid: prim_str(obj, TAG_FRAME_OF_REFERENCE),
+        frame_of_reference_uid: prim_str(obj, tags::FRAME_OF_REFERENCE_UID),
         extent_mm,
         grid: dose_grid(obj),
-        dose_units: prim_str(obj, TAG_DOSE_UNITS),
+        dose_units: prim_str(obj, tags::DOSE_UNITS),
         encoding: DoseEncoding::RtDose,
         content_label: String::new(),
     }
@@ -565,14 +541,14 @@ pub(in crate::app) fn dose_pm_info(item: &InstanceRef, obj: &InMemDicomObject) -
     let content_label = match &role {
         Some(DosePmRole::Dose { content_label }) => content_label.clone(),
         Some(DosePmRole::DvhCutout) => crate::model::rt_bundle::PM_LABEL_DVH_CUTOUT.to_owned(),
-        None => prim_str(obj, Tag(0x0070, 0x0080)),
+        None => prim_str(obj, tags::CONTENT_LABEL),
     };
-    let nframes = usize_at(obj, TAG_NUMBER_OF_FRAMES).unwrap_or(1).max(1);
+    let nframes = usize_at(obj, tags::NUMBER_OF_FRAMES).unwrap_or(1).max(1);
     let geometry = pm_geometry(obj, nframes)
         .map_err(|e| warn!("[rt_bundle_worker] Parametric Map {}: {e}", item.sop_uid))
         .ok();
-    let rows = usize_at(obj, TAG_ROWS);
-    let cols = usize_at(obj, TAG_COLS);
+    let rows = usize_at(obj, tags::ROWS);
+    let cols = usize_at(obj, tags::COLUMNS);
     let extent_mm = geometry
         .as_ref()
         .zip(rows.zip(cols))
@@ -595,12 +571,12 @@ pub(in crate::app) fn dose_pm_info(item: &InstanceRef, obj: &InMemDicomObject) -
         series_uid: item.series_uid.clone(),
         sop_class_uid: item.sop_class_uid.clone(),
         dose_comment: String::new(),
-        dose_type: prim_str(obj, TAG_DOSE_TYPE),
+        dose_type: prim_str(obj, tags::DOSE_TYPE),
         dose_summation_type: String::new(),
         referenced_plan_uid: None,
         referenced_rtstruct_uid: None,
         referenced_beam_number: None,
-        frame_of_reference_uid: prim_str(obj, TAG_FRAME_OF_REFERENCE),
+        frame_of_reference_uid: prim_str(obj, tags::FRAME_OF_REFERENCE_UID),
         extent_mm,
         grid,
         dose_units: if rwvm(obj).is_some_and(|m| m.unit_is_gy) {
@@ -658,9 +634,9 @@ fn pm_extent_mm(
 /// date, and its own references (nested KOS are expanded at assembly, over the
 /// KOS the sweep knows).
 pub(in crate::app) fn kos_info(item: &InstanceRef, obj: &InMemDicomObject) -> KosInfo {
-    let title = seq_items(obj, TAG_CONCEPT_NAME_CODE_SEQ)
+    let title = seq_items(obj, tags::CONCEPT_NAME_CODE_SEQUENCE)
         .and_then(<[_]>::first)
-        .map(|c| prim_str(c, TAG_CODE_MEANING))
+        .map(|c| prim_str(c, tags::CODE_MEANING))
         .unwrap_or_default();
     KosInfo {
         sop_uid: item.sop_uid.clone(),
@@ -668,10 +644,10 @@ pub(in crate::app) fn kos_info(item: &InstanceRef, obj: &InMemDicomObject) -> Ko
         series_uid: item.series_uid.clone(),
         sop_class_uid: item.sop_class_uid.clone(),
         title,
-        series_description: prim_str(obj, TAG_SERIES_DESCRIPTION),
-        content_date: prim_str(obj, TAG_CONTENT_DATE),
-        content_time: prim_str(obj, TAG_CONTENT_TIME),
-        instance_number: prim_str(obj, TAG_INSTANCE_NUMBER).parse().ok(),
+        series_description: prim_str(obj, tags::SERIES_DESCRIPTION),
+        content_date: prim_str(obj, tags::CONTENT_DATE),
+        content_time: prim_str(obj, tags::CONTENT_TIME),
+        instance_number: prim_str(obj, tags::INSTANCE_NUMBER).parse().ok(),
         refs: crate::app::kos_refs::extract_references(obj, &item.sop_uid, None),
     }
 }
@@ -739,16 +715,16 @@ pub(super) mod tests {
     }
 
     fn ref_item(uid: &str) -> InMemDicomObject {
-        obj(vec![el(TAG_REF_SOP_INSTANCE_UID, VR::UI, uid)])
+        obj(vec![el(tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, uid)])
     }
 
     fn beam_ref(n: &str) -> InMemDicomObject {
-        obj(vec![el(TAG_REF_BEAM_NUMBER, VR::IS, n)])
+        obj(vec![el(tags::REFERENCED_BEAM_NUMBER, VR::IS, n)])
     }
 
     fn fraction_group(beams: &[&str]) -> InMemDicomObject {
         obj(vec![sq(
-            TAG_REF_BEAM_SEQ,
+            tags::REFERENCED_BEAM_SEQUENCE,
             beams.iter().map(|b| beam_ref(b)).collect(),
         )])
     }
@@ -763,23 +739,26 @@ pub(super) mod tests {
     /// group delivers, and a heavy Beam Sequence no query asks for.
     pub(in crate::app::rt_bundle_worker) fn full_plan() -> InMemDicomObject {
         obj(vec![
-            el(Tag(0x0008, 0x0060), VR::CS, "RTPLAN"),
-            el(TAG_RT_PLAN_LABEL, VR::SH, "Prostate"),
-            el(TAG_RT_PLAN_NAME, VR::LO, "PROST_70/28"),
-            el(TAG_RT_PLAN_DATE, VR::DA, "20240115"),
-            el(TAG_RT_PLAN_TIME, VR::TM, "143022"),
+            el(tags::MODALITY, VR::CS, "RTPLAN"),
+            el(tags::RT_PLAN_LABEL, VR::SH, "Prostate"),
+            el(tags::RT_PLAN_NAME, VR::LO, "PROST_70/28"),
+            el(tags::RT_PLAN_DATE, VR::DA, "20240115"),
+            el(tags::RT_PLAN_TIME, VR::TM, "143022"),
             sq(
-                TAG_FRACTION_GROUP_SEQ,
+                tags::FRACTION_GROUP_SEQUENCE,
                 vec![fraction_group(&["1", "2"]), fraction_group(&["2"])],
             ),
             sq(
-                Tag(0x300A, 0x00B0),
+                tags::BEAM_SEQUENCE,
                 ["1", "2", "3"]
                     .iter()
-                    .map(|n| obj(vec![el(Tag(0x300A, 0x00C0), VR::IS, n)]))
+                    .map(|n| obj(vec![el(tags::BEAM_NUMBER, VR::IS, n)]))
                     .collect(),
             ),
-            sq(TAG_REF_STRUCT_SET_SEQ, vec![ref_item("SS1")]),
+            sq(
+                tags::REFERENCED_STRUCTURE_SET_SEQUENCE,
+                vec![ref_item("SS1")],
+            ),
         ])
     }
 
@@ -787,73 +766,87 @@ pub(super) mod tests {
         let contour_images: Vec<InMemDicomObject> = (0..images)
             .map(|i| {
                 obj(vec![
-                    el(TAG_REF_SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.2"),
-                    el(TAG_REF_SOP_INSTANCE_UID, VR::UI, &format!("CT{i}")),
+                    el(
+                        tags::REFERENCED_SOP_CLASS_UID,
+                        VR::UI,
+                        "1.2.840.10008.5.1.4.1.1.2",
+                    ),
+                    el(tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, &format!("CT{i}")),
                 ])
             })
             .collect();
         let series = obj(vec![
-            el(TAG_SERIES_INSTANCE_UID, VR::UI, "SE.CT"),
-            sq(TAG_CONTOUR_IMAGE_SEQ, contour_images),
+            el(tags::SERIES_INSTANCE_UID, VR::UI, "SE.CT"),
+            sq(tags::CONTOUR_IMAGE_SEQUENCE, contour_images),
         ]);
         let study = obj(vec![
-            el(TAG_REF_SOP_CLASS_UID, VR::UI, "1.2.840.10008.3.1.2.3.1"),
-            el(TAG_REF_SOP_INSTANCE_UID, VR::UI, "ST.CT"),
-            sq(TAG_RT_REF_SERIES_SEQ, vec![series]),
+            el(
+                tags::REFERENCED_SOP_CLASS_UID,
+                VR::UI,
+                "1.2.840.10008.3.1.2.3.1",
+            ),
+            el(tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, "ST.CT"),
+            sq(tags::RT_REFERENCED_SERIES_SEQUENCE, vec![series]),
         ]);
         let rois: Vec<InMemDicomObject> = (1..=3)
             .map(|n| {
                 obj(vec![
-                    el(TAG_ROI_NUMBER, VR::IS, &n.to_string()),
-                    el(Tag(0x3006, 0x0026), VR::LO, &format!("ROI {n}")),
+                    el(tags::ROI_NUMBER, VR::IS, &n.to_string()),
+                    el(tags::ROI_NAME, VR::LO, &format!("ROI {n}")),
                 ])
             })
             .collect();
         obj(vec![
-            el(TAG_STRUCT_SET_LABEL, VR::SH, "Organs"),
-            el(TAG_STRUCT_SET_DATE, VR::DA, "20240110"),
-            el(TAG_STRUCT_SET_TIME, VR::TM, "101500"),
+            el(tags::STRUCTURE_SET_LABEL, VR::SH, "Organs"),
+            el(tags::STRUCTURE_SET_DATE, VR::DA, "20240110"),
+            el(tags::STRUCTURE_SET_TIME, VR::TM, "101500"),
             sq(
-                TAG_REF_FRAME_OF_REF_SEQ,
+                tags::REFERENCED_FRAME_OF_REFERENCE_SEQUENCE,
                 vec![obj(vec![
-                    el(TAG_FRAME_OF_REFERENCE, VR::UI, "1.2.3.for"),
-                    sq(TAG_RT_REF_STUDY_SEQ, vec![study]),
+                    el(tags::FRAME_OF_REFERENCE_UID, VR::UI, "1.2.3.for"),
+                    sq(tags::RT_REFERENCED_STUDY_SEQUENCE, vec![study]),
                 ])],
             ),
-            sq(TAG_STRUCT_SET_ROI_SEQ, rois),
+            sq(tags::STRUCTURE_SET_ROI_SEQUENCE, rois),
         ])
     }
 
     pub(in crate::app::rt_bundle_worker) fn full_dose() -> InMemDicomObject {
         let plan_ref = obj(vec![
             el(
-                TAG_REF_SOP_CLASS_UID,
+                tags::REFERENCED_SOP_CLASS_UID,
                 VR::UI,
                 "1.2.840.10008.5.1.4.1.1.481.5",
             ),
-            el(TAG_REF_SOP_INSTANCE_UID, VR::UI, "P1"),
+            el(tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, "P1"),
             sq(
-                TAG_REF_FRACTION_GROUP_SEQ,
-                vec![obj(vec![sq(TAG_REF_BEAM_SEQ, vec![beam_ref("2")])])],
+                tags::REFERENCED_FRACTION_GROUP_SEQUENCE,
+                vec![obj(vec![sq(
+                    tags::REFERENCED_BEAM_SEQUENCE,
+                    vec![beam_ref("2")],
+                )])],
             ),
         ]);
         obj(vec![
-            el(TAG_FRAME_OF_REFERENCE, VR::UI, "1.2.3.for"),
-            el(TAG_IMAGE_POSITION, VR::DS, "100\\200\\300"),
-            el(TAG_IMAGE_ORIENTATION, VR::DS, "1\\0\\0\\0\\1\\0"),
-            el(TAG_NUMBER_OF_FRAMES, VR::IS, "5"),
-            DataElement::new(TAG_ROWS, VR::US, PrimitiveValue::from(10_u16)),
-            DataElement::new(TAG_COLS, VR::US, PrimitiveValue::from(20_u16)),
-            el(TAG_PIXEL_SPACING, VR::DS, "2\\1"),
-            el(TAG_DOSE_TYPE, VR::CS, "PHYSICAL"),
-            el(TAG_DOSE_COMMENT, VR::LO, "Beam 2"),
-            el(TAG_DOSE_SUMMATION_TYPE, VR::CS, "BEAM"),
-            el(TAG_DOSE_UNITS, VR::CS, "GY"),
-            el(TAG_GRID_FRAME_OFFSET_VEC, VR::DS, "0\\3\\6\\9\\12"),
-            sq(TAG_REF_RT_PLAN_SEQ, vec![plan_ref]),
+            el(tags::FRAME_OF_REFERENCE_UID, VR::UI, "1.2.3.for"),
+            el(tags::IMAGE_POSITION_PATIENT, VR::DS, "100\\200\\300"),
+            el(tags::IMAGE_ORIENTATION_PATIENT, VR::DS, "1\\0\\0\\0\\1\\0"),
+            el(tags::NUMBER_OF_FRAMES, VR::IS, "5"),
+            DataElement::new(tags::ROWS, VR::US, PrimitiveValue::from(10_u16)),
+            DataElement::new(tags::COLUMNS, VR::US, PrimitiveValue::from(20_u16)),
+            el(tags::PIXEL_SPACING, VR::DS, "2\\1"),
+            el(tags::DOSE_TYPE, VR::CS, "PHYSICAL"),
+            el(tags::DOSE_COMMENT, VR::LO, "Beam 2"),
+            el(tags::DOSE_SUMMATION_TYPE, VR::CS, "BEAM"),
+            el(tags::DOSE_UNITS, VR::CS, "GY"),
+            el(tags::GRID_FRAME_OFFSET_VECTOR, VR::DS, "0\\3\\6\\9\\12"),
+            sq(tags::REFERENCED_RT_PLAN_SEQUENCE, vec![plan_ref]),
             sq(
-                TAG_PLAN_OVERVIEW_SEQ,
-                vec![obj(vec![sq(TAG_REF_STRUCT_SET_SEQ, vec![ref_item("SS1")])])],
+                tags::PLAN_OVERVIEW_SEQUENCE,
+                vec![obj(vec![sq(
+                    tags::REFERENCED_STRUCTURE_SET_SEQUENCE,
+                    vec![ref_item("SS1")],
+                )])],
             ),
         ])
     }
@@ -866,30 +859,48 @@ pub(super) mod tests {
     fn tags_match_the_standard_dictionary() {
         use dicom_dictionary_std::tags as std;
         for (ours, theirs) in [
-            (TAG_FRACTION_GROUP_SEQ, std::FRACTION_GROUP_SEQUENCE),
+            (tags::FRACTION_GROUP_SEQUENCE, std::FRACTION_GROUP_SEQUENCE),
             (
-                TAG_REF_STRUCT_SET_SEQ,
+                tags::REFERENCED_STRUCTURE_SET_SEQUENCE,
                 std::REFERENCED_STRUCTURE_SET_SEQUENCE,
             ),
-            (TAG_REF_RT_PLAN_SEQ, std::REFERENCED_RT_PLAN_SEQUENCE),
             (
-                TAG_REF_FRAME_OF_REF_SEQ,
+                tags::REFERENCED_RT_PLAN_SEQUENCE,
+                std::REFERENCED_RT_PLAN_SEQUENCE,
+            ),
+            (
+                tags::REFERENCED_FRAME_OF_REFERENCE_SEQUENCE,
                 std::REFERENCED_FRAME_OF_REFERENCE_SEQUENCE,
             ),
-            (TAG_RT_REF_STUDY_SEQ, std::RT_REFERENCED_STUDY_SEQUENCE),
-            (TAG_RT_REF_SERIES_SEQ, std::RT_REFERENCED_SERIES_SEQUENCE),
-            (TAG_CONTOUR_IMAGE_SEQ, std::CONTOUR_IMAGE_SEQUENCE),
-            (TAG_STRUCT_SET_ROI_SEQ, std::STRUCTURE_SET_ROI_SEQUENCE),
-            (TAG_ROI_NUMBER, std::ROI_NUMBER),
-            (TAG_PLAN_OVERVIEW_SEQ, std::PLAN_OVERVIEW_SEQUENCE),
             (
-                TAG_REF_FRACTION_GROUP_SEQ,
+                tags::RT_REFERENCED_STUDY_SEQUENCE,
+                std::RT_REFERENCED_STUDY_SEQUENCE,
+            ),
+            (
+                tags::RT_REFERENCED_SERIES_SEQUENCE,
+                std::RT_REFERENCED_SERIES_SEQUENCE,
+            ),
+            (tags::CONTOUR_IMAGE_SEQUENCE, std::CONTOUR_IMAGE_SEQUENCE),
+            (
+                tags::STRUCTURE_SET_ROI_SEQUENCE,
+                std::STRUCTURE_SET_ROI_SEQUENCE,
+            ),
+            (tags::ROI_NUMBER, std::ROI_NUMBER),
+            (tags::PLAN_OVERVIEW_SEQUENCE, std::PLAN_OVERVIEW_SEQUENCE),
+            (
+                tags::REFERENCED_FRACTION_GROUP_SEQUENCE,
                 std::REFERENCED_FRACTION_GROUP_SEQUENCE,
             ),
-            (TAG_REF_BEAM_SEQ, std::REFERENCED_BEAM_SEQUENCE),
-            (TAG_REF_BEAM_NUMBER, std::REFERENCED_BEAM_NUMBER),
-            (TAG_GRID_FRAME_OFFSET_VEC, std::GRID_FRAME_OFFSET_VECTOR),
-            (TAG_DOSE_UNITS, std::DOSE_UNITS),
+            (
+                tags::REFERENCED_BEAM_SEQUENCE,
+                std::REFERENCED_BEAM_SEQUENCE,
+            ),
+            (tags::REFERENCED_BEAM_NUMBER, std::REFERENCED_BEAM_NUMBER),
+            (
+                tags::GRID_FRAME_OFFSET_VECTOR,
+                std::GRID_FRAME_OFFSET_VECTOR,
+            ),
+            (tags::DOSE_UNITS, std::DOSE_UNITS),
         ] {
             assert_eq!(ours, theirs);
         }
@@ -908,7 +919,7 @@ pub(super) mod tests {
         assert!(query_answer_complete(RtKind::Plan, &answer));
         assert_eq!(plan_info(&item(), &answer), plan_info(&item(), &plan));
         assert!(
-            answer.element(Tag(0x300A, 0x00B0)).is_err(),
+            answer.element(tags::BEAM_SEQUENCE).is_err(),
             "beam sequence not asked for"
         );
 
@@ -929,7 +940,7 @@ pub(super) mod tests {
     /// that is complete: the builders read them as absent either way.
     #[test]
     fn absent_attributes_answered_empty_are_complete() {
-        let bare = obj(vec![el(TAG_RT_PLAN_LABEL, VR::SH, "Only a label")]);
+        let bare = obj(vec![el(tags::RT_PLAN_LABEL, VR::SH, "Only a label")]);
         let answer = answer_through(&query_keys(RtKind::Plan), &bare);
         assert!(query_answer_complete(RtKind::Plan, &answer));
         let info = plan_info(&item(), &answer);
@@ -943,12 +954,12 @@ pub(super) mod tests {
     fn an_empty_value_stands_for_an_empty_sequence() {
         let mut answer = answer_through(&query_keys(RtKind::Plan), &full_plan());
         answer.put(DataElement::new(
-            TAG_FRACTION_GROUP_SEQ,
+            tags::FRACTION_GROUP_SEQUENCE,
             VR::SQ,
             PrimitiveValue::Empty,
         ));
         assert!(query_answer_complete(RtKind::Plan, &answer));
-        answer.put(el(TAG_FRACTION_GROUP_SEQ, VR::LO, "junk"));
+        answer.put(el(tags::FRACTION_GROUP_SEQUENCE, VR::LO, "junk"));
         assert!(!query_answer_complete(RtKind::Plan, &answer));
     }
 
@@ -958,23 +969,26 @@ pub(super) mod tests {
     fn a_truncating_answer_is_incomplete() {
         // A top-level key left out.
         let mut answer = answer_through(&query_keys(RtKind::Dose), &full_dose());
-        answer.remove_element(TAG_FRAME_OF_REFERENCE);
+        answer.remove_element(tags::FRAME_OF_REFERENCE_UID);
         assert!(!query_answer_complete(RtKind::Dose, &answer));
 
         // The nested levels dropped: Contour Image items without their UIDs.
         let flattened = {
             let series = obj(vec![
-                el(TAG_SERIES_INSTANCE_UID, VR::UI, "SE.CT"),
-                sq(TAG_CONTOUR_IMAGE_SEQ, vec![obj(vec![]), obj(vec![])]),
+                el(tags::SERIES_INSTANCE_UID, VR::UI, "SE.CT"),
+                sq(tags::CONTOUR_IMAGE_SEQUENCE, vec![obj(vec![]), obj(vec![])]),
             ]);
             let study = obj(vec![
-                el(TAG_REF_SOP_INSTANCE_UID, VR::UI, "ST.CT"),
-                sq(TAG_RT_REF_SERIES_SEQ, vec![series]),
+                el(tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, "ST.CT"),
+                sq(tags::RT_REFERENCED_SERIES_SEQUENCE, vec![series]),
             ]);
             let mut a = answer_through(&query_keys(RtKind::Struct), &full_struct(2));
             a.put(sq(
-                TAG_REF_FRAME_OF_REF_SEQ,
-                vec![obj(vec![sq(TAG_RT_REF_STUDY_SEQ, vec![study])])],
+                tags::REFERENCED_FRAME_OF_REFERENCE_SEQUENCE,
+                vec![obj(vec![sq(
+                    tags::RT_REFERENCED_STUDY_SEQUENCE,
+                    vec![study],
+                )])],
             ));
             a
         };
@@ -982,7 +996,7 @@ pub(super) mod tests {
 
         // A sequence returned as an item with nothing below it.
         let mut answer = answer_through(&query_keys(RtKind::Dose), &full_dose());
-        answer.put(sq(TAG_REF_RT_PLAN_SEQ, vec![obj(vec![])]));
+        answer.put(sq(tags::REFERENCED_RT_PLAN_SEQUENCE, vec![obj(vec![])]));
         assert!(!query_answer_complete(RtKind::Dose, &answer));
     }
 
@@ -994,7 +1008,11 @@ pub(super) mod tests {
         let full = full_struct(4);
         let mut answer = answer_through(&query_keys(RtKind::Struct), &full_struct(1));
         // The archive's own item count, but only the first contour image.
-        answer.put(full.element(TAG_STRUCT_SET_ROI_SEQ).unwrap().clone());
+        answer.put(
+            full.element(tags::STRUCTURE_SET_ROI_SEQUENCE)
+                .unwrap()
+                .clone(),
+        );
         assert!(query_answer_complete(RtKind::Struct, &answer));
         assert_ne!(
             rtstruct_info(&item(), &answer),
@@ -1013,10 +1031,10 @@ pub(super) mod tests {
 
     #[test]
     fn no_fraction_group_sequence_leaves_the_count_unknown() {
-        let plan = obj(vec![sq(Tag(0x300A, 0x00B0), vec![obj(vec![])])]);
+        let plan = obj(vec![sq(tags::BEAM_SEQUENCE, vec![obj(vec![])])]);
         assert_eq!(num_tx_beams(&plan), None);
         // Groups that reference no beams (a brachy plan) say nothing either.
-        let brachy = obj(vec![sq(TAG_FRACTION_GROUP_SEQ, vec![obj(vec![])])]);
+        let brachy = obj(vec![sq(tags::FRACTION_GROUP_SEQUENCE, vec![obj(vec![])])]);
         assert_eq!(num_tx_beams(&brachy), None);
     }
 
@@ -1027,10 +1045,10 @@ pub(super) mod tests {
     #[test]
     fn plan_overview_yields_nested_rtstruct_uid() {
         let po_item = obj(vec![sq(
-            TAG_REF_STRUCT_SET_SEQ,
+            tags::REFERENCED_STRUCTURE_SET_SEQUENCE,
             vec![ref_item("1.2.3.rtstruct")],
         )]);
-        let root = obj(vec![sq(TAG_PLAN_OVERVIEW_SEQ, vec![po_item])]);
+        let root = obj(vec![sq(tags::PLAN_OVERVIEW_SEQUENCE, vec![po_item])]);
         assert_eq!(
             plan_overview_ref_rtstruct_uid(&root).as_deref(),
             Some("1.2.3.rtstruct")
@@ -1040,7 +1058,7 @@ pub(super) mod tests {
     /// No Plan Overview Sequence (or no nested reference) yields `None`.
     #[test]
     fn plan_overview_absent_yields_none() {
-        let root = obj(vec![el(TAG_DOSE_TYPE, VR::CS, "PHYSICAL")]);
+        let root = obj(vec![el(tags::DOSE_TYPE, VR::CS, "PHYSICAL")]);
         assert_eq!(plan_overview_ref_rtstruct_uid(&root), None);
     }
 
@@ -1054,7 +1072,10 @@ pub(super) mod tests {
     /// A plan reference without the fraction-group nesting yields `None`.
     #[test]
     fn referenced_beam_number_absent_yields_none() {
-        let root = obj(vec![sq(TAG_REF_RT_PLAN_SEQ, vec![ref_item("1.2.3.plan")])]);
+        let root = obj(vec![sq(
+            tags::REFERENCED_RT_PLAN_SEQUENCE,
+            vec![ref_item("1.2.3.plan")],
+        )]);
         assert_eq!(referenced_beam_number(&root), None);
     }
 
@@ -1070,15 +1091,15 @@ pub(super) mod tests {
         offsets: &str,
     ) -> InMemDicomObject {
         let mut elems = vec![
-            el(TAG_IMAGE_POSITION, VR::DS, ipp),
-            DataElement::new(TAG_ROWS, VR::US, PrimitiveValue::from(10_u16)),
-            DataElement::new(TAG_COLS, VR::US, PrimitiveValue::from(20_u16)),
-            el(TAG_NUMBER_OF_FRAMES, VR::IS, "5"),
-            el(TAG_PIXEL_SPACING, VR::DS, "2\\1"),
-            el(TAG_GRID_FRAME_OFFSET_VEC, VR::DS, offsets),
+            el(tags::IMAGE_POSITION_PATIENT, VR::DS, ipp),
+            DataElement::new(tags::ROWS, VR::US, PrimitiveValue::from(10_u16)),
+            DataElement::new(tags::COLUMNS, VR::US, PrimitiveValue::from(20_u16)),
+            el(tags::NUMBER_OF_FRAMES, VR::IS, "5"),
+            el(tags::PIXEL_SPACING, VR::DS, "2\\1"),
+            el(tags::GRID_FRAME_OFFSET_VECTOR, VR::DS, offsets),
         ];
         if let Some(iop) = iop {
-            elems.push(el(TAG_IMAGE_ORIENTATION, VR::DS, iop));
+            elems.push(el(tags::IMAGE_ORIENTATION_PATIENT, VR::DS, iop));
         }
         obj(elems)
     }
@@ -1185,13 +1206,17 @@ pub(super) mod tests {
             ],
         );
         kos.put(sq(
-            TAG_CONCEPT_NAME_CODE_SEQ,
-            vec![obj(vec![el(TAG_CODE_MEANING, VR::LO, "Clinical Baseline")])],
+            tags::CONCEPT_NAME_CODE_SEQUENCE,
+            vec![obj(vec![el(
+                tags::CODE_MEANING,
+                VR::LO,
+                "Clinical Baseline",
+            )])],
         ));
-        kos.put(el(TAG_SERIES_DESCRIPTION, VR::LO, "ClinicalBaselines"));
-        kos.put(el(TAG_CONTENT_DATE, VR::DA, "20260512"));
-        kos.put(el(TAG_CONTENT_TIME, VR::TM, "104812"));
-        kos.put(el(TAG_INSTANCE_NUMBER, VR::IS, "3"));
+        kos.put(el(tags::SERIES_DESCRIPTION, VR::LO, "ClinicalBaselines"));
+        kos.put(el(tags::CONTENT_DATE, VR::DA, "20260512"));
+        kos.put(el(tags::CONTENT_TIME, VR::TM, "104812"));
+        kos.put(el(tags::INSTANCE_NUMBER, VR::IS, "3"));
         let info = kos_info(&item(), &kos);
         assert_eq!(info.title, "Clinical Baseline");
         assert_eq!(info.display_label(), "Clinical Baseline 2026-05-12 10:48");
@@ -1205,8 +1230,8 @@ pub(super) mod tests {
     #[test]
     fn dose_extent_missing_geometry_yields_none() {
         let obj = obj(vec![
-            DataElement::new(TAG_ROWS, VR::US, PrimitiveValue::from(10_u16)),
-            DataElement::new(TAG_COLS, VR::US, PrimitiveValue::from(20_u16)),
+            DataElement::new(tags::ROWS, VR::US, PrimitiveValue::from(10_u16)),
+            DataElement::new(tags::COLUMNS, VR::US, PrimitiveValue::from(20_u16)),
         ]);
         assert_eq!(dose_extent_mm(&obj), None);
     }

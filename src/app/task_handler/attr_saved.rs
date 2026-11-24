@@ -11,9 +11,10 @@ use crate::app::types::{PatientTag, SavedInstance, TabContent, TabGroup, TabId};
 use crate::backend::LoadState;
 
 use super::super::DicomBrowserApp;
+use dicom_dictionary_std::tags;
 
 fn sop_instance_uid(obj: &dicom_object::DefaultDicomObject) -> String {
-    obj.element(dicom_core::Tag(0x0008, 0x0018))
+    obj.element(tags::SOP_INSTANCE_UID)
         .ok()
         .and_then(|e| {
             e.to_str()
@@ -77,8 +78,8 @@ impl DicomBrowserApp {
                 })
                 .unwrap_or_default()
         };
-        let new_study = uid_of(dicom_core::Tag(0x0020, 0x000D));
-        let new_series = uid_of(dicom_core::Tag(0x0020, 0x000E));
+        let new_study = uid_of(tags::STUDY_INSTANCE_UID);
+        let new_series = uid_of(tags::SERIES_INSTANCE_UID);
         if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id) {
             tab.label = title.label;
             tab.detail = title.detail;

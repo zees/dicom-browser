@@ -89,6 +89,7 @@ use self::extract::{
 pub(in crate::app) use self::extract::{dose_info, plan_info, rtstruct_info};
 
 use super::types::{RtBundleUpdate, TaskResult};
+use dicom_dictionary_std::tags;
 
 /// Minimum gap between two progress updates. Each one re-assembles and
 /// re-sends every bundle, so a fast link retrieving hundreds of objects must
@@ -96,14 +97,11 @@ use super::types::{RtBundleUpdate, TaskResult};
 /// it lands.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
-const TAG_PIXEL_DATA: dicom_core::Tag = dicom_core::Tag(0x7FE0, 0x0010);
-
 /// The modality of the series that hold dose Parametric Maps (beside a
 /// vendor's private plan objects, which are never read), and of Key Object
 /// Selections — as the sweep files them in its live lookup (plan-73).
 const MODALITY_RT: &str = "RT";
 const MODALITY_KO: &str = "KO";
-const TAG_ROI_CONTOUR_SEQ: dicom_core::Tag = dicom_core::Tag(0x3006, 0x0039);
 
 /// Everything one RT bundle run needs. Assembled by `tree_actions`, which is
 /// the only place that knows about the browser tab.
@@ -959,7 +957,7 @@ fn retrieve(
                     // for Phase 2's doses to draw over. A header-only read
                     // leaves both to the preview pass.
                     let has_contours = obj
-                        .element_opt(TAG_ROI_CONTOUR_SEQ)
+                        .element_opt(tags::ROI_CONTOUR_SEQUENCE)
                         .ok()
                         .flatten()
                         .is_some();
@@ -1008,7 +1006,7 @@ fn retrieve(
                     // A header-only read has no grid to draw: the preview
                     // pass fetches it later. Asked only when there is one,
                     // since `wants_dose_preview` books the bundle as covered.
-                    let has_grid = obj.element_opt(TAG_PIXEL_DATA).ok().flatten().is_some();
+                    let has_grid = obj.element_opt(tags::PIXEL_DATA).ok().flatten().is_some();
                     if has_grid && work.wants_dose_preview(&info) {
                         match preview::render_dose_preview(&obj, work.outlines_for_dose(&info)) {
                             Ok(rendered) => keep_preview(

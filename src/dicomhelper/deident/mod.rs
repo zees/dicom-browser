@@ -63,6 +63,7 @@ use dicom_object::mem::{InMemDicomObject, InMemFragment};
 use dicom_object::{DefaultDicomObject, FileMetaTable};
 
 use crate::model::deface::DefaceJob;
+use dicom_dictionary_std::tags;
 
 pub use changes::{ChangeAction, ChangeRow};
 pub use config::{
@@ -78,38 +79,7 @@ pub use report::{
 pub use rules::{Rule, RuleError};
 pub use uids::UidMapper;
 
-const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
-const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
-const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
-const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
-const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
-const TAG_PATIENT_BIRTH_DATE: Tag = Tag(0x0010, 0x0030);
-const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
-const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
-const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
-const TAG_ACCESSION_NUMBER: Tag = Tag(0x0008, 0x0050);
-const TAG_STUDY_ID: Tag = Tag(0x0020, 0x0010);
 const TAG_OTHER_PATIENT_IDS: Tag = Tag(0x0010, 0x1000);
-const TAG_OTHER_PATIENT_IDS_SEQ: Tag = Tag(0x0010, 0x1002);
-const TAG_PATIENT_IDENTITY_REMOVED: Tag = Tag(0x0012, 0x0062);
-const TAG_DEIDENTIFICATION_METHOD: Tag = Tag(0x0012, 0x0063);
-const TAG_DEIDENTIFICATION_METHOD_CODE_SEQ: Tag = Tag(0x0012, 0x0064);
-const TAG_ORIGINAL_ATTRIBUTES_SEQ: Tag = Tag(0x0400, 0x0561);
-const TAG_CODE_VALUE: Tag = Tag(0x0008, 0x0100);
-const TAG_CODING_SCHEME_DESIGNATOR: Tag = Tag(0x0008, 0x0102);
-const TAG_CODE_MEANING: Tag = Tag(0x0008, 0x0104);
-const TAG_CONTRIBUTING_EQUIPMENT_SEQ: Tag = Tag(0x0018, 0xA001);
-const TAG_MANUFACTURER: Tag = Tag(0x0008, 0x0070);
-const TAG_MANUFACTURER_MODEL_NAME: Tag = Tag(0x0008, 0x1090);
-const TAG_SOFTWARE_VERSIONS: Tag = Tag(0x0018, 0x1020);
-const TAG_CONTRIBUTION_DESCRIPTION: Tag = Tag(0x0018, 0xA003);
-const TAG_PURPOSE_OF_REFERENCE_CODE_SEQ: Tag = Tag(0x0040, 0xA170);
-const TAG_TEXT_VALUE: Tag = Tag(0x0040, 0xA160);
-const TAG_CONTENT_SEQUENCE: Tag = Tag(0x0040, 0xA730);
-const TAG_LONGITUDINAL_TEMPORAL_INFO_MODIFIED: Tag = Tag(0x0028, 0x0303);
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
-const TAG_FLOAT_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0008);
-const TAG_DOUBLE_FLOAT_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0009);
 
 /// Guards against a pathologically nested dataset costing the worker its stack.
 /// Real objects nest a handful of levels; anything past this is malformed, and
@@ -204,14 +174,14 @@ struct Snapshot {
 impl Snapshot {
     fn of(obj: &DefaultDicomObject) -> Self {
         Self {
-            sop_uid: string_at(obj, TAG_SOP_INSTANCE_UID),
-            birth_date: string_at(obj, TAG_PATIENT_BIRTH_DATE),
-            patient_id: string_at(obj, TAG_PATIENT_ID),
+            sop_uid: string_at(obj, tags::SOP_INSTANCE_UID),
+            birth_date: string_at(obj, tags::PATIENT_BIRTH_DATE),
+            patient_id: string_at(obj, tags::PATIENT_ID),
             face_risk: strict::face_risk(obj),
             burned_in_risk: strict::burned_in_risk(obj),
             encapsulated_document: strict::is_encapsulated_document(obj),
             defaceable: deface::classify(obj) != deface::ObjectKind::NotApplicable,
-            for_uid: string_at(obj, TAG_FRAME_OF_REFERENCE_UID),
+            for_uid: string_at(obj, tags::FRAME_OF_REFERENCE_UID),
         }
     }
 }
@@ -393,12 +363,12 @@ impl Deidentifier {
             self.check_strict(&snapshot, &mut report);
         }
 
-        report.new_sop_uid = string_at(obj, TAG_SOP_INSTANCE_UID);
-        report.new_patient_name = string_at(obj, TAG_PATIENT_NAME);
-        report.new_study_uid = string_at(obj, TAG_STUDY_INSTANCE_UID);
-        report.new_series_uid = string_at(obj, TAG_SERIES_INSTANCE_UID);
-        report.modality = string_at(obj, TAG_MODALITY);
-        report.sop_class_uid = string_at(obj, TAG_SOP_CLASS_UID);
+        report.new_sop_uid = string_at(obj, tags::SOP_INSTANCE_UID);
+        report.new_patient_name = string_at(obj, tags::PATIENT_NAME);
+        report.new_study_uid = string_at(obj, tags::STUDY_INSTANCE_UID);
+        report.new_series_uid = string_at(obj, tags::SERIES_INSTANCE_UID);
+        report.modality = string_at(obj, tags::MODALITY);
+        report.sop_class_uid = string_at(obj, tags::SOP_CLASS_UID);
         match self.mode {
             JobMode::Deidentify => {
                 // Step 8 — provenance.
@@ -547,7 +517,7 @@ impl Deidentifier {
                 // to every content item (UIDs mapped; date, time, datetime and
                 // person name values replaced), so the tree is kept and only
                 // the free text the table does not list is replaced.
-                Action::Dummy if tag == TAG_CONTENT_SEQUENCE && vr == VR::SQ => {
+                Action::Dummy if tag == tags::CONTENT_SEQUENCE && vr == VR::SQ => {
                     ds.update_value(tag, |value| {
                         if let Some(items) = value.items_mut() {
                             for item in items.iter_mut() {
@@ -597,7 +567,7 @@ impl Deidentifier {
     /// content items are reached by `apply_profile`'s own recursion, which
     /// meets their Content Sequence one level down.
     fn dummy_text_value(&self, item: &mut InMemDicomObject, depth: u8, report: &mut DeidReport) {
-        let Some(element) = item.get(TAG_TEXT_VALUE) else {
+        let Some(element) = item.get(tags::TEXT_VALUE) else {
             return;
         };
         let vr = element.header().vr();
@@ -609,8 +579,8 @@ impl Deidentifier {
         } else {
             Action::Dummy
         };
-        item.put(DataElement::new(TAG_TEXT_VALUE, vr, replacement));
-        report.record(TAG_TEXT_VALUE, depth, effective, before_len, after_len);
+        item.put(DataElement::new(tags::TEXT_VALUE, vr, replacement));
+        report.record(tags::TEXT_VALUE, depth, effective, before_len, after_len);
     }
 
     /// A non-empty value valid for `vr`. `current` is the value being replaced,
@@ -681,7 +651,7 @@ impl Deidentifier {
         for tag in tags {
             let Some(element) = ds.get(tag) else { continue };
             if matches!(element.value(), DicomValue::Sequence(_)) {
-                let items_are_content = tag == TAG_CONTENT_SEQUENCE;
+                let items_are_content = tag == tags::CONTENT_SEQUENCE;
                 ds.update_value(tag, |value| {
                     if let Some(items) = value.items_mut() {
                         for item in items.iter_mut() {
@@ -691,7 +661,7 @@ impl Deidentifier {
                 });
                 continue;
             }
-            if self.table.row(tag).is_some() || (content_item && tag == TAG_TEXT_VALUE) {
+            if self.table.row(tag).is_some() || (content_item && tag == tags::TEXT_VALUE) {
                 continue;
             }
             let vr = element.header().vr();
@@ -853,13 +823,19 @@ impl Deidentifier {
     ) {
         self.replace_identity_value(
             obj,
-            TAG_PATIENT_NAME,
+            tags::PATIENT_NAME,
             VR::PN,
             &self.config.patient_name,
             report,
         );
-        self.replace_identity_value(obj, TAG_PATIENT_ID, VR::LO, &self.config.patient_id, report);
-        let current_birth = string_at(obj, TAG_PATIENT_BIRTH_DATE);
+        self.replace_identity_value(
+            obj,
+            tags::PATIENT_ID,
+            VR::LO,
+            &self.config.patient_id,
+            report,
+        );
+        let current_birth = string_at(obj, tags::PATIENT_BIRTH_DATE);
 
         // The birth date participates in the job's shift like every other date,
         // so an age computed from it stays correct; the mode controls only how
@@ -880,7 +856,7 @@ impl Deidentifier {
         let unchanged = self.mode == JobMode::Modify && birth == current_birth;
         if (!snapshot.birth_date.is_empty() || !birth.is_empty()) && !unchanged {
             let before_len = obj
-                .element_opt(TAG_PATIENT_BIRTH_DATE)
+                .element_opt(tags::PATIENT_BIRTH_DATE)
                 .ok()
                 .flatten()
                 .map(|e| value_len(e.value()))
@@ -892,13 +868,13 @@ impl Deidentifier {
             };
             let after_len = birth.len();
             obj.put(DataElement::new(
-                TAG_PATIENT_BIRTH_DATE,
+                tags::PATIENT_BIRTH_DATE,
                 VR::DA,
                 PrimitiveValue::from(birth.clone()),
             ));
             self.record(
                 report,
-                TAG_PATIENT_BIRTH_DATE,
+                tags::PATIENT_BIRTH_DATE,
                 0,
                 action,
                 (before_len, after_len),
@@ -912,8 +888,8 @@ impl Deidentifier {
             // promise should not quietly depend on the table continuing to say
             // `Z`. Nothing here can restore a value, only clear one.
             for (tag, vr) in [
-                (TAG_ACCESSION_NUMBER, VR::SH),
-                (TAG_STUDY_ID, VR::SH),
+                (tags::ACCESSION_NUMBER, VR::SH),
+                (tags::STUDY_ID, VR::SH),
                 (TAG_OTHER_PATIENT_IDS, VR::LO),
             ] {
                 if let Some(element) = obj.element_opt(tag).ok().flatten() {
@@ -927,13 +903,13 @@ impl Deidentifier {
                 }
             }
             if obj
-                .element_opt(TAG_OTHER_PATIENT_IDS_SEQ)
+                .element_opt(tags::OTHER_PATIENT_I_DS_SEQUENCE)
                 .ok()
                 .flatten()
                 .is_some()
             {
-                obj.remove_element(TAG_OTHER_PATIENT_IDS_SEQ);
-                report.record(TAG_OTHER_PATIENT_IDS_SEQ, 0, Action::Remove, 0, 0);
+                obj.remove_element(tags::OTHER_PATIENT_I_DS_SEQUENCE);
+                report.record(tags::OTHER_PATIENT_I_DS_SEQUENCE, 0, Action::Remove, 0, 0);
             }
         }
     }
@@ -1229,7 +1205,7 @@ impl Deidentifier {
     /// `(0012,0063)` component naming the shapes, and RecognizableVisualFeatures
     /// on an IOD that has it.
     fn stamp_provenance(&self, obj: &mut DefaultDicomObject, deface: Option<&deface::Claim>) {
-        obj.remove_element(TAG_ORIGINAL_ATTRIBUTES_SEQ);
+        obj.remove_element(tags::ORIGINAL_ATTRIBUTES_SEQUENCE);
         if let Some(claim) = deface
             && claim.image_module
         {
@@ -1237,7 +1213,7 @@ impl Deidentifier {
         }
 
         obj.put(DataElement::new(
-            TAG_PATIENT_IDENTITY_REMOVED,
+            tags::PATIENT_IDENTITY_REMOVED,
             VR::CS,
             PrimitiveValue::from(if self.config.claims_basic_profile() {
                 "YES"
@@ -1291,19 +1267,19 @@ impl Deidentifier {
             summary.push_str(&claim.method_text());
         }
         obj.put(DataElement::new(
-            TAG_DEIDENTIFICATION_METHOD,
+            tags::DEIDENTIFICATION_METHOD,
             VR::LO,
             PrimitiveValue::from(summary),
         ));
 
         if codes.is_empty() {
-            obj.remove_element(TAG_DEIDENTIFICATION_METHOD_CODE_SEQ);
+            obj.remove_element(tags::DEIDENTIFICATION_METHOD_CODE_SEQUENCE);
             return;
         }
 
         let items: Vec<InMemDicomObject> = codes.iter().copied().map(dcm_code_item).collect();
         obj.put(DataElement::new(
-            TAG_DEIDENTIFICATION_METHOD_CODE_SEQ,
+            tags::DEIDENTIFICATION_METHOD_CODE_SEQUENCE,
             VR::SQ,
             DicomValue::Sequence(DataSetSequence::from(items)),
         ));
@@ -1373,14 +1349,14 @@ impl Deidentifier {
     /// dates this run handled differently.
     fn stamp_temporal_information(&self, obj: &mut DefaultDicomObject) {
         let has_pixels = [
-            TAG_PIXEL_DATA,
-            TAG_FLOAT_PIXEL_DATA,
-            TAG_DOUBLE_FLOAT_PIXEL_DATA,
+            tags::PIXEL_DATA,
+            tags::FLOAT_PIXEL_DATA,
+            tags::DOUBLE_FLOAT_PIXEL_DATA,
         ]
         .into_iter()
         .any(|tag| obj.get(tag).is_some());
         if !has_pixels {
-            obj.remove_element(TAG_LONGITUDINAL_TEMPORAL_INFO_MODIFIED);
+            obj.remove_element(tags::LONGITUDINAL_TEMPORAL_INFORMATION_MODIFIED);
             return;
         }
         let value = match self.dates {
@@ -1389,7 +1365,7 @@ impl Deidentifier {
             DatePolicy::Keep => "UNMODIFIED",
         };
         obj.put(DataElement::new(
-            TAG_LONGITUDINAL_TEMPORAL_INFO_MODIFIED,
+            tags::LONGITUDINAL_TEMPORAL_INFORMATION_MODIFIED,
             VR::CS,
             PrimitiveValue::from(value),
         ));
@@ -1406,33 +1382,33 @@ impl Deidentifier {
 /// operator's name would put a person's identity back into the object.
 fn stamp_contributing_equipment(obj: &mut DefaultDicomObject) {
     let mut items: Vec<InMemDicomObject> = obj
-        .get(TAG_CONTRIBUTING_EQUIPMENT_SEQ)
+        .get(tags::CONTRIBUTING_EQUIPMENT_SEQUENCE)
         .and_then(|e| e.items())
         .map(<[InMemDicomObject]>::to_vec)
         .unwrap_or_default();
     items.push(InMemDicomObject::from_element_iter(vec![
         DataElement::new(
-            TAG_MANUFACTURER,
+            tags::MANUFACTURER,
             VR::LO,
             PrimitiveValue::from(EQUIPMENT_MANUFACTURER),
         ),
         DataElement::new(
-            TAG_MANUFACTURER_MODEL_NAME,
+            tags::MANUFACTURER_MODEL_NAME,
             VR::LO,
             PrimitiveValue::from(EQUIPMENT_MODEL_NAME),
         ),
         DataElement::new(
-            TAG_SOFTWARE_VERSIONS,
+            tags::SOFTWARE_VERSIONS,
             VR::LO,
             PrimitiveValue::from(env!("CARGO_PKG_VERSION")),
         ),
         DataElement::new(
-            TAG_CONTRIBUTION_DESCRIPTION,
+            tags::CONTRIBUTION_DESCRIPTION,
             VR::ST,
             PrimitiveValue::from("De-identification"),
         ),
         DataElement::new(
-            TAG_PURPOSE_OF_REFERENCE_CODE_SEQ,
+            tags::PURPOSE_OF_REFERENCE_CODE_SEQUENCE,
             VR::SQ,
             DicomValue::Sequence(DataSetSequence::from(vec![dcm_code_item(
                 CODE_DEIDENTIFYING_EQUIPMENT,
@@ -1440,7 +1416,7 @@ fn stamp_contributing_equipment(obj: &mut DefaultDicomObject) {
         ),
     ]));
     obj.put(DataElement::new(
-        TAG_CONTRIBUTING_EQUIPMENT_SEQ,
+        tags::CONTRIBUTING_EQUIPMENT_SEQUENCE,
         VR::SQ,
         DicomValue::Sequence(DataSetSequence::from(items)),
     ));
@@ -1449,13 +1425,13 @@ fn stamp_contributing_equipment(obj: &mut DefaultDicomObject) {
 /// A Code Sequence item with coding scheme `DCM`.
 fn dcm_code_item((value, meaning): (&str, &str)) -> InMemDicomObject {
     InMemDicomObject::from_element_iter(vec![
-        DataElement::new(TAG_CODE_VALUE, VR::SH, PrimitiveValue::from(value)),
+        DataElement::new(tags::CODE_VALUE, VR::SH, PrimitiveValue::from(value)),
         DataElement::new(
-            TAG_CODING_SCHEME_DESIGNATOR,
+            tags::CODING_SCHEME_DESIGNATOR,
             VR::SH,
             PrimitiveValue::from("DCM"),
         ),
-        DataElement::new(TAG_CODE_MEANING, VR::LO, PrimitiveValue::from(meaning)),
+        DataElement::new(tags::CODE_MEANING, VR::LO, PrimitiveValue::from(meaning)),
     ])
 }
 

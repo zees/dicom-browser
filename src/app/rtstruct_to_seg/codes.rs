@@ -23,14 +23,12 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use dicom_core::Tag;
 use phantom::StructureInfo;
 use serde::{Deserialize, Serialize};
 
 use crate::app::phantom_export::codes::{Codes, segment as phantom_segment};
 use crate::app::phantom_export::{code, put_seq};
-
-const TAG_SEGMENTED_PROPERTY_TYPE_MODIFIER_CODE_SEQ: Tag = Tag(0x0062, 0x0011);
+use dicom_dictionary_std::tags;
 
 /// Where an ROI's codes came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -100,7 +98,7 @@ impl CodeMap {
         if let Some(m) = &e.modifier {
             put_seq(
                 &mut kind,
-                TAG_SEGMENTED_PROPERTY_TYPE_MODIFIER_CODE_SEQ,
+                tags::SEGMENTED_PROPERTY_TYPE_MODIFIER_CODE_SEQUENCE,
                 vec![c(m)],
             );
         }
@@ -172,7 +170,7 @@ mod tests {
     use dicom_object::InMemDicomObject;
 
     fn value(item: &InMemDicomObject) -> String {
-        item.element(Tag(0x0008, 0x0100))
+        item.element(tags::CODE_VALUE)
             .unwrap()
             .to_str()
             .unwrap()
@@ -195,7 +193,7 @@ mod tests {
         assert_eq!((value(&c.kind), s), ("2".to_owned(), CodeSource::Mapping));
         assert!(
             c.kind
-                .element(TAG_SEGMENTED_PROPERTY_TYPE_MODIFIER_CODE_SEQ)
+                .element(tags::SEGMENTED_PROPERTY_TYPE_MODIFIER_CODE_SEQUENCE)
                 .is_ok()
         );
 

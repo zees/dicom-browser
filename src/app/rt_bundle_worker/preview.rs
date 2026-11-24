@@ -29,22 +29,13 @@ use log::debug;
 
 use crate::dicomhelper::read::int_at;
 use crate::model::{DoseColorStop, default_dose_stops};
+use dicom_dictionary_std::tags;
 
 /// Longest edge of a rendered preview. Matches the card's box so a preview is
 /// never upscaled on screen.
 pub const PREVIEW_PX: u32 = 128;
 
 // Geometry tags, read the same way `extract` reads them.
-const TAG_IMAGE_POSITION: Tag = Tag(0x0020, 0x0032);
-const TAG_IMAGE_ORIENTATION: Tag = Tag(0x0020, 0x0037);
-const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
-const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
-const TAG_COLS: Tag = Tag(0x0028, 0x0011);
-const TAG_BITS_ALLOCATED: Tag = Tag(0x0028, 0x0100);
-const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
-const TAG_GRID_FRAME_OFFSET_VEC: Tag = Tag(0x3004, 0x000C);
-const TAG_DOSE_GRID_SCALING: Tag = Tag(0x3004, 0x000E);
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
 
 /// A rendered preview, in both forms it is needed in: PNG for the cache, RGBA
 /// for the texture the UI uploads.
@@ -210,10 +201,10 @@ pub fn render_dose_preview(
     obj: &DefaultDicomObject,
     outlines: Option<&StructOutlines>,
 ) -> Result<RenderedPreview, String> {
-    let rows = u32_at(obj, TAG_ROWS).ok_or("missing Rows")?;
-    let cols = u32_at(obj, TAG_COLS).ok_or("missing Columns")?;
-    let nframes = u32_at(obj, TAG_NUMBER_OF_FRAMES).unwrap_or(1).max(1);
-    let bits = u32_at(obj, TAG_BITS_ALLOCATED).unwrap_or(32);
+    let rows = u32_at(obj, tags::ROWS).ok_or("missing Rows")?;
+    let cols = u32_at(obj, tags::COLUMNS).ok_or("missing Columns")?;
+    let nframes = u32_at(obj, tags::NUMBER_OF_FRAMES).unwrap_or(1).max(1);
+    let bits = u32_at(obj, tags::BITS_ALLOCATED).unwrap_or(32);
     if rows == 0 || cols == 0 {
         return Err("dose grid has a zero dimension".to_owned());
     }
@@ -231,7 +222,7 @@ pub fn render_dose_preview(
         1.0
     };
     let scaling = obj
-        .element_opt(TAG_DOSE_GRID_SCALING)
+        .element_opt(tags::DOSE_GRID_SCALING)
         .ok()
         .flatten()
         .and_then(|e| e.to_float64().ok())
@@ -244,7 +235,7 @@ pub fn render_dose_preview(
         other => return Err(format!("unsupported BitsAllocated for RT Dose: {other}")),
     };
     let px = obj
-        .element_opt(TAG_PIXEL_DATA)
+        .element_opt(tags::PIXEL_DATA)
         .ok()
         .flatten()
         .ok_or("missing PixelData")?
@@ -626,7 +617,7 @@ fn ds_values_skipping_bad(obj: &DefaultDicomObject, tag: Tag) -> Vec<f32> {
 }
 
 fn pixel_spacing(obj: &DefaultDicomObject) -> (f32, f32) {
-    let v = ds_values_skipping_bad(obj, TAG_PIXEL_SPACING);
+    let v = ds_values_skipping_bad(obj, tags::PIXEL_SPACING);
     match (v.first(), v.get(1)) {
         (Some(&r), Some(&c)) if r > 0.0 && c > 0.0 => (r, c),
         _ => (1.0, 1.0),
@@ -634,7 +625,7 @@ fn pixel_spacing(obj: &DefaultDicomObject) -> (f32, f32) {
 }
 
 fn orientation(obj: &DefaultDicomObject) -> [f32; 6] {
-    let v = ds_values_skipping_bad(obj, TAG_IMAGE_ORIENTATION);
+    let v = ds_values_skipping_bad(obj, tags::IMAGE_ORIENTATION_PATIENT);
     if v.len() >= 6 {
         [v[0], v[1], v[2], v[3], v[4], v[5]]
     } else {
@@ -643,7 +634,7 @@ fn orientation(obj: &DefaultDicomObject) -> [f32; 6] {
 }
 
 fn position(obj: &DefaultDicomObject) -> [f32; 3] {
-    let v = ds_values_skipping_bad(obj, TAG_IMAGE_POSITION);
+    let v = ds_values_skipping_bad(obj, tags::IMAGE_POSITION_PATIENT);
     if v.len() >= 3 {
         [v[0], v[1], v[2]]
     } else {
@@ -652,7 +643,7 @@ fn position(obj: &DefaultDicomObject) -> [f32; 3] {
 }
 
 fn frame_offsets(obj: &DefaultDicomObject) -> Vec<f32> {
-    ds_values_skipping_bad(obj, TAG_GRID_FRAME_OFFSET_VEC)
+    ds_values_skipping_bad(obj, tags::GRID_FRAME_OFFSET_VECTOR)
 }
 
 #[cfg(test)]

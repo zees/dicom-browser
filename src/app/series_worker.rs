@@ -12,16 +12,10 @@ use crate::backend::DicomBackend;
 use crate::model::{MrAcquisition, RawFrame, compute_auto_window};
 
 use super::types::TaskResult;
+use dicom_dictionary_std::tags;
 
 // MR acquisition parameters (plan-38). Read only for MR instances, where they
 // tell the 3-D surface extraction what "bright" and "dark" mean.
-const TAG_REPETITION_TIME: Tag = Tag(0x0018, 0x0080);
-const TAG_ECHO_TIME: Tag = Tag(0x0018, 0x0081);
-const TAG_INVERSION_TIME: Tag = Tag(0x0018, 0x0082);
-const TAG_SCANNING_SEQUENCE: Tag = Tag(0x0018, 0x0020);
-const TAG_SCAN_OPTIONS: Tag = Tag(0x0018, 0x0022);
-const TAG_BODY_PART_EXAMINED: Tag = Tag(0x0018, 0x0015);
-const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
 
 pub(super) struct InstanceResult {
     pub instance_number: i32,
@@ -52,17 +46,12 @@ pub(super) struct InstanceResult {
 
 /// Decode all frames from an in-memory DICOM object.
 pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult, String> {
-    if obj
-        .element_opt(Tag(0x7FE0, 0x0010))
-        .ok()
-        .flatten()
-        .is_none()
-    {
+    if obj.element_opt(tags::PIXEL_DATA).ok().flatten().is_none() {
         return Err("This series has no pixel data.".to_owned());
     }
 
     let instance_number = obj
-        .element_opt(Tag(0x0020, 0x0013))
+        .element_opt(tags::INSTANCE_NUMBER)
         .ok()
         .flatten()
         .and_then(|e| e.to_int::<i32>().ok())
@@ -87,7 +76,7 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
 
     // ImagePositionPatient (0020,0032): position of the first voxel in mm.
     let ipp: Option<[f32; 3]> = obj
-        .element_opt(Tag(0x0020, 0x0032))
+        .element_opt(tags::IMAGE_POSITION_PATIENT)
         .ok()
         .flatten()
         .and_then(|e| e.strings().ok())
@@ -100,7 +89,7 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
 
     // ImageOrientationPatient (0020,0037): row + column direction cosines.
     let iop: Option<[f32; 6]> = obj
-        .element_opt(Tag(0x0020, 0x0037))
+        .element_opt(tags::IMAGE_ORIENTATION_PATIENT)
         .ok()
         .flatten()
         .and_then(|e| e.strings().ok())
@@ -117,7 +106,7 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
 
     // PatientPosition (0018,5100): HFS, FFS, HFP, …
     let patient_position = obj
-        .element_opt(Tag(0x0018, 0x5100))
+        .element_opt(tags::PATIENT_POSITION)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok())
@@ -125,7 +114,7 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
 
     // PixelSpacing (0028,0030): [row_spacing_mm, col_spacing_mm]
     let pixel_spacing = obj
-        .element_opt(Tag(0x0028, 0x0030))
+        .element_opt(tags::PIXEL_SPACING)
         .ok()
         .flatten()
         .and_then(|e| e.strings().ok());
@@ -158,14 +147,14 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
     // some scanners (Philips) write a negative spacing for a descending
     // acquisition — taken as is, it mirrors the volume.
     let slice_thickness = obj
-        .element_opt(Tag(0x0018, 0x0050))
+        .element_opt(tags::SLICE_THICKNESS)
         .ok()
         .flatten()
         .and_then(|e| e.to_float64().ok())
         .map(|v| v as f32)
         .unwrap_or(1.0);
     let dz = obj
-        .element_opt(Tag(0x0018, 0x0088))
+        .element_opt(tags::SPACING_BETWEEN_SLICES)
         .ok()
         .flatten()
         .and_then(|e| e.to_float64().ok())
@@ -174,21 +163,21 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
         .unwrap_or(slice_thickness);
 
     let modality = obj
-        .element_opt(Tag(0x0008, 0x0060))
+        .element_opt(tags::MODALITY)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok().map(|s| s.trim().to_ascii_uppercase()))
         .filter(|s| !s.is_empty());
 
     let sop_uid = obj
-        .element_opt(Tag(0x0008, 0x0018))
+        .element_opt(tags::SOP_INSTANCE_UID)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
         .unwrap_or_default();
 
     let sop_class_uid = obj
-        .element_opt(Tag(0x0008, 0x0016))
+        .element_opt(tags::SOP_CLASS_UID)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
@@ -197,7 +186,7 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
     let mr = (modality.as_deref() == Some("MR")).then(|| mr_acquisition(&obj));
 
     let frame_of_reference_uid = obj
-        .element_opt(Tag(0x0020, 0x0052))
+        .element_opt(tags::FRAME_OF_REFERENCE_UID)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
@@ -240,13 +229,13 @@ fn mr_acquisition(obj: &DefaultDicomObject) -> MrAcquisition {
     };
 
     crate::model::mr_acquisition::classify(
-        ms(TAG_REPETITION_TIME),
-        ms(TAG_ECHO_TIME),
-        ms(TAG_INVERSION_TIME),
-        &text(TAG_SCAN_OPTIONS),
-        &text(TAG_SCANNING_SEQUENCE),
-        &text(TAG_SERIES_DESCRIPTION),
-        &text(TAG_BODY_PART_EXAMINED),
+        ms(tags::REPETITION_TIME),
+        ms(tags::ECHO_TIME),
+        ms(tags::INVERSION_TIME),
+        &text(tags::SCAN_OPTIONS),
+        &text(tags::SCANNING_SEQUENCE),
+        &text(tags::SERIES_DESCRIPTION),
+        &text(tags::BODY_PART_EXAMINED),
     )
 }
 

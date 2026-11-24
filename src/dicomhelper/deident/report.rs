@@ -1168,9 +1168,10 @@ impl DeidReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dicom_dictionary_std::tags;
 
-    const PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
-    const REF_SOP_UID: Tag = Tag(0x0008, 0x1155);
+    const PATIENT_NAME: Tag = tags::PATIENT_NAME;
+    const REF_SOP_UID: Tag = tags::REFERENCED_SOP_INSTANCE_UID;
 
     fn instance(sop: &str, changes: &[(Tag, u8, Action)], notes: &[&str]) -> DeidReport {
         let mut report = DeidReport {

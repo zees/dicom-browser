@@ -20,17 +20,7 @@ use crate::model::{BundleRtImage, RawFrame, RtImage2d, RtImagePlane};
 
 use super::types::TaskResult;
 use crate::dicomhelper::read::{float_at, prim_str};
-
-const TAG_RT_IMAGE_LABEL: Tag = Tag(0x3002, 0x0002);
-const TAG_RT_IMAGE_PLANE: Tag = Tag(0x3002, 0x000C);
-const TAG_RECEPTOR_ANGLE: Tag = Tag(0x3002, 0x000E);
-const TAG_IMAGE_PLANE_PIXEL_SPACING: Tag = Tag(0x3002, 0x0011);
-const TAG_RT_IMAGE_POSITION: Tag = Tag(0x3002, 0x0012);
-const TAG_RADIATION_MACHINE_SAD: Tag = Tag(0x3002, 0x0022);
-const TAG_RT_IMAGE_SID: Tag = Tag(0x3002, 0x0026);
-const TAG_GANTRY_ANGLE: Tag = Tag(0x300A, 0x011E);
-const TAG_PATIENT_SUPPORT_ANGLE: Tag = Tag(0x300A, 0x0122);
-const TAG_PIXEL_INTENSITY_SIGN: Tag = Tag(0x0028, 0x1041);
+use dicom_dictionary_std::tags;
 
 impl super::DicomBrowserApp {
     /// Start loading the RT Images the MLC pane of `tab_id` asked for, from
@@ -163,7 +153,7 @@ fn rt_image_from_object(sop_uid: &str, obj: &DefaultDicomObject) -> Result<RtIma
         ),
     };
 
-    let plane = match prim_str(obj, TAG_RT_IMAGE_PLANE)
+    let plane = match prim_str(obj, tags::RT_IMAGE_PLANE)
         .to_ascii_uppercase()
         .as_str()
     {
@@ -179,7 +169,7 @@ fn rt_image_from_object(sop_uid: &str, obj: &DefaultDicomObject) -> Result<RtIma
     // −1: higher values mean less beam intensity. Applied on top of the
     // photometric interpretation, so the two cancel when both say "invert".
     let negative_sign = obj
-        .element_opt(TAG_PIXEL_INTENSITY_SIGN)
+        .element_opt(tags::PIXEL_INTENSITY_RELATIONSHIP_SIGN)
         .ok()
         .flatten()
         .and_then(|e| e.to_int::<i32>().ok())
@@ -187,18 +177,19 @@ fn rt_image_from_object(sop_uid: &str, obj: &DefaultDicomObject) -> Result<RtIma
 
     Ok(RtImage2d {
         sop_uid: sop_uid.to_owned(),
-        label: prim_str(obj, TAG_RT_IMAGE_LABEL),
+        label: prim_str(obj, tags::RT_IMAGE_LABEL),
         rows,
         cols,
         pixels,
-        gantry_angle_deg: finite_f32(float_at(obj, TAG_GANTRY_ANGLE)),
-        patient_support_angle_deg: finite_f32(float_at(obj, TAG_PATIENT_SUPPORT_ANGLE)),
+        gantry_angle_deg: finite_f32(float_at(obj, tags::GANTRY_ANGLE)),
+        patient_support_angle_deg: finite_f32(float_at(obj, tags::PATIENT_SUPPORT_ANGLE)),
         plane,
-        position_mm: pair_at(obj, TAG_RT_IMAGE_POSITION),
-        pixel_spacing_mm: pair_at(obj, TAG_IMAGE_PLANE_PIXEL_SPACING),
-        sid_mm: finite_f32(float_at(obj, TAG_RT_IMAGE_SID)),
-        sad_mm: finite_f32(float_at(obj, TAG_RADIATION_MACHINE_SAD)),
-        receptor_angle_deg: finite_f32(float_at(obj, TAG_RECEPTOR_ANGLE)).unwrap_or(0.0),
+        position_mm: pair_at(obj, tags::RT_IMAGE_POSITION),
+        pixel_spacing_mm: pair_at(obj, tags::IMAGE_PLANE_PIXEL_SPACING),
+        sid_mm: finite_f32(float_at(obj, tags::RT_IMAGE_SID)),
+        sad_mm: finite_f32(float_at(obj, tags::RADIATION_MACHINE_SAD)),
+        receptor_angle_deg: finite_f32(float_at(obj, tags::X_RAY_IMAGE_RECEPTOR_ANGLE))
+            .unwrap_or(0.0),
         window,
         invert: monochrome1 ^ negative_sign,
     })

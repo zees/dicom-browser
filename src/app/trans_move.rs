@@ -367,6 +367,7 @@ mod download_tests {
     use crate::backend::filesystem::FilesystemBackend;
     use crate::config::{AppSettings, FileSystemConfig, StoreLayout};
     use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+    use dicom_dictionary_std::tags;
     use dicom_object::mem::InMemDicomObject;
     use dicom_object::{DefaultDicomObject, FileMetaTableBuilder};
     use std::path::{Path, PathBuf};
@@ -395,15 +396,15 @@ mod download_tests {
         series_desc: &str,
     ) -> DefaultDicomObject {
         let inner = InMemDicomObject::from_element_iter(vec![
-            el(Tag(0x0010, 0x0010), VR::PN, "DOE^JOHN"),
-            el(Tag(0x0010, 0x0020), VR::LO, patient_id),
-            el(Tag(0x0008, 0x0020), VR::DA, "20240101"),
-            el(Tag(0x0008, 0x1030), VR::LO, study_desc),
-            el(Tag(0x0020, 0x000D), VR::UI, study_uid),
-            el(Tag(0x0008, 0x0060), VR::CS, "CT"),
-            el(Tag(0x0008, 0x103E), VR::LO, series_desc),
-            el(Tag(0x0020, 0x000E), VR::UI, series_uid),
-            el(Tag(0x0008, 0x0018), VR::UI, sop),
+            el(tags::PATIENT_NAME, VR::PN, "DOE^JOHN"),
+            el(tags::PATIENT_ID, VR::LO, patient_id),
+            el(tags::STUDY_DATE, VR::DA, "20240101"),
+            el(tags::STUDY_DESCRIPTION, VR::LO, study_desc),
+            el(tags::STUDY_INSTANCE_UID, VR::UI, study_uid),
+            el(tags::MODALITY, VR::CS, "CT"),
+            el(tags::SERIES_DESCRIPTION, VR::LO, series_desc),
+            el(tags::SERIES_INSTANCE_UID, VR::UI, series_uid),
+            el(tags::SOP_INSTANCE_UID, VR::UI, sop),
         ]);
         let meta = FileMetaTableBuilder::new()
             .media_storage_sop_class_uid(SOP_CT)

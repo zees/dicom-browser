@@ -14,6 +14,7 @@ use crate::dicomhelper::deident::{
     DatePolicy, DeidConfig, Deidentifier, Preset, UidMapper, UidMode,
 };
 use crate::model::deface::{CutPlane, DefaceJob, DentalBlock, ForCoverage};
+use dicom_dictionary_std::tags;
 
 const SOP_CT: &str = "1.2.840.10008.5.1.4.1.1.2";
 const SOP_MR: &str = "1.2.840.10008.5.1.4.1.1.4";
@@ -71,28 +72,32 @@ pub(crate) fn image(
             .join("\\")
     };
     InMemDicomObject::from_element_iter(vec![
-        el(Tag(0x0008, 0x0016), VR::UI, sop_class),
-        el(Tag(0x0008, 0x0018), VR::UI, "1.2.3.4.5.6.1"),
-        el(Tag(0x0008, 0x0060), VR::CS, modality),
-        el(Tag(0x0010, 0x0010), VR::PN, "DOE^JOHN"),
-        el(Tag(0x0020, 0x000D), VR::UI, "1.2.3.4.5.7"),
-        el(Tag(0x0020, 0x000E), VR::UI, SERIES),
-        el(Tag(0x0020, 0x0032), VR::DS, &fmt(&ipp)),
-        el(Tag(0x0020, 0x0037), VR::DS, &fmt(&iop)),
-        el(Tag(0x0020, 0x0052), VR::UI, FOR),
-        us(Tag(0x0028, 0x0002), 1),
-        el(Tag(0x0028, 0x0004), VR::CS, "MONOCHROME2"),
-        us(Tag(0x0028, 0x0010), N as u16),
-        us(Tag(0x0028, 0x0011), N as u16),
-        el(Tag(0x0028, 0x0030), VR::DS, "1\\1"),
-        us(Tag(0x0028, 0x0100), 16),
-        us(Tag(0x0028, 0x0101), px.bits_stored),
-        us(Tag(0x0028, 0x0102), px.bits_stored - 1),
-        us(Tag(0x0028, 0x0103), px.signed as u16),
-        el(Tag(0x0028, 0x1052), VR::DS, &format!("{}", px.intercept)),
-        el(Tag(0x0028, 0x1053), VR::DS, "1"),
+        el(tags::SOP_CLASS_UID, VR::UI, sop_class),
+        el(tags::SOP_INSTANCE_UID, VR::UI, "1.2.3.4.5.6.1"),
+        el(tags::MODALITY, VR::CS, modality),
+        el(tags::PATIENT_NAME, VR::PN, "DOE^JOHN"),
+        el(tags::STUDY_INSTANCE_UID, VR::UI, "1.2.3.4.5.7"),
+        el(tags::SERIES_INSTANCE_UID, VR::UI, SERIES),
+        el(tags::IMAGE_POSITION_PATIENT, VR::DS, &fmt(&ipp)),
+        el(tags::IMAGE_ORIENTATION_PATIENT, VR::DS, &fmt(&iop)),
+        el(tags::FRAME_OF_REFERENCE_UID, VR::UI, FOR),
+        us(tags::SAMPLES_PER_PIXEL, 1),
+        el(tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME2"),
+        us(tags::ROWS, N as u16),
+        us(tags::COLUMNS, N as u16),
+        el(tags::PIXEL_SPACING, VR::DS, "1\\1"),
+        us(tags::BITS_ALLOCATED, 16),
+        us(tags::BITS_STORED, px.bits_stored),
+        us(tags::HIGH_BIT, px.bits_stored - 1),
+        us(tags::PIXEL_REPRESENTATION, px.signed as u16),
+        el(
+            tags::RESCALE_INTERCEPT,
+            VR::DS,
+            &format!("{}", px.intercept),
+        ),
+        el(tags::RESCALE_SLOPE, VR::DS, "1"),
         DataElement::new(
-            Tag(0x7FE0, 0x0010),
+            tags::PIXEL_DATA,
             VR::OW,
             PrimitiveValue::U16(vec![word; N * N].into()),
         ),
@@ -149,9 +154,9 @@ fn text_at(obj: &DefaultDicomObject, tag: Tag) -> String {
 }
 
 fn code_values(obj: &DefaultDicomObject) -> Vec<String> {
-    items(obj, Tag(0x0012, 0x0064))
+    items(obj, tags::DEIDENTIFICATION_METHOD_CODE_SEQUENCE)
         .iter()
-        .map(|i| text(i, Tag(0x0008, 0x0100)))
+        .map(|i| text(i, tags::CODE_VALUE))
         .collect()
 }
 
@@ -280,7 +285,7 @@ fn padding_value() {
         intercept: 0.0,
     };
     let mut mr = image("MR", SOP_MR, px, [-4.0, -4.0, 0.0], AXIAL, 300);
-    mr.put(us(Tag(0x0028, 0x0120), 7));
+    mr.put(us(tags::PIXEL_PADDING_VALUE, 7));
     let mut mr = file(mr, SOP_MR, TS_EXPLICIT_LE);
     engine.apply(&mut mr);
     assert_plane_cut(&words(&mr), 7, 300);
@@ -314,7 +319,7 @@ fn rle_frame(samples: &[u16]) -> Vec<u8> {
 
 fn encapsulate(obj: &mut InMemDicomObject, frame: Vec<u8>) {
     obj.put(DataElement::new(
-        Tag(0x7FE0, 0x0010),
+        tags::PIXEL_DATA,
         VR::OB,
         DicomValue::PixelSequence(PixelFragmentSequence::new(Vec::<u32>::new(), vec![frame])),
     ));
@@ -338,7 +343,7 @@ fn compressed_to_native() {
         TS_EXPLICIT_LE
     );
     assert!(matches!(
-        obj.get(Tag(0x7FE0, 0x0010)).unwrap().value(),
+        obj.get(tags::PIXEL_DATA).unwrap().value(),
         DicomValue::Primitive(_)
     ));
     let w = words(&obj);
@@ -360,12 +365,12 @@ fn compressed_to_native() {
 fn lossy_flag_kept() {
     let engine = full_engine(plane_job(FillPolicy::Air));
     let mut inner = image("CT", SOP_CT, CT_UNSIGNED, [-4.0, -4.0, 0.0], AXIAL, 1064);
-    inner.put(el(Tag(0x0028, 0x2110), VR::CS, "01"));
-    inner.put(el(Tag(0x0028, 0x2112), VR::DS, "8.5"));
+    inner.put(el(tags::LOSSY_IMAGE_COMPRESSION, VR::CS, "01"));
+    inner.put(el(tags::LOSSY_IMAGE_COMPRESSION_RATIO, VR::DS, "8.5"));
     let mut obj = file(inner, SOP_CT, TS_EXPLICIT_LE);
     engine.apply(&mut obj);
-    assert_eq!(text_at(&obj, Tag(0x0028, 0x2110)), "01");
-    assert_eq!(text_at(&obj, Tag(0x0028, 0x2112)), "8.5");
+    assert_eq!(text_at(&obj, tags::LOSSY_IMAGE_COMPRESSION), "01");
+    assert_eq!(text_at(&obj, tags::LOSSY_IMAGE_COMPRESSION_RATIO), "8.5");
 
     // The flag is added from the source transfer syntax. The pixels here are
     // native, so pretend: only the meta matters to that decision, and the
@@ -379,9 +384,9 @@ fn lossy_flag_kept() {
 fn enhanced_fails() {
     let engine = full_engine(plane_job(FillPolicy::Air));
     let mut inner = image("CT", SOP_ENHANCED_CT, CT_UNSIGNED, [0.0; 3], AXIAL, 1064);
-    inner.put(el(Tag(0x0028, 0x0008), VR::IS, "2"));
+    inner.put(el(tags::NUMBER_OF_FRAMES, VR::IS, "2"));
     inner.put(DataElement::new(
-        Tag(0x5200, 0x9229),
+        tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
         VR::SQ,
         DicomValue::Sequence(DataSetSequence::from(vec![InMemDicomObject::new_empty()])),
     ));
@@ -407,15 +412,15 @@ fn write_unmasked_no_claim() {
     job.coverage.insert(FOR.into(), ForCoverage::WriteUnmasked);
     let engine = full_engine(job);
     let mut inner = image("CT", SOP_CT, CT_UNSIGNED, [-4.0, -4.0, 0.0], AXIAL, 1064);
-    inner.put(el(Tag(0x0028, 0x0302), VR::CS, "YES"));
+    inner.put(el(tags::RECOGNIZABLE_VISUAL_FEATURES, VR::CS, "YES"));
     let mut obj = file(inner, SOP_CT, TS_EXPLICIT_LE);
-    let before = obj.get(Tag(0x7FE0, 0x0010)).unwrap().clone();
+    let before = obj.get(tags::PIXEL_DATA).unwrap().clone();
     let report = engine.apply(&mut obj);
     assert!(matches!(report.deface, DefaceOutcome::WrittenUnmasked(_)));
-    assert_eq!(obj.get(Tag(0x7FE0, 0x0010)).unwrap(), &before);
+    assert_eq!(obj.get(tags::PIXEL_DATA).unwrap(), &before);
     assert!(!code_values(&obj).contains(&"113102".to_owned()));
-    assert_eq!(text_at(&obj, Tag(0x0028, 0x0302)), "YES");
-    assert!(!text_at(&obj, Tag(0x0012, 0x0063)).contains("Defaced"));
+    assert_eq!(text_at(&obj, tags::RECOGNIZABLE_VISUAL_FEATURES), "YES");
+    assert!(!text_at(&obj, tags::DEIDENTIFICATION_METHOD).contains("Defaced"));
 }
 
 /// Test 12: a masked image says so — and is not marked as derived.
@@ -431,28 +436,26 @@ fn stamp_masked() {
     }
     let engine = full_engine(job);
     let mut inner = image("CT", SOP_CT, CT_UNSIGNED, [-4.0, -4.0, 0.0], AXIAL, 1064);
-    inner.put(el(Tag(0x0008, 0x0008), VR::CS, "ORIGINAL\\PRIMARY\\AXIAL"));
+    inner.put(el(tags::IMAGE_TYPE, VR::CS, "ORIGINAL\\PRIMARY\\AXIAL"));
     let mut obj = file(inner, SOP_CT, TS_EXPLICIT_LE);
     let report = engine.apply(&mut obj);
     // 32 from the plane, plus the 3 × 3 block centred on (0, 2): pixel
     // centres x ∈ {−1, 0, 1}, y ∈ {1, 2, 3}.
     assert_eq!(report.deface, DefaceOutcome::Masked { pixels: 41 });
-    assert_eq!(text_at(&obj, Tag(0x0028, 0x0302)), "NO");
+    assert_eq!(text_at(&obj, tags::RECOGNIZABLE_VISUAL_FEATURES), "NO");
     let codes = code_values(&obj);
     assert!(codes.contains(&"113100".to_owned()));
     assert!(codes.contains(&"113102".to_owned()));
     assert!(!codes.contains(&"113101".to_owned()));
     assert!(
-        text_at(&obj, Tag(0x0012, 0x0063)).contains("Defaced: cut plane and dental block"),
+        text_at(&obj, tags::DEIDENTIFICATION_METHOD)
+            .contains("Defaced: cut plane and dental block"),
         "{}",
-        text_at(&obj, Tag(0x0012, 0x0063))
+        text_at(&obj, tags::DEIDENTIFICATION_METHOD)
     );
-    assert_eq!(
-        text_at(&obj, Tag(0x0008, 0x0008)),
-        "ORIGINAL\\PRIMARY\\AXIAL"
-    );
+    assert_eq!(text_at(&obj, tags::IMAGE_TYPE), "ORIGINAL\\PRIMARY\\AXIAL");
     assert!(
-        obj.get(Tag(0x0008, 0x2112)).is_none(),
+        obj.get(tags::SOURCE_IMAGE_SEQUENCE).is_none(),
         "no SourceImageSequence"
     );
     assert_eq!(
@@ -475,9 +478,12 @@ fn no_claim_without_profile() {
     );
     engine.apply(&mut obj);
     assert_plane_cut(&words(&obj), 24, 1064);
-    assert!(obj.get(Tag(0x0012, 0x0064)).is_none());
-    assert_eq!(text_at(&obj, Tag(0x0028, 0x0302)), "NO");
-    assert!(text_at(&obj, Tag(0x0012, 0x0063)).contains("Defaced: cut plane"));
+    assert!(
+        obj.get(tags::DEIDENTIFICATION_METHOD_CODE_SEQUENCE)
+            .is_none()
+    );
+    assert_eq!(text_at(&obj, tags::RECOGNIZABLE_VISUAL_FEATURES), "NO");
+    assert!(text_at(&obj, tags::DEIDENTIFICATION_METHOD).contains("Defaced: cut plane"));
     assert!(engine.deface_method_codes().is_empty());
 }
 
@@ -510,7 +516,7 @@ fn for_snapshot_before_remap() {
     );
     let report = engine.apply(&mut obj);
     assert_ne!(
-        text_at(&obj, Tag(0x0020, 0x0052)),
+        text_at(&obj, tags::FRAME_OF_REFERENCE_UID),
         FOR,
         "the FoR was remapped"
     );
@@ -522,7 +528,7 @@ fn for_snapshot_before_remap() {
 #[test]
 fn unmaskable_needs_an_explicit_choice() {
     let mut inner = image("OT", SOP_SC, CT_UNSIGNED, [0.0; 3], AXIAL, 5);
-    inner.remove_element(Tag(0x0020, 0x0032));
+    inner.remove_element(tags::IMAGE_POSITION_PATIENT);
     let mut job = plane_job(FillPolicy::Air);
     let mut obj = file(inner.clone(), SOP_SC, TS_EXPLICIT_LE);
     let report = full_engine(job.clone()).apply(&mut obj);
@@ -616,7 +622,7 @@ fn preview_matches_writer() {
 fn dose_parametric_map_untouched() {
     let mut dose = image("RT", SOP_PARAMETRIC_MAP, CT_UNSIGNED, [0.0; 3], AXIAL, 7);
     dose.put(DataElement::new(
-        Tag(0x5200, 0x9229),
+        tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
         VR::SQ,
         DicomValue::Sequence(DataSetSequence::from(vec![InMemDicomObject::new_empty()])),
     ));
@@ -625,7 +631,7 @@ fn dose_parametric_map_untouched() {
     let report = full_engine(plane_job(FillPolicy::Air)).apply(&mut obj);
     assert_eq!(report.deface, DefaceOutcome::NotApplicable);
 
-    dose.put(el(Tag(0x0008, 0x0060), VR::CS, "MR"));
+    dose.put(el(tags::MODALITY, VR::CS, "MR"));
     assert_eq!(classify(&dose), ObjectKind::Enhanced);
 }
 
@@ -641,7 +647,7 @@ fn strict_engine(job: DefaceJob) -> Deidentifier {
 fn strict_requires_defacing_of_head_images() {
     let head = || {
         let mut inner = image("CT", SOP_CT, CT_UNSIGNED, [-4.0, -4.0, 0.0], AXIAL, 1064);
-        inner.put(el(Tag(0x0018, 0x0015), VR::CS, "HEAD"));
+        inner.put(el(tags::BODY_PART_EXAMINED, VR::CS, "HEAD"));
         file(inner, SOP_CT, TS_EXPLICIT_LE)
     };
 
@@ -662,7 +668,7 @@ fn strict_requires_defacing_of_head_images() {
     assert!(why.contains("may show the face"), "{why}");
 
     let mut pelvis_inner = image("CT", SOP_CT, CT_UNSIGNED, [-4.0, -4.0, 0.0], AXIAL, 1064);
-    pelvis_inner.put(el(Tag(0x0018, 0x0015), VR::CS, "PELVIS"));
+    pelvis_inner.put(el(tags::BODY_PART_EXAMINED, VR::CS, "PELVIS"));
     let mut pelvis = file(pelvis_inner, SOP_CT, TS_EXPLICIT_LE);
     let report = strict_engine(unmasked_job).apply(&mut pelvis);
     assert!(matches!(report.deface, DefaceOutcome::WrittenUnmasked(_)));

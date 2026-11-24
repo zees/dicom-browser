@@ -12,59 +12,10 @@
 
 use dicom_core::value::{DataSetSequence, PrimitiveValue, Value as DicomValue};
 use dicom_core::{DataElement, Tag, VR};
+use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, FileMetaTableBuilder, InMemDicomObject};
 
-const TAG_SPECIFIC_CHARACTER_SET: Tag = Tag(0x0008, 0x0005);
-const TAG_INSTANCE_CREATION_DATE: Tag = Tag(0x0008, 0x0012);
-const TAG_INSTANCE_CREATION_TIME: Tag = Tag(0x0008, 0x0013);
-const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
-const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
-const TAG_STUDY_DATE: Tag = Tag(0x0008, 0x0020);
-const TAG_CONTENT_DATE: Tag = Tag(0x0008, 0x0023);
-const TAG_ACQUISITION_DATE_TIME: Tag = Tag(0x0008, 0x002A);
-const TAG_STUDY_TIME: Tag = Tag(0x0008, 0x0030);
-const TAG_CONTENT_TIME: Tag = Tag(0x0008, 0x0033);
-const TAG_ACCESSION_NUMBER: Tag = Tag(0x0008, 0x0050);
-const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
-const TAG_CONVERSION_TYPE: Tag = Tag(0x0008, 0x0064);
-const TAG_MANUFACTURER: Tag = Tag(0x0008, 0x0070);
-const TAG_REFERRING_PHYSICIAN_NAME: Tag = Tag(0x0008, 0x0090);
-const TAG_STUDY_DESCRIPTION: Tag = Tag(0x0008, 0x1030);
-const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
-const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
-const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
-const TAG_ISSUER_OF_PATIENT_ID: Tag = Tag(0x0010, 0x0021);
-const TAG_PATIENT_BIRTH_DATE: Tag = Tag(0x0010, 0x0030);
-const TAG_PATIENT_BIRTH_TIME: Tag = Tag(0x0010, 0x0032);
-const TAG_PATIENT_SEX: Tag = Tag(0x0010, 0x0040);
-const TAG_QUALITY_CONTROL_SUBJECT: Tag = Tag(0x0010, 0x0200);
-const TAG_OTHER_PATIENT_IDS_SEQUENCE: Tag = Tag(0x0010, 0x1002);
-const TAG_OTHER_PATIENT_NAMES: Tag = Tag(0x0010, 0x1001);
 const TAG_ETHNIC_GROUP: Tag = Tag(0x0010, 0x2160);
-const TAG_PATIENT_SPECIES_DESCRIPTION: Tag = Tag(0x0010, 0x2201);
-const TAG_PATIENT_SEX_NEUTERED: Tag = Tag(0x0010, 0x2203);
-const TAG_PATIENT_BREED_DESCRIPTION: Tag = Tag(0x0010, 0x2292);
-const TAG_PATIENT_COMMENTS: Tag = Tag(0x0010, 0x4000);
-const TAG_PATIENT_IDENTITY_REMOVED: Tag = Tag(0x0012, 0x0062);
-const TAG_DEIDENTIFICATION_METHOD: Tag = Tag(0x0012, 0x0063);
-const TAG_DEIDENTIFICATION_METHOD_CODE_SEQUENCE: Tag = Tag(0x0012, 0x0064);
-const TAG_SOFTWARE_VERSIONS: Tag = Tag(0x0018, 0x1020);
-const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
-const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
-const TAG_STUDY_ID: Tag = Tag(0x0020, 0x0010);
-const TAG_SERIES_NUMBER: Tag = Tag(0x0020, 0x0011);
-const TAG_INSTANCE_NUMBER: Tag = Tag(0x0020, 0x0013);
-const TAG_BURNED_IN_ANNOTATION: Tag = Tag(0x0028, 0x0301);
-const TAG_RECOGNIZABLE_VISUAL_FEATURES: Tag = Tag(0x0028, 0x0302);
-const TAG_REFERENCED_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
-const TAG_REFERENCED_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
-const TAG_REFERENCED_IMAGE_SEQUENCE: Tag = Tag(0x0008, 0x1140);
-const TAG_REFERENCED_INSTANCE_SEQUENCE: Tag = Tag(0x0008, 0x114A);
-const TAG_CONCEPT_NAME_CODE_SEQUENCE: Tag = Tag(0x0040, 0xA043);
-const TAG_DOCUMENT_TITLE: Tag = Tag(0x0042, 0x0010);
-const TAG_ENCAPSULATED_DOCUMENT: Tag = Tag(0x0042, 0x0011);
-const TAG_MIME_TYPE_OF_ENCAPSULATED_DOCUMENT: Tag = Tag(0x0042, 0x0012);
-const TAG_ENCAPSULATED_DOCUMENT_LENGTH: Tag = Tag(0x0042, 0x0015);
 
 pub use crate::dicomhelper::encapsulated_doc::ENCAPSULATED_PDF_STORAGE;
 const EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
@@ -79,48 +30,48 @@ const REPORT_DOCUMENT_TITLE: &str = "De-identification run report";
 /// Patient and General Study modules, the character set they are encoded in,
 /// and the identity-removed claim.
 pub const STUDY_HEADER_TAGS: &[Tag] = &[
-    TAG_SPECIFIC_CHARACTER_SET,
+    tags::SPECIFIC_CHARACTER_SET,
     // Patient
-    TAG_PATIENT_NAME,
-    TAG_PATIENT_ID,
-    TAG_ISSUER_OF_PATIENT_ID,
-    TAG_PATIENT_BIRTH_DATE,
-    TAG_PATIENT_BIRTH_TIME,
-    TAG_PATIENT_SEX,
-    TAG_QUALITY_CONTROL_SUBJECT,
-    TAG_OTHER_PATIENT_NAMES,
-    TAG_OTHER_PATIENT_IDS_SEQUENCE,
+    tags::PATIENT_NAME,
+    tags::PATIENT_ID,
+    tags::ISSUER_OF_PATIENT_ID,
+    tags::PATIENT_BIRTH_DATE,
+    tags::PATIENT_BIRTH_TIME,
+    tags::PATIENT_SEX,
+    tags::QUALITY_CONTROL_SUBJECT,
+    tags::OTHER_PATIENT_NAMES,
+    tags::OTHER_PATIENT_I_DS_SEQUENCE,
     TAG_ETHNIC_GROUP,
-    TAG_PATIENT_SPECIES_DESCRIPTION,
-    TAG_PATIENT_SEX_NEUTERED,
-    TAG_PATIENT_BREED_DESCRIPTION,
-    TAG_PATIENT_COMMENTS,
+    tags::PATIENT_SPECIES_DESCRIPTION,
+    tags::PATIENT_SEX_NEUTERED,
+    tags::PATIENT_BREED_DESCRIPTION,
+    tags::PATIENT_COMMENTS,
     // General Study
-    TAG_STUDY_INSTANCE_UID,
-    TAG_STUDY_DATE,
-    TAG_STUDY_TIME,
-    TAG_STUDY_ID,
-    TAG_ACCESSION_NUMBER,
-    TAG_REFERRING_PHYSICIAN_NAME,
-    TAG_STUDY_DESCRIPTION,
+    tags::STUDY_INSTANCE_UID,
+    tags::STUDY_DATE,
+    tags::STUDY_TIME,
+    tags::STUDY_ID,
+    tags::ACCESSION_NUMBER,
+    tags::REFERRING_PHYSICIAN_NAME,
+    tags::STUDY_DESCRIPTION,
     // Patient identity
-    TAG_PATIENT_IDENTITY_REMOVED,
-    TAG_DEIDENTIFICATION_METHOD,
-    TAG_DEIDENTIFICATION_METHOD_CODE_SEQUENCE,
+    tags::PATIENT_IDENTITY_REMOVED,
+    tags::DEIDENTIFICATION_METHOD,
+    tags::DEIDENTIFICATION_METHOD_CODE_SEQUENCE,
 ];
 
 /// Type-2 attributes of the copied modules: present in the instance, empty
 /// when the header has none.
 const TYPE_2: &[(Tag, VR)] = &[
-    (TAG_PATIENT_NAME, VR::PN),
-    (TAG_PATIENT_ID, VR::LO),
-    (TAG_PATIENT_BIRTH_DATE, VR::DA),
-    (TAG_PATIENT_SEX, VR::CS),
-    (TAG_STUDY_DATE, VR::DA),
-    (TAG_STUDY_TIME, VR::TM),
-    (TAG_STUDY_ID, VR::SH),
-    (TAG_ACCESSION_NUMBER, VR::SH),
-    (TAG_REFERRING_PHYSICIAN_NAME, VR::PN),
+    (tags::PATIENT_NAME, VR::PN),
+    (tags::PATIENT_ID, VR::LO),
+    (tags::PATIENT_BIRTH_DATE, VR::DA),
+    (tags::PATIENT_SEX, VR::CS),
+    (tags::STUDY_DATE, VR::DA),
+    (tags::STUDY_TIME, VR::TM),
+    (tags::STUDY_ID, VR::SH),
+    (tags::ACCESSION_NUMBER, VR::SH),
+    (tags::REFERRING_PHYSICIAN_NAME, VR::PN),
 ];
 
 /// The attributes of `obj` that a report instance copies. A few dozen
@@ -160,7 +111,7 @@ pub struct ReportInstance<'a> {
 pub fn build_report_instance(r: &ReportInstance) -> Result<DefaultDicomObject, String> {
     let study_uid = r
         .header
-        .element_opt(TAG_STUDY_INSTANCE_UID)
+        .element_opt(tags::STUDY_INSTANCE_UID)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok())
@@ -181,12 +132,12 @@ pub fn build_report_instance(r: &ReportInstance) -> Result<DefaultDicomObject, S
         }
     }
     if obj
-        .element_opt(TAG_SPECIFIC_CHARACTER_SET)
+        .element_opt(tags::SPECIFIC_CHARACTER_SET)
         .ok()
         .flatten()
         .is_none()
     {
-        put(&mut obj, TAG_SPECIFIC_CHARACTER_SET, VR::CS, "ISO_IR 192");
+        put(&mut obj, tags::SPECIFIC_CHARACTER_SET, VR::CS, "ISO_IR 192");
     }
 
     let sop_uid = new_uid();
@@ -196,78 +147,83 @@ pub fn build_report_instance(r: &ReportInstance) -> Result<DefaultDicomObject, S
     // SOP Common
     put(
         &mut obj,
-        TAG_SOP_CLASS_UID,
+        tags::SOP_CLASS_UID,
         VR::UI,
         ENCAPSULATED_PDF_STORAGE,
     );
-    put(&mut obj, TAG_SOP_INSTANCE_UID, VR::UI, &sop_uid);
+    put(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, &sop_uid);
     put(
         &mut obj,
-        TAG_INSTANCE_CREATION_DATE,
+        tags::INSTANCE_CREATION_DATE,
         VR::DA,
         &now.format("%Y%m%d").to_string(),
     );
     put(
         &mut obj,
-        TAG_INSTANCE_CREATION_TIME,
+        tags::INSTANCE_CREATION_TIME,
         VR::TM,
         &now.format("%H%M%S").to_string(),
     );
     // Encapsulated Document Series
-    put(&mut obj, TAG_MODALITY, VR::CS, "DOC");
-    put(&mut obj, TAG_SERIES_INSTANCE_UID, VR::UI, &new_uid());
-    put(&mut obj, TAG_SERIES_NUMBER, VR::IS, REPORT_SERIES_NUMBER);
+    put(&mut obj, tags::MODALITY, VR::CS, "DOC");
+    put(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, &new_uid());
+    put(&mut obj, tags::SERIES_NUMBER, VR::IS, REPORT_SERIES_NUMBER);
     put(
         &mut obj,
-        TAG_SERIES_DESCRIPTION,
+        tags::SERIES_DESCRIPTION,
         VR::LO,
         REPORT_SERIES_DESCRIPTION,
     );
     // General Equipment, SC Equipment
-    put(&mut obj, TAG_MANUFACTURER, VR::LO, "dicom-browser");
+    put(&mut obj, tags::MANUFACTURER, VR::LO, "dicom-browser");
     put(
         &mut obj,
-        TAG_SOFTWARE_VERSIONS,
+        tags::SOFTWARE_VERSIONS,
         VR::LO,
         env!("CARGO_PKG_VERSION"),
     );
-    put(&mut obj, TAG_CONVERSION_TYPE, VR::CS, "WSD");
+    put(&mut obj, tags::CONVERSION_TYPE, VR::CS, "WSD");
     // Encapsulated Document. The content date is the real run time, not
     // shifted: it is not a patient date (plan-64 §3).
-    put(&mut obj, TAG_INSTANCE_NUMBER, VR::IS, "1");
+    put(&mut obj, tags::INSTANCE_NUMBER, VR::IS, "1");
     put(
         &mut obj,
-        TAG_CONTENT_DATE,
+        tags::CONTENT_DATE,
         VR::DA,
         &f.format("%Y%m%d").to_string(),
     );
     put(
         &mut obj,
-        TAG_CONTENT_TIME,
+        tags::CONTENT_TIME,
         VR::TM,
         &f.format("%H%M%S").to_string(),
     );
     put(
         &mut obj,
-        TAG_ACQUISITION_DATE_TIME,
+        tags::ACQUISITION_DATE_TIME,
         VR::DT,
         &f.format("%Y%m%d%H%M%S%z").to_string(),
     );
     // True only because the embedded report names no patient; the test
     // `embedded_report_names_no_patient` keeps it true.
-    put(&mut obj, TAG_BURNED_IN_ANNOTATION, VR::CS, "NO");
+    put(&mut obj, tags::BURNED_IN_ANNOTATION, VR::CS, "NO");
     // A text document: no face, nothing else to recognise anyone by.
-    put(&mut obj, TAG_RECOGNIZABLE_VISUAL_FEATURES, VR::CS, "NO");
-    put(&mut obj, TAG_DOCUMENT_TITLE, VR::ST, REPORT_DOCUMENT_TITLE);
+    put(&mut obj, tags::RECOGNIZABLE_VISUAL_FEATURES, VR::CS, "NO");
+    put(
+        &mut obj,
+        tags::DOCUMENT_TITLE,
+        VR::ST,
+        REPORT_DOCUMENT_TITLE,
+    );
     // Type 2, and no standard code fits: empty rather than made up.
     obj.put(DataElement::new(
-        TAG_CONCEPT_NAME_CODE_SEQUENCE,
+        tags::CONCEPT_NAME_CODE_SEQUENCE,
         VR::SQ,
         DicomValue::Sequence(DataSetSequence::from(Vec::<InMemDicomObject>::new())),
     ));
     put(
         &mut obj,
-        TAG_MIME_TYPE_OF_ENCAPSULATED_DOCUMENT,
+        tags::MIME_TYPE_OF_ENCAPSULATED_DOCUMENT,
         VR::LO,
         "application/pdf",
     );
@@ -275,8 +231,8 @@ pub fn build_report_instance(r: &ReportInstance) -> Result<DefaultDicomObject, S
     // Sequence, everything else in Referenced Instance Sequence — never one
     // instance in both.
     for (tag, referenced) in [
-        (TAG_REFERENCED_IMAGE_SEQUENCE, r.referenced_images),
-        (TAG_REFERENCED_INSTANCE_SEQUENCE, r.referenced_instances),
+        (tags::REFERENCED_IMAGE_SEQUENCE, r.referenced_images),
+        (tags::REFERENCED_INSTANCE_SEQUENCE, r.referenced_instances),
     ] {
         if !referenced.is_empty() {
             obj.put(DataElement::new(
@@ -291,12 +247,12 @@ pub fn build_report_instance(r: &ReportInstance) -> Result<DefaultDicomObject, S
         bytes.push(0);
     }
     obj.put(DataElement::new(
-        TAG_ENCAPSULATED_DOCUMENT,
+        tags::ENCAPSULATED_DOCUMENT,
         VR::OB,
         PrimitiveValue::U8(bytes.into()),
     ));
     obj.put(DataElement::new(
-        TAG_ENCAPSULATED_DOCUMENT_LENGTH,
+        tags::ENCAPSULATED_DOCUMENT_LENGTH,
         VR::UL,
         PrimitiveValue::from(r.pdf.len() as u32),
     ));
@@ -317,12 +273,12 @@ fn reference_items(referenced: &[(String, String)]) -> Vec<InMemDicomObject> {
         .map(|(class, sop)| {
             InMemDicomObject::from_element_iter([
                 DataElement::new(
-                    TAG_REFERENCED_SOP_CLASS_UID,
+                    tags::REFERENCED_SOP_CLASS_UID,
                     VR::UI,
                     PrimitiveValue::from(class.as_str()),
                 ),
                 DataElement::new(
-                    TAG_REFERENCED_SOP_INSTANCE_UID,
+                    tags::REFERENCED_SOP_INSTANCE_UID,
                     VR::UI,
                     PrimitiveValue::from(sop.as_str()),
                 ),
@@ -362,16 +318,16 @@ mod tests {
     /// Only de-identified values, as a written Strict instance carries them.
     fn header() -> InMemDicomObject {
         InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_PATIENT_NAME, VR::PN, PrimitiveValue::from("SUBJ-001")),
-            DataElement::new(TAG_PATIENT_ID, VR::LO, PrimitiveValue::from("SUBJ-001")),
+            DataElement::new(tags::PATIENT_NAME, VR::PN, PrimitiveValue::from("SUBJ-001")),
+            DataElement::new(tags::PATIENT_ID, VR::LO, PrimitiveValue::from("SUBJ-001")),
             DataElement::new(
-                TAG_STUDY_INSTANCE_UID,
+                tags::STUDY_INSTANCE_UID,
                 VR::UI,
                 PrimitiveValue::from("2.25.42"),
             ),
-            DataElement::new(TAG_STUDY_DATE, VR::DA, PrimitiveValue::from("19000101")),
+            DataElement::new(tags::STUDY_DATE, VR::DA, PrimitiveValue::from("19000101")),
             DataElement::new(
-                TAG_PATIENT_IDENTITY_REMOVED,
+                tags::PATIENT_IDENTITY_REMOVED,
                 VR::CS,
                 PrimitiveValue::from("YES"),
             ),
@@ -403,27 +359,27 @@ mod tests {
         let back = dicom_object::open_file(&path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(text(&back, TAG_SOP_CLASS_UID), ENCAPSULATED_PDF_STORAGE);
-        assert_eq!(text(&back, TAG_MODALITY), "DOC");
+        assert_eq!(text(&back, tags::SOP_CLASS_UID), ENCAPSULATED_PDF_STORAGE);
+        assert_eq!(text(&back, tags::MODALITY), "DOC");
         assert_eq!(
-            text(&back, TAG_MIME_TYPE_OF_ENCAPSULATED_DOCUMENT),
+            text(&back, tags::MIME_TYPE_OF_ENCAPSULATED_DOCUMENT),
             "application/pdf"
         );
-        assert_eq!(text(&back, TAG_BURNED_IN_ANNOTATION), "NO");
-        assert_eq!(text(&back, TAG_RECOGNIZABLE_VISUAL_FEATURES), "NO");
+        assert_eq!(text(&back, tags::BURNED_IN_ANNOTATION), "NO");
+        assert_eq!(text(&back, tags::RECOGNIZABLE_VISUAL_FEATURES), "NO");
         assert!(
-            back.element(TAG_REFERENCED_IMAGE_SEQUENCE).is_err()
-                && back.element(TAG_REFERENCED_INSTANCE_SEQUENCE).is_err(),
+            back.element(tags::REFERENCED_IMAGE_SEQUENCE).is_err()
+                && back.element(tags::REFERENCED_INSTANCE_SEQUENCE).is_err(),
             "nothing referenced, no sequence"
         );
         let length = back
-            .element(TAG_ENCAPSULATED_DOCUMENT_LENGTH)
+            .element(tags::ENCAPSULATED_DOCUMENT_LENGTH)
             .unwrap()
             .to_int::<u32>()
             .unwrap();
         assert_eq!(length as usize, pdf.len());
         let doc = back
-            .element(TAG_ENCAPSULATED_DOCUMENT)
+            .element(tags::ENCAPSULATED_DOCUMENT)
             .unwrap()
             .to_bytes()
             .unwrap();
@@ -434,16 +390,16 @@ mod tests {
         let meta = back.meta();
         assert_eq!(
             meta.media_storage_sop_class_uid(),
-            text(&back, TAG_SOP_CLASS_UID)
+            text(&back, tags::SOP_CLASS_UID)
         );
         assert_eq!(
             meta.media_storage_sop_instance_uid(),
-            text(&back, TAG_SOP_INSTANCE_UID)
+            text(&back, tags::SOP_INSTANCE_UID)
         );
-        assert!(text(&back, TAG_SOP_INSTANCE_UID).starts_with("2.25."));
+        assert!(text(&back, tags::SOP_INSTANCE_UID).starts_with("2.25."));
         assert_ne!(
-            text(&back, TAG_SERIES_INSTANCE_UID),
-            text(&back, TAG_SOP_INSTANCE_UID)
+            text(&back, tags::SERIES_INSTANCE_UID),
+            text(&back, tags::SOP_INSTANCE_UID)
         );
     }
 
@@ -458,23 +414,23 @@ mod tests {
             referenced_instances: &[],
         })
         .unwrap();
-        assert_eq!(text(&obj, TAG_PATIENT_NAME), "SUBJ-001");
-        assert_eq!(text(&obj, TAG_PATIENT_ID), "SUBJ-001");
-        assert_eq!(text(&obj, TAG_STUDY_INSTANCE_UID), "2.25.42");
-        assert_eq!(text(&obj, TAG_STUDY_DATE), "19000101");
-        assert_eq!(text(&obj, TAG_PATIENT_IDENTITY_REMOVED), "YES");
+        assert_eq!(text(&obj, tags::PATIENT_NAME), "SUBJ-001");
+        assert_eq!(text(&obj, tags::PATIENT_ID), "SUBJ-001");
+        assert_eq!(text(&obj, tags::STUDY_INSTANCE_UID), "2.25.42");
+        assert_eq!(text(&obj, tags::STUDY_DATE), "19000101");
+        assert_eq!(text(&obj, tags::PATIENT_IDENTITY_REMOVED), "YES");
         // Type 2, absent from the header: present and empty.
         for (tag, _) in TYPE_2 {
             assert!(obj.element(*tag).is_ok(), "{tag} present");
         }
-        assert_eq!(text(&obj, TAG_ACCESSION_NUMBER), "");
-        assert_eq!(text(&obj, TAG_SPECIFIC_CHARACTER_SET), "ISO_IR 192");
+        assert_eq!(text(&obj, tags::ACCESSION_NUMBER), "");
+        assert_eq!(text(&obj, tags::SPECIFIC_CHARACTER_SET), "ISO_IR 192");
     }
 
     #[test]
     fn a_header_without_a_study_is_refused() {
         let header = InMemDicomObject::from_element_iter(vec![DataElement::new(
-            TAG_PATIENT_ID,
+            tags::PATIENT_ID,
             VR::LO,
             PrimitiveValue::from("SUBJ-001"),
         )]);
@@ -493,21 +449,29 @@ mod tests {
     fn header_takes_only_listed_tags() {
         let full = InMemDicomObject::from_element_iter(vec![
             DataElement::new(
-                TAG_SOP_CLASS_UID,
+                tags::SOP_CLASS_UID,
                 VR::UI,
                 PrimitiveValue::from("1.2.840.10008.5.1.4.1.1.2"),
             ),
-            DataElement::new(TAG_SOP_INSTANCE_UID, VR::UI, PrimitiveValue::from("2.25.1")),
-            DataElement::new(TAG_MODALITY, VR::CS, PrimitiveValue::from("CT")),
-            DataElement::new(Tag(0x0008, 0x0080), VR::LO, PrimitiveValue::from("Clinic")),
             DataElement::new(
-                TAG_SERIES_INSTANCE_UID,
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                PrimitiveValue::from("2.25.1"),
+            ),
+            DataElement::new(tags::MODALITY, VR::CS, PrimitiveValue::from("CT")),
+            DataElement::new(
+                tags::INSTITUTION_NAME,
+                VR::LO,
+                PrimitiveValue::from("Clinic"),
+            ),
+            DataElement::new(
+                tags::SERIES_INSTANCE_UID,
                 VR::UI,
                 PrimitiveValue::from("2.25.2"),
             ),
-            DataElement::new(Tag(0x0028, 0x0010), VR::US, PrimitiveValue::from(2_u16)),
+            DataElement::new(tags::ROWS, VR::US, PrimitiveValue::from(2_u16)),
             DataElement::new(
-                Tag(0x7FE0, 0x0010),
+                tags::PIXEL_DATA,
                 VR::OW,
                 PrimitiveValue::U8(vec![0u8; 8].into()),
             ),
@@ -551,13 +515,13 @@ mod tests {
                 .iter()
                 .map(|item| {
                     (
-                        text(item, TAG_REFERENCED_SOP_CLASS_UID),
-                        text(item, TAG_REFERENCED_SOP_INSTANCE_UID),
+                        text(item, tags::REFERENCED_SOP_CLASS_UID),
+                        text(item, tags::REFERENCED_SOP_INSTANCE_UID),
                     )
                 })
                 .collect()
         };
-        assert_eq!(refs(TAG_REFERENCED_IMAGE_SEQUENCE), images);
-        assert_eq!(refs(TAG_REFERENCED_INSTANCE_SEQUENCE), instances);
+        assert_eq!(refs(tags::REFERENCED_IMAGE_SEQUENCE), images);
+        assert_eq!(refs(tags::REFERENCED_INSTANCE_SEQUENCE), instances);
     }
 }

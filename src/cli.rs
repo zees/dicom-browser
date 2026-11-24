@@ -12,7 +12,6 @@
 
 use std::path::{Path, PathBuf};
 
-use dicom_core::Tag;
 use rayon::prelude::*;
 
 use crate::app::rtstruct_to_seg::codes::CodeMap;
@@ -20,6 +19,7 @@ use crate::app::rtstruct_to_seg::grid::{ImageGrid, ImageHeader};
 use crate::app::rtstruct_to_seg::{self as rt2seg, DEFAULT_SERIES_NUMBER, Options};
 use crate::dicomhelper::open::{open_lenient, open_lenient_until};
 use crate::dicomhelper::write::write_atomic;
+use dicom_dictionary_std::tags;
 
 /// The first argument that selects this mode.
 pub const RT2SEG: &str = "rt2seg";
@@ -29,8 +29,6 @@ pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_WARNINGS: i32 = 2;
 
 const RT_STRUCTURE_SET_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.3";
-const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
 
 const HELP: &str = "\
 dicom_browser rt2seg: convert an RT Structure Set to a binary DICOM Segmentation
@@ -257,7 +255,7 @@ fn convert(a: &Rt2SegArgs) -> Result<(rt2seg::Conversion, Vec<PathBuf>), String>
     let rtstruct =
         open_lenient(&a.rtstruct).map_err(|e| format!("reading {}: {e}", a.rtstruct.display()))?;
     let class = rtstruct
-        .element_opt(TAG_SOP_CLASS_UID)
+        .element_opt(tags::SOP_CLASS_UID)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok())
@@ -275,7 +273,7 @@ fn convert(a: &Rt2SegArgs) -> Result<(rt2seg::Conversion, Vec<PathBuf>), String>
     let files = image_files(&a.images, &skip)?;
     let headers: Vec<ImageHeader> = files
         .par_iter()
-        .filter_map(|path| match open_lenient_until(path, TAG_PIXEL_DATA) {
+        .filter_map(|path| match open_lenient_until(path, tags::PIXEL_DATA) {
             Ok(obj) => Some(ImageHeader::from_object(&obj)),
             Err(e) => {
                 log::debug!("[RT2SEG] skipping {}: {e}", path.display());

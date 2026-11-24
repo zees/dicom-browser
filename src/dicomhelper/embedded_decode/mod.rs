@@ -26,6 +26,7 @@ mod json;
 mod xml;
 mod yaml;
 
+use dicom_dictionary_std::tags;
 use json::json_nodes_from_str;
 use xml::xml_nodes_from_str;
 use yaml::{looks_like_yaml, yaml_nodes_from_str};
@@ -33,7 +34,7 @@ use yaml::{looks_like_yaml, yaml_nodes_from_str};
 /// Placeholder tag for synthetic embedded-document nodes. They are identified
 /// by their [`NodeValue::Embedded`] value, never by this tag, so the concrete
 /// value does not matter — the UI blanks the Tag column for them.
-const EMBEDDED_NODE_TAG: Tag = Tag(0x0000, 0x0000);
+const EMBEDDED_NODE_TAG: Tag = tags::COMMAND_GROUP_LENGTH;
 
 /// Upper bound on the payload we will try to interpret as a document. A
 /// document carried in an attribute is small; the cap keeps us from
@@ -82,7 +83,7 @@ pub fn decode_embedded(
     // JSON — there is no reliable byte-level pre-check for YAML.
     if matches!(vr, "OB" | "OW" | "UN") {
         // Never treat bulk pixel data as a document.
-        if elem.tag() == Tag(0x7FE0, 0x0010) {
+        if elem.tag() == tags::PIXEL_DATA {
             return None;
         }
         // Estimate the byte length from the multiplicity and skip oversized

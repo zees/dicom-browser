@@ -14,6 +14,7 @@ use i_overlay::float::single::SingleFloatOverlay;
 use super::*;
 use crate::dicomhelper::deident::deface::tests::{el, file, us};
 use crate::model::deface::{CutPlane, DefaceSpec, DentalBlock, FillPolicy};
+use dicom_dictionary_std::tags;
 
 const FOR: &str = "1.2.3.4.5.9.7";
 const TS_EXPLICIT_LE: &str = "1.2.840.10008.1.2.1";
@@ -64,19 +65,23 @@ fn contour(kind: &str, number: i64, xy: &[[f64; 2]]) -> InMemDicomObject {
         .collect();
     InMemDicomObject::from_element_iter(vec![
         seq(
-            Tag(0x3006, 0x0016),
+            tags::CONTOUR_IMAGE_SEQUENCE,
             vec![InMemDicomObject::from_element_iter(vec![el(
-                Tag(0x0008, 0x1155),
+                tags::REFERENCED_SOP_INSTANCE_UID,
                 VR::UI,
                 "1.2.3.4.5.6.1",
             )])],
         ),
-        el(Tag(0x3006, 0x0042), VR::CS, kind),
-        el(Tag(0x3006, 0x0046), VR::IS, &xy.len().to_string()),
-        el(Tag(0x3006, 0x0048), VR::IS, &number.to_string()),
+        el(tags::CONTOUR_GEOMETRIC_TYPE, VR::CS, kind),
+        el(
+            tags::NUMBER_OF_CONTOUR_POINTS,
+            VR::IS,
+            &xy.len().to_string(),
+        ),
+        el(tags::CONTOUR_NUMBER, VR::IS, &number.to_string()),
         el(Tag(0x3006, 0x0049), VR::IS, "1"),
         DataElement::new(
-            Tag(0x3006, 0x0050),
+            tags::CONTOUR_DATA,
             VR::DS,
             PrimitiveValue::Strs(data.into()),
         ),
@@ -92,18 +97,18 @@ fn rtstruct(rois: Vec<Vec<InMemDicomObject>>) -> DefaultDicomObject {
     let ss_rois = (1..=rois.len())
         .map(|n| {
             InMemDicomObject::from_element_iter(vec![
-                el(Tag(0x3006, 0x0022), VR::IS, &n.to_string()),
-                el(Tag(0x3006, 0x0024), VR::UI, FOR),
-                el(Tag(0x3006, 0x0026), VR::LO, &format!("ROI {n}")),
-                el(Tag(0x3006, 0x002C), VR::DS, "123.4"),
+                el(tags::ROI_NUMBER, VR::IS, &n.to_string()),
+                el(tags::REFERENCED_FRAME_OF_REFERENCE_UID, VR::UI, FOR),
+                el(tags::ROI_NAME, VR::LO, &format!("ROI {n}")),
+                el(tags::ROI_VOLUME, VR::DS, "123.4"),
             ])
         })
         .collect();
     let observations = (1..=rois.len())
         .map(|n| {
             InMemDicomObject::from_element_iter(vec![
-                el(Tag(0x3006, 0x0082), VR::IS, &n.to_string()),
-                el(Tag(0x3006, 0x0084), VR::IS, &n.to_string()),
+                el(tags::OBSERVATION_NUMBER, VR::IS, &n.to_string()),
+                el(tags::REFERENCED_ROI_NUMBER, VR::IS, &n.to_string()),
             ])
         })
         .collect();
@@ -112,18 +117,18 @@ fn rtstruct(rois: Vec<Vec<InMemDicomObject>>) -> DefaultDicomObject {
         .enumerate()
         .map(|(i, contours)| {
             InMemDicomObject::from_element_iter(vec![
-                el(Tag(0x3006, 0x0084), VR::IS, &(i + 1).to_string()),
-                seq(Tag(0x3006, 0x0040), contours),
+                el(tags::REFERENCED_ROI_NUMBER, VR::IS, &(i + 1).to_string()),
+                seq(tags::CONTOUR_SEQUENCE, contours),
             ])
         })
         .collect();
     file(
         InMemDicomObject::from_element_iter(vec![
-            el(Tag(0x0008, 0x0016), VR::UI, SOP_RTSTRUCT),
-            el(Tag(0x0008, 0x0018), VR::UI, "1.2.3.4.5.6.9"),
-            seq(Tag(0x3006, 0x0020), ss_rois),
-            seq(Tag(0x3006, 0x0039), roi_contours),
-            seq(Tag(0x3006, 0x0080), observations),
+            el(tags::SOP_CLASS_UID, VR::UI, SOP_RTSTRUCT),
+            el(tags::SOP_INSTANCE_UID, VR::UI, "1.2.3.4.5.6.9"),
+            seq(tags::STRUCTURE_SET_ROI_SEQUENCE, ss_rois),
+            seq(tags::ROI_CONTOUR_SEQUENCE, roi_contours),
+            seq(tags::RTROI_OBSERVATIONS_SEQUENCE, observations),
         ]),
         SOP_RTSTRUCT,
         TS_EXPLICIT_LE,
@@ -139,8 +144,8 @@ fn clip(obj: &mut DefaultDicomObject, spec: &DefaceSpec, n_rois: i64) -> (usize,
 
 /// The contour items of ROI `n` (1-based).
 fn contours_of(obj: &DefaultDicomObject, n: usize) -> Vec<InMemDicomObject> {
-    let roi = &items(obj, Tag(0x3006, 0x0039))[n - 1];
-    items(roi, Tag(0x3006, 0x0040)).to_vec()
+    let roi = &items(obj, tags::ROI_CONTOUR_SEQUENCE)[n - 1];
+    items(roi, tags::CONTOUR_SEQUENCE).to_vec()
 }
 
 fn xy_of(item: &InMemDicomObject) -> Vec<[f64; 2]> {
@@ -185,7 +190,7 @@ fn contour_half_plane() {
     assert_eq!(items.len(), 1);
     let xy = xy_of(&items[0]);
     assert_eq!(xy.len(), 4, "{xy:?}");
-    assert_eq!(int(&items[0], Tag(0x3006, 0x0046)), Some(4));
+    assert_eq!(int(&items[0], tags::NUMBER_OF_CONTOUR_POINTS), Some(4));
     assert!((area(&xy) - 20.0 * 10.5).abs() < 1e-6, "{}", area(&xy));
     assert!(xy.iter().all(|p| p[1] >= -0.5 - 1e-9));
     assert!(contour_points(&items[0]).iter().all(|p| p[2] == 0.0));
@@ -194,7 +199,7 @@ fn contour_half_plane() {
         "AttachedContours"
     );
     assert!(
-        items[0].get(Tag(0x3006, 0x0016)).is_some(),
+        items[0].get(tags::CONTOUR_IMAGE_SEQUENCE).is_some(),
         "ContourImageSequence"
     );
 }
@@ -223,7 +228,7 @@ fn concave_split() {
     // The first piece keeps the item's number; the second gets a new one.
     let numbers: Vec<i64> = items
         .iter()
-        .map(|i| int(i, Tag(0x3006, 0x0048)).unwrap())
+        .map(|i| int(i, tags::CONTOUR_NUMBER).unwrap())
         .collect();
     assert_eq!(numbers, vec![4, 5]);
 }
@@ -291,18 +296,18 @@ fn roi_kept_when_empty() {
     ]);
     let (cut, removed) = clip(&mut obj, &below(-0.5), 2);
     assert_eq!((cut, removed), (0, 1));
-    let roi_contours = items(&obj, Tag(0x3006, 0x0039));
+    let roi_contours = items(&obj, tags::ROI_CONTOUR_SEQUENCE);
     assert_eq!(roi_contours.len(), 2);
-    assert!(roi_contours[0].get(Tag(0x3006, 0x0040)).is_none());
-    assert_eq!(items(&obj, Tag(0x3006, 0x0080)).len(), 2);
-    let ss = items(&obj, Tag(0x3006, 0x0020));
+    assert!(roi_contours[0].get(tags::CONTOUR_SEQUENCE).is_none());
+    assert_eq!(items(&obj, tags::RTROI_OBSERVATIONS_SEQUENCE).len(), 2);
+    let ss = items(&obj, tags::STRUCTURE_SET_ROI_SEQUENCE);
     assert_eq!(ss.len(), 2);
     assert!(
-        ss[0].get(Tag(0x3006, 0x002C)).is_none(),
+        ss[0].get(tags::ROI_VOLUME).is_none(),
         "clipped ROI: volume removed"
     );
     assert!(
-        ss[1].get(Tag(0x3006, 0x002C)).is_some(),
+        ss[1].get(tags::ROI_VOLUME).is_some(),
         "untouched ROI keeps it"
     );
 }
@@ -346,8 +351,8 @@ fn untouched_contour_identical() {
     assert_eq!((cut, removed), (0, 0));
     assert!(same(&contours_of(&obj, 1), &before));
     assert!(
-        items(&obj, Tag(0x3006, 0x0020))[0]
-            .get(Tag(0x3006, 0x002C))
+        items(&obj, tags::STRUCTURE_SET_ROI_SEQUENCE)[0]
+            .get(tags::ROI_VOLUME)
             .is_some()
     );
 }
@@ -369,17 +374,17 @@ fn seg(
     let frame = |z: usize| {
         InMemDicomObject::from_element_iter(vec![
             seq(
-                Tag(0x0020, 0x9113),
+                tags::PLANE_POSITION_SEQUENCE,
                 vec![InMemDicomObject::from_element_iter(vec![el(
-                    Tag(0x0020, 0x0032),
+                    tags::IMAGE_POSITION_PATIENT,
                     VR::DS,
                     &format!("-1\\-1\\{z}"),
                 )])],
             ),
             seq(
-                Tag(0x0062, 0x000A),
+                tags::SEGMENT_IDENTIFICATION_SEQUENCE,
                 vec![InMemDicomObject::from_element_iter(vec![us(
-                    Tag(0x0062, 0x000B),
+                    tags::REFERENCED_SEGMENT_NUMBER,
                     1,
                 )])],
             ),
@@ -387,17 +392,17 @@ fn seg(
     };
     let shared = InMemDicomObject::from_element_iter(vec![
         seq(
-            Tag(0x0020, 0x9116),
+            tags::PLANE_ORIENTATION_SEQUENCE,
             vec![InMemDicomObject::from_element_iter(vec![el(
-                Tag(0x0020, 0x0037),
+                tags::IMAGE_ORIENTATION_PATIENT,
                 VR::DS,
                 "1\\0\\0\\0\\1\\0",
             )])],
         ),
         seq(
-            Tag(0x0028, 0x9110),
+            tags::PIXEL_MEASURES_SEQUENCE,
             vec![InMemDicomObject::from_element_iter(vec![el(
-                Tag(0x0028, 0x0030),
+                tags::PIXEL_SPACING,
                 VR::DS,
                 "1\\1",
             )])],
@@ -406,18 +411,21 @@ fn seg(
     let vr = if bits == 16 { VR::OW } else { VR::OB };
     file(
         InMemDicomObject::from_element_iter(vec![
-            el(Tag(0x0008, 0x0016), VR::UI, SOP_SEG),
-            el(Tag(0x0020, 0x0052), VR::UI, FOR),
-            el(Tag(0x0028, 0x0008), VR::IS, &nframes.to_string()),
-            us(Tag(0x0028, 0x0010), SEG_N as u16),
-            us(Tag(0x0028, 0x0011), SEG_N as u16),
-            us(Tag(0x0028, 0x0100), bits),
-            us(Tag(0x0028, 0x0101), bits),
-            us(Tag(0x0028, 0x0102), bits - 1),
-            el(Tag(0x0062, 0x0001), VR::CS, seg_type),
-            seq(Tag(0x5200, 0x9229), vec![shared]),
-            seq(Tag(0x5200, 0x9230), (0..nframes).map(frame).collect()),
-            DataElement::new(Tag(0x7FE0, 0x0010), vr, pixel_data),
+            el(tags::SOP_CLASS_UID, VR::UI, SOP_SEG),
+            el(tags::FRAME_OF_REFERENCE_UID, VR::UI, FOR),
+            el(tags::NUMBER_OF_FRAMES, VR::IS, &nframes.to_string()),
+            us(tags::ROWS, SEG_N as u16),
+            us(tags::COLUMNS, SEG_N as u16),
+            us(tags::BITS_ALLOCATED, bits),
+            us(tags::BITS_STORED, bits),
+            us(tags::HIGH_BIT, bits - 1),
+            el(tags::SEGMENTATION_TYPE, VR::CS, seg_type),
+            seq(tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE, vec![shared]),
+            seq(
+                tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+                (0..nframes).map(frame).collect(),
+            ),
+            DataElement::new(tags::PIXEL_DATA, vr, pixel_data),
         ]),
         SOP_SEG,
         TS_EXPLICIT_LE,
@@ -425,7 +433,7 @@ fn seg(
 }
 
 fn pixel_bytes(obj: &DefaultDicomObject) -> Vec<u8> {
-    match obj.get(Tag(0x7FE0, 0x0010)).unwrap().value() {
+    match obj.get(tags::PIXEL_DATA).unwrap().value() {
         DicomValue::Primitive(PrimitiveValue::U16(w)) => {
             w.iter().flat_map(|v| v.to_le_bytes()).collect()
         }
@@ -479,8 +487,11 @@ fn seg_fractional_labelmap() {
     for (i, b) in bytes.iter().enumerate() {
         assert_eq!(*b, if (9..18).contains(&i) { 0 } else { 200 }, "sample {i}");
     }
-    assert_eq!(int(&fractional, Tag(0x0028, 0x0008)), Some(3));
-    assert_eq!(items(&fractional, Tag(0x5200, 0x9230)).len(), 3);
+    assert_eq!(int(&fractional, tags::NUMBER_OF_FRAMES), Some(3));
+    assert_eq!(
+        items(&fractional, tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE).len(),
+        3
+    );
 
     let mut labelmap = seg(
         "LABELMAP",
@@ -532,10 +543,10 @@ fn rtstruct_claim_through_the_engine() {
             contours_removed: 0
         }
     );
-    assert!(obj.get(Tag(0x0028, 0x0302)).is_none());
-    let codes: Vec<String> = items(&obj, Tag(0x0012, 0x0064))
+    assert!(obj.get(tags::RECOGNIZABLE_VISUAL_FEATURES).is_none());
+    let codes: Vec<String> = items(&obj, tags::DEIDENTIFICATION_METHOD_CODE_SEQUENCE)
         .iter()
-        .map(|i| text(i, Tag(0x0008, 0x0100)))
+        .map(|i| text(i, tags::CODE_VALUE))
         .collect();
     assert!(codes.contains(&"113102".to_owned()));
 }

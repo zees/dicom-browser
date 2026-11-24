@@ -22,6 +22,7 @@ use dicom_core::{Tag, VR};
 use dicom_dictionary_std::StandardDataDictionary;
 
 use crate::dicomhelper::dicom_edit::AttrPath;
+use dicom_dictionary_std::tags;
 
 const IMPLICIT_VR_LE: &str = "1.2.840.10008.1.2";
 const EXPLICIT_VR_BE: &str = "1.2.840.10008.1.2.2";
@@ -30,7 +31,7 @@ const DEFLATED: [&str; 2] = ["1.2.840.10008.1.2.1.99", "1.2.840.10008.1.2.4.95"]
 const ITEM: (u16, u16) = (0xFFFE, 0xE000);
 const ITEM_DELIM: (u16, u16) = (0xFFFE, 0xE00D);
 const SEQ_DELIM: (u16, u16) = (0xFFFE, 0xE0DD);
-const PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
+const PIXEL_DATA: Tag = tags::PIXEL_DATA;
 const UNDEFINED: u32 = u32::MAX;
 
 /// How the bytes of a data set are encoded.
@@ -829,16 +830,16 @@ mod tests {
     use dicom_object::InMemDicomObject;
     use dicom_transfer_syntax_registry::{TransferSyntaxIndex, TransferSyntaxRegistry};
 
-    const ROI_SEQ: Tag = Tag(0x3006, 0x0020);
-    const ROI_NAME: Tag = Tag(0x3006, 0x0026);
-    const PATIENT_ID: Tag = Tag(0x0010, 0x0020);
+    const ROI_SEQ: Tag = tags::STRUCTURE_SET_ROI_SEQUENCE;
+    const ROI_NAME: Tag = tags::ROI_NAME;
+    const PATIENT_ID: Tag = tags::PATIENT_ID;
 
     fn sample() -> InMemDicomObject {
         let item = |name: &str| {
             InMemDicomObject::from_element_iter([DataElement::new(ROI_NAME, VR::LO, name)])
         };
         InMemDicomObject::from_element_iter([
-            DataElement::new(Tag(0x0008, 0x0016), VR::UI, "1.2.840.10008.5.1.4.1.1.481.3"),
+            DataElement::new(tags::SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.481.3"),
             DataElement::new(PATIENT_ID, VR::LO, "PAT001"),
             DataElement::new(
                 ROI_SEQ,
@@ -905,7 +906,7 @@ mod tests {
         assert!(layout.error.is_none(), "{:?}", layout.error);
         assert!(layout.dataset_offset > 132);
         let ts = layout
-            .span(&AttrPath::element(&[], Tag(0x0002, 0x0010)))
+            .span(&AttrPath::element(&[], tags::TRANSFER_SYNTAX_UID))
             .unwrap();
         assert!(ts.offset >= 132 && ts.end <= layout.dataset_offset);
         assert_eq!(
@@ -1133,7 +1134,7 @@ mod tests {
         // Elements before the damage keep their spans.
         assert!(
             broken
-                .span(&AttrPath::element(&[], Tag(0x0008, 0x0016)))
+                .span(&AttrPath::element(&[], tags::SOP_CLASS_UID))
                 .is_some()
         );
     }

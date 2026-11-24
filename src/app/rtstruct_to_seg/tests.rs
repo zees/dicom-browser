@@ -12,16 +12,7 @@ use crate::app::phantom_export::rtstruct::{self as phantom_rtstruct, Planes};
 use crate::app::phantom_export::seg as phantom_seg;
 use crate::app::phantom_export::{CtSeries, ExportUids, Header, put_seq, strs as pstrs};
 use crate::model::phantom::{ExportGeometry, ExportGrid, PhantomExportSettings, PhantomRecipe};
-
-const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
-const TAG_PER_FRAME_FG_SEQ: Tag = Tag(0x5200, 0x9230);
-const TAG_FRAME_CONTENT_SEQ: Tag = Tag(0x0020, 0x9111);
-const TAG_DIMENSION_INDEX_VALUES: Tag = Tag(0x0020, 0x9157);
-const TAG_PLANE_POSITION_SEQ: Tag = Tag(0x0020, 0x9113);
-const TAG_IMAGE_POSITION_PATIENT: Tag = Tag(0x0020, 0x0032);
-const TAG_SEGMENT_SEQ: Tag = Tag(0x0062, 0x0002);
-const TAG_SEGMENT_LABEL: Tag = Tag(0x0062, 0x0005);
+use dicom_dictionary_std::tags;
 
 fn now() -> chrono::NaiveDateTime {
     chrono::NaiveDate::from_ymd_opt(2026, 11, 24)
@@ -103,21 +94,29 @@ fn tilted(recipe: &PhantomRecipe, a: &phantom::Phantom, s: &PhantomExportSetting
 }
 
 fn frames_of(seg: &InMemDicomObject) -> Vec<(Vec<u32>, String)> {
-    seg.element(TAG_PER_FRAME_FG_SEQ)
+    seg.element(tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
         .unwrap()
         .items()
         .unwrap()
         .iter()
         .map(|f| {
-            let content = &f.element(TAG_FRAME_CONTENT_SEQ).unwrap().items().unwrap()[0];
+            let content = &f
+                .element(tags::FRAME_CONTENT_SEQUENCE)
+                .unwrap()
+                .items()
+                .unwrap()[0];
             let index = content
-                .element(TAG_DIMENSION_INDEX_VALUES)
+                .element(tags::DIMENSION_INDEX_VALUES)
                 .unwrap()
                 .to_multi_int::<u32>()
                 .unwrap();
-            let pos = &f.element(TAG_PLANE_POSITION_SEQ).unwrap().items().unwrap()[0];
+            let pos = &f
+                .element(tags::PLANE_POSITION_SEQUENCE)
+                .unwrap()
+                .items()
+                .unwrap()[0];
             let ipp = pos
-                .element(TAG_IMAGE_POSITION_PATIENT)
+                .element(tags::IMAGE_POSITION_PATIENT)
                 .unwrap()
                 .to_multi_float64()
                 .unwrap();
@@ -127,13 +126,13 @@ fn frames_of(seg: &InMemDicomObject) -> Vec<(Vec<u32>, String)> {
 }
 
 fn labels(seg: &InMemDicomObject) -> Vec<String> {
-    seg.element(TAG_SEGMENT_SEQ)
+    seg.element(tags::SEGMENT_SEQUENCE)
         .unwrap()
         .items()
         .unwrap()
         .iter()
         .map(|s| {
-            s.element(TAG_SEGMENT_LABEL)
+            s.element(tags::SEGMENT_LABEL)
                 .unwrap()
                 .to_str()
                 .unwrap()
@@ -144,7 +143,7 @@ fn labels(seg: &InMemDicomObject) -> Vec<String> {
 }
 
 fn pixel_bytes(seg: &InMemDicomObject) -> Vec<u8> {
-    seg.element(TAG_PIXEL_DATA)
+    seg.element(tags::PIXEL_DATA)
         .unwrap()
         .to_bytes()
         .unwrap()
@@ -188,12 +187,12 @@ fn assert_bit_exact(export: &PhantomExport) {
     let theirs = &export.seg;
     assert_eq!(labels(&ours), labels(theirs));
     assert_eq!(
-        ours.element(TAG_NUMBER_OF_FRAMES)
+        ours.element(tags::NUMBER_OF_FRAMES)
             .unwrap()
             .to_int::<u32>()
             .unwrap(),
         theirs
-            .element(TAG_NUMBER_OF_FRAMES)
+            .element(tags::NUMBER_OF_FRAMES)
             .unwrap()
             .to_int::<u32>()
             .unwrap()
@@ -267,25 +266,6 @@ fn the_written_seg_reads_back_with_the_reported_voxels() {
 
 // ── A hand-made structure set on an axial stack ─────────────────────────────
 
-const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
-const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
-const TAG_FOR_UID: Tag = Tag(0x0020, 0x0052);
-const TAG_STRUCTURE_SET_LABEL: Tag = Tag(0x3006, 0x0002);
-const TAG_REF_FOR_SEQ: Tag = Tag(0x3006, 0x0010);
-const TAG_RT_REF_STUDY_SEQ: Tag = Tag(0x3006, 0x0012);
-const TAG_RT_REF_SERIES_SEQ: Tag = Tag(0x3006, 0x0014);
-const TAG_CONTOUR_IMAGE_SEQ: Tag = Tag(0x3006, 0x0016);
-const TAG_SS_ROI_SEQ: Tag = Tag(0x3006, 0x0020);
-const TAG_ROI_NUMBER: Tag = Tag(0x3006, 0x0022);
-const TAG_ROI_NAME: Tag = Tag(0x3006, 0x0026);
-const TAG_ROI_CONTOUR_SEQ: Tag = Tag(0x3006, 0x0039);
-const TAG_CONTOUR_SEQ: Tag = Tag(0x3006, 0x0040);
-const TAG_CONTOUR_GEOMETRIC_TYPE: Tag = Tag(0x3006, 0x0042);
-const TAG_CONTOUR_DATA: Tag = Tag(0x3006, 0x0050);
-const TAG_OBSERVATIONS_SEQ: Tag = Tag(0x3006, 0x0080);
-const TAG_REF_ROI_NUMBER: Tag = Tag(0x3006, 0x0084);
-const TAG_INTERPRETED_TYPE: Tag = Tag(0x3006, 0x00A4);
-
 type TestContour = (&'static str, Vec<[f64; 3]>);
 
 /// ROIs `(number, name, type, contours)` over the stack of
@@ -294,43 +274,56 @@ fn rtstruct(rois: &[(i32, &str, &str, Vec<TestContour>)]) -> DefaultDicomObject 
     let mut o = InMemDicomObject::new_empty();
     put(
         &mut o,
-        Tag(0x0008, 0x0016),
+        tags::SOP_CLASS_UID,
         VR::UI,
         text("1.2.840.10008.5.1.4.1.1.481.3"),
     );
-    put(&mut o, TAG_SOP_INSTANCE_UID, VR::UI, text("1.2.3.77"));
-    put(&mut o, TAG_STRUCTURE_SET_LABEL, VR::SH, text("TEST"));
+    put(&mut o, tags::SOP_INSTANCE_UID, VR::UI, text("1.2.3.77"));
+    put(&mut o, tags::STRUCTURE_SET_LABEL, VR::SH, text("TEST"));
     let mut series = InMemDicomObject::new_empty();
     put(
         &mut series,
-        TAG_SERIES_INSTANCE_UID,
+        tags::SERIES_INSTANCE_UID,
         VR::UI,
         text("1.2.3.4"),
     );
-    put_seq(&mut series, TAG_CONTOUR_IMAGE_SEQ, vec![]);
+    put_seq(&mut series, tags::CONTOUR_IMAGE_SEQUENCE, vec![]);
     let mut study = InMemDicomObject::new_empty();
-    put_seq(&mut study, TAG_RT_REF_SERIES_SEQ, vec![series]);
+    put_seq(
+        &mut study,
+        tags::RT_REFERENCED_SERIES_SEQUENCE,
+        vec![series],
+    );
     let mut frame = InMemDicomObject::new_empty();
-    put(&mut frame, TAG_FOR_UID, VR::UI, text("1.2.3.9"));
-    put_seq(&mut frame, TAG_RT_REF_STUDY_SEQ, vec![study]);
-    put_seq(&mut o, TAG_REF_FOR_SEQ, vec![frame]);
+    put(
+        &mut frame,
+        tags::FRAME_OF_REFERENCE_UID,
+        VR::UI,
+        text("1.2.3.9"),
+    );
+    put_seq(&mut frame, tags::RT_REFERENCED_STUDY_SEQUENCE, vec![study]);
+    put_seq(
+        &mut o,
+        tags::REFERENCED_FRAME_OF_REFERENCE_SEQUENCE,
+        vec![frame],
+    );
 
     let mut ss = Vec::new();
     let mut contours = Vec::new();
     let mut obs = Vec::new();
     for (number, name, kind, cs) in rois {
         let mut i = InMemDicomObject::new_empty();
-        put(&mut i, TAG_ROI_NUMBER, VR::IS, text(&number.to_string()));
-        put(&mut i, TAG_ROI_NAME, VR::LO, text(name));
+        put(&mut i, tags::ROI_NUMBER, VR::IS, text(&number.to_string()));
+        put(&mut i, tags::ROI_NAME, VR::LO, text(name));
         ss.push(i);
         let mut i = InMemDicomObject::new_empty();
         put(
             &mut i,
-            TAG_REF_ROI_NUMBER,
+            tags::REFERENCED_ROI_NUMBER,
             VR::IS,
             text(&number.to_string()),
         );
-        put(&mut i, TAG_INTERPRETED_TYPE, VR::CS, text(kind));
+        put(&mut i, tags::RTROI_INTERPRETED_TYPE, VR::CS, text(kind));
         obs.push(i);
         if cs.is_empty() {
             continue;
@@ -338,26 +331,26 @@ fn rtstruct(rois: &[(i32, &str, &str, Vec<TestContour>)]) -> DefaultDicomObject 
         let mut i = InMemDicomObject::new_empty();
         put(
             &mut i,
-            TAG_REF_ROI_NUMBER,
+            tags::REFERENCED_ROI_NUMBER,
             VR::IS,
             text(&number.to_string()),
         );
         put(
             &mut i,
-            Tag(0x3006, 0x002A),
+            tags::ROI_DISPLAY_COLOR,
             VR::IS,
             pstrs(["255", "0", "0"].map(String::from)),
         );
         put_seq(
             &mut i,
-            TAG_CONTOUR_SEQ,
+            tags::CONTOUR_SEQUENCE,
             cs.iter()
                 .map(|(t, pts)| {
                     let mut c = InMemDicomObject::new_empty();
-                    put(&mut c, TAG_CONTOUR_GEOMETRIC_TYPE, VR::CS, text(t));
+                    put(&mut c, tags::CONTOUR_GEOMETRIC_TYPE, VR::CS, text(t));
                     put(
                         &mut c,
-                        TAG_CONTOUR_DATA,
+                        tags::CONTOUR_DATA,
                         VR::DS,
                         pstrs(pts.iter().flatten().map(|v| format!("{v}"))),
                     );
@@ -367,9 +360,9 @@ fn rtstruct(rois: &[(i32, &str, &str, Vec<TestContour>)]) -> DefaultDicomObject 
         );
         contours.push(i);
     }
-    put_seq(&mut o, TAG_SS_ROI_SEQ, ss);
-    put_seq(&mut o, TAG_ROI_CONTOUR_SEQ, contours);
-    put_seq(&mut o, TAG_OBSERVATIONS_SEQ, obs);
+    put_seq(&mut o, tags::STRUCTURE_SET_ROI_SEQUENCE, ss);
+    put_seq(&mut o, tags::ROI_CONTOUR_SEQUENCE, contours);
+    put_seq(&mut o, tags::RTROI_OBSERVATIONS_SEQUENCE, obs);
     finish(o, "1.2.840.10008.5.1.4.1.1.481.3", "1.2.3.77")
 }
 
@@ -529,15 +522,15 @@ fn the_seg_joins_the_image_study() {
     assert_eq!(conv.instances.len(), 1);
     let o = &conv.instances[0].object;
     let s = |tag: Tag| o.element(tag).unwrap().to_str().unwrap().trim().to_owned();
-    assert_eq!(s(Tag(0x0020, 0x000D)), "1.2.3");
-    assert_eq!(s(TAG_FOR_UID), "1.2.3.9");
-    assert_eq!(s(Tag(0x0008, 0x0060)), "SEG");
-    assert_eq!(s(Tag(0x0020, 0x0011)), "900");
-    assert_eq!(s(Tag(0x0008, 0x103E)), "SEG from TEST");
-    assert_eq!(s(Tag(0x0070, 0x0080)), "RTSTRUCT_SEG");
-    assert_eq!(s(Tag(0x0008, 0x0070)), "IHERO");
-    assert!(s(Tag(0x0070, 0x0081)).contains("1.2.3.77"));
-    assert_eq!(s(Tag(0x0020, 0x0013)), "1");
+    assert_eq!(s(tags::STUDY_INSTANCE_UID), "1.2.3");
+    assert_eq!(s(tags::FRAME_OF_REFERENCE_UID), "1.2.3.9");
+    assert_eq!(s(tags::MODALITY), "SEG");
+    assert_eq!(s(tags::SERIES_NUMBER), "900");
+    assert_eq!(s(tags::SERIES_DESCRIPTION), "SEG from TEST");
+    assert_eq!(s(tags::CONTENT_LABEL), "RTSTRUCT_SEG");
+    assert_eq!(s(tags::MANUFACTURER), "IHERO");
+    assert!(s(tags::CONTENT_DESCRIPTION).contains("1.2.3.77"));
+    assert_eq!(s(tags::INSTANCE_NUMBER), "1");
     assert_eq!(
         conv.report.seg_sop_instance_uids,
         [conv.instances[0].sop_instance_uid.clone()]
@@ -566,19 +559,19 @@ fn split_writes_one_instance_per_roi_in_one_series() {
         (&["PTV".to_owned()][..], &["Couch".to_owned()][..])
     );
     assert_eq!(
-        text(&a.object, TAG_SERIES_INSTANCE_UID),
-        text(&b.object, TAG_SERIES_INSTANCE_UID)
+        text(&a.object, tags::SERIES_INSTANCE_UID),
+        text(&b.object, tags::SERIES_INSTANCE_UID)
     );
     assert_eq!(
-        text(&a.object, TAG_SERIES_INSTANCE_UID),
+        text(&a.object, tags::SERIES_INSTANCE_UID),
         conv.report.seg_series_instance_uid
     );
     assert_ne!(a.sop_instance_uid, b.sop_instance_uid);
-    assert_eq!(text(&a.object, TAG_SOP_INSTANCE_UID), a.sop_instance_uid);
+    assert_eq!(text(&a.object, tags::SOP_INSTANCE_UID), a.sop_instance_uid);
     assert_eq!(
         (
-            text(&a.object, Tag(0x0020, 0x0013)),
-            text(&b.object, Tag(0x0020, 0x0013))
+            text(&a.object, tags::INSTANCE_NUMBER),
+            text(&b.object, tags::INSTANCE_NUMBER)
         ),
         ("1".to_owned(), "2".to_owned())
     );

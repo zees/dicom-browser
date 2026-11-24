@@ -7,19 +7,10 @@
 //! preview cannot show.
 
 use crate::dicomhelper::read::str_at;
-use dicom_core::Tag;
 use dicom_core::value::Value;
+use dicom_dictionary_std::tags;
 use dicom_object::InMemDicomObject;
 use log::{debug, warn};
-
-const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
-const TAG_CODE_MEANING: Tag = Tag(0x0008, 0x0104);
-const TAG_BURNED_IN_ANNOTATION: Tag = Tag(0x0028, 0x0301);
-const TAG_CONCEPT_NAME_CODE_SEQUENCE: Tag = Tag(0x0040, 0xA043);
-const TAG_DOCUMENT_TITLE: Tag = Tag(0x0042, 0x0010);
-const TAG_ENCAPSULATED_DOCUMENT: Tag = Tag(0x0042, 0x0011);
-const TAG_MIME_TYPE: Tag = Tag(0x0042, 0x0012);
-const TAG_ENCAPSULATED_DOCUMENT_LENGTH: Tag = Tag(0x0042, 0x0015);
 
 pub const ENCAPSULATED_PDF_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.104.1";
 pub const PDF_MIME: &str = "application/pdf";
@@ -53,8 +44,11 @@ pub fn is_encapsulated_pdf(sop_class_uid: &str, mime: Option<&str>) -> bool {
 
 /// [`is_encapsulated_pdf`] on a whole object.
 pub fn object_is_encapsulated_pdf(obj: &InMemDicomObject) -> bool {
-    let sop_class = str_at(obj, TAG_SOP_CLASS_UID).unwrap_or_default();
-    is_encapsulated_pdf(&sop_class, str_at(obj, TAG_MIME_TYPE).as_deref())
+    let sop_class = str_at(obj, tags::SOP_CLASS_UID).unwrap_or_default();
+    is_encapsulated_pdf(
+        &sop_class,
+        str_at(obj, tags::MIME_TYPE_OF_ENCAPSULATED_DOCUMENT).as_deref(),
+    )
 }
 
 /// Take the PDF out of an Encapsulated PDF instance (plan-63 §2).
@@ -66,7 +60,7 @@ pub fn object_is_encapsulated_pdf(obj: &InMemDicomObject) -> bool {
 pub fn extract_pdf(obj: &InMemDicomObject) -> Result<EncapsulatedPdf, String> {
     let mut warnings = Vec::new();
 
-    match str_at(obj, TAG_MIME_TYPE) {
+    match str_at(obj, tags::MIME_TYPE_OF_ENCAPSULATED_DOCUMENT) {
         Some(m) if m.eq_ignore_ascii_case(PDF_MIME) => {}
         Some(m) => {
             warn!("[PDF] MIME type of encapsulated document is '{m}', not {PDF_MIME}");
@@ -76,7 +70,7 @@ pub fn extract_pdf(obj: &InMemDicomObject) -> Result<EncapsulatedPdf, String> {
     }
 
     let elem = obj
-        .get(TAG_ENCAPSULATED_DOCUMENT)
+        .get(tags::ENCAPSULATED_DOCUMENT)
         .ok_or_else(|| "The instance carries no encapsulated document.".to_owned())?;
     let mut bytes = match elem.value() {
         Value::Primitive(pv) => pv.to_bytes().into_owned(),
@@ -95,7 +89,7 @@ pub fn extract_pdf(obj: &InMemDicomObject) -> Result<EncapsulatedPdf, String> {
     }
 
     let length =
-        str_at(obj, TAG_ENCAPSULATED_DOCUMENT_LENGTH).and_then(|s| s.parse::<usize>().ok());
+        str_at(obj, tags::ENCAPSULATED_DOCUMENT_LENGTH).and_then(|s| s.parse::<usize>().ok());
     match length {
         Some(n) if n > 0 && n <= bytes.len() => bytes.truncate(n),
         Some(n) => {
@@ -120,21 +114,22 @@ pub fn extract_pdf(obj: &InMemDicomObject) -> Result<EncapsulatedPdf, String> {
         warnings.push("The document has no %PDF- header.".to_owned());
     }
 
-    let title = str_at(obj, TAG_DOCUMENT_TITLE).unwrap_or_else(|| {
+    let title = str_at(obj, tags::DOCUMENT_TITLE).unwrap_or_else(|| {
         debug!("[PDF] no DocumentTitle");
         String::new()
     });
     let concept = obj
-        .get(TAG_CONCEPT_NAME_CODE_SEQUENCE)
+        .get(tags::CONCEPT_NAME_CODE_SEQUENCE)
         .and_then(|e| e.items())
         .and_then(|items| items.first())
-        .and_then(|item| str_at(item, TAG_CODE_MEANING));
-    let burned_in_annotation =
-        str_at(obj, TAG_BURNED_IN_ANNOTATION).and_then(|s| match s.to_ascii_uppercase().as_str() {
+        .and_then(|item| str_at(item, tags::CODE_MEANING));
+    let burned_in_annotation = str_at(obj, tags::BURNED_IN_ANNOTATION).and_then(|s| {
+        match s.to_ascii_uppercase().as_str() {
             "YES" => Some(true),
             "NO" => Some(false),
             _ => None,
-        });
+        }
+    });
 
     Ok(EncapsulatedPdf {
         bytes: std::sync::Arc::new(bytes),
@@ -245,27 +240,27 @@ mod tests {
     fn obj_with(doc: Option<&[u8]>, length: Option<&str>, mime: Option<&str>) -> InMemDicomObject {
         let mut obj = InMemDicomObject::new_empty();
         obj.put(DataElement::new(
-            TAG_SOP_CLASS_UID,
+            tags::SOP_CLASS_UID,
             VR::UI,
             PrimitiveValue::from(ENCAPSULATED_PDF_STORAGE),
         ));
         if let Some(doc) = doc {
             obj.put(DataElement::new(
-                TAG_ENCAPSULATED_DOCUMENT,
+                tags::ENCAPSULATED_DOCUMENT,
                 VR::OB,
                 PrimitiveValue::from(doc.to_vec()),
             ));
         }
         if let Some(len) = length {
             obj.put(DataElement::new(
-                TAG_ENCAPSULATED_DOCUMENT_LENGTH,
+                tags::ENCAPSULATED_DOCUMENT_LENGTH,
                 VR::UL,
                 PrimitiveValue::from(len),
             ));
         }
         if let Some(mime) = mime {
             obj.put(DataElement::new(
-                TAG_MIME_TYPE,
+                tags::MIME_TYPE_OF_ENCAPSULATED_DOCUMENT,
                 VR::LO,
                 PrimitiveValue::from(mime),
             ));
@@ -357,23 +352,23 @@ mod tests {
     fn reads_title_concept_and_burned_in_annotation() {
         let mut obj = obj_with(Some(&padded(PDF)), None, Some(PDF_MIME));
         obj.put(DataElement::new(
-            TAG_DOCUMENT_TITLE,
+            tags::DOCUMENT_TITLE,
             VR::ST,
             PrimitiveValue::from("Treatment Summary "),
         ));
         obj.put(DataElement::new(
-            TAG_BURNED_IN_ANNOTATION,
+            tags::BURNED_IN_ANNOTATION,
             VR::CS,
             PrimitiveValue::from("YES"),
         ));
         let mut item = InMemDicomObject::new_empty();
         item.put(DataElement::new(
-            TAG_CODE_MEANING,
+            tags::CODE_MEANING,
             VR::LO,
             PrimitiveValue::from("Radiotherapy report"),
         ));
         obj.put(DataElement::new(
-            TAG_CONCEPT_NAME_CODE_SEQUENCE,
+            tags::CONCEPT_NAME_CODE_SEQUENCE,
             VR::SQ,
             DataSetSequence::from(vec![item]),
         ));

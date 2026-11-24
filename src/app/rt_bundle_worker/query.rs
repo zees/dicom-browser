@@ -373,6 +373,7 @@ fn file(work: &mut WorkingSet, cache: &RtBundleCache, archive_key: &str, infos: 
 
 #[cfg(test)]
 mod tests {
+    use dicom_dictionary_std::tags;
     use std::path::PathBuf;
     use std::sync::Mutex;
 
@@ -466,7 +467,7 @@ mod tests {
                             // The archive's own ROI items, but one image.
                             let mut a = answer_through(keys, &full_struct(1));
                             a.put(
-                                obj.element(dicom_core::Tag(0x3006, 0x0020))
+                                obj.element(tags::STRUCTURE_SET_ROI_SEQUENCE)
                                     .unwrap()
                                     .clone(),
                             );

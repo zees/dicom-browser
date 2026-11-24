@@ -67,6 +67,7 @@ mod tests {
     use super::*;
     use dicom_core::value::{DataSetSequence, PrimitiveValue};
     use dicom_core::{DataElement, VR};
+    use dicom_dictionary_std::tags;
 
     const STR: Tag = Tag(0x0008, 0x103E);
     const MULTI: Tag = Tag(0x0020, 0x0037);
@@ -112,10 +113,10 @@ mod tests {
     fn absent_or_sequence_or_empty_is_nothing() {
         let mut o = obj();
         o.put(DataElement::new(ABSENT, VR::PN, PrimitiveValue::from("  ")));
-        assert_eq!(prim_str(&o, Tag(0x0008, 0x0060)), "");
+        assert_eq!(prim_str(&o, tags::MODALITY), "");
         assert_eq!(prim_str(&o, SEQ), "", "a sequence has no string value");
         assert_eq!(str_at(&o, ABSENT), None, "blank is not a value");
-        assert_eq!(str_at(&o, Tag(0x0008, 0x0060)), None);
+        assert_eq!(str_at(&o, tags::MODALITY), None);
     }
 
     #[test]
