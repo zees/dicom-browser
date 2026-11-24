@@ -338,6 +338,15 @@ impl DicomBrowserApp {
             return;
         }
 
+        // A folder opens beside what is already browsed rather than replacing
+        // it — whether dropped on the window, forwarded from a second instance
+        // (dropped on the exe or a shortcut), or picked from a menu: give it its
+        // own tree tab unless the active one is still blank (the connection
+        // picker). Replacing a tree stays the address bar's job.
+        if self.browser().connection.is_some() {
+            self.new_browser_tab();
+        }
+
         let path_text = path.to_string_lossy().into_owned();
         self.address_bar.current = path_text.clone();
         self.address_bar.editing = path_text.clone();
@@ -381,15 +390,6 @@ impl DicomBrowserApp {
                 "Input ignored: dropped items did not contain local filesystem paths".to_owned();
             ctx.request_repaint();
             return;
-        }
-        // A dropped folder opens beside what is already browsed rather than
-        // replacing it: give it its own tree tab unless the active one is still
-        // blank.
-        if let [path] = dropped_paths.as_slice()
-            && path.is_dir()
-            && self.browser().backend.is_some()
-        {
-            self.new_browser_tab();
         }
         self.process_local_paths(dropped_paths);
         ctx.request_repaint();

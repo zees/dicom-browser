@@ -8,11 +8,11 @@
 //! YES`, the `PHANTOM^…` patient name and the series descriptions; the
 //! manufacturer is `IHERO`, never a brand.
 
-mod codes;
+pub(super) mod codes;
 mod rtdose;
 mod rtplan;
-mod rtstruct;
-mod seg;
+pub(super) mod rtstruct;
+pub(super) mod seg;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -36,18 +36,18 @@ use crate::model::phantom::{PhantomExportSettings, PhantomRecipe, StructureSetPr
 use crate::ui::phantom_tab::{ExportDestination, ExportEvent, PhantomExportRequest};
 
 pub(super) const CT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
-const SEGMENTATION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.66.4";
+pub(crate) const SEGMENTATION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.66.4";
 const RT_STRUCTURE_SET_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.3";
 const RT_PLAN_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.5";
 const RT_DOSE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.2";
-const EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
+pub(crate) const EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
 
 /// Folder layout of a folder or zip export: the one the filesystem store and
 /// the zip export use, so all three look alike.
 const OUTPUT_LAYOUT: StoreLayout = StoreLayout::PatientStudySeries;
 
 /// Manufacturer written to every instance: not a brand (plan-58 §7.2).
-const MANUFACTURER: &str = "IHERO";
+pub(crate) const MANUFACTURER: &str = "IHERO";
 const MODEL_NAME: &str = "Phantom";
 
 /// Shares of the progress bar: rendering, then deriving SEG/RTSTRUCT, then
@@ -239,7 +239,7 @@ fn derive_uid(key: &[u8; 32], role: &str, index: u64) -> String {
 
 /// A DS value: the shortest decimal that round-trips, cut to the 16
 /// characters the VR allows.
-fn ds(v: f64) -> String {
+pub(crate) fn ds(v: f64) -> String {
     let v = if v == 0.0 { 0.0 } else { v }; // no "-0"
     let s = format!("{v}");
     if s.len() <= 16 {
@@ -257,19 +257,19 @@ fn grid_label(g: &Grid) -> String {
     format!("{} mm", ds(g.slab_thickness_mm))
 }
 
-fn text(v: &str) -> PrimitiveValue {
+pub(crate) fn text(v: &str) -> PrimitiveValue {
     PrimitiveValue::from(v.to_owned())
 }
 
-fn strs(values: impl IntoIterator<Item = String>) -> PrimitiveValue {
+pub(crate) fn strs(values: impl IntoIterator<Item = String>) -> PrimitiveValue {
     PrimitiveValue::Strs(values.into_iter().collect())
 }
 
-fn put(obj: &mut InMemDicomObject, tag: Tag, vr: VR, value: PrimitiveValue) {
+pub(crate) fn put(obj: &mut InMemDicomObject, tag: Tag, vr: VR, value: PrimitiveValue) {
     obj.put(DataElement::new(tag, vr, value));
 }
 
-fn put_seq(obj: &mut InMemDicomObject, tag: Tag, items: Vec<InMemDicomObject>) {
+pub(crate) fn put_seq(obj: &mut InMemDicomObject, tag: Tag, items: Vec<InMemDicomObject>) {
     obj.put(DataElement::new(
         tag,
         VR::SQ,
@@ -278,7 +278,7 @@ fn put_seq(obj: &mut InMemDicomObject, tag: Tag, items: Vec<InMemDicomObject>) {
 }
 
 /// A code sequence item: value, scheme, meaning.
-fn code(value: &str, scheme: &str, meaning: &str) -> InMemDicomObject {
+pub(crate) fn code(value: &str, scheme: &str, meaning: &str) -> InMemDicomObject {
     let mut item = InMemDicomObject::new_empty();
     put(&mut item, TAG_CODE_VALUE, VR::SH, text(value));
     put(
@@ -292,7 +292,7 @@ fn code(value: &str, scheme: &str, meaning: &str) -> InMemDicomObject {
 }
 
 /// A Referenced SOP Class / Instance UID pair.
-fn sop_ref(class: &str, instance: &str) -> InMemDicomObject {
+pub(crate) fn sop_ref(class: &str, instance: &str) -> InMemDicomObject {
     let mut item = InMemDicomObject::new_empty();
     put(&mut item, TAG_REFERENCED_SOP_CLASS_UID, VR::UI, text(class));
     put(
@@ -305,7 +305,7 @@ fn sop_ref(class: &str, instance: &str) -> InMemDicomObject {
 }
 
 /// Wrap a data set in its file meta group.
-fn finish(obj: InMemDicomObject, sop_class: &str, sop_uid: &str) -> DefaultDicomObject {
+pub(crate) fn finish(obj: InMemDicomObject, sop_class: &str, sop_uid: &str) -> DefaultDicomObject {
     let meta = FileMetaTableBuilder::new()
         .media_storage_sop_class_uid(sop_class)
         .media_storage_sop_instance_uid(sop_uid)
@@ -1456,6 +1456,31 @@ mod tests {
             assert_eq!(n, m.voxel_count(), "{}", s.name);
         }
     }
+
+    /// SHA-256 of `obj` as written to a file.
+    fn file_hash(obj: &DefaultDicomObject) -> String {
+        let path = std::env::temp_dir().join(format!("dcmb-phantom-{}.dcm", uuid::Uuid::new_v4()));
+        obj.write_to_file(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        hex::encode(Sha256::digest(&bytes))
+    }
+
+    /// Plan-75 §3.3: the SEG writer is shared with the RTSTRUCT → SEG
+    /// conversion; the phantom's SEG stays byte for byte what it was before
+    /// the split (fixed recipe, deterministic UIDs, fixed date).
+    #[test]
+    fn phantom_seg_is_unchanged_by_the_writer_split() {
+        let (recipe, out) = render(coarse);
+        let settings = settings();
+        let (header, masks) = derived(&out, &recipe, &settings);
+        let ct = CtSeries::new(&out.hu, &header, &recipe);
+        let seg = seg::build(&header, &ct, &masks, &out.structures).object;
+        assert_eq!(file_hash(&seg), GOLDEN_SEG_SHA256);
+    }
+
+    const GOLDEN_SEG_SHA256: &str =
+        "08cfe3e5341d80bca96a53fe345bd9d6cd4e1f2739d9a8656550330e5446a9c3";
 
     #[test]
     fn rtstruct_round_trips_through_the_viewer_parser() {

@@ -82,7 +82,7 @@ const STUDY_COMPONENT_CLASS: &str = "1.2.840.10008.3.1.2.3.1";
 
 /// Where the contours of a structure set lie, and which grid its masks are
 /// on.
-pub(super) enum Planes<'a> {
+pub(crate) enum Planes<'a> {
     /// BRTO: the CT slices; the masks are on the CT grid.
     Ct,
     /// HDSS: the planes of this (internal) grid; the masks are on it.
@@ -218,7 +218,7 @@ fn source_pixel_planes(g: &Grid) -> InMemDicomObject {
 /// Build the RT Structure Set of `masks`, the ROI masks of `phantom` (on
 /// the grid `planes` names), for the CT series `ct`. Fails when the CT series lacks a value the Source
 /// Series Information needs.
-pub(super) fn build(
+pub(crate) fn build(
     header: &Header,
     ct: &CtSeries,
     planes: &Planes,

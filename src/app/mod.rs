@@ -34,6 +34,7 @@ mod reg_worker;
 mod rt_bundle_worker;
 mod rtimage_worker;
 mod rtplan_worker;
+pub(crate) mod rtstruct_to_seg;
 mod rtstruct_worker;
 mod scope_fetch_worker;
 mod search;

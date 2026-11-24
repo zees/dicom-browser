@@ -64,11 +64,11 @@ const TAG_SPACING_BETWEEN_SLICES: Tag = Tag(0x0018, 0x0088);
 const TAG_SLICE_THICKNESS: Tag = Tag(0x0018, 0x0050);
 
 #[derive(Clone, PartialEq)]
-pub(super) struct ReferencedImage {
-    pub(super) sop_instance_uid: String,
-    pub(super) sop_class_uid: String,
-    pub(super) study_instance_uid: String,
-    pub(super) series_instance_uid: String,
+pub(crate) struct ReferencedImage {
+    pub(crate) sop_instance_uid: String,
+    pub(crate) sop_class_uid: String,
+    pub(crate) study_instance_uid: String,
+    pub(crate) series_instance_uid: String,
 }
 
 impl From<ReferencedImage> for RtImageRef {
@@ -258,34 +258,34 @@ fn describe_slice_gaps(
     ))
 }
 
-struct ParsedContour {
-    ref_sop_instance_uid: String,
+pub(crate) struct ParsedContour {
+    pub(crate) ref_sop_instance_uid: String,
     sampling_geometry: Option<SamplingGeometry>,
-    geometric_type: ContourGeometricType,
-    points_patient_mm: Vec<[f32; 3]>,
+    pub(crate) geometric_type: ContourGeometricType,
+    pub(crate) points_patient_mm: Vec<[f32; 3]>,
 }
 
-pub(super) struct ParsedStructure {
-    name: String,
-    interpreted_type: String,
+pub(crate) struct ParsedStructure {
+    pub(crate) name: String,
+    pub(crate) interpreted_type: String,
     /// Referenced ROI Number (3006,0084) of the ROI Contour item; `None` when
     /// absent or unparsable.
-    roi_number: Option<i32>,
-    color: Color32,
+    pub(crate) roi_number: Option<i32>,
+    pub(crate) color: Color32,
     sampling_geometry: Option<SamplingGeometry>,
-    contours: Vec<ParsedContour>,
+    pub(crate) contours: Vec<ParsedContour>,
 }
 
-pub(super) struct ParsedRtStruct {
-    pub(super) referenced_images: Vec<ReferencedImage>,
-    pub(super) structures: Vec<ParsedStructure>,
-    pub(super) ss_label: String,
+pub(crate) struct ParsedRtStruct {
+    pub(crate) referenced_images: Vec<ReferencedImage>,
+    pub(crate) structures: Vec<ParsedStructure>,
+    pub(crate) ss_label: String,
     /// SOP Instance UID (0008,0018) of the RTSTRUCT object — the grouping key
     /// for structures originating from this structure set.
-    pub(super) sop_uid: String,
+    pub(crate) sop_uid: String,
     /// Frame of Reference UID of the first Referenced Frame of Reference
     /// (3006,0010) item — the frame the contours are in. Empty when absent.
-    pub(super) frame_of_reference_uid: String,
+    pub(crate) frame_of_reference_uid: String,
 }
 
 /// Load an RT Structure Set and the images it references into an MPR tab.
@@ -793,13 +793,25 @@ pub(super) fn decode_reference_images(
     })
 }
 
-pub(super) fn parse_rtstruct(obj: &DefaultDicomObject) -> ParsedRtStruct {
+pub(crate) fn parse_rtstruct(obj: &DefaultDicomObject) -> ParsedRtStruct {
+    parse_rtstruct_with(obj, false)
+}
+
+/// Like [`parse_rtstruct`], but keeps contours without a Contour Image
+/// Sequence: the RTSTRUCT → SEG conversion (plan-75 §2.4) places them on
+/// a slice by distance instead.
+pub(crate) fn parse_rtstruct_keeping_unreferenced(obj: &DefaultDicomObject) -> ParsedRtStruct {
+    parse_rtstruct_with(obj, true)
+}
+
+fn parse_rtstruct_with(obj: &DefaultDicomObject, keep_unreferenced: bool) -> ParsedRtStruct {
     let referenced_images = parse_referenced_images(obj);
     let sampling_geometry = parse_sampling_geometry(obj);
     let roi_name_map = parse_roi_name_map(obj);
     let roi_type_map = parse_roi_type_map(obj);
-    let allow_unreferenced_contours =
-        sampling_geometry.is_some() || has_roi_level_source_pixel_planes(obj);
+    let allow_unreferenced_contours = keep_unreferenced
+        || sampling_geometry.is_some()
+        || has_roi_level_source_pixel_planes(obj);
     let structures = parse_structures(
         obj,
         &roi_name_map,
@@ -1014,7 +1026,7 @@ fn has_roi_level_source_pixel_planes(obj: &DefaultDicomObject) -> bool {
 /// The images the structure set references, in sequence order, each once. Also
 /// what the RT Bundles scan caches as `RtStructInfo::referenced_images`, so the
 /// two lists compare equal for the same object.
-pub(super) fn parse_referenced_images(obj: &InMemDicomObject) -> Vec<ReferencedImage> {
+pub(crate) fn parse_referenced_images(obj: &InMemDicomObject) -> Vec<ReferencedImage> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
@@ -1080,7 +1092,7 @@ pub(super) fn parse_referenced_images(obj: &InMemDicomObject) -> Vec<ReferencedI
 /// The types sort after the contours, so this needs a read through
 /// (3006,0080) — `TAG_STOP_RTSTRUCT` in the bundle sweep, or the whole object.
 /// An ROI the other sequences do not mention keeps an empty type and no colour.
-pub(super) fn struct_detail(obj: &InMemDicomObject) -> RtStructDetail {
+pub(crate) fn struct_detail(obj: &InMemDicomObject) -> RtStructDetail {
     let types = parse_roi_type_map(obj);
     let colors: HashMap<i32, [u8; 3]> = sequence(obj, TAG_ROI_CONTOUR_SEQ)
         .iter()
