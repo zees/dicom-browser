@@ -64,6 +64,11 @@ impl DicomBrowserApp {
         temp_guard: std::sync::Arc<crate::app::TempDirGuard>,
         zip_name: String,
     ) {
+        // Like a folder, an archive opens in its own tree tab rather than
+        // replacing what is browsed (see `process_local_paths`).
+        if self.browser_tabs[self.active_browser].connection.is_some() {
+            self.new_browser_tab();
+        }
         let dir_path = temp_guard.path.to_string_lossy().into_owned();
         self.address_bar.current = dir_path.clone();
         self.address_bar.editing = dir_path;
