@@ -168,7 +168,12 @@ pub(crate) fn write_binary_seg(
         strs(["DERIVED", "PRIMARY"].map(String::from)),
     );
     put(o, TAG_CONTENT_LABEL, VR::CS, text(content.label));
-    put(o, TAG_CONTENT_DESCRIPTION, VR::LO, text(content.description));
+    put(
+        o,
+        TAG_CONTENT_DESCRIPTION,
+        VR::LO,
+        text(content.description),
+    );
     put(o, TAG_CONTENT_CREATOR_NAME, VR::PN, text(content.creator));
     put(o, TAG_SAMPLES_PER_PIXEL, VR::US, PrimitiveValue::from(1u16));
     put(

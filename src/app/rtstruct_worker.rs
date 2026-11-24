@@ -809,9 +809,8 @@ fn parse_rtstruct_with(obj: &DefaultDicomObject, keep_unreferenced: bool) -> Par
     let sampling_geometry = parse_sampling_geometry(obj);
     let roi_name_map = parse_roi_name_map(obj);
     let roi_type_map = parse_roi_type_map(obj);
-    let allow_unreferenced_contours = keep_unreferenced
-        || sampling_geometry.is_some()
-        || has_roi_level_source_pixel_planes(obj);
+    let allow_unreferenced_contours =
+        keep_unreferenced || sampling_geometry.is_some() || has_roi_level_source_pixel_planes(obj);
     let structures = parse_structures(
         obj,
         &roi_name_map,

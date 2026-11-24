@@ -311,7 +311,11 @@ fn rois_of(rtstruct: &DefaultDicomObject, parsed: ParsedRtStruct) -> Vec<Roi> {
         let parsed = take(r.number);
         let color = r
             .color
-            .or_else(|| parsed.as_ref().map(|p| [p.color.r(), p.color.g(), p.color.b()]))
+            .or_else(|| {
+                parsed
+                    .as_ref()
+                    .map(|p| [p.color.r(), p.color.g(), p.color.b()])
+            })
             .unwrap_or([255, 220, 0]);
         let contours = parsed.map(source).unwrap_or_default();
         out.push(Roi {
@@ -399,9 +403,7 @@ pub(crate) fn convert(
             grid.frame_of_reference_uid
         ));
     }
-    let tolerance = options
-        .tolerance_mm
-        .unwrap_or(grid.nominal_spacing / 2.0);
+    let tolerance = options.tolerance_mm.unwrap_or(grid.nominal_spacing / 2.0);
     if !(tolerance.is_finite() && tolerance >= 0.0) {
         return Err(format!("invalid tolerance {tolerance}"));
     }

@@ -108,7 +108,10 @@ impl ConversionReport {
             self.seg_sop_instance_uids.len()
         );
         for r in &self.rois {
-            let number = r.number.map(|n| format!("#{n}")).unwrap_or_else(|| "#?".to_owned());
+            let number = r
+                .number
+                .map(|n| format!("#{n}"))
+                .unwrap_or_else(|| "#?".to_owned());
             let head = format!("{number} {} [{}]", r.name, r.interpreted_type);
             match r.status {
                 RoiStatus::NotSelected => {

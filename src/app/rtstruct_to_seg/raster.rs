@@ -360,7 +360,11 @@ mod tests {
         }
     }
 
-    fn run(grid: &ImageGrid, contours: &[SourceContour], tol: f64) -> (Option<RoiRaster>, ContourStats) {
+    fn run(
+        grid: &ImageGrid,
+        contours: &[SourceContour],
+        tol: f64,
+    ) -> (Option<RoiRaster>, ContourStats) {
         let index: HashMap<&str, usize> = grid
             .slices
             .iter()
@@ -404,7 +408,11 @@ mod tests {
         let grid = ImageGrid::from_headers(&headers).unwrap();
         let (r, s) = run(
             &grid,
-            &[contour(4.0, "1.2.3.102", ContourGeometricType::ClosedPlanar)],
+            &[contour(
+                4.0,
+                "1.2.3.102",
+                ContourGeometricType::ClosedPlanar,
+            )],
             1.0,
         );
         assert!(r.is_none());
@@ -418,7 +426,12 @@ mod tests {
         let tilted = SourceContour {
             kind: ContourGeometricType::ClosedPlanar,
             ref_sop: String::new(),
-            points: vec![[1.0, 1.0, 4.0], [5.0, 1.0, 4.5], [5.0, 4.0, 4.5], [1.0, 4.0, 4.0]],
+            points: vec![
+                [1.0, 1.0, 4.0],
+                [5.0, 1.0, 4.5],
+                [5.0, 4.0, 4.5],
+                [1.0, 4.0, 4.0],
+            ],
         };
         let point = SourceContour {
             kind: ContourGeometricType::Point,

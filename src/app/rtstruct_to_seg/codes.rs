@@ -69,7 +69,12 @@ impl CodeMap {
         let file: MappingFile = toml::from_str(text).map_err(|e| e.to_string())?;
         for (name, e) in &file.roi {
             let all = [Some(&e.category), Some(&e.kind), e.modifier.as_ref()];
-            if all.into_iter().flatten().flatten().any(|v| v.trim().is_empty()) {
+            if all
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|v| v.trim().is_empty())
+            {
                 return Err(format!("roi \"{name}\": a code has an empty part"));
             }
         }
@@ -122,7 +127,11 @@ fn tg263() -> &'static HashMap<String, StructureInfo> {
 }
 
 /// The codes of ROI `name` with interpreted type `interpreted`.
-pub(crate) fn codes_for(name: &str, interpreted: &str, map: Option<&CodeMap>) -> (Codes, CodeSource) {
+pub(crate) fn codes_for(
+    name: &str,
+    interpreted: &str,
+    map: Option<&CodeMap>,
+) -> (Codes, CodeSource) {
     if let Some(c) = map.and_then(|m| m.get(name)) {
         return (c, CodeSource::Mapping);
     }
@@ -184,27 +193,55 @@ mod tests {
         .unwrap();
         let (c, s) = codes_for("BrainStem", "ORGAN", Some(&map));
         assert_eq!((value(&c.kind), s), ("2".to_owned(), CodeSource::Mapping));
-        assert!(c.kind.element(TAG_SEGMENTED_PROPERTY_TYPE_MODIFIER_CODE_SEQ).is_ok());
+        assert!(
+            c.kind
+                .element(TAG_SEGMENTED_PROPERTY_TYPE_MODIFIER_CODE_SEQ)
+                .is_ok()
+        );
 
         let (c, s) = codes_for("Brainstem", "ORGAN", None);
-        assert_eq!((value(&c.kind), s), ("15926001".to_owned(), CodeSource::Tg263));
+        assert_eq!(
+            (value(&c.kind), s),
+            ("15926001".to_owned(), CodeSource::Tg263)
+        );
 
         let (c, s) = codes_for("PTV_70", "PTV", Some(&map));
         assert_eq!(
             (value(&c.kind), value(&c.category), s),
-            ("228793007".to_owned(), "130041".to_owned(), CodeSource::InterpretedType)
+            (
+                "228793007".to_owned(),
+                "130041".to_owned(),
+                CodeSource::InterpretedType
+            )
         );
         let (c, s) = codes_for("Body", "EXTERNAL", None);
-        assert_eq!((value(&c.kind), s), ("38266002".to_owned(), CodeSource::InterpretedType));
+        assert_eq!(
+            (value(&c.kind), s),
+            ("38266002".to_owned(), CodeSource::InterpretedType)
+        );
 
         let (c, s) = codes_for("Couch", "SUPPORT", None);
-        assert_eq!((value(&c.kind), s), ("85756007".to_owned(), CodeSource::Fallback));
+        assert_eq!(
+            (value(&c.kind), s),
+            ("85756007".to_owned(), CodeSource::Fallback)
+        );
     }
 
     #[test]
     fn a_bad_mapping_file_is_an_error() {
-        assert!(CodeMap::parse("[roi.x]\ncategory = [\"1\", \"X\"]\ntype = [\"2\",\"X\",\"T\"]").is_err());
-        assert!(CodeMap::parse("[roi.x]\ncategory = [\"\", \"X\", \"C\"]\ntype = [\"2\",\"X\",\"T\"]").is_err());
-        assert!(CodeMap::parse("[roi.x]\ncategory = [\"1\", \"X\", \"C\"]\ntype = [\"2\",\"X\",\"T\"]\ncolour = 1").is_err());
+        assert!(
+            CodeMap::parse("[roi.x]\ncategory = [\"1\", \"X\"]\ntype = [\"2\",\"X\",\"T\"]")
+                .is_err()
+        );
+        assert!(
+            CodeMap::parse("[roi.x]\ncategory = [\"\", \"X\", \"C\"]\ntype = [\"2\",\"X\",\"T\"]")
+                .is_err()
+        );
+        assert!(
+            CodeMap::parse(
+                "[roi.x]\ncategory = [\"1\", \"X\", \"C\"]\ntype = [\"2\",\"X\",\"T\"]\ncolour = 1"
+            )
+            .is_err()
+        );
     }
 }

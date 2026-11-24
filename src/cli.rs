@@ -216,8 +216,7 @@ pub(crate) fn run(a: &Rt2SegArgs, out: &mut dyn std::io::Write) -> i32 {
             if let Some(map) = json.as_object_mut() {
                 map.insert("status".into(), status(code).into());
                 map.insert("exit_code".into(), code.into());
-                let outputs: Vec<String> =
-                    paths.iter().map(|p| p.display().to_string()).collect();
+                let outputs: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
                 map.insert("outputs".into(), outputs.into());
             }
             (code, json)
@@ -255,8 +254,8 @@ fn status(code: i32) -> &'static str {
 /// The conversion and the files it was written to, in instance order.
 fn convert(a: &Rt2SegArgs) -> Result<(rt2seg::Conversion, Vec<PathBuf>), String> {
     check_output(&a.output, a.split)?;
-    let rtstruct = open_lenient(&a.rtstruct)
-        .map_err(|e| format!("reading {}: {e}", a.rtstruct.display()))?;
+    let rtstruct =
+        open_lenient(&a.rtstruct).map_err(|e| format!("reading {}: {e}", a.rtstruct.display()))?;
     let class = rtstruct
         .element_opt(TAG_SOP_CLASS_UID)
         .ok()
@@ -554,8 +553,13 @@ mod tests {
         assert_eq!(json["exit_code"], code);
         assert_eq!(json["status"], status(code));
         assert!(json["segments"].as_u64().unwrap() > 3);
-        assert!(json["rois"].as_array().unwrap().len() >= json["segments"].as_u64().unwrap() as usize);
-        assert_eq!(json["images_ignored"], 1, "the RTSTRUCT is skipped, the .txt ignored");
+        assert!(
+            json["rois"].as_array().unwrap().len() >= json["segments"].as_u64().unwrap() as usize
+        );
+        assert_eq!(
+            json["images_ignored"], 1,
+            "the RTSTRUCT is skipped, the .txt ignored"
+        );
         assert!(text.contains("written:"));
 
         // An existing folder as the output: the SEG goes into it.
@@ -602,7 +606,10 @@ mod tests {
             json["seg_sop_instance_uids"].as_array().unwrap().len(),
             outputs.len()
         );
-        assert_eq!(std::fs::read_dir(&split_dir).unwrap().count(), outputs.len());
+        assert_eq!(
+            std::fs::read_dir(&split_dir).unwrap().count(),
+            outputs.len()
+        );
         assert!(outputs[0].as_str().unwrap().contains("SEG_001_"));
         // A file is no folder for --split.
         let a_file = Rt2SegArgs {
@@ -611,7 +618,11 @@ mod tests {
         };
         let mut text = Vec::new();
         assert_eq!(run(&a_file, &mut text), EXIT_ERROR);
-        assert!(String::from_utf8(text).unwrap().contains("must be a folder"));
+        assert!(
+            String::from_utf8(text)
+                .unwrap()
+                .contains("must be a folder")
+        );
 
         // A missing output folder fails before any work.
         let a_missing = Rt2SegArgs {

@@ -11,9 +11,7 @@ use super::*;
 use crate::app::phantom_export::rtstruct::{self as phantom_rtstruct, Planes};
 use crate::app::phantom_export::seg as phantom_seg;
 use crate::app::phantom_export::{CtSeries, ExportUids, Header, put_seq, strs as pstrs};
-use crate::model::phantom::{
-    ExportGeometry, ExportGrid, PhantomExportSettings, PhantomRecipe,
-};
+use crate::model::phantom::{ExportGeometry, ExportGrid, PhantomExportSettings, PhantomRecipe};
 
 const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
 const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
@@ -86,7 +84,8 @@ pub(crate) fn coarse_phantom_export_on_disk(
     let ct_dir = dir.join("CT");
     std::fs::create_dir_all(&ct_dir).unwrap();
     for (k, obj) in export.ct.iter().enumerate() {
-        obj.write_to_file(ct_dir.join(format!("CT_{k:04}.dcm"))).unwrap();
+        obj.write_to_file(ct_dir.join(format!("CT_{k:04}.dcm")))
+            .unwrap();
     }
     let rs = dir.join("RS.dcm");
     export.rtstruct.write_to_file(&rs).unwrap();
@@ -133,12 +132,23 @@ fn labels(seg: &InMemDicomObject) -> Vec<String> {
         .items()
         .unwrap()
         .iter()
-        .map(|s| s.element(TAG_SEGMENT_LABEL).unwrap().to_str().unwrap().trim().to_owned())
+        .map(|s| {
+            s.element(TAG_SEGMENT_LABEL)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .trim()
+                .to_owned()
+        })
         .collect()
 }
 
 fn pixel_bytes(seg: &InMemDicomObject) -> Vec<u8> {
-    seg.element(TAG_PIXEL_DATA).unwrap().to_bytes().unwrap().into_owned()
+    seg.element(TAG_PIXEL_DATA)
+        .unwrap()
+        .to_bytes()
+        .unwrap()
+        .into_owned()
 }
 
 /// Through a file and back, as a reader of the written SEG gets it.
@@ -151,12 +161,25 @@ fn reread(obj: &DefaultDicomObject) -> DefaultDicomObject {
 }
 
 fn convert_export(export: &PhantomExport) -> Conversion {
-    let headers = export.ct.iter().map(|o| ImageHeader::from_object(o)).collect();
+    let headers = export
+        .ct
+        .iter()
+        .map(|o| ImageHeader::from_object(o))
+        .collect();
     let (images, ignored) = select_series(&export.rtstruct, headers).unwrap();
     assert_eq!(ignored, 0);
     let grid = ImageGrid::from_headers(&images).unwrap();
     let rts = reread(&export.rtstruct);
-    convert(&rts, &grid, ignored, &Options { now: now(), ..Default::default() }).unwrap()
+    convert(
+        &rts,
+        &grid,
+        ignored,
+        &Options {
+            now: now(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
 }
 
 fn assert_bit_exact(export: &PhantomExport) {
@@ -165,11 +188,21 @@ fn assert_bit_exact(export: &PhantomExport) {
     let theirs = &export.seg;
     assert_eq!(labels(&ours), labels(theirs));
     assert_eq!(
-        ours.element(TAG_NUMBER_OF_FRAMES).unwrap().to_int::<u32>().unwrap(),
-        theirs.element(TAG_NUMBER_OF_FRAMES).unwrap().to_int::<u32>().unwrap()
+        ours.element(TAG_NUMBER_OF_FRAMES)
+            .unwrap()
+            .to_int::<u32>()
+            .unwrap(),
+        theirs
+            .element(TAG_NUMBER_OF_FRAMES)
+            .unwrap()
+            .to_int::<u32>()
+            .unwrap()
     );
     assert_eq!(frames_of(&ours), frames_of(theirs));
-    assert!(pixel_bytes(&ours) == pixel_bytes(theirs), "pixel data differs");
+    assert!(
+        pixel_bytes(&ours) == pixel_bytes(theirs),
+        "pixel data differs"
+    );
     assert_eq!(conv.report.segments, labels(theirs).len());
 }
 
@@ -200,7 +233,8 @@ fn the_written_seg_reads_back_with_the_reported_voxels() {
 
     let export = phantom_export(&settings(), coarse);
     let conv = convert_export(&export);
-    let parsed = crate::app::seg_worker::parse_seg_instance(&reread(&conv.instances[0].object)).unwrap();
+    let parsed =
+        crate::app::seg_worker::parse_seg_instance(&reread(&conv.instances[0].object)).unwrap();
     let segments = crate::app::seg_worker::materialize_segments(
         parsed.segments,
         [0.0; 3],
@@ -258,11 +292,21 @@ type TestContour = (&'static str, Vec<[f64; 3]>);
 /// [`axial_stack`] (series 1.2.3.4, FoR 1.2.3.9).
 fn rtstruct(rois: &[(i32, &str, &str, Vec<TestContour>)]) -> DefaultDicomObject {
     let mut o = InMemDicomObject::new_empty();
-    put(&mut o, Tag(0x0008, 0x0016), VR::UI, text("1.2.840.10008.5.1.4.1.1.481.3"));
+    put(
+        &mut o,
+        Tag(0x0008, 0x0016),
+        VR::UI,
+        text("1.2.840.10008.5.1.4.1.1.481.3"),
+    );
     put(&mut o, TAG_SOP_INSTANCE_UID, VR::UI, text("1.2.3.77"));
     put(&mut o, TAG_STRUCTURE_SET_LABEL, VR::SH, text("TEST"));
     let mut series = InMemDicomObject::new_empty();
-    put(&mut series, TAG_SERIES_INSTANCE_UID, VR::UI, text("1.2.3.4"));
+    put(
+        &mut series,
+        TAG_SERIES_INSTANCE_UID,
+        VR::UI,
+        text("1.2.3.4"),
+    );
     put_seq(&mut series, TAG_CONTOUR_IMAGE_SEQ, vec![]);
     let mut study = InMemDicomObject::new_empty();
     put_seq(&mut study, TAG_RT_REF_SERIES_SEQ, vec![series]);
@@ -280,15 +324,30 @@ fn rtstruct(rois: &[(i32, &str, &str, Vec<TestContour>)]) -> DefaultDicomObject 
         put(&mut i, TAG_ROI_NAME, VR::LO, text(name));
         ss.push(i);
         let mut i = InMemDicomObject::new_empty();
-        put(&mut i, TAG_REF_ROI_NUMBER, VR::IS, text(&number.to_string()));
+        put(
+            &mut i,
+            TAG_REF_ROI_NUMBER,
+            VR::IS,
+            text(&number.to_string()),
+        );
         put(&mut i, TAG_INTERPRETED_TYPE, VR::CS, text(kind));
         obs.push(i);
         if cs.is_empty() {
             continue;
         }
         let mut i = InMemDicomObject::new_empty();
-        put(&mut i, TAG_REF_ROI_NUMBER, VR::IS, text(&number.to_string()));
-        put(&mut i, Tag(0x3006, 0x002A), VR::IS, pstrs(["255", "0", "0"].map(String::from)));
+        put(
+            &mut i,
+            TAG_REF_ROI_NUMBER,
+            VR::IS,
+            text(&number.to_string()),
+        );
+        put(
+            &mut i,
+            Tag(0x3006, 0x002A),
+            VR::IS,
+            pstrs(["255", "0", "0"].map(String::from)),
+        );
         put_seq(
             &mut i,
             TAG_CONTOUR_SEQ,
@@ -324,7 +383,12 @@ fn square(z: f64) -> TestContour {
 fn sample() -> DefaultDicomObject {
     rtstruct(&[
         (1, "PTV", "PTV", vec![square(0.0), square(2.0)]),
-        (2, "Iso", "ISOCENTER", vec![("POINT", vec![[3.0, 3.0, 2.0]])]),
+        (
+            2,
+            "Iso",
+            "ISOCENTER",
+            vec![("POINT", vec![[3.0, 3.0, 2.0]])],
+        ),
         (3, "Empty", "ORGAN", vec![]),
         (4, "Far", "ORGAN", vec![square(40.0)]),
         (5, "Couch", "SUPPORT", vec![square(4.0)]),
@@ -357,7 +421,13 @@ fn markers_and_empty_rois_are_skipped_and_the_rest_converts() {
     assert_eq!(r.rois[0].segment_number, Some(1));
     assert_eq!(r.rois[4].segment_number, Some(2));
     assert_eq!(r.rois[4].code_source, Some(codes::CodeSource::Fallback));
-    assert!(r.rois[1].reason.as_deref().unwrap().contains("no closed contour"));
+    assert!(
+        r.rois[1]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("no closed contour")
+    );
     assert_eq!(r.rois[2].reason.as_deref(), Some("no contours"));
     assert_eq!(r.rois[3].contours.dropped, 1);
     assert!(r.has_warnings());
@@ -390,13 +460,23 @@ fn rois_are_selected_by_name_or_number() {
         rois: vec!["Liver".to_owned()],
         ..Default::default()
     };
-    assert!(convert(&sample(), &grid(), 0, &o).err().unwrap().contains("Liver"));
+    assert!(
+        convert(&sample(), &grid(), 0, &o)
+            .err()
+            .unwrap()
+            .contains("Liver")
+    );
 
     let o = Options {
         rois: vec!["Iso".to_owned()],
         ..Default::default()
     };
-    assert!(convert(&sample(), &grid(), 0, &o).err().unwrap().contains("no ROI converted"));
+    assert!(
+        convert(&sample(), &grid(), 0, &o)
+            .err()
+            .unwrap()
+            .contains("no ROI converted")
+    );
 }
 
 #[test]
@@ -408,7 +488,8 @@ fn a_frame_of_reference_mismatch_is_refused_unless_ignored() {
     let grid = ImageGrid::from_headers(&headers).unwrap();
     assert!(
         convert(&sample(), &grid, 0, &Options::default())
-            .err().unwrap()
+            .err()
+            .unwrap()
             .contains("Frame of Reference")
     );
     let o = Options {
@@ -457,8 +538,14 @@ fn the_seg_joins_the_image_study() {
     assert_eq!(s(Tag(0x0008, 0x0070)), "IHERO");
     assert!(s(Tag(0x0070, 0x0081)).contains("1.2.3.77"));
     assert_eq!(s(Tag(0x0020, 0x0013)), "1");
-    assert_eq!(conv.report.seg_sop_instance_uids, [conv.instances[0].sop_instance_uid.clone()]);
-    assert_ne!(conv.report.seg_sop_instance_uids[0], conv.report.seg_series_instance_uid);
+    assert_eq!(
+        conv.report.seg_sop_instance_uids,
+        [conv.instances[0].sop_instance_uid.clone()]
+    );
+    assert_ne!(
+        conv.report.seg_sop_instance_uids[0],
+        conv.report.seg_series_instance_uid
+    );
 }
 
 #[test]
@@ -470,27 +557,53 @@ fn split_writes_one_instance_per_roi_in_one_series() {
     let conv = convert(&sample(), &grid(), 0, &o).unwrap();
     assert_eq!(conv.instances.len(), 2);
     assert_eq!(conv.report.seg_sop_instance_uids.len(), 2);
-    let text = |o: &DefaultDicomObject, tag: Tag| o.element(tag).unwrap().to_str().unwrap().trim().to_owned();
+    let text = |o: &DefaultDicomObject, tag: Tag| {
+        o.element(tag).unwrap().to_str().unwrap().trim().to_owned()
+    };
     let (a, b) = (&conv.instances[0], &conv.instances[1]);
-    assert_eq!((a.rois.as_slice(), b.rois.as_slice()), (&["PTV".to_owned()][..], &["Couch".to_owned()][..]));
-    assert_eq!(text(&a.object, TAG_SERIES_INSTANCE_UID), text(&b.object, TAG_SERIES_INSTANCE_UID));
-    assert_eq!(text(&a.object, TAG_SERIES_INSTANCE_UID), conv.report.seg_series_instance_uid);
+    assert_eq!(
+        (a.rois.as_slice(), b.rois.as_slice()),
+        (&["PTV".to_owned()][..], &["Couch".to_owned()][..])
+    );
+    assert_eq!(
+        text(&a.object, TAG_SERIES_INSTANCE_UID),
+        text(&b.object, TAG_SERIES_INSTANCE_UID)
+    );
+    assert_eq!(
+        text(&a.object, TAG_SERIES_INSTANCE_UID),
+        conv.report.seg_series_instance_uid
+    );
     assert_ne!(a.sop_instance_uid, b.sop_instance_uid);
     assert_eq!(text(&a.object, TAG_SOP_INSTANCE_UID), a.sop_instance_uid);
-    assert_eq!((text(&a.object, Tag(0x0020, 0x0013)), text(&b.object, Tag(0x0020, 0x0013))), ("1".to_owned(), "2".to_owned()));
+    assert_eq!(
+        (
+            text(&a.object, Tag(0x0020, 0x0013)),
+            text(&b.object, Tag(0x0020, 0x0013))
+        ),
+        ("1".to_owned(), "2".to_owned())
+    );
     for inst in &conv.instances {
         assert_eq!(labels(&inst.object).len(), 1);
     }
     let ptv = &conv.report.rois[0];
     assert_eq!(ptv.segment_number, Some(1));
-    assert_eq!(ptv.seg_sop_instance_uid.as_deref(), Some(a.sop_instance_uid.as_str()));
-    assert_eq!(conv.report.rois[4].seg_sop_instance_uid.as_deref(), Some(b.sop_instance_uid.as_str()));
+    assert_eq!(
+        ptv.seg_sop_instance_uid.as_deref(),
+        Some(a.sop_instance_uid.as_str())
+    );
+    assert_eq!(
+        conv.report.rois[4].seg_sop_instance_uid.as_deref(),
+        Some(b.sop_instance_uid.as_str())
+    );
     assert_eq!(conv.report.rois[1].seg_sop_instance_uid, None);
 
     // The split frames hold the same pixels as the combined SEG's.
     let one = convert(&sample(), &grid(), 0, &Options::default()).unwrap();
     let parse = |o: &DefaultDicomObject| {
-        crate::app::seg_worker::parse_seg_instance(&reread(o)).unwrap().segments.len()
+        crate::app::seg_worker::parse_seg_instance(&reread(o))
+            .unwrap()
+            .segments
+            .len()
     };
     assert_eq!(parse(&one.instances[0].object), 2);
     assert_eq!(parse(&a.object) + parse(&b.object), 2);
