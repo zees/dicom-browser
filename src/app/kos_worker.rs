@@ -198,12 +198,7 @@ fn load(
     let baseline = matches!(mode, Mode::Baseline { .. });
 
     // ── 1. Retrieve the KOS object ─────────────────────────────────────────
-    let kos_obj = match backend.get_instance_object(
-        &kos.study_uid,
-        &kos.series_uid,
-        &kos.sop_uid,
-        &kos.sop_class_uid,
-    ) {
+    let kos_obj = match backend.get_object(kos) {
         Ok(o) => o,
         Err(e) => {
             fail(tx, ctx, tab_id, format!("Could not retrieve KOS: {e}"));

@@ -4,7 +4,7 @@
 //! imports the other today, and a conversion is no reason to start.
 
 use crate::backend::InstanceRef;
-use crate::model::{KosInfo, KosRefInfo, RtDoseInfo, RtPlanInfo, RtStructInfo};
+use crate::model::{BundleRtImage, KosInfo, KosRefInfo, RtDoseInfo, RtPlanInfo, RtStructInfo};
 
 macro_rules! instance_ref_from {
     ($($ty:ty),+ $(,)?) => {$(
@@ -21,7 +21,14 @@ macro_rules! instance_ref_from {
     )+};
 }
 
-instance_ref_from!(RtPlanInfo, RtStructInfo, RtDoseInfo, KosInfo, KosRefInfo);
+instance_ref_from!(
+    RtPlanInfo,
+    RtStructInfo,
+    RtDoseInfo,
+    KosInfo,
+    KosRefInfo,
+    BundleRtImage
+);
 
 #[cfg(test)]
 mod tests {

@@ -80,12 +80,7 @@ pub(super) fn load_rt_images(
     std::thread::spawn(move || {
         for img in images {
             let result = backend
-                .get_instance_object(
-                    &img.study_uid,
-                    &img.series_uid,
-                    &img.sop_uid,
-                    &img.sop_class_uid,
-                )
+                .get_object(&(&img).into())
                 .map_err(|e| e.to_string())
                 .and_then(|obj| rt_image_from_object(&img.sop_uid, &obj));
             let msg = match result {

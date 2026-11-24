@@ -122,12 +122,13 @@ pub(in crate::app) fn run_registration_scan(req: RegistrationScanRequest) {
                     let entry = match cached.get(sop) {
                         Some(entry) => entry.clone(),
                         None => {
-                            let obj = match backend.get_instance_object(
+                            let target = crate::backend::InstanceRef::new(
                                 &s.study_uid,
                                 &s.series_uid,
                                 sop,
                                 &inst.sop_class_uid,
-                            ) {
+                            );
+                            let obj = match backend.get_object(&target) {
                                 Ok(o) => o,
                                 Err(e) => {
                                     warn!("[series_overview] REG {sop}: retrieval failed: {e}");

@@ -1,6 +1,6 @@
 # Plan 77 — Maintainability: dispatchers, instance references, DICOM reading, viewer state
 
-Status: **proposed**.
+Status: **phases 0–3 done**; 4–7 open.
 
 ## Goal
 
@@ -35,6 +35,7 @@ Measured on `bug-fixes` at `a346b86` (231k lines, ~7,700 functions).
 | F8 | No shared way to start a worker | ~127 `thread::spawn` sites, 198 `let _ = tx.send(…)`. Nothing guarantees `request_repaint()` or reports a worker panic. |
 | F9 | String errors | 184 signatures return `Result<_, String>`; `thiserror` is used in both crates, not in the app. |
 | F10 | Documentation drift | CLAUDE.md says egui 0.36, `Cargo.toml` has 0.37. Design notes sit in five `doc/` directories under `src/`. |
+| F11 | Painters take everything as arguments | Found after phase 1: ~37 of the remaining `too_many_arguments` allowances are egui painters and input handlers (`draw_*`, `handle_*_drag`, the tree and tab context menus, `extract_slice_image*`) that take `ui`, the viewer, a rect and drawing options one by one. No phase addresses this; it needs a design decision (a per-call drawing context struct, or methods on the viewer). Not planned yet. |
 
 ## 2. Principles
 
@@ -90,7 +91,8 @@ Done when: all four workflows are green on a PR.
    that forwards. Callers move to it as they are touched.
 
 Done when: no `matches!((Some(_), Some(_), Some(_), Some(_)))` on UID tuples is
-left, and the `too_many_arguments` count has dropped (target: below 45).
+left, no app code calls the four-`&str` form, and the `too_many_arguments`
+count has dropped. (The original target, below 45, moved to phase 7: see §7.)
 
 ### Phase 2 — Dispatchers dispatch (M) — F2
 
@@ -255,6 +257,14 @@ goes in before the first sub-state moves.
    existing example). Where the string only ever reaches the status line,
    `String` stays; converting those is churn without benefit. Target is the
    boundary functions, not all 184 signatures.
+4. Workers stop taking `tx` / `ctx` / `tab_id` as separate arguments: they
+   get them from the `spawn_task` / `spawn_stream` wrapper (or one small
+   `WorkerCtx` struct). That retires the worker share of the
+   `too_many_arguments` allowances — 12 after phase 1 (`kos_worker` 3,
+   `reg_worker` 2, `dose_worker`, `rtplan_worker`, `rtstruct_worker`,
+   `rt_bundle_worker`, `scope_fetch_worker`, `series_overview/worker`,
+   `change_poll`; the last stays, see step 2). Target: ≤ 2 left in workers,
+   which brings the total below 45.
 
 ## 4. Order and dependencies
 
@@ -289,10 +299,12 @@ GUI checks are manual, by the user. Per phase:
 
 ## 6. Open points
 
-1. **`get_instance_object` signature (phase 1).** Changing the trait method to
-   take `&InstanceRef` is cleaner but touches four backends plus the caching
-   and recording wrappers. The plan defers it; decide after phase 1 shows how
-   many callers are left on the old form.
+1. **`get_instance_object` signature (phase 1).** *Closed: keep it.* After
+   phase 1 no code in `src/app` calls the four-`&str` form; callers use the
+   provided `get_object(&InstanceRef)`. What is left on the old form is the
+   backends implementing it and the caching / recording wrappers forwarding
+   it (12 calls, all in `backend/`). Changing the trait would touch those for
+   no caller's benefit.
 2. **Where parsers go (phase 4).** `model` must not depend on `dicom-rs` types
    if it is ever to become its own crate (§8). Today 0 `model` files import
    `dicomhelper`, but whether they import `dicom_object` directly was not
@@ -314,7 +326,8 @@ Updated as phases land.
 | `fmt --check` diffs | 26 | 0 |
 | Longest function (lines) | 1,245 | < 450 — dispatchers ≤ 185 after phase 2 |
 | Functions > 300 lines | 19 | < 10 |
-| `allow(clippy::too_many_arguments)` | 74 (72 at phase-0 commit) | < 40 — 54 after phase 1 |
+| `allow(clippy::too_many_arguments)` | 74 (72 at phase-0 commit) | < 45 after phase 7 — 54 after phase 1 |
+| `get_instance_object` callers in `src/app` | — | 0 — reached in phase 1 |
 | `browser_tabs[self.active_browser]` | 186 | < 10 — 4 after phase 3 |
 | `fn prim_str` definitions | 17 | 1 |
 | Local `TAG_*` constants | 820 | < 60 |
@@ -333,10 +346,15 @@ Updated as phases land.
   `From<&RtPlanInfo | RtStructInfo | RtDoseInfo | KosInfo | KosRefInfo>` for
   `InstanceRef` live in `src/instance_ref_from.rs`, outside both `model` and
   `backend`, so neither layer starts importing the other. `DiffSelection`
-  also carries an `InstanceRef` now. `too_many_arguments` stopped at 54, not
-  below 45: after the phase only one allowed function still takes a UID
-  quadruple (`backend/dimse/cget.rs`, protocol level); the rest are
-  unrelated (egui painters, workers taking tx/ctx/tab_id …).
+  also carries an `InstanceRef` now. Follow-up commit: the last nine
+  app-layer `get_instance_object` callers moved to `get_object`, and
+  `ShardSource::Remote` carries an `InstanceRef` instead of four fields
+  (`BundleRtImage` joined the `From` impls). `too_many_arguments` stopped at
+  54, not below 45: only one allowed function still takes a UID quadruple
+  (`do_cget_with`, DIMSE protocol level). Of the rest, ~12 are workers taking
+  `tx` / `ctx` / `tab_id` (moved to phase 7, step 4), 1 is in `backend`, 3 in
+  app handlers, and ~37 are egui painters and handlers in `ui` / `tabs` —
+  see F11.
 
 - **Phase 2.** Arms moved as planned; `OpenSearch` / `OpenTransMove` became
   methods in `tree_actions/mod.rs`, `ViewImagingStudy` in `fhir_actions.rs`.

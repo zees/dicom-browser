@@ -84,12 +84,7 @@ impl DicomBrowserApp {
         let tx = self.task_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = backend.get_instance_object(
-                &selection.instance.study_uid,
-                &selection.instance.series_uid,
-                &selection.instance.sop_uid,
-                &selection.instance.sop_class_uid,
-            );
+            let result = backend.get_object(&selection.instance);
             let _ = tx.send(TaskResult::InstanceFileReady {
                 series_desc: String::new(),
                 inst_num: String::new(),
@@ -217,10 +212,12 @@ impl DicomBrowserApp {
             self.tree_node_gone();
             return;
         };
-        let study_uid = study.study_instance_uid.clone();
-        let series_uid = series.series_instance_uid.clone();
-        let sop_uid = instance.sop_instance_uid.clone();
-        let sop_class_uid = instance.sop_class_uid.clone();
+        let target = crate::backend::InstanceRef::new(
+            &study.study_instance_uid,
+            &series.series_instance_uid,
+            &instance.sop_instance_uid,
+            &instance.sop_class_uid,
+        );
         self.status = "Fetching the PDF…".to_owned();
 
         let session = Arc::clone(&self.pdf_session);
@@ -228,10 +225,10 @@ impl DicomBrowserApp {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = backend
-                .get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid)
+                .get_object(&target)
                 .map_err(|e| format!("Could not retrieve the instance: {e}"))
                 .and_then(|obj| extract_pdf(&obj))
-                .and_then(|pdf| session.open(&pdf, &sop_uid));
+                .and_then(|pdf| session.open(&pdf, &target.sop_uid));
             let _ = tx.send(TaskResult::PdfExternalOpened { result });
             ctx.request_repaint();
         });

@@ -6,7 +6,7 @@ use std::sync::{Arc, mpsc};
 
 use log::{debug, info, warn};
 
-use crate::backend::{DicomBackend, Instance, QueryCancel, Series, is_image_modality};
+use crate::backend::{DicomBackend, Instance, InstanceRef, QueryCancel, Series, is_image_modality};
 use crate::model::{SeriesPreviewRow, ThumbImage, ThumbState, sort_newest_first};
 use crate::preview_cache::{CachedPreview, CachedThumb, PreviewCache};
 
@@ -558,12 +558,13 @@ fn build_one(
     let chosen = middle_instance(&instances);
     let sop_uid = chosen.sop_instance_uid.clone();
 
-    let obj = match backend.get_instance_object(
+    let target = InstanceRef::new(
         &item.study_uid,
         &item.series_uid,
         &sop_uid,
         &chosen.sop_class_uid,
-    ) {
+    );
+    let obj = match backend.get_object(&target) {
         Ok(o) => o,
         Err(e) => {
             let msg = format!("retrieval failed: {e}");

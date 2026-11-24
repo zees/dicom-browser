@@ -310,12 +310,7 @@ fn load_diff_source(source: &DiffSource) -> Result<(String, DefaultDicomObject),
             // Each side fetches from its own backend, so the two sides of a
             // diff may come from different browser tabs / servers.
             let obj = backend
-                .get_instance_object(
-                    &selection.instance.study_uid,
-                    &selection.instance.series_uid,
-                    &selection.instance.sop_uid,
-                    &selection.instance.sop_class_uid,
-                )
+                .get_object(&selection.instance)
                 .map_err(|e| format!("Could not retrieve {}: {e}", selection.label))?;
             Ok((selection.label.clone(), obj))
         }

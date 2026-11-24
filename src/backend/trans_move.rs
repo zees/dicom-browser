@@ -262,12 +262,7 @@ pub enum ShardSource {
     /// Local Part-10 file, opened just before the C-STORE.
     Path(PathBuf),
     /// Retrieved just-in-time from the source backend.
-    Remote {
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
-    },
+    Remote(crate::backend::InstanceRef),
 }
 
 #[derive(Clone, Debug)]
@@ -378,12 +373,12 @@ mod tests {
 
     fn inst(n: usize) -> ShardInstance {
         ShardInstance {
-            instance_ref: ShardSource::Remote {
-                study_uid: "1.2.3".to_owned(),
-                series_uid: "1.2.3.4".to_owned(),
-                sop_uid: format!("1.2.3.4.{n}"),
-                sop_class_uid: CT.to_owned(),
-            },
+            instance_ref: ShardSource::Remote(crate::backend::InstanceRef::new(
+                "1.2.3",
+                "1.2.3.4",
+                format!("1.2.3.4.{n}"),
+                CT,
+            )),
             instance_number: n.to_string(),
         }
     }
