@@ -59,6 +59,8 @@ or more.
 
 ### Phase 0 — Guardrails (S)
 
+**Done.** Notes in §7.
+
 1. Format the 13 dirty files. Per the repo rule, format only those files, not
    `main.rs` or any `mod.rs` by a bare `cargo fmt`; where a dirty file *is* a
    `mod.rs`, format it with `rustfmt --edition 2024 <file>` and review the diff.
@@ -72,6 +74,9 @@ or more.
 Done when: all four workflows are green on a PR.
 
 ### Phase 1 — `InstanceRef` (M) — F3
+
+**Done**, except the `too_many_arguments` target, which moved to phase 7.
+Notes in §7.
 
 `RetrieveRef` already is the type. Promote it instead of inventing a second one.
 
@@ -95,6 +100,8 @@ left, no app code calls the four-`&str` form, and the `too_many_arguments`
 count has dropped. (The original target, below 45, moved to phase 7: see §7.)
 
 ### Phase 2 — Dispatchers dispatch (M) — F2
+
+**Done.** Notes in §7.
 
 Model: `drain_task_results`, which is long but contains no logic.
 
@@ -124,6 +131,8 @@ Done when: no function in `app/tree_actions/mod.rs`, `shell/tab_actions.rs`,
 
 ### Phase 3 — Tree accessors (S) — F4, part 1
 
+**Done.** Notes in §7.
+
 1. On `DicomBrowserApp`: `browser()` / `browser_mut()` for
    `self.browser_tabs[self.active_browser]`.
 2. On `BrowserTab`: `patient(pi)`, `study(pi, si)`, `series(pi, si, ri)`,
@@ -139,6 +148,9 @@ accessors themselves and genuine split-borrow sites) and `.patients[pi]` occurs
 only inside the accessors.
 
 ### Phase 4 — DICOM reading in one place (M, then incremental) — F5, F6
+
+**Done.** Landed as one commit per step and migration group, not one PR
+each. Notes in §7; the manual check in §5 is still to be run.
 
 1. New `dicomhelper::read`: `prim_str`, `sequence_items`, `int_at`, `float_at`,
    `floats_at`, `str_at`. Before writing it, diff the 17 `prim_str` bodies. If
@@ -456,5 +468,7 @@ Updated as phases land.
 Splitting `model`, `dicomhelper` and `backend` into crates would give
 compiler-enforced layering and faster incremental builds (the root package is
 one ~208k-line compilation unit). It needs `egui::Color32` / `ColorImage` out
-of `model` first (4 files; plan-08 §5) and a decision on open point 2. Revisit
-after phase 4; it is cheap then and expensive now.
+of `model` first (4 files; plan-08 §5). Open point 2 is decided (parsers in
+`dicomhelper::rt`, `model` free of dicom-rs), and phase 4 has landed, so this
+can be revisited now; it is cheaper than before phase 4 but still a plan of its
+own.
