@@ -30,6 +30,7 @@ mod phantom_export;
 mod phantom_worker;
 mod recent_dialog;
 mod recent_items;
+mod reference_selection_worker;
 mod reg_worker;
 mod rt_bundle_worker;
 mod rtimage_worker;

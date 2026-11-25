@@ -302,6 +302,30 @@ adapter, golden SHA-256 test), `app/rtstruct_to_seg/` and `src/cli.rs`. Phase 4
 - **Missing instances:** the SEG grid lists only the instances that are present,
   so Dimension Index Values count present slices.
   `SpacingBetweenSlices` is written only for a uniform stack.
+- **Beyond §4.1 (PoC additions):** `--split` (one instance per ROI, one
+  series) and network destinations `--c-store AET@host:port` /
+  `--stow-rs URL` / `--calling-aet`, combinable with `-o`. They are separate flags,
+  not a URL in `-o`, so a path is never mistaken for an address. Sending goes
+  through `build_backend` + `store_instance_object` with ad-hoc configs (no
+  saved connection, no TLS client certificate, no JWT). Files are written first;
+  a destination stops at its first failed instance, and exit 3 means not every
+  instance was sent.
+- **Definition Source Sequence (0008,1156)** in every segment item (Segment
+  Description Macro, Table C.8.20-4): one item with the RTSTRUCT's Referenced
+  SOP Class/Instance UID and Referenced ROI Number (3006,0084), which is required
+  for an RTSTRUCT source. That is why an ROI without an ROI Number gets no item.
+  `SegmentDescription::definition_source` is `None` for the phantom, so its
+  golden SEG is unchanged.
+- **`--rle` (opt-in):** `rtstruct_to_seg/rle.rs` re-encodes the native SEG.
+  It writes one single-segment RLE fragment per frame, PackBits per row
+  (Annex G), and a Basic Offset Table. dicom-rs has no RLE encoder and decodes
+  only 8/16-bit. Columns must be a multiple of 8, because a bit-packed row is
+  whole bytes only then and the standard doesn't say how to split rows
+  otherwise. The conversion itself stays native. A C-STORE that fails an RLE
+  instance resends it uncompressed, since the association offers only the
+  object's own transfer syntax. Measured on a 894-frame CT set: Pixel Data at
+  5.1 %, files 30.7 MB → 2.9 MB. The result is checked through the app's own
+  SEG decoder only; no independent reader has checked it yet.
 
 ## 7. Open points
 

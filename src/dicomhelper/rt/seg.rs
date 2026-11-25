@@ -300,7 +300,7 @@ pub(crate) fn seg_pixel_bytes(
 /// Decode one RLE Lossless frame (PS3.5 Annex G) holding a single segment —
 /// the case for 1- and 8-bit single-sample SEG frames — to exactly `len`
 /// bytes (a short segment is zero-padded, an overlong one truncated).
-fn decode_rle_frame(frag: &[u8], len: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_rle_frame(frag: &[u8], len: usize) -> Result<Vec<u8>, String> {
     let u32_at = |o: usize| {
         frag.get(o..o + 4)
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)

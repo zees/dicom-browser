@@ -71,7 +71,24 @@ pub(crate) fn coarse(_: &PhantomRecipe, a: &phantom::Phantom) -> Grid {
 pub(crate) fn coarse_phantom_export_on_disk(
     dir: &std::path::Path,
 ) -> (std::path::PathBuf, std::path::PathBuf) {
-    let export = phantom_export(&settings(), coarse);
+    phantom_export_on_disk(dir, coarse)
+}
+
+/// [`coarse`], widened to a column count that is a multiple of 8, as
+/// `--rle` needs.
+pub(crate) fn coarse_width8(r: &PhantomRecipe, a: &phantom::Phantom) -> Grid {
+    let mut g = coarse(r, a);
+    g.dims[0] = g.dims[0].div_ceil(8) * 8;
+    g
+}
+
+/// A phantom export on `grid_of` written under `dir`, as
+/// [`coarse_phantom_export_on_disk`].
+pub(crate) fn phantom_export_on_disk(
+    dir: &std::path::Path,
+    grid_of: impl Fn(&PhantomRecipe, &phantom::Phantom) -> Grid,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let export = phantom_export(&settings(), grid_of);
     let ct_dir = dir.join("CT");
     std::fs::create_dir_all(&ct_dir).unwrap();
     for (k, obj) in export.ct.iter().enumerate() {
@@ -138,6 +155,34 @@ fn labels(seg: &InMemDicomObject) -> Vec<String> {
                 .unwrap()
                 .trim()
                 .to_owned()
+        })
+        .collect()
+}
+
+/// Per segment, its Definition Source Sequence item: (Referenced SOP Class
+/// UID, Referenced SOP Instance UID, Referenced ROI Number).
+fn definition_sources(seg: &InMemDicomObject) -> Vec<(String, String, String)> {
+    let s = |o: &InMemDicomObject, tag: Tag| {
+        o.element(tag).unwrap().to_str().unwrap().trim().to_owned()
+    };
+    seg.element(tags::SEGMENT_SEQUENCE)
+        .unwrap()
+        .items()
+        .unwrap()
+        .iter()
+        .map(|segment| {
+            let items = segment
+                .element(Tag(0x0008, 0x1156))
+                .unwrap()
+                .items()
+                .unwrap();
+            assert_eq!(items.len(), 1, "only a single item is permitted");
+            let r = &items[0];
+            (
+                s(r, Tag(0x0008, 0x1150)),
+                s(r, Tag(0x0008, 0x1155)),
+                s(r, Tag(0x3006, 0x0084)),
+            )
         })
         .collect()
 }
@@ -263,6 +308,78 @@ fn the_written_seg_reads_back_with_the_reported_voxels() {
         }
         assert_eq!(n, r.pixels, "{}", s.name);
     }
+}
+
+/// A segment as the viewer reads it: name, mask dims and occupancy.
+type VoxelMask = (String, (usize, usize, usize), Vec<bool>);
+
+/// Per segment, as the viewer reads it back from `obj` through a file.
+fn voxel_masks(obj: &DefaultDicomObject) -> Vec<VoxelMask> {
+    use crate::model::structures::{StructureGeometry, StructureSource};
+    let parsed = crate::dicomhelper::rt::seg::parse_seg_instance(&reread(obj)).unwrap();
+    crate::app::seg_worker::materialize_segments(
+        parsed.segments,
+        [0.0; 3],
+        &StructureSource::default(),
+    )
+    .into_iter()
+    .map(|s| {
+        let StructureGeometry::VoxelMask(m) = &s.geometry else {
+            panic!("voxel mask expected")
+        };
+        let (nz, ny, nx) = m.dims;
+        let mut bits = Vec::new();
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    bits.push(m.at(z, y, x));
+                }
+            }
+        }
+        (s.name.clone(), m.dims, bits)
+    })
+    .collect()
+}
+
+/// `--rle`: the RLE Lossless SEG reads back to the same masks as the
+/// native one, one fragment per frame; Columns not a multiple of 8 is
+/// refused.
+#[test]
+fn the_rle_seg_reads_back_like_the_native_one() {
+    for split in [false, true] {
+        let o = Options {
+            split,
+            ..Default::default()
+        };
+        let conv = convert(&sample(), &grid(), 0, &o).unwrap();
+        for inst in &conv.instances {
+            let rle = rle::encode_seg(&inst.object).unwrap();
+            assert_eq!(
+                rle.meta().transfer_syntax().trim_end_matches('\0'),
+                rle::RLE_LOSSLESS
+            );
+            let back = reread(&rle);
+            let pixel = back.element(tags::PIXEL_DATA).unwrap();
+            assert_eq!(
+                pixel.value().fragments().unwrap().len() as u32,
+                back.element(tags::NUMBER_OF_FRAMES)
+                    .unwrap()
+                    .to_int::<u32>()
+                    .unwrap()
+            );
+            assert_eq!(
+                pixel.value().offset_table().unwrap().len(),
+                pixel.value().fragments().unwrap().len()
+            );
+            let native = voxel_masks(&inst.object);
+            assert!(native.iter().any(|(_, _, bits)| bits.contains(&true)));
+            assert_eq!(voxel_masks(&rle), native);
+        }
+    }
+    let six = ImageGrid::from_headers(&axial_stack(3, 2.0, 6)).unwrap();
+    let conv = convert(&sample(), &six, 0, &Options::default()).unwrap();
+    let err = rle::encode_seg(&conv.instances[0].object).err().unwrap();
+    assert!(err.contains("multiple of 8"), "{err}");
 }
 
 // ── A hand-made structure set on an axial stack ─────────────────────────────
@@ -429,6 +546,36 @@ fn markers_and_empty_rois_are_skipped_and_the_rest_converts() {
     let json: serde_json::Value = serde_json::from_str(&serde_json::to_string(r).unwrap()).unwrap();
     assert_eq!(json["rois"][0]["status"], "converted");
     assert_eq!(json["rois"][4]["code_source"], "fallback");
+}
+
+/// Every segment names its source ROI in a Definition Source Sequence
+/// (PS3.3 Table C.8.20-4): the RTSTRUCT's SOP Class and Instance UID and
+/// the ROI Number, in the combined and in the split SEG, also through a file.
+#[test]
+fn each_segment_references_its_source_roi() {
+    let rs = |n: &str| {
+        (
+            RT_STRUCTURE_SET_STORAGE.to_owned(),
+            "1.2.3.77".to_owned(),
+            n.to_owned(),
+        )
+    };
+    let one = convert(&sample(), &grid(), 0, &Options::default()).unwrap();
+    assert_eq!(
+        definition_sources(&reread(&one.instances[0].object)),
+        [rs("1"), rs("5")]
+    );
+    let split = Options {
+        split: true,
+        ..Default::default()
+    };
+    let conv = convert(&sample(), &grid(), 0, &split).unwrap();
+    let each: Vec<_> = conv
+        .instances
+        .iter()
+        .map(|i| definition_sources(&i.object))
+        .collect();
+    assert_eq!(each, [vec![rs("1")], vec![rs("5")]]);
 }
 
 #[test]

@@ -560,6 +560,18 @@ pub enum TreeAction {
     /// Ctrl/Shift-click: open the selection tab with exactly those checked
     /// (plan-67 §7). The picks are read from the browser tab.
     OpenMultiSelection,
+    /// User chose "Select with references…" on an instance (filesystem
+    /// backend only): open the selection tab on the instance plus the
+    /// transitive closure of its outgoing references (plan-78).
+    SelectWithReferences {
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+    },
+    /// User chose "Select (n) with references…": the same, seeded with the
+    /// instances picked by Ctrl/Shift-click.
+    SelectPickedWithReferences,
     /// User chose "Create Zip file…" on any hierarchy level.
     /// `si`/`ri`/`ii` are `None` for levels above the chosen scope.
     CreateZip {
@@ -1292,6 +1304,18 @@ pub fn instance_menu(
             actions.push(TreeAction::OpenMultiSelection);
             ui.close();
         }
+        if has_ref_backend
+            && ui
+                .button(format!("Select ({picked}) with references…"))
+                .on_hover_text(
+                    "Pick these instances and everything they reference (plan, \
+                     structure set, images, …), then send, zip or modify them together.",
+                )
+                .clicked()
+        {
+            actions.push(TreeAction::SelectPickedWithReferences);
+            ui.close();
+        }
         ui.separator();
     }
     // "View Registration" only for (Deformable) Spatial Registration Storage.
@@ -1381,6 +1405,19 @@ pub fn instance_menu(
         ui.close();
     }
     ui.separator();
+    // Needs the local reference index, like Delete tree.
+    if has_ref_backend
+        && ui
+            .button("Select with references…")
+            .on_hover_text(
+                "Pick this instance and everything it references (plan, structure \
+                 set, images, …), then send, zip or modify them together.",
+            )
+            .clicked()
+    {
+        actions.push(TreeAction::SelectWithReferences { pi, si, ri, ii });
+        ui.close();
+    }
     if ui.button("Trans-Move…").clicked() {
         actions.push(TreeAction::OpenTransMove {
             pi,

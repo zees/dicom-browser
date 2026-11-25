@@ -8,6 +8,7 @@ pub mod edit;
 pub mod fhir;
 pub mod filesystem;
 pub mod recording_backend;
+pub mod reference_closure;
 pub mod references;
 pub mod scope_fetch;
 pub mod send_rs;

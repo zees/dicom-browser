@@ -12,6 +12,7 @@ pub(crate) mod codes;
 pub(crate) mod grid;
 pub(crate) mod raster;
 pub(crate) mod report;
+pub(crate) mod rle;
 
 use std::collections::{HashMap, HashSet};
 
@@ -20,7 +21,8 @@ use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use rayon::prelude::*;
 
 use super::phantom_export::seg::{
-    SegContent, SegGeometry, SegSourceSlice, SegmentDescription, SegmentMask, write_binary_seg,
+    DefinitionSource, SegContent, SegGeometry, SegSourceSlice, SegmentDescription, SegmentMask,
+    write_binary_seg,
 };
 use super::phantom_export::{MANUFACTURER, SEGMENTATION_STORAGE, finish, put, strs, text};
 use super::rtstruct_worker::parse_rtstruct_keeping_unreferenced;
@@ -34,6 +36,7 @@ use raster::{ContourStats, RoiRaster, SourceContour, rasterize};
 use report::{ConversionReport, RoiReport, RoiStatus};
 
 pub(crate) const DEFAULT_SERIES_NUMBER: i64 = 900;
+pub(crate) const RT_STRUCTURE_SET_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.3";
 const CONTENT_LABEL: &str = "RTSTRUCT_SEG";
 const MODEL_NAME: &str = "DICOM Browser";
 
@@ -431,6 +434,14 @@ pub(crate) fn convert(
                         algorithm_type: "MANUAL",
                         algorithm_name: None,
                         codes,
+                        // The ROI the segment came from. Referenced ROI
+                        // Number is required for an RTSTRUCT source, so an
+                        // ROI without a number gets no item.
+                        definition_source: roi.number.map(|n| DefinitionSource {
+                            sop_class_uid: RT_STRUCTURE_SET_STORAGE.to_owned(),
+                            sop_instance_uid: rtstruct_sop.clone(),
+                            roi_number: Some(n.into()),
+                        }),
                     });
                     segments.push(raster);
                 }

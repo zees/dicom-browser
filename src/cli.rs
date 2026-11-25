@@ -6,17 +6,25 @@
 //! eframe/wgpu setup. Nothing here reads `connections.toml` or the
 //! filesystem index; logs go to stderr.
 //!
-//! Exit codes: 0 converted, 1 error (nothing written), 2 converted with
-//! warnings (dropped contours, skipped ROIs, generic codes, an ignored
-//! Frame of Reference mismatch).
+//! The SEG goes to files (`-o`), to C-STORE SCPs (`--c-store`) and/or to
+//! STOW-RS servers (`--stow-rs`). Files are written first, all or nothing;
+//! a send cannot be taken back, so a failed one is reported per instance.
+//!
+//! Exit codes: 0 converted, 1 error (nothing written or sent), 2 converted
+//! with warnings (dropped contours, skipped ROIs, generic codes, an ignored
+//! Frame of Reference mismatch), 3 converted but not every instance was
+//! sent.
 
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
+use serde::Serialize;
 
 use crate::app::rtstruct_to_seg::codes::CodeMap;
 use crate::app::rtstruct_to_seg::grid::{ImageGrid, ImageHeader};
-use crate::app::rtstruct_to_seg::{self as rt2seg, DEFAULT_SERIES_NUMBER, Options};
+use crate::app::rtstruct_to_seg::{
+    self as rt2seg, DEFAULT_SERIES_NUMBER, Options, RT_STRUCTURE_SET_STORAGE,
+};
 use crate::dicomhelper::open::{open_lenient, open_lenient_until};
 use crate::dicomhelper::write::write_atomic;
 use dicom_dictionary_std::tags;
@@ -27,23 +35,33 @@ pub const RT2SEG: &str = "rt2seg";
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_WARNINGS: i32 = 2;
-
-const RT_STRUCTURE_SET_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.3";
+pub const EXIT_SEND_FAILED: i32 = 3;
 
 const HELP: &str = "\
 dicom_browser rt2seg: convert an RT Structure Set to a binary DICOM Segmentation
 
 USAGE:
     dicom_browser rt2seg --rtstruct RS.dcm --images <dir|file>... -o SEG.dcm [OPTIONS]
+    dicom_browser rt2seg --rtstruct RS.dcm --images <dir|file>... --c-store PACS@host:104
+    dicom_browser rt2seg --rtstruct RS.dcm --images <dir|file>... --stow-rs http://host/dicom-web
 
 REQUIRED:
     --rtstruct <file>        the RT Structure Set to convert
     --images <dir|file>...   the referenced image series: folders (searched
                              recursively) and/or files; repeatable. Only images
                              of the series the RTSTRUCT references are used.
+
+DESTINATIONS (at least one; they combine, each is repeatable):
     -o, --output <file|dir>  where to write the SEG (written atomically); an
                              existing folder gets SEG_<SOP Instance UID>.dcm.
                              With --split: a folder (created if missing).
+    --c-store <AET@host:port>  send by C-STORE to this SCP
+    --stow-rs <url>          send by STOW-RS to this DICOMweb base URL (the
+                             instances are POSTed to <url>/studies)
+    --calling-aet <AET>      Calling AE title for --c-store (default
+                             DICOM_BROWSER)
+    Files are written first. A destination that fails an instance gets no
+    further ones; instances already stored there stay stored.
 
 OPTIONS:
     --roi <name|number>      convert only this ROI (name case-insensitive);
@@ -61,14 +79,19 @@ OPTIONS:
     --split                  one SEG instance per ROI (all in one new series),
                              named SEG_<nn>_<ROI name>.dcm, instead of one
                              instance with every ROI as a segment
+    --rle                    encode the SEG as RLE Lossless (1.2.840.10008.1.2.5)
+                             instead of uncompressed; the images' column count
+                             must be a multiple of 8. A C-STORE SCP that refuses
+                             it gets the uncompressed SEG instead.
     --report <file.json>     also write the report as JSON
     -v, --verbose            more log output on stderr
     -h, --help               this help
 
 EXIT CODES:
     0  converted
-    1  error, nothing written
+    1  error, nothing written or sent
     2  converted with warnings (dropped contours, skipped ROIs, generic codes)
+    3  converted (and written), but not every instance was sent
 
 The report goes to stderr as text. A pixel is set when its centre lies inside
 the even-odd union of the closed contours on its slice; POINT and OPEN
@@ -86,13 +109,19 @@ pub(crate) enum Command {
 pub(crate) struct Rt2SegArgs {
     pub rtstruct: PathBuf,
     pub images: Vec<PathBuf>,
-    pub output: PathBuf,
+    pub output: Option<PathBuf>,
+    /// `AET@host:port` of each C-STORE SCP.
+    pub c_store: Vec<String>,
+    /// DICOMweb base URL of each STOW-RS server.
+    pub stow_rs: Vec<String>,
+    pub calling_aet: Option<String>,
     pub rois: Vec<String>,
     pub tolerance_mm: Option<f64>,
     pub codes: Option<PathBuf>,
     pub series_number: Option<i64>,
     pub ignore_for: bool,
     pub split: bool,
+    pub rle: bool,
     pub report: Option<PathBuf>,
     pub verbose: bool,
 }
@@ -102,7 +131,7 @@ pub(crate) struct Rt2SegArgs {
 /// the next option.
 pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut a = Rt2SegArgs::default();
-    let (mut rtstruct, mut output) = (None, None);
+    let mut rtstruct = None;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -126,7 +155,22 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
         match flag {
             "-h" | "--help" => return Ok(Command::Help),
             "--rtstruct" => rtstruct = Some(PathBuf::from(value(flag)?)),
-            "-o" | "--output" => output = Some(PathBuf::from(value(flag)?)),
+            "-o" | "--output" => {
+                if a.output.is_some() {
+                    return Err("-o may be given once".to_owned());
+                }
+                a.output = Some(PathBuf::from(value(flag)?));
+            }
+            "--c-store" => a.c_store.push(c_store_address(&value(flag)?)?),
+            "--stow-rs" => {
+                let v = value(flag)?;
+                let lower = v.to_ascii_lowercase();
+                if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+                    return Err(format!("--stow-rs needs an http(s):// URL, not {v}"));
+                }
+                a.stow_rs.push(v.trim_end_matches('/').to_owned());
+            }
+            "--calling-aet" => a.calling_aet = Some(ae_title(&value(flag)?, flag)?),
             "--images" => {
                 let start = a.images.len();
                 if let Some(v) = inline.clone() {
@@ -161,17 +205,44 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
             }
             "--ignore-for" => a.ignore_for = true,
             "--split" => a.split = true,
+            "--rle" => a.rle = true,
             "--report" => a.report = Some(value(flag)?.into()),
             "-v" | "--verbose" => a.verbose = true,
             other => return Err(format!("unknown argument: {other} (see --help)")),
         }
     }
     a.rtstruct = rtstruct.ok_or("--rtstruct is required (see --help)")?;
-    a.output = output.ok_or("--output is required (see --help)")?;
+    if a.output.is_none() && a.c_store.is_empty() && a.stow_rs.is_empty() {
+        return Err("give a destination: -o, --c-store or --stow-rs (see --help)".to_owned());
+    }
     if a.images.is_empty() {
         return Err("--images is required (see --help)".to_owned());
     }
     Ok(Command::Run(Box::new(a)))
+}
+
+/// An AE title: 1–16 characters, no backslash or control characters.
+fn ae_title(v: &str, flag: &str) -> Result<String, String> {
+    let t = v.trim();
+    if t.is_empty() || t.len() > 16 || t.chars().any(|c| c == '\\' || c.is_control()) {
+        return Err(format!("{flag}: not an AE title (1-16 characters): {v}"));
+    }
+    Ok(t.to_owned())
+}
+
+/// Check an `AET@host:port` C-STORE destination.
+fn c_store_address(v: &str) -> Result<String, String> {
+    let bad = || format!("--c-store needs AET@host:port, not {v}");
+    let (aet, host_port) = v.split_once('@').ok_or_else(bad)?;
+    ae_title(aet, "--c-store").map_err(|_| bad())?;
+    let (host, port) = host_port.rsplit_once(':').ok_or_else(bad)?;
+    if host.is_empty() || host.contains(['/', '\\']) {
+        return Err(bad());
+    }
+    match port.parse::<u16>() {
+        Ok(p) if p > 0 => Ok(v.trim().to_owned()),
+        _ => Err(bad()),
+    }
 }
 
 /// Run `dicom_browser rt2seg <args>`: the exit code.
@@ -200,22 +271,40 @@ pub fn main(args: &[String]) -> i32 {
 pub(crate) fn run(a: &Rt2SegArgs, out: &mut dyn std::io::Write) -> i32 {
     let result = convert(a);
     let (code, json) = match &result {
-        Ok((conv, paths)) => {
-            let code = if conv.report.has_warnings() {
+        Ok(Converted { conv, rle, paths }) => {
+            let _ = write!(out, "{}", conv.report.to_text());
+            let native_bytes: usize = conv.instances.iter().map(|i| pixel_bytes(&i.object)).sum();
+            if let Some(rle) = rle {
+                let rle_bytes: usize = rle.iter().map(pixel_bytes).sum();
+                let _ = writeln!(
+                    out,
+                    "encoding: RLE Lossless, Pixel Data {rle_bytes} bytes ({:.1} % of {native_bytes})",
+                    100.0 * rle_bytes as f64 / native_bytes.max(1) as f64
+                );
+            }
+            for path in paths {
+                let _ = writeln!(out, "written: {}", path.display());
+            }
+            let _ = out.flush();
+            let sent = send(a, conv, rle.as_deref(), out);
+            let code = if sent.iter().any(|s| s.status != SendStatus::Stored) {
+                EXIT_SEND_FAILED
+            } else if conv.report.has_warnings() {
                 EXIT_WARNINGS
             } else {
                 EXIT_OK
             };
-            let _ = write!(out, "{}", conv.report.to_text());
-            for path in paths {
-                let _ = writeln!(out, "written: {}", path.display());
-            }
             let mut json = serde_json::to_value(&conv.report).unwrap_or_default();
             if let Some(map) = json.as_object_mut() {
                 map.insert("status".into(), status(code).into());
                 map.insert("exit_code".into(), code.into());
                 let outputs: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
                 map.insert("outputs".into(), outputs.into());
+                map.insert("encoding".into(), encoding_name(rle.is_some()).into());
+                map.insert(
+                    "sent".into(),
+                    serde_json::to_value(&sent).unwrap_or_default(),
+                );
             }
             (code, json)
         }
@@ -245,13 +334,151 @@ fn status(code: i32) -> &'static str {
     match code {
         EXIT_OK => "converted",
         EXIT_WARNINGS => "converted_with_warnings",
+        EXIT_SEND_FAILED => "send_failed",
         _ => "error",
     }
 }
 
-/// The conversion and the files it was written to, in instance order.
-fn convert(a: &Rt2SegArgs) -> Result<(rt2seg::Conversion, Vec<PathBuf>), String> {
-    check_output(&a.output, a.split)?;
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SendStatus {
+    Stored,
+    Failed,
+    /// Not tried: an earlier instance failed on this destination.
+    NotSent,
+}
+
+/// What became of one instance at one destination.
+#[derive(Debug, Serialize)]
+struct Sent {
+    /// `C-STORE AET@host:port` or `STOW-RS <url>`.
+    destination: String,
+    sop_instance_uid: String,
+    instance_number: usize,
+    status: SendStatus,
+    /// The encoding that was stored: `rle` or `native`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encoding: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn encoding_name(rle: bool) -> &'static str {
+    if rle { "rle" } else { "native" }
+}
+
+/// Bytes of Pixel Data: native, or the sum of the fragments.
+fn pixel_bytes(obj: &dicom_object::DefaultDicomObject) -> usize {
+    let Ok(e) = obj.element(tags::PIXEL_DATA) else {
+        return 0;
+    };
+    match e.value().fragments() {
+        Some(fragments) => fragments.iter().map(Vec::len).sum(),
+        None => e.to_bytes().map(|b| b.len()).unwrap_or(0),
+    }
+}
+
+/// Send every instance to every `--c-store` and `--stow-rs` destination, in
+/// instance order, one after another. A destination that fails an instance
+/// gets no further ones: whatever made it fail (unreachable, the SOP class
+/// refused, …) would most likely fail them all, each after its own timeout.
+///
+/// With `rle`, those instances are sent. A C-STORE that fails one retries
+/// it once uncompressed: the SCP may not accept RLE for a SEG, and the
+/// association offers only the object's own transfer syntax (dicom-rs
+/// cannot transcode 1-bit RLE). STOW-RS sends what it is given.
+fn send(
+    a: &Rt2SegArgs,
+    conv: &rt2seg::Conversion,
+    rle: Option<&[dicom_object::DefaultDicomObject]>,
+    out: &mut dyn std::io::Write,
+) -> Vec<Sent> {
+    use crate::config::{Connection, DicomWebConfig, DimseConfig};
+
+    // (label, connection, may fall back to the native encoding)
+    let mut destinations: Vec<(String, Connection, bool)> = Vec::new();
+    for addr in &a.c_store {
+        let mut cfg = DimseConfig::new(addr.clone());
+        if let Some(aet) = &a.calling_aet {
+            cfg.calling_ae_title = aet.clone();
+        }
+        destinations.push((format!("C-STORE {addr}"), Connection::Dimse(cfg), true));
+    }
+    for url in &a.stow_rs {
+        destinations.push((
+            format!("STOW-RS {url}"),
+            Connection::DicomWeb(DicomWebConfig::new(url.clone())),
+            false,
+        ));
+    }
+
+    let mut sent = Vec::new();
+    for (label, connection, fallback) in destinations {
+        let backend = crate::backend::build_backend(connection).backend;
+        let mut failed = false;
+        let mut stored = 0;
+        for (n, inst) in conv.instances.iter().enumerate() {
+            let (status, encoding, error) = if failed {
+                (SendStatus::NotSent, None, None)
+            } else {
+                let encoded = rle.map(|r| &r[n]);
+                let mut result = backend
+                    .store_instance_object(encoded.unwrap_or(&inst.object))
+                    .map(|()| encoding_name(encoded.is_some()));
+                if let (Err(e), true, true) = (&result, encoded.is_some(), fallback) {
+                    let _ = writeln!(
+                        out,
+                        "{label}: instance {} as RLE failed ({e}); sending it uncompressed",
+                        inst.number
+                    );
+                    result = backend
+                        .store_instance_object(&inst.object)
+                        .map(|()| encoding_name(false));
+                }
+                match result {
+                    Ok(encoding) => {
+                        stored += 1;
+                        (SendStatus::Stored, Some(encoding), None)
+                    }
+                    Err(e) => {
+                        failed = true;
+                        let _ = writeln!(out, "{label}: instance {} failed: {e}", inst.number);
+                        (SendStatus::Failed, None, Some(e.0))
+                    }
+                }
+            };
+            sent.push(Sent {
+                destination: label.clone(),
+                sop_instance_uid: inst.sop_instance_uid.clone(),
+                instance_number: inst.number,
+                status,
+                encoding,
+                error,
+            });
+        }
+        let _ = writeln!(
+            out,
+            "{label}: {stored} of {} instance(s) stored",
+            conv.instances.len()
+        );
+    }
+    sent
+}
+
+/// What `convert` produced.
+struct Converted {
+    conv: rt2seg::Conversion,
+    /// With `--rle`: the instances RLE-encoded, in instance order.
+    rle: Option<Vec<dicom_object::DefaultDicomObject>>,
+    /// The files written, in instance order.
+    paths: Vec<PathBuf>,
+}
+
+/// Convert, encode and write the files.
+fn convert(a: &Rt2SegArgs) -> Result<Converted, String> {
+    if let Some(output) = &a.output {
+        check_output(output, a.split)?;
+    }
     let rtstruct =
         open_lenient(&a.rtstruct).map_err(|e| format!("reading {}: {e}", a.rtstruct.display()))?;
     let class = rtstruct
@@ -269,7 +496,8 @@ fn convert(a: &Rt2SegArgs) -> Result<(rt2seg::Conversion, Vec<PathBuf>), String>
     }
     let codes = a.codes.as_deref().map(CodeMap::load).transpose()?;
 
-    let skip = [a.rtstruct.as_path(), a.output.as_path()];
+    let mut skip = vec![a.rtstruct.as_path()];
+    skip.extend(a.output.as_deref());
     let files = image_files(&a.images, &skip)?;
     let headers: Vec<ImageHeader> = files
         .par_iter()
@@ -297,33 +525,51 @@ fn convert(a: &Rt2SegArgs) -> Result<(rt2seg::Conversion, Vec<PathBuf>), String>
         now: chrono::Local::now().naive_local(),
     };
     let conv = rt2seg::convert(&rtstruct, &grid, ignored + not_dicom, &options)?;
+    let rle = if a.rle {
+        Some(
+            conv.instances
+                .par_iter()
+                .map(|i| rt2seg::rle::encode_seg(&i.object))
+                .collect::<Result<Vec<_>, _>>()?,
+        )
+    } else {
+        None
+    };
+    let Some(output) = &a.output else {
+        return Ok(Converted {
+            conv,
+            rle,
+            paths: Vec::new(),
+        });
+    };
     let paths: Vec<PathBuf> = if a.split {
-        if !a.output.is_dir() {
-            std::fs::create_dir(&a.output)
-                .map_err(|e| format!("creating {}: {e}", a.output.display()))?;
+        if !output.is_dir() {
+            std::fs::create_dir(output)
+                .map_err(|e| format!("creating {}: {e}", output.display()))?;
         }
         conv.instances
             .iter()
-            .map(|i| a.output.join(split_file_name(i.number, &i.rois.join("+"))))
+            .map(|i| output.join(split_file_name(i.number, &i.rois.join("+"))))
             .collect()
-    } else if a.output.is_dir() {
+    } else if output.is_dir() {
         conv.instances
             .iter()
-            .map(|i| a.output.join(format!("SEG_{}.dcm", i.sop_instance_uid)))
+            .map(|i| output.join(format!("SEG_{}.dcm", i.sop_instance_uid)))
             .collect()
     } else {
-        vec![a.output.clone()]
+        vec![output.clone()]
     };
     // All or nothing: a failed write takes back the files already written.
     for (n, (inst, path)) in conv.instances.iter().zip(&paths).enumerate() {
-        if let Err(e) = write_atomic(&inst.object, path) {
+        let obj = rle.as_ref().map_or(&inst.object, |r| &r[n]);
+        if let Err(e) = write_atomic(obj, path) {
             for p in &paths[..n] {
                 let _ = std::fs::remove_file(p);
             }
             return Err(e);
         }
     }
-    Ok((conv, paths))
+    Ok(Converted { conv, rle, paths })
 }
 
 /// `SEG_<nn>_<ROI name>.dcm`, the name reduced to characters every file
@@ -472,6 +718,14 @@ mod tests {
             "--report",
             "r.json",
             "--images=extra",
+            "--c-store",
+            "PACS@pacs.example:104",
+            "--c-store=OTHER@10.0.0.1:11112",
+            "--stow-rs",
+            "https://host/dicom-web/",
+            "--calling-aet",
+            "RT2SEG",
+            "--rle",
         ]))
         .unwrap();
         assert_eq!(
@@ -479,13 +733,20 @@ mod tests {
             Command::Run(Box::new(Rt2SegArgs {
                 rtstruct: "RS.dcm".into(),
                 images: vec!["ct".into(), "more/CT1.dcm".into(), "extra".into()],
-                output: "SEG.dcm".into(),
+                output: Some("SEG.dcm".into()),
+                c_store: vec![
+                    "PACS@pacs.example:104".into(),
+                    "OTHER@10.0.0.1:11112".into()
+                ],
+                stow_rs: vec!["https://host/dicom-web".into()],
+                calling_aet: Some("RT2SEG".into()),
                 rois: vec!["PTV".into(), "7".into()],
                 tolerance_mm: Some(1.5),
                 codes: Some("map.toml".into()),
                 series_number: Some(-5),
                 ignore_for: true,
                 split: true,
+                rle: true,
                 report: Some("r.json".into()),
                 verbose: false,
             }))
@@ -512,7 +773,34 @@ mod tests {
         );
         let err = |s: &[&str]| parse_args(&args(s)).err().unwrap();
         assert!(err(&["--images", "ct", "-o", "x"]).contains("--rtstruct"));
-        assert!(err(&["--rtstruct", "a", "--images", "ct"]).contains("--output"));
+        assert!(err(&["--rtstruct", "a", "--images", "ct"]).contains("destination"));
+        assert!(err(&["-o", "a", "-o", "b"]).contains("once"));
+        for bad in [
+            "host:104",
+            "PACS@host",
+            "PACS@host:x",
+            "PACS@host:0",
+            "PACS@:104",
+            "@host:104",
+            "SEVENTEEN_CHARS_X@host:104",
+            r"C:\Users\a@b.com\out",
+        ] {
+            assert!(err(&["--c-store", bad]).contains("AET@host:port"), "{bad}");
+        }
+        assert!(err(&["--stow-rs", "host/dicom-web"]).contains("http"));
+        assert!(err(&["--calling-aet", "A\\B"]).contains("AE title"));
+        // A destination alone is enough; -o is not required.
+        assert!(matches!(
+            parse_args(&args(&[
+                "--rtstruct",
+                "a",
+                "--images",
+                "ct",
+                "--stow-rs",
+                "http://h"
+            ])),
+            Ok(Command::Run(_))
+        ));
         assert!(err(&["--rtstruct", "a", "-o", "x"]).contains("--images"));
         assert!(err(&["--rtstruct", "a", "-o", "x", "--images"]).contains("at least one"));
         assert!(err(&["--rtstruct"]).contains("needs a value"));
@@ -537,7 +825,7 @@ mod tests {
         let a = Rt2SegArgs {
             rtstruct,
             images: vec![dir.clone()],
-            output: output.clone(),
+            output: Some(output.clone()),
             report: Some(report.clone()),
             ..Default::default()
         };
@@ -566,7 +854,7 @@ mod tests {
         let a_dir = Rt2SegArgs {
             rtstruct: a.rtstruct.clone(),
             images: a.images.clone(),
-            output: out_dir.clone(),
+            output: Some(out_dir.clone()),
             report: Some(report.clone()),
             ..Default::default()
         };
@@ -590,7 +878,7 @@ mod tests {
         let a_split = Rt2SegArgs {
             rtstruct: a.rtstruct.clone(),
             images: a.images.clone(),
-            output: split_dir.clone(),
+            output: Some(split_dir.clone()),
             split: true,
             report: Some(report.clone()),
             ..Default::default()
@@ -611,7 +899,7 @@ mod tests {
         assert!(outputs[0].as_str().unwrap().contains("SEG_001_"));
         // A file is no folder for --split.
         let a_file = Rt2SegArgs {
-            output: output.clone(),
+            output: Some(output.clone()),
             ..a_split
         };
         let mut text = Vec::new();
@@ -626,7 +914,7 @@ mod tests {
         let a_missing = Rt2SegArgs {
             rtstruct: a.rtstruct.clone(),
             images: a.images.clone(),
-            output: dir.join("no").join("such").join("SEG.dcm"),
+            output: Some(dir.join("no").join("such").join("SEG.dcm")),
             ..Default::default()
         };
         let mut text = Vec::new();
@@ -636,7 +924,7 @@ mod tests {
         // An unknown ROI: exit 1, nothing written, the error in the report.
         let missing = dir.join("none.dcm");
         let a = Rt2SegArgs {
-            output: missing.clone(),
+            output: Some(missing.clone()),
             rois: vec!["No such ROI".into()],
             ..a
         };
@@ -648,6 +936,266 @@ mod tests {
         assert_eq!(json["status"], "error");
         assert!(json["error"].as_str().unwrap().contains("No such ROI"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A minimal HTTP server answering every request with `status`. Returns
+    /// its DICOMweb base URL and, per request, (path, content type, body
+    /// length) — sent before the answer, so it is there when the client
+    /// returns.
+    fn stow_server(status: u16) -> (String, std::sync::mpsc::Receiver<(String, String, usize)>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(sock) = sock else { return };
+                let mut reader = BufReader::new(sock);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                let (mut len, mut content_type) = (0usize, String::new());
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    let (k, v) = h.split_once(':').unwrap_or(("", ""));
+                    match k.to_ascii_lowercase().as_str() {
+                        "content-length" => len = v.trim().parse().unwrap_or(0),
+                        "content-type" => content_type = v.trim().to_owned(),
+                        _ => {}
+                    }
+                }
+                let mut body = vec![0; len];
+                let _ = reader.read_exact(&mut body);
+                if tx.send((path, content_type, len)).is_err() {
+                    return;
+                }
+                let mut sock = reader.into_inner();
+                let _ = write!(
+                    sock,
+                    "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        (format!("http://{addr}/dicom-web"), rx)
+    }
+
+    fn read_json(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// STOW-RS without -o: every instance POSTed to `<url>/studies`, nothing
+    /// written; a refused first instance stops that destination (exit 3).
+    /// And an unreachable C-STORE SCP: exit 3, the conversion still reported.
+    #[test]
+    fn rt2seg_sends_by_stow_rs_and_reports_failed_sends() {
+        use crate::app::rtstruct_to_seg::tests::coarse_phantom_export_on_disk;
+
+        let dir = std::env::temp_dir().join(format!("dcmb-rt2seg-send-{}", uuid::Uuid::new_v4()));
+        let (rtstruct, _) = coarse_phantom_export_on_disk(&dir);
+        let report = dir.join("report.json");
+        let (url, rx) = stow_server(200);
+        let a = Rt2SegArgs {
+            rtstruct,
+            images: vec![dir.clone()],
+            stow_rs: vec![url],
+            split: true,
+            report: Some(report.clone()),
+            ..Default::default()
+        };
+        let mut text = Vec::new();
+        let code = run(&a, &mut text);
+        let text = String::from_utf8(text).unwrap();
+        assert!(code == EXIT_OK || code == EXIT_WARNINGS, "{text}");
+        let json = read_json(&report);
+        let n = json["seg_sop_instance_uids"].as_array().unwrap().len();
+        assert!(n > 1);
+        let requests: Vec<_> = rx.try_iter().collect();
+        assert_eq!(requests.len(), n);
+        for (path, content_type, len) in &requests {
+            assert_eq!(path, "/dicom-web/studies");
+            assert!(
+                content_type.starts_with("multipart/related"),
+                "{content_type}"
+            );
+            assert!(*len > 1000);
+        }
+        let sent = json["sent"].as_array().unwrap();
+        assert_eq!(sent.len(), n);
+        assert!(sent.iter().all(|s| s["status"] == "stored"), "{sent:?}");
+        assert!(json["outputs"].as_array().unwrap().is_empty());
+        assert!(
+            text.contains(&format!("{n} of {n} instance(s) stored")),
+            "{text}"
+        );
+
+        let (url, rx) = stow_server(400);
+        let a = Rt2SegArgs {
+            stow_rs: vec![url],
+            ..a
+        };
+        assert_eq!(run(&a, &mut Vec::new()), EXIT_SEND_FAILED);
+        assert_eq!(
+            rx.try_iter().count(),
+            1,
+            "no further instance after a refusal"
+        );
+        let json = read_json(&report);
+        assert_eq!(json["status"], "send_failed");
+        let sent = json["sent"].as_array().unwrap();
+        assert_eq!(sent[0]["status"], "failed");
+        assert!(sent[0]["error"].as_str().unwrap().contains("400"));
+        assert!(sent[1..].iter().all(|s| s["status"] == "not_sent"));
+
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let a = Rt2SegArgs {
+            stow_rs: Vec::new(),
+            c_store: vec![format!("NOBODY@127.0.0.1:{port}")],
+            split: false,
+            ..a
+        };
+        assert_eq!(run(&a, &mut Vec::new()), EXIT_SEND_FAILED);
+        let json = read_json(&report);
+        assert!(json["segments"].as_u64().unwrap() > 1);
+        assert_eq!(json["sent"][0]["status"], "failed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--rle`: the written files are RLE Lossless and STOW-RS gets the
+    /// same; the report says so.
+    #[test]
+    fn rt2seg_writes_and_sends_rle() {
+        use crate::app::rtstruct_to_seg::tests::{coarse_width8, phantom_export_on_disk};
+
+        let dir = std::env::temp_dir().join(format!("dcmb-rt2seg-rle-{}", uuid::Uuid::new_v4()));
+        let (rtstruct, _) = phantom_export_on_disk(&dir, coarse_width8);
+        let report = dir.join("report.json");
+        let out_dir = dir.join("rle");
+        let (url, rx) = stow_server(200);
+        let a = Rt2SegArgs {
+            rtstruct,
+            images: vec![dir.join("CT")],
+            output: Some(out_dir.clone()),
+            stow_rs: vec![url],
+            split: true,
+            rle: true,
+            report: Some(report.clone()),
+            ..Default::default()
+        };
+        let mut text = Vec::new();
+        let code = run(&a, &mut text);
+        let text = String::from_utf8(text).unwrap();
+        assert!(code == EXIT_OK || code == EXIT_WARNINGS, "{text}");
+        assert!(text.contains("encoding: RLE Lossless"), "{text}");
+        let json = read_json(&report);
+        assert_eq!(json["encoding"], "rle");
+        let outputs = json["outputs"].as_array().unwrap();
+        assert!(outputs.len() > 1);
+        for path in outputs {
+            let obj = dicom_object::open_file(path.as_str().unwrap()).unwrap();
+            assert_eq!(
+                obj.meta().transfer_syntax().trim_end_matches('\0'),
+                rt2seg::rle::RLE_LOSSLESS
+            );
+            assert!(
+                obj.element(tags::PIXEL_DATA)
+                    .unwrap()
+                    .value()
+                    .fragments()
+                    .is_some()
+            );
+        }
+        let sent = json["sent"].as_array().unwrap();
+        assert_eq!(sent.len(), outputs.len());
+        assert!(sent.iter().all(|s| s["encoding"] == "rle"), "{sent:?}");
+        // The POSTed bodies are the RLE files' size, not the native ones'.
+        let posted: usize = rx.try_iter().map(|(_, _, len)| len).sum();
+        let on_disk: u64 = outputs
+            .iter()
+            .map(|p| std::fs::metadata(p.as_str().unwrap()).unwrap().len())
+            .sum();
+        assert!(
+            (posted as u64) < on_disk + 4096 * outputs.len() as u64,
+            "{posted} vs {on_disk}"
+        );
+
+        // The 45-column coarse export: refused before anything is written.
+        let narrow = dir.join("narrow");
+        let (rtstruct, ct) =
+            crate::app::rtstruct_to_seg::tests::coarse_phantom_export_on_disk(&narrow);
+        let a = Rt2SegArgs {
+            rtstruct,
+            images: vec![ct],
+            output: Some(narrow.join("SEG.dcm")),
+            rle: true,
+            ..Default::default()
+        };
+        let mut text = Vec::new();
+        assert_eq!(run(&a, &mut text), EXIT_ERROR);
+        assert!(String::from_utf8(text).unwrap().contains("multiple of 8"));
+        assert!(!narrow.join("SEG.dcm").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// C-STORE end to end against dcmtk's `storescp` (must be on PATH):
+    /// `cargo test rt2seg_sends_by_c_store -- --ignored`
+    #[test]
+    #[ignore = "requires dcmtk storescp on PATH"]
+    fn rt2seg_sends_by_c_store() {
+        use crate::app::rtstruct_to_seg::tests::coarse_phantom_export_on_disk;
+
+        let dir = std::env::temp_dir().join(format!("dcmb-rt2seg-cstore-{}", uuid::Uuid::new_v4()));
+        let (rtstruct, _) = coarse_phantom_export_on_disk(&dir);
+        let received = dir.join("received");
+        std::fs::create_dir_all(&received).unwrap();
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut scp = std::process::Command::new("storescp")
+            .arg("--output-directory")
+            .arg(&received)
+            .arg(port.to_string())
+            .spawn()
+            .expect("spawn storescp");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "storescp did not start"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let a = Rt2SegArgs {
+            rtstruct,
+            images: vec![dir.clone()],
+            c_store: vec![format!("STORESCP@127.0.0.1:{port}")],
+            calling_aet: Some("RT2SEG_TEST".into()),
+            split: true,
+            report: Some(dir.join("report.json")),
+            ..Default::default()
+        };
+        let mut text = Vec::new();
+        let code = run(&a, &mut text);
+        let stored = std::fs::read_dir(&received).unwrap().count();
+        scp.kill().ok();
+        scp.wait().ok();
+        let text = String::from_utf8(text).unwrap();
+        assert!(code == EXIT_OK || code == EXIT_WARNINGS, "{text}");
+        let json = read_json(&dir.join("report.json"));
+        assert_eq!(
+            stored,
+            json["seg_sop_instance_uids"].as_array().unwrap().len()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -667,7 +1215,7 @@ mod tests {
         let a = Rt2SegArgs {
             rtstruct: rs.into(),
             images: vec![images.into()],
-            output: dir.join("SEG.dcm"),
+            output: Some(dir.join("SEG.dcm")),
             report: Some(dir.join("report.json")),
             ..Default::default()
         };

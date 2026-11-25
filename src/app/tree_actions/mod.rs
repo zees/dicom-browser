@@ -229,6 +229,12 @@ impl DicomBrowserApp {
                 TreeAction::OpenMultiSelection => {
                     self.handle_open_multi_selection();
                 }
+                TreeAction::SelectWithReferences { pi, si, ri, ii } => {
+                    self.handle_select_with_references(Some((pi, si, ri, ii)), ui.ctx());
+                }
+                TreeAction::SelectPickedWithReferences => {
+                    self.handle_select_with_references(None, ui.ctx());
+                }
                 TreeAction::CreateZip { pi, si, ri, ii } => {
                     self.handle_create_zip(pi, si, ri, ii, ui);
                 }

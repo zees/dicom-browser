@@ -55,6 +55,18 @@ pub(crate) struct SegmentDescription {
     /// Required unless the type is `MANUAL`.
     pub algorithm_name: Option<String>,
     pub codes: codes::Codes,
+    /// The instance the segment was made from: the Definition Source
+    /// Sequence (0008,1156), one item.
+    pub definition_source: Option<DefinitionSource>,
+}
+
+/// The source of a segment's definition (PS3.3 Table C.8.20-4).
+pub(crate) struct DefinitionSource {
+    pub sop_class_uid: String,
+    pub sop_instance_uid: String,
+    /// Referenced ROI Number (3006,0084): the ROI Number in the referenced
+    /// instance. Required when that is an RT Structure Set.
+    pub roi_number: Option<i64>,
 }
 
 /// Content Identification of a SEG.
@@ -363,6 +375,7 @@ pub(crate) fn build(
                     algorithm_type: "AUTOMATIC",
                     algorithm_name: Some("dicom-browser phantom".to_owned()),
                     codes: codes::segment(info, header.geometric()),
+                    definition_source: None,
                 },
                 SegmentMask {
                     min: m.min,
@@ -438,6 +451,18 @@ fn segment_item(number: u16, d: &SegmentDescription) -> InMemDicomObject {
         VR::US,
         PrimitiveValue::U16(srgb_to_dicom_lab(d.color).into_iter().collect()),
     );
+    if let Some(source) = &d.definition_source {
+        let mut reference = sop_ref(&source.sop_class_uid, &source.sop_instance_uid);
+        if let Some(roi) = source.roi_number {
+            put(
+                &mut reference,
+                tags::REFERENCED_ROI_NUMBER,
+                VR::IS,
+                text(&roi.to_string()),
+            );
+        }
+        put_seq(&mut item, tags::DEFINITION_SOURCE_SEQUENCE, vec![reference]);
+    }
     item
 }
 
