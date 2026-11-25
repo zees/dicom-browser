@@ -186,6 +186,8 @@ The browser binary also converts an RT Structure Set into a binary DICOM Segment
 dicom_browser rt2seg --rtstruct RS.dcm --images <folder|file>... -o SEG.dcm
                      [--roi NAME]... [--tolerance-mm 1.5] [--codes map.toml]
                      [--series-number N] [--ignore-for] [--split] [--report report.json] [-v]
+                     [--c-store AET@host:port]... [--stow-rs http://host/dicom-web]...
+                     [--calling-aet NAME]
 dicom_browser rt2seg --help
 ```
 
@@ -205,9 +207,10 @@ The SEG is written on the grid of the image series the RTSTRUCT references and j
   modifier = ["7771000", "SCT", "Left"]   # optional
   ```
 
-- **Output:** the SEG is written atomically, with Series Number 900 unless `--series-number` is given. When `-o` names an existing folder, the SEG goes into it as `SEG_<SOP Instance UID>.dcm`. With `--split` every converted ROI becomes its own SEG instance (one segment each). The instances share one new series and are numbered 1, 2, …, and `-o` is a folder (created if missing) that receives `SEG_<nn>_<ROI name>.dcm`. If one file fails to write, the ones already written are removed. The report goes to stderr as text, and with `--report` to a JSON file with stable keys (`status`, `exit_code`, `error`, `outputs`, `seg_sop_instance_uids`, `rois`, …), also when the conversion fails.
-- **Exit codes:** `0` converted, `1` error (nothing written), `2` converted with warnings (dropped contours, skipped ROIs, generic codes, ignored Frame of Reference).
+- **Output:** the SEG is written atomically, with Series Number 900 unless `--series-number` is given. When `-o` names an existing folder, the SEG goes into it as `SEG_<SOP Instance UID>.dcm`. With `--split` every converted ROI becomes its own SEG instance (one segment each). The instances share one new series and are numbered 1, 2, …, and `-o` is a folder (created if missing) that receives `SEG_<nn>_<ROI name>.dcm`. If one file fails to write, the ones already written are removed. The report goes to stderr as text, and with `--report` to a JSON file with stable keys (`status`, `exit_code`, `error`, `outputs`, `sent`, `seg_sop_instance_uids`, `rois`, …), also when the conversion fails.
+- **Sending:** `--c-store AET@host:port` sends the SEG by C-STORE (Calling AE title `DICOM_BROWSER`, or `--calling-aet`), and `--stow-rs <base URL>` POSTs it to `<base URL>/studies`. Both may be repeated and combined with `-o`, and `-o` is then optional. Files are written first; the instances are then sent in order, one destination after the other. A destination that fails an instance gets no further ones. Instances it already stored stay there, because a send cannot be taken back. The JSON's `sent` lists every instance per destination as `stored`, `failed` (with `error`) or `not_sent`. The command uses no saved connection: no TLS client certificate, no JWT. A server warning (a C-STORE warning status, HTTP 202) counts as stored and shows up only in the stderr log.
+- **Exit codes:** `0` converted, `1` error (nothing written or sent), `2` converted with warnings (dropped contours, skipped ROIs, generic codes, ignored Frame of Reference), `3` converted and written, but not every instance was sent.
 
-The command runs independently of a browser window that is already open, and it reads no connection settings or caches. On Windows the release build is a GUI program: in PowerShell, pipe its output (`dicom_browser rt2seg … | Out-Default`) so the shell waits for it and sets `$LASTEXITCODE`.
+The command runs independently of a browser window that is already open, and it reads no connection settings or caches (`--c-store` and `--stow-rs` take the address as given). On Windows the release build is a GUI program: in PowerShell, pipe its output (`dicom_browser rt2seg … | Out-Default`) so the shell waits for it and sets `$LASTEXITCODE`.
 
 > The ROI volume the MPR viewer shows will not exactly equal the SEG's pixel count times the voxel volume. The viewer measures a mesh that interpolates between slices; the SEG follows the per-slice fill.

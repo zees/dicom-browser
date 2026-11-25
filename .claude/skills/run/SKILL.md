@@ -22,8 +22,10 @@ CLI argument forms (see `src/main.rs`):
   window, dispatched before the single-instance guard so a running GUI is not
   affected: `dicom_browser rt2seg --rtstruct RS.dcm --images <dir|file>… -o SEG.dcm
   [--roi NAME]… [--tolerance-mm 1.5] [--codes map.toml] [--series-number N]
-  [--ignore-for] [--split] [--report report.json] [-v]`; `--help` lists them. Exit 0 / 1
-  (error, nothing written) / 2 (converted with warnings). Logs go to stderr, not
+  [--ignore-for] [--split] [--report report.json] [-v]`, plus destinations
+  `--c-store AET@host:port`, `--stow-rs <base url>`, `--calling-aet NAME` (with
+  one of them, `-o` is optional); `--help` lists them. Exit 0 / 1 (error, nothing
+  written or sent) / 2 (converted with warnings) / 3 (not every instance sent). Logs go to stderr, not
   `<config_dir>/logs`. A *release* build is a Windows GUI program: in PowerShell
   pipe it (`… | Out-Default`) so the shell waits and `$LASTEXITCODE` is set.
 

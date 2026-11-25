@@ -302,6 +302,14 @@ adapter, golden SHA-256 test), `app/rtstruct_to_seg/` and `src/cli.rs`. Phase 4
 - **Missing instances:** the SEG grid lists only the instances that are present,
   so Dimension Index Values count present slices.
   `SpacingBetweenSlices` is written only for a uniform stack.
+- **Beyond §4.1 (PoC additions):** `--split` (one instance per ROI, one
+  series) and network destinations `--c-store AET@host:port` /
+  `--stow-rs URL` / `--calling-aet`, combinable with `-o`. They are separate flags,
+  not a URL in `-o`, so a path is never mistaken for an address. Sending goes
+  through `build_backend` + `store_instance_object` with ad-hoc configs (no
+  saved connection, no TLS client certificate, no JWT). Files are written first;
+  a destination stops at its first failed instance, and exit 3 means not every
+  instance was sent.
 
 ## 7. Open points
 

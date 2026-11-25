@@ -1475,9 +1475,21 @@ mod tests {
         let settings = settings();
         let (header, masks) = derived(&out, &recipe, &settings);
         let ct = CtSeries::new(&out.hu, &header, &recipe);
-        let seg = seg::build(&header, &ct, &masks, &out.structures).object;
+        let mut seg = seg::build(&header, &ct, &masks, &out.structures).object;
+        // Software Versions names the build; pin it to the version the
+        // golden was recorded with, so a version bump does not break this.
+        let mut versions: Vec<String> = seg
+            .element(TAG_SOFTWARE_VERSIONS)
+            .unwrap()
+            .to_multi_str()
+            .unwrap()
+            .into_owned();
+        versions[0] = GOLDEN_SOFTWARE_VERSION.to_owned();
+        put(&mut seg, TAG_SOFTWARE_VERSIONS, VR::LO, strs(versions));
         assert_eq!(file_hash(&seg), GOLDEN_SEG_SHA256);
     }
+
+    const GOLDEN_SOFTWARE_VERSION: &str = "dicom-browser 26.11.0";
 
     const GOLDEN_SEG_SHA256: &str =
         "08cfe3e5341d80bca96a53fe345bd9d6cd4e1f2739d9a8656550330e5446a9c3";
