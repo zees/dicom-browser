@@ -82,6 +82,10 @@ OPTIONS:
     --split                  one SEG instance per ROI (all in one new series),
                              named SEG_<nn>_<ROI name>.dcm, instead of one
                              instance with every ROI as a segment
+    --rle                    encode the SEG as RLE Lossless (1.2.840.10008.1.2.5)
+                             instead of uncompressed; the images' column count
+                             must be a multiple of 8. A C-STORE SCP that refuses
+                             it gets the uncompressed SEG instead.
     --report <file.json>     also write the report as JSON
     -v, --verbose            more log output on stderr
     -h, --help               this help
@@ -120,6 +124,7 @@ pub(crate) struct Rt2SegArgs {
     pub series_number: Option<i64>,
     pub ignore_for: bool,
     pub split: bool,
+    pub rle: bool,
     pub report: Option<PathBuf>,
     pub verbose: bool,
 }
@@ -203,6 +208,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
             }
             "--ignore-for" => a.ignore_for = true,
             "--split" => a.split = true,
+            "--rle" => a.rle = true,
             "--report" => a.report = Some(value(flag)?.into()),
             "-v" | "--verbose" => a.verbose = true,
             other => return Err(format!("unknown argument: {other} (see --help)")),
@@ -268,13 +274,22 @@ pub fn main(args: &[String]) -> i32 {
 pub(crate) fn run(a: &Rt2SegArgs, out: &mut dyn std::io::Write) -> i32 {
     let result = convert(a);
     let (code, json) = match &result {
-        Ok((conv, paths)) => {
+        Ok(Converted { conv, rle, paths }) => {
             let _ = write!(out, "{}", conv.report.to_text());
+            let native_bytes: usize = conv.instances.iter().map(|i| pixel_bytes(&i.object)).sum();
+            if let Some(rle) = rle {
+                let rle_bytes: usize = rle.iter().map(pixel_bytes).sum();
+                let _ = writeln!(
+                    out,
+                    "encoding: RLE Lossless, Pixel Data {rle_bytes} bytes ({:.1} % of {native_bytes})",
+                    100.0 * rle_bytes as f64 / native_bytes.max(1) as f64
+                );
+            }
             for path in paths {
                 let _ = writeln!(out, "written: {}", path.display());
             }
             let _ = out.flush();
-            let sent = send(a, conv, out);
+            let sent = send(a, conv, rle.as_deref(), out);
             let code = if sent.iter().any(|s| s.status != SendStatus::Stored) {
                 EXIT_SEND_FAILED
             } else if conv.report.has_warnings() {
@@ -289,6 +304,7 @@ pub(crate) fn run(a: &Rt2SegArgs, out: &mut dyn std::io::Write) -> i32 {
                 let outputs: Vec<String> =
                     paths.iter().map(|p| p.display().to_string()).collect();
                 map.insert("outputs".into(), outputs.into());
+                map.insert("encoding".into(), encoding_name(rle.is_some()).into());
                 map.insert(
                     "sent".into(),
                     serde_json::to_value(&sent).unwrap_or_default(),
@@ -344,54 +360,94 @@ struct Sent {
     sop_instance_uid: String,
     instance_number: usize,
     status: SendStatus,
+    /// The encoding that was stored: `rle` or `native`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encoding: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+}
+
+fn encoding_name(rle: bool) -> &'static str {
+    if rle { "rle" } else { "native" }
+}
+
+/// Bytes of Pixel Data: native, or the sum of the fragments.
+fn pixel_bytes(obj: &dicom_object::DefaultDicomObject) -> usize {
+    let Ok(e) = obj.element(TAG_PIXEL_DATA) else {
+        return 0;
+    };
+    match e.value().fragments() {
+        Some(fragments) => fragments.iter().map(Vec::len).sum(),
+        None => e.to_bytes().map(|b| b.len()).unwrap_or(0),
+    }
 }
 
 /// Send every instance to every `--c-store` and `--stow-rs` destination, in
 /// instance order, one after another. A destination that fails an instance
 /// gets no further ones: whatever made it fail (unreachable, the SOP class
 /// refused, …) would most likely fail them all, each after its own timeout.
-fn send(a: &Rt2SegArgs, conv: &rt2seg::Conversion, out: &mut dyn std::io::Write) -> Vec<Sent> {
+///
+/// With `rle`, those instances are sent. A C-STORE that fails one retries
+/// it once uncompressed: the SCP may not accept RLE for a SEG, and the
+/// association offers only the object's own transfer syntax (dicom-rs
+/// cannot transcode 1-bit RLE). STOW-RS sends what it is given.
+fn send(
+    a: &Rt2SegArgs,
+    conv: &rt2seg::Conversion,
+    rle: Option<&[dicom_object::DefaultDicomObject]>,
+    out: &mut dyn std::io::Write,
+) -> Vec<Sent> {
     use crate::config::{Connection, DicomWebConfig, DimseConfig};
 
-    let mut destinations: Vec<(String, Connection)> = Vec::new();
+    // (label, connection, may fall back to the native encoding)
+    let mut destinations: Vec<(String, Connection, bool)> = Vec::new();
     for addr in &a.c_store {
         let mut cfg = DimseConfig::new(addr.clone());
         if let Some(aet) = &a.calling_aet {
             cfg.calling_ae_title = aet.clone();
         }
-        destinations.push((format!("C-STORE {addr}"), Connection::Dimse(cfg)));
+        destinations.push((format!("C-STORE {addr}"), Connection::Dimse(cfg), true));
     }
     for url in &a.stow_rs {
         destinations.push((
             format!("STOW-RS {url}"),
             Connection::DicomWeb(DicomWebConfig::new(url.clone())),
+            false,
         ));
     }
 
     let mut sent = Vec::new();
-    for (label, connection) in destinations {
+    for (label, connection, fallback) in destinations {
         let backend = crate::backend::build_backend(connection).backend;
         let mut failed = false;
         let mut stored = 0;
-        for inst in &conv.instances {
-            let (status, error) = if failed {
-                (SendStatus::NotSent, None)
+        for (n, inst) in conv.instances.iter().enumerate() {
+            let (status, encoding, error) = if failed {
+                (SendStatus::NotSent, None, None)
             } else {
-                match backend.store_instance_object(&inst.object) {
-                    Ok(()) => {
+                let encoded = rle.map(|r| &r[n]);
+                let mut result = backend
+                    .store_instance_object(encoded.unwrap_or(&inst.object))
+                    .map(|()| encoding_name(encoded.is_some()));
+                if let (Err(e), true, true) = (&result, encoded.is_some(), fallback) {
+                    let _ = writeln!(
+                        out,
+                        "{label}: instance {} as RLE failed ({e}); sending it uncompressed",
+                        inst.number
+                    );
+                    result = backend
+                        .store_instance_object(&inst.object)
+                        .map(|()| encoding_name(false));
+                }
+                match result {
+                    Ok(encoding) => {
                         stored += 1;
-                        (SendStatus::Stored, None)
+                        (SendStatus::Stored, Some(encoding), None)
                     }
                     Err(e) => {
                         failed = true;
-                        let _ = writeln!(
-                            out,
-                            "{label}: instance {} failed: {e}",
-                            inst.number
-                        );
-                        (SendStatus::Failed, Some(e.0))
+                        let _ = writeln!(out, "{label}: instance {} failed: {e}", inst.number);
+                        (SendStatus::Failed, None, Some(e.0))
                     }
                 }
             };
@@ -400,6 +456,7 @@ fn send(a: &Rt2SegArgs, conv: &rt2seg::Conversion, out: &mut dyn std::io::Write)
                 sop_instance_uid: inst.sop_instance_uid.clone(),
                 instance_number: inst.number,
                 status,
+                encoding,
                 error,
             });
         }
@@ -412,8 +469,17 @@ fn send(a: &Rt2SegArgs, conv: &rt2seg::Conversion, out: &mut dyn std::io::Write)
     sent
 }
 
-/// The conversion and the files it was written to, in instance order.
-fn convert(a: &Rt2SegArgs) -> Result<(rt2seg::Conversion, Vec<PathBuf>), String> {
+/// What `convert` produced.
+struct Converted {
+    conv: rt2seg::Conversion,
+    /// With `--rle`: the instances RLE-encoded, in instance order.
+    rle: Option<Vec<dicom_object::DefaultDicomObject>>,
+    /// The files written, in instance order.
+    paths: Vec<PathBuf>,
+}
+
+/// Convert, encode and write the files.
+fn convert(a: &Rt2SegArgs) -> Result<Converted, String> {
     if let Some(output) = &a.output {
         check_output(output, a.split)?;
     }
@@ -463,8 +529,22 @@ fn convert(a: &Rt2SegArgs) -> Result<(rt2seg::Conversion, Vec<PathBuf>), String>
         now: chrono::Local::now().naive_local(),
     };
     let conv = rt2seg::convert(&rtstruct, &grid, ignored + not_dicom, &options)?;
+    let rle = if a.rle {
+        Some(
+            conv.instances
+                .par_iter()
+                .map(|i| rt2seg::rle::encode_seg(&i.object))
+                .collect::<Result<Vec<_>, _>>()?,
+        )
+    } else {
+        None
+    };
     let Some(output) = &a.output else {
-        return Ok((conv, Vec::new()));
+        return Ok(Converted {
+            conv,
+            rle,
+            paths: Vec::new(),
+        });
     };
     let paths: Vec<PathBuf> = if a.split {
         if !output.is_dir() {
@@ -485,14 +565,15 @@ fn convert(a: &Rt2SegArgs) -> Result<(rt2seg::Conversion, Vec<PathBuf>), String>
     };
     // All or nothing: a failed write takes back the files already written.
     for (n, (inst, path)) in conv.instances.iter().zip(&paths).enumerate() {
-        if let Err(e) = write_atomic(&inst.object, path) {
+        let obj = rle.as_ref().map_or(&inst.object, |r| &r[n]);
+        if let Err(e) = write_atomic(obj, path) {
             for p in &paths[..n] {
                 let _ = std::fs::remove_file(p);
             }
             return Err(e);
         }
     }
-    Ok((conv, paths))
+    Ok(Converted { conv, rle, paths })
 }
 
 /// `SEG_<nn>_<ROI name>.dcm`, the name reduced to characters every file
@@ -648,6 +729,7 @@ mod tests {
             "https://host/dicom-web/",
             "--calling-aet",
             "RT2SEG",
+            "--rle",
         ]))
         .unwrap();
         assert_eq!(
@@ -665,6 +747,7 @@ mod tests {
                 series_number: Some(-5),
                 ignore_for: true,
                 split: true,
+                rle: true,
                 report: Some("r.json".into()),
                 verbose: false,
             }))
@@ -956,6 +1039,73 @@ mod tests {
         assert!(json["segments"].as_u64().unwrap() > 1);
         assert_eq!(json["sent"][0]["status"], "failed");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--rle`: the written files are RLE Lossless and STOW-RS gets the
+    /// same; the report says so.
+    #[test]
+    fn rt2seg_writes_and_sends_rle() {
+        use crate::app::rtstruct_to_seg::tests::{coarse_width8, phantom_export_on_disk};
+
+        let dir = std::env::temp_dir().join(format!("dcmb-rt2seg-rle-{}", uuid::Uuid::new_v4()));
+        let (rtstruct, _) = phantom_export_on_disk(&dir, coarse_width8);
+        let report = dir.join("report.json");
+        let out_dir = dir.join("rle");
+        let (url, rx) = stow_server(200);
+        let a = Rt2SegArgs {
+            rtstruct,
+            images: vec![dir.join("CT")],
+            output: Some(out_dir.clone()),
+            stow_rs: vec![url],
+            split: true,
+            rle: true,
+            report: Some(report.clone()),
+            ..Default::default()
+        };
+        let mut text = Vec::new();
+        let code = run(&a, &mut text);
+        let text = String::from_utf8(text).unwrap();
+        assert!(code == EXIT_OK || code == EXIT_WARNINGS, "{text}");
+        assert!(text.contains("encoding: RLE Lossless"), "{text}");
+        let json = read_json(&report);
+        assert_eq!(json["encoding"], "rle");
+        let outputs = json["outputs"].as_array().unwrap();
+        assert!(outputs.len() > 1);
+        for path in outputs {
+            let obj = dicom_object::open_file(path.as_str().unwrap()).unwrap();
+            assert_eq!(
+                obj.meta().transfer_syntax().trim_end_matches('\0'),
+                rt2seg::rle::RLE_LOSSLESS
+            );
+            assert!(obj.element(TAG_PIXEL_DATA).unwrap().value().fragments().is_some());
+        }
+        let sent = json["sent"].as_array().unwrap();
+        assert_eq!(sent.len(), outputs.len());
+        assert!(sent.iter().all(|s| s["encoding"] == "rle"), "{sent:?}");
+        // The POSTed bodies are the RLE files' size, not the native ones'.
+        let posted: usize = rx.try_iter().map(|(_, _, len)| len).sum();
+        let on_disk: u64 = outputs
+            .iter()
+            .map(|p| std::fs::metadata(p.as_str().unwrap()).unwrap().len())
+            .sum();
+        assert!((posted as u64) < on_disk + 4096 * outputs.len() as u64, "{posted} vs {on_disk}");
+
+        // The 45-column coarse export: refused before anything is written.
+        let narrow = dir.join("narrow");
+        let (rtstruct, ct) =
+            crate::app::rtstruct_to_seg::tests::coarse_phantom_export_on_disk(&narrow);
+        let a = Rt2SegArgs {
+            rtstruct,
+            images: vec![ct],
+            output: Some(narrow.join("SEG.dcm")),
+            rle: true,
+            ..Default::default()
+        };
+        let mut text = Vec::new();
+        assert_eq!(run(&a, &mut text), EXIT_ERROR);
+        assert!(String::from_utf8(text).unwrap().contains("multiple of 8"));
+        assert!(!narrow.join("SEG.dcm").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

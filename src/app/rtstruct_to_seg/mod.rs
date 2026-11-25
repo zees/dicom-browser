@@ -12,6 +12,7 @@ pub(crate) mod codes;
 pub(crate) mod grid;
 pub(crate) mod raster;
 pub(crate) mod report;
+pub(crate) mod rle;
 
 use std::collections::{HashMap, HashSet};
 

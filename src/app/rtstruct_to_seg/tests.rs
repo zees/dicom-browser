@@ -82,7 +82,24 @@ pub(crate) fn coarse(_: &PhantomRecipe, a: &phantom::Phantom) -> Grid {
 pub(crate) fn coarse_phantom_export_on_disk(
     dir: &std::path::Path,
 ) -> (std::path::PathBuf, std::path::PathBuf) {
-    let export = phantom_export(&settings(), coarse);
+    phantom_export_on_disk(dir, coarse)
+}
+
+/// [`coarse`], widened to a column count that is a multiple of 8, as
+/// `--rle` needs.
+pub(crate) fn coarse_width8(r: &PhantomRecipe, a: &phantom::Phantom) -> Grid {
+    let mut g = coarse(r, a);
+    g.dims[0] = g.dims[0].div_ceil(8) * 8;
+    g
+}
+
+/// A phantom export on `grid_of` written under `dir`, as
+/// [`coarse_phantom_export_on_disk`].
+pub(crate) fn phantom_export_on_disk(
+    dir: &std::path::Path,
+    grid_of: impl Fn(&PhantomRecipe, &phantom::Phantom) -> Grid,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let export = phantom_export(&settings(), grid_of);
     let ct_dir = dir.join("CT");
     std::fs::create_dir_all(&ct_dir).unwrap();
     for (k, obj) in export.ct.iter().enumerate() {
@@ -251,6 +268,65 @@ fn the_written_seg_reads_back_with_the_reported_voxels() {
         }
         assert_eq!(n, r.pixels, "{}", s.name);
     }
+}
+
+/// A segment as the viewer reads it: name, mask dims and occupancy.
+type VoxelMask = (String, (usize, usize, usize), Vec<bool>);
+
+/// Per segment, as the viewer reads it back from `obj` through a file.
+fn voxel_masks(obj: &DefaultDicomObject) -> Vec<VoxelMask> {
+    use crate::model::structures::{StructureGeometry, StructureSource};
+    let parsed = crate::app::seg_worker::parse_seg_instance(&reread(obj)).unwrap();
+    crate::app::seg_worker::materialize_segments(parsed.segments, [0.0; 3], &StructureSource::default())
+        .into_iter()
+        .map(|s| {
+            let StructureGeometry::VoxelMask(m) = &s.geometry else {
+                panic!("voxel mask expected")
+            };
+            let (nz, ny, nx) = m.dims;
+            let mut bits = Vec::new();
+            for z in 0..nz {
+                for y in 0..ny {
+                    for x in 0..nx {
+                        bits.push(m.at(z, y, x));
+                    }
+                }
+            }
+            (s.name.clone(), m.dims, bits)
+        })
+        .collect()
+}
+
+/// `--rle`: the RLE Lossless SEG reads back to the same masks as the
+/// native one, one fragment per frame; Columns not a multiple of 8 is
+/// refused.
+#[test]
+fn the_rle_seg_reads_back_like_the_native_one() {
+    for split in [false, true] {
+        let o = Options {
+            split,
+            ..Default::default()
+        };
+        let conv = convert(&sample(), &grid(), 0, &o).unwrap();
+        for inst in &conv.instances {
+            let rle = rle::encode_seg(&inst.object).unwrap();
+            assert_eq!(rle.meta().transfer_syntax().trim_end_matches('\0'), rle::RLE_LOSSLESS);
+            let back = reread(&rle);
+            let pixel = back.element(TAG_PIXEL_DATA).unwrap();
+            assert_eq!(
+                pixel.value().fragments().unwrap().len() as u32,
+                back.element(TAG_NUMBER_OF_FRAMES).unwrap().to_int::<u32>().unwrap()
+            );
+            assert_eq!(pixel.value().offset_table().unwrap().len(), pixel.value().fragments().unwrap().len());
+            let native = voxel_masks(&inst.object);
+            assert!(native.iter().any(|(_, _, bits)| bits.contains(&true)));
+            assert_eq!(voxel_masks(&rle), native);
+        }
+    }
+    let six = ImageGrid::from_headers(&axial_stack(3, 2.0, 6)).unwrap();
+    let conv = convert(&sample(), &six, 0, &Options::default()).unwrap();
+    let err = rle::encode_seg(&conv.instances[0].object).err().unwrap();
+    assert!(err.contains("multiple of 8"), "{err}");
 }
 
 // ── A hand-made structure set on an axial stack ─────────────────────────────

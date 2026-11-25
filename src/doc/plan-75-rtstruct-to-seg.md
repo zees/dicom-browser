@@ -316,6 +316,16 @@ adapter, golden SHA-256 test), `app/rtstruct_to_seg/` and `src/cli.rs`. Phase 4
   for an RTSTRUCT source. That is why an ROI without an ROI Number gets no item.
   `SegmentDescription::definition_source` is `None` for the phantom, so its
   golden SEG is unchanged.
+- **`--rle` (opt-in):** `rtstruct_to_seg/rle.rs` re-encodes the native SEG.
+  It writes one single-segment RLE fragment per frame, PackBits per row
+  (Annex G), and a Basic Offset Table. dicom-rs has no RLE encoder and decodes
+  only 8/16-bit. Columns must be a multiple of 8, because a bit-packed row is
+  whole bytes only then and the standard doesn't say how to split rows
+  otherwise. The conversion itself stays native. A C-STORE that fails an RLE
+  instance resends it uncompressed, since the association offers only the
+  object's own transfer syntax. Measured on a 894-frame CT set: Pixel Data at
+  5.1 %, files 30.7 MB → 2.9 MB. The result is checked through the app's own
+  SEG decoder only; no independent reader has checked it yet.
 
 ## 7. Open points
 
