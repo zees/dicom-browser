@@ -77,4 +77,13 @@ pub trait ReferenceQueryable: Send + Sync {
         &self,
         sop_uid: &str,
     ) -> Result<Option<(String, String)>, crate::backend::BackendError>;
+
+    /// The transitive closure of the outgoing references from `seeds` under
+    /// the active root, every member looked up in the index and limited to
+    /// the first seed's patient (plan-78 §3).
+    fn outgoing_closure(
+        &self,
+        seeds: &[String],
+        opts: &crate::backend::reference_closure::ClosureOptions,
+    ) -> Result<crate::backend::reference_closure::ResolvedClosure, crate::backend::BackendError>;
 }

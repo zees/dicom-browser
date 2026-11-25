@@ -503,6 +503,11 @@ impl DicomBrowserApp {
                 TaskResult::DeleteSetReady { delete_id, result } => {
                     self.on_delete_set_ready(delete_id, result)
                 }
+                TaskResult::ReferenceClosureReady {
+                    tab,
+                    complete_image_series,
+                    result,
+                } => self.on_reference_closure_ready(tab, complete_image_series, result),
                 TaskResult::DeleteDone {
                     browser_id,
                     deleted,

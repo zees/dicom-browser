@@ -282,6 +282,33 @@ Datasets by alias from `.claude/skills/find-test-data/datasets.local.md`.
    tab reappears.
 9. *Delete tree* on the same dose behaves exactly as before.
 
+## Implementation notes (Phase 1 + Phase 2 multi-pick)
+
+Done: §3.1–§3.3, §4.1 (instance entry **and** the multi-pick entry from
+Phase 2), §4.2–§4.4. Not done: series/study rows (Phase 2), Phase 3.
+
+Deviations from the sketch above:
+
+- **Trait surface.** `ReferenceQueryable` gained only `outgoing_closure`,
+  returning a `ResolvedClosure` (`members: Vec<(IndexedInstance,
+  MemberReason)>`, `missing`, `other_patient`, `series_sizes`) instead of a
+  tuple. `indexed_instance` / `series_members` are private memoized helpers
+  (`ClosureIndex` in `filesystem/references.rs`) over **one** DB connection
+  for the whole walk — opening a connection per lookup would dominate.
+- `MemberReason::SeriesCompletion { of }` names the image whose series was
+  completed, not the series UID; `series_of_image` returns plain member UIDs.
+- Hydration and the other-patient filter are a pure function,
+  `reference_closure::resolve_closure`, so they are unit-tested too.
+- `DeleteTarget` is still built from `InstanceRecord` (`delete_impl.rs`);
+  only the walk is shared.
+- The image predicate is `backend::is_image_storage` in `modality.rs`
+  (SOP class based; anything outside `1.2.840.10008.5.1.4.1.1.*` is not an
+  image, so completion never over-collects on an unknown class).
+- A stale result after a quick double toggle of *Complete image series* is
+  dropped: `ReferenceClosureReady` carries the setting it was collected with.
+- "Complete" series (sent as `SeriesInstances::All`) = the closure holds as
+  many instances of it as the index has under the active root.
+
 ## 7. Open questions
 
 - **O1** Phase 3 at all? For DIMSE it costs one C-GET/C-MOVE of every

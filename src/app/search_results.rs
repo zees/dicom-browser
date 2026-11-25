@@ -7,8 +7,9 @@
 //! reload or collapse of the main tree cannot change it. Search has already
 //! loaded every series in its scope, so nothing is left to query.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use crate::backend::reference_closure::{IndexedInstance, MemberReason, ResolvedClosure};
 use crate::backend::{LoadState, Patient};
 use crate::ui::scope_tree::{RowNote, ScopeTree};
 use crate::ui::tree_view::{MarkKey, MatchReason, SearchMarks};
@@ -177,6 +178,196 @@ pub(super) fn picked_tree(
         |_| None,
     );
     tree
+}
+
+/// A reference closure (plan-78 §4.3) as a selection tree, with the
+/// warnings the tab shows above it.
+pub(super) struct ReferenceTree {
+    pub tree: ScopeTree,
+    pub warnings: Vec<RowNote>,
+    pub instances: usize,
+    pub series: usize,
+}
+
+/// Every member of `closure` seeded and checked, studies in date order. A
+/// series holding every instance the index has of it is marked listed, so
+/// it is sent as a whole series; anything else is sent instance by
+/// instance. Each instance's note says why it is there.
+pub(super) fn reference_tree(
+    closure: &ResolvedClosure,
+    fallback_patient: (&str, &str),
+    salt: &'static str,
+) -> ReferenceTree {
+    let (patient_name, patient_id) = closure
+        .members
+        .first()
+        .map(|(i, _)| (i.patient_name.as_str(), i.patient_id.as_str()))
+        .unwrap_or(fallback_patient);
+    let mut tree =
+        ScopeTree::new(patient_name.to_owned(), patient_id.to_owned(), salt).query_only();
+
+    let by_sop: HashMap<&str, &IndexedInstance> = closure
+        .members
+        .iter()
+        .map(|(i, _)| (i.sop_instance_uid.as_str(), i))
+        .collect();
+    let short = |sop: &str| -> String {
+        match by_sop.get(sop) {
+            Some(i) => instance_label(i),
+            None => sop.to_owned(),
+        }
+    };
+
+    // Studies in date order (stable, so ties keep closure order).
+    let mut studies: Vec<&IndexedInstance> = Vec::new();
+    for (inst, _) in &closure.members {
+        if !studies
+            .iter()
+            .any(|s| s.study_instance_uid == inst.study_instance_uid)
+        {
+            studies.push(inst);
+        }
+    }
+    studies.sort_by(|a, b| a.study_date.cmp(&b.study_date));
+    for st in &studies {
+        tree.seed_study(
+            st.study_instance_uid.clone(),
+            st.study_date.clone(),
+            st.study_description.clone(),
+            false,
+            true,
+        );
+    }
+
+    let mut per_series: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for (inst, _) in &closure.members {
+        *per_series
+            .entry((&inst.study_instance_uid, &inst.series_instance_uid))
+            .or_default() += 1;
+    }
+    let is_complete = |study: &str, series: &str| {
+        let have = per_series.get(&(study, series)).copied().unwrap_or(0);
+        closure
+            .series_sizes
+            .get(series)
+            .is_some_and(|&n| n > 0 && have >= n)
+    };
+
+    for (inst, reason) in &closure.members {
+        let (study, series) = (&inst.study_instance_uid, &inst.series_instance_uid);
+        let complete = is_complete(study, series);
+        tree.seed_series(
+            study,
+            series.clone(),
+            inst.modality.clone(),
+            inst.series_description.clone(),
+            false,
+            // Open a partial series so it is plain which instances it holds.
+            !complete,
+        );
+        if complete {
+            tree.mark_series_listed(study, series);
+        }
+        tree.seed_instance(
+            study,
+            series,
+            inst.sop_instance_uid.clone(),
+            inst.sop_class_uid.clone(),
+            inst.instance_number.clone(),
+        );
+        let note = match reason {
+            MemberReason::Seed => RowNote {
+                text: "selected".to_owned(),
+                hover: "You picked this instance.".to_owned(),
+            },
+            MemberReason::Referenced { by, via } => RowNote {
+                text: format!("referenced by {} via {via}", short(by)),
+                hover: format!("Referenced by {by}\nthrough {via}"),
+            },
+            MemberReason::SeriesCompletion { of } => RowNote {
+                text: "completes series".to_owned(),
+                hover: format!(
+                    "Same series as the referenced image {}\n(Complete image series is on)",
+                    short(of)
+                ),
+            },
+        };
+        tree.set_instance_note(study, series, &inst.sop_instance_uid, note);
+    }
+
+    let mut warnings = Vec::new();
+    if !closure.missing.is_empty() {
+        let n = closure.missing.len();
+        let lines: Vec<String> = closure
+            .missing
+            .iter()
+            .map(|e| format!("{} — {} from {}", e.to, e.via, short(&e.from)))
+            .collect();
+        warnings.push(RowNote {
+            text: format!(
+                "{n} reference{} not available locally",
+                if n == 1 { "" } else { "s" }
+            ),
+            hover: lines.join("\n"),
+        });
+    }
+    if !closure.other_patient.is_empty() {
+        let n = closure.other_patient.len();
+        let lines: Vec<String> = closure
+            .other_patient
+            .iter()
+            .map(|i| {
+                format!(
+                    "{} {} (patient {})",
+                    instance_label(i),
+                    i.sop_instance_uid,
+                    i.patient_id
+                )
+            })
+            .collect();
+        warnings.push(RowNote {
+            text: format!(
+                "{n} instance{} of another patient left out",
+                if n == 1 { "" } else { "s" }
+            ),
+            hover: lines.join("\n"),
+        });
+    }
+    if !warnings.is_empty() {
+        tree.set_patient_note(RowNote {
+            text: warnings
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" · "),
+            hover: warnings
+                .iter()
+                .map(|w| w.hover.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        });
+    }
+
+    ReferenceTree {
+        tree,
+        warnings,
+        instances: closure.members.len(),
+        series: per_series.len(),
+    }
+}
+
+/// "RTPLAN #1", or the modality alone when the instance has no number.
+pub(super) fn instance_label(i: &IndexedInstance) -> String {
+    let modality = if i.modality.is_empty() {
+        "instance"
+    } else {
+        i.modality.as_str()
+    };
+    if i.instance_number.trim().is_empty() {
+        modality.to_owned()
+    } else {
+        format!("{modality} #{}", i.instance_number.trim())
+    }
 }
 
 /// Seed `studies` of `patient` and their `shown` series into `tree`, with
@@ -525,6 +716,83 @@ mod tests {
             panic!("expected a series list");
         };
         assert!(matches!(series[0].instances, SeriesInstances::All { .. }));
+    }
+
+    fn indexed(sop: &str, series: &str, modality: &str, n: &str) -> IndexedInstance {
+        IndexedInstance {
+            patient_id: "P1".into(),
+            patient_name: "Doe^J".into(),
+            study_instance_uid: "ST".into(),
+            series_instance_uid: series.into(),
+            modality: modality.into(),
+            sop_instance_uid: sop.into(),
+            instance_number: n.into(),
+            ..Default::default()
+        }
+    }
+
+    /// dose (1 of a 2-dose series) → plan → struct → the whole 2-slice CT,
+    /// and one plan reference that is not local.
+    fn rt_closure() -> ResolvedClosure {
+        use crate::backend::reference_closure::ClosureEdge;
+        let referenced = |by: &str| MemberReason::Referenced {
+            by: by.into(),
+            via: "ReferencedRTPlanSequence".into(),
+        };
+        ResolvedClosure {
+            members: vec![
+                (indexed("dose", "D", "RTDOSE", "1"), MemberReason::Seed),
+                (indexed("plan", "P", "RTPLAN", "1"), referenced("dose")),
+                (indexed("struct", "S", "RTSTRUCT", "1"), referenced("plan")),
+                (indexed("ct1", "CT", "CT", "1"), referenced("struct")),
+                (
+                    indexed("ct2", "CT", "CT", "2"),
+                    MemberReason::SeriesCompletion { of: "ct1".into() },
+                ),
+            ],
+            missing: vec![ClosureEdge {
+                from: "dose".into(),
+                to: "ghost".into(),
+                via: "ReferencedRTPlanSequence".into(),
+                available: false,
+            }],
+            other_patient: Vec::new(),
+            series_sizes: [("D", 2), ("P", 1), ("S", 1), ("CT", 2)]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn reference_tree_checks_every_member_and_sends_complete_series_whole() {
+        let rt = reference_tree(&rt_closure(), ("", ""), "test");
+        assert_eq!(rt.instances, 5);
+        assert_eq!(rt.series, 4);
+        assert_eq!(rt.tree.selection_counts().0, 5);
+        assert_eq!(rt.tree.patient_id(), "P1");
+
+        let spec = spec(&rt.tree);
+        let StudySeries::Only(series) = &spec.studies[0].series else {
+            panic!("a closure is never the whole study");
+        };
+        let find = |uid: &str| series.iter().find(|s| s.series_uid == uid).unwrap();
+        assert!(matches!(find("CT").instances, SeriesInstances::All { .. }));
+        assert!(matches!(find("P").instances, SeriesInstances::All { .. }));
+        let SeriesInstances::Only(doses) = &find("D").instances else {
+            panic!("one dose of two is a partial series");
+        };
+        let sops: Vec<&str> = doses.iter().map(|i| i.sop_uid.as_str()).collect();
+        assert_eq!(sops, ["dose"]);
+    }
+
+    #[test]
+    fn reference_tree_reports_missing_references() {
+        let rt = reference_tree(&rt_closure(), ("", ""), "test");
+        assert_eq!(rt.warnings.len(), 1);
+        assert_eq!(rt.warnings[0].text, "1 reference not available locally");
+        assert!(rt.warnings[0].hover.contains("ghost"));
+        assert!(rt.warnings[0].hover.contains("RTDOSE #1"));
     }
 
     #[test]

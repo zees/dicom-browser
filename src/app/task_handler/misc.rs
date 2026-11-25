@@ -112,6 +112,60 @@ impl DicomBrowserApp {
         }
     }
 
+    /// *Select with references…*: fill selection tab `tab` with the collected
+    /// closure (plan-78 §4.2). A closed tab, or a result for a setting the
+    /// user has toggled away from since, is dropped.
+    pub(super) fn on_reference_closure_ready(
+        &mut self,
+        tab: TabId,
+        complete_image_series: bool,
+        result: Result<crate::backend::reference_closure::ResolvedClosure, String>,
+    ) {
+        use super::super::search_results::reference_tree;
+        use crate::ui::selection_tab::SCOPE_TREE_SALT;
+
+        let Some(tab) = tab_mut(&mut self.instance_tabs, tab) else {
+            return;
+        };
+        let TabContent::Selection { viewer, .. } = &mut tab.content else {
+            return;
+        };
+        let Some(refs) = viewer.reference_selection() else {
+            return;
+        };
+        if refs.complete_image_series != complete_image_series {
+            log::debug!("[APP] select with references: stale result dropped");
+            return;
+        }
+        let seed_label = refs.seed_label.clone();
+        match result {
+            Ok(closure) => {
+                let patient = (
+                    viewer.tree().patient_name().to_owned(),
+                    viewer.tree().patient_id().to_owned(),
+                );
+                let rt = reference_tree(&closure, (&patient.0, &patient.1), SCOPE_TREE_SALT);
+                let context_label = format!(
+                    "{seed_label} and {} references ({} instance{} in {} series)",
+                    if refs.seeds.len() == 1 {
+                        "its"
+                    } else {
+                        "their"
+                    },
+                    rt.instances,
+                    if rt.instances == 1 { "" } else { "s" },
+                    rt.series
+                );
+                self.status = format!("Select with references: {context_label}");
+                viewer.set_reference_tree(rt.tree, context_label, rt.warnings);
+            }
+            Err(e) => {
+                self.status = format!("Select with references failed: {e}");
+                viewer.set_reference_error(e);
+            }
+        }
+    }
+
     pub(super) fn on_delete_done(&mut self, browser_id: u64, deleted: usize, failed: usize) {
         self.status = if failed == 0 {
             format!("Deleted {deleted} instance(s).")

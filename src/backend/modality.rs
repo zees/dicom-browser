@@ -69,6 +69,32 @@ pub fn modality_from_sop_class_uid(sop_class_uid: &str) -> &'static str {
     }
 }
 
+/// Whether `sop_class_uid` is an *image* storage class, for which a reference
+/// closure completes the whole series (plan-78 §2). Everything that is not a
+/// composite storage class, and the non-image families among them — RT objects
+/// other than RT Image, SR/KO, registrations, segmentations and other
+/// derived-object classes, raw data, encapsulated documents, presentation
+/// states, waveforms, parametric maps — are instance-granular.
+///
+/// An empty or unrecognised UID outside the storage tree is `false`: completion
+/// over-collects, so it is only applied where the class says it is an image.
+pub fn is_image_storage(sop_class_uid: &str) -> bool {
+    const STORAGE: &str = "1.2.840.10008.5.1.4.1.1.";
+    let Some(rest) = sop_class_uid.trim().strip_prefix(STORAGE) else {
+        return false;
+    };
+    let family = rest.split('.').next().unwrap_or("");
+    match family {
+        // RT: only RT Image (481.1) is an image.
+        "481" => rest == "481.1",
+        // Waveforms, presentation states, parametric map, raw data /
+        // registrations / SEG / fiducials / surface seg / …, RWV mapping,
+        // surface scans, SR / KO, encapsulated documents, procedure protocols.
+        "9" | "11" | "30" | "66" | "67" | "68" | "88" | "104" | "200" => false,
+        _ => true,
+    }
+}
+
 /// Returns true for modalities that produce spatial image data
 /// (i.e. where ImagePositionPatient / Rows / Columns are meaningful).
 pub fn is_image_modality(modality: &str) -> bool {
@@ -265,6 +291,41 @@ mod tests {
     fn non_viewable_modalities_have_no_viewer() {
         for m in ["SR", "sr", "PR", "AU", "DOC", "ECG", "RT", "RTRECORD"] {
             assert_eq!(series_viewer(m), None, "{m}");
+        }
+    }
+
+    #[test]
+    fn image_storage_classes() {
+        for uid in [
+            "1.2.840.10008.5.1.4.1.1.2",      // CT
+            "1.2.840.10008.5.1.4.1.1.4",      // MR
+            "1.2.840.10008.5.1.4.1.1.128",    // PET
+            "1.2.840.10008.5.1.4.1.1.481.1",  // RT Image
+            "1.2.840.10008.5.1.4.1.1.7",      // SC
+            "1.2.840.10008.5.1.4.1.1.2.1",    // Enhanced CT
+            " 1.2.840.10008.5.1.4.1.1.12.1 ", // XA, padded
+        ] {
+            assert!(is_image_storage(uid), "{uid}");
+        }
+        for uid in [
+            "",
+            "1.2.840.10008.5.1.4.1.1.481.2",  // RT Dose
+            "1.2.840.10008.5.1.4.1.1.481.3",  // RT Struct
+            "1.2.840.10008.5.1.4.1.1.481.5",  // RT Plan
+            "1.2.840.10008.5.1.4.1.1.481.10", // RT Physician Intent
+            "1.2.840.10008.5.1.4.1.1.66",     // Raw Data
+            "1.2.840.10008.5.1.4.1.1.66.1",   // REG
+            "1.2.840.10008.5.1.4.1.1.66.3",   // Deformable REG
+            "1.2.840.10008.5.1.4.1.1.66.4",   // SEG
+            "1.2.840.10008.5.1.4.1.1.88.59",  // KO
+            "1.2.840.10008.5.1.4.1.1.88.22",  // Enhanced SR
+            "1.2.840.10008.5.1.4.1.1.104.1",  // Encapsulated PDF
+            "1.2.840.10008.5.1.4.1.1.104.2",  // Encapsulated CDA
+            "1.2.840.10008.5.1.4.1.1.30",     // Parametric Map
+            "1.2.840.10008.5.1.4.1.1.11.1",   // GSPS
+            "1.2.840.10008.5.1.4.38.1",       // Hanging Protocol
+        ] {
+            assert!(!is_image_storage(uid), "{uid}");
         }
     }
 

@@ -673,6 +673,15 @@ pub(super) enum TaskResult {
         /// The enumerated set, or the error to show in place of the tree.
         result: Result<Vec<DeleteTarget>, String>,
     },
+    /// *Select with references…* (plan-78): the outgoing-reference closure
+    /// for a selection tab has been collected from the index.
+    ReferenceClosureReady {
+        tab: TabId,
+        /// The setting it was collected with; a result for a setting the
+        /// user has since toggled away from is dropped.
+        complete_image_series: bool,
+        result: Result<crate::backend::reference_closure::ResolvedClosure, String>,
+    },
     /// A delete operation finished; the originating browser tab should be
     /// refreshed.
     DeleteDone {
