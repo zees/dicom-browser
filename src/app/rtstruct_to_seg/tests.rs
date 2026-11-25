@@ -137,6 +137,28 @@ fn labels(seg: &InMemDicomObject) -> Vec<String> {
         .collect()
 }
 
+/// Per segment, its Definition Source Sequence item: (Referenced SOP Class
+/// UID, Referenced SOP Instance UID, Referenced ROI Number).
+fn definition_sources(seg: &InMemDicomObject) -> Vec<(String, String, String)> {
+    let s = |o: &InMemDicomObject, tag: Tag| o.element(tag).unwrap().to_str().unwrap().trim().to_owned();
+    seg.element(TAG_SEGMENT_SEQ)
+        .unwrap()
+        .items()
+        .unwrap()
+        .iter()
+        .map(|segment| {
+            let items = segment.element(Tag(0x0008, 0x1156)).unwrap().items().unwrap();
+            assert_eq!(items.len(), 1, "only a single item is permitted");
+            let r = &items[0];
+            (
+                s(r, Tag(0x0008, 0x1150)),
+                s(r, Tag(0x0008, 0x1155)),
+                s(r, Tag(0x3006, 0x0084)),
+            )
+        })
+        .collect()
+}
+
 fn pixel_bytes(seg: &InMemDicomObject) -> Vec<u8> {
     seg.element(TAG_PIXEL_DATA).unwrap().to_bytes().unwrap().into_owned()
 }
@@ -365,6 +387,36 @@ fn markers_and_empty_rois_are_skipped_and_the_rest_converts() {
     let json: serde_json::Value = serde_json::from_str(&serde_json::to_string(r).unwrap()).unwrap();
     assert_eq!(json["rois"][0]["status"], "converted");
     assert_eq!(json["rois"][4]["code_source"], "fallback");
+}
+
+/// Every segment names its source ROI in a Definition Source Sequence
+/// (PS3.3 Table C.8.20-4): the RTSTRUCT's SOP Class and Instance UID and
+/// the ROI Number, in the combined and in the split SEG, also through a file.
+#[test]
+fn each_segment_references_its_source_roi() {
+    let rs = |n: &str| {
+        (
+            RT_STRUCTURE_SET_STORAGE.to_owned(),
+            "1.2.3.77".to_owned(),
+            n.to_owned(),
+        )
+    };
+    let one = convert(&sample(), &grid(), 0, &Options::default()).unwrap();
+    assert_eq!(
+        definition_sources(&reread(&one.instances[0].object)),
+        [rs("1"), rs("5")]
+    );
+    let split = Options {
+        split: true,
+        ..Default::default()
+    };
+    let conv = convert(&sample(), &grid(), 0, &split).unwrap();
+    let each: Vec<_> = conv
+        .instances
+        .iter()
+        .map(|i| definition_sources(&i.object))
+        .collect();
+    assert_eq!(each, [vec![rs("1")], vec![rs("5")]]);
 }
 
 #[test]

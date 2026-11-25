@@ -14,6 +14,7 @@ use super::{
 const TAG_IMAGE_TYPE: Tag = Tag(0x0008, 0x0008);
 const TAG_REFERENCED_SERIES_SEQ: Tag = Tag(0x0008, 0x1115);
 const TAG_REFERENCED_INSTANCE_SEQ: Tag = Tag(0x0008, 0x114A);
+const TAG_DEFINITION_SOURCE_SEQ: Tag = Tag(0x0008, 0x1156);
 const TAG_SOURCE_IMAGE_SEQ: Tag = Tag(0x0008, 0x2112);
 const TAG_DERIVATION_IMAGE_SEQ: Tag = Tag(0x0008, 0x9124);
 const TAG_DERIVATION_CODE_SEQ: Tag = Tag(0x0008, 0x9215);
@@ -47,6 +48,7 @@ const TAG_LOSSY_IMAGE_COMPRESSION: Tag = Tag(0x0028, 0x2110);
 const TAG_PIXEL_MEASURES_SEQ: Tag = Tag(0x0028, 0x9110);
 const TAG_PURPOSE_OF_REFERENCE_CODE_SEQ: Tag = Tag(0x0040, 0xA170);
 const TAG_SEGMENTATION_TYPE: Tag = Tag(0x0062, 0x0001);
+const TAG_REFERENCED_ROI_NUMBER: Tag = Tag(0x3006, 0x0084);
 const TAG_SEGMENT_SEQ: Tag = Tag(0x0062, 0x0002);
 const TAG_SEGMENTED_PROPERTY_CATEGORY_CODE_SEQ: Tag = Tag(0x0062, 0x0003);
 const TAG_SEGMENT_NUMBER: Tag = Tag(0x0062, 0x0004);
@@ -107,6 +109,18 @@ pub(crate) struct SegmentDescription {
     /// Required unless the type is `MANUAL`.
     pub algorithm_name: Option<String>,
     pub codes: codes::Codes,
+    /// The instance the segment was made from: the Definition Source
+    /// Sequence (0008,1156), one item.
+    pub definition_source: Option<DefinitionSource>,
+}
+
+/// The source of a segment's definition (PS3.3 Table C.8.20-4).
+pub(crate) struct DefinitionSource {
+    pub sop_class_uid: String,
+    pub sop_instance_uid: String,
+    /// Referenced ROI Number (3006,0084): the ROI Number in the referenced
+    /// instance. Required when that is an RT Structure Set.
+    pub roi_number: Option<i64>,
 }
 
 /// Content Identification of a SEG.
@@ -397,6 +411,7 @@ pub(crate) fn build(
                     algorithm_type: "AUTOMATIC",
                     algorithm_name: Some("dicom-browser phantom".to_owned()),
                     codes: codes::segment(info, header.geometric()),
+                    definition_source: None,
                 },
                 SegmentMask {
                     min: m.min,
@@ -472,6 +487,18 @@ fn segment_item(number: u16, d: &SegmentDescription) -> InMemDicomObject {
         VR::US,
         PrimitiveValue::U16(srgb_to_dicom_lab(d.color).into_iter().collect()),
     );
+    if let Some(source) = &d.definition_source {
+        let mut reference = sop_ref(&source.sop_class_uid, &source.sop_instance_uid);
+        if let Some(roi) = source.roi_number {
+            put(
+                &mut reference,
+                TAG_REFERENCED_ROI_NUMBER,
+                VR::IS,
+                text(&roi.to_string()),
+            );
+        }
+        put_seq(&mut item, TAG_DEFINITION_SOURCE_SEQ, vec![reference]);
+    }
     item
 }
 

@@ -310,6 +310,12 @@ adapter, golden SHA-256 test), `app/rtstruct_to_seg/` and `src/cli.rs`. Phase 4
   saved connection, no TLS client certificate, no JWT). Files are written first;
   a destination stops at its first failed instance, and exit 3 means not every
   instance was sent.
+- **Definition Source Sequence (0008,1156)** in every segment item (Segment
+  Description Macro, Table C.8.20-4): one item with the RTSTRUCT's Referenced
+  SOP Class/Instance UID and Referenced ROI Number (3006,0084), which is required
+  for an RTSTRUCT source. That is why an ROI without an ROI Number gets no item.
+  `SegmentDescription::definition_source` is `None` for the phantom, so its
+  golden SEG is unchanged.
 
 ## 7. Open points
 

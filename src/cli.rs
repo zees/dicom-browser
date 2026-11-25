@@ -23,7 +23,9 @@ use serde::Serialize;
 
 use crate::app::rtstruct_to_seg::codes::CodeMap;
 use crate::app::rtstruct_to_seg::grid::{ImageGrid, ImageHeader};
-use crate::app::rtstruct_to_seg::{self as rt2seg, DEFAULT_SERIES_NUMBER, Options};
+use crate::app::rtstruct_to_seg::{
+    self as rt2seg, DEFAULT_SERIES_NUMBER, Options, RT_STRUCTURE_SET_STORAGE,
+};
 use crate::dicomhelper::open::{open_lenient, open_lenient_until};
 use crate::dicomhelper::write::write_atomic;
 
@@ -35,7 +37,6 @@ pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_WARNINGS: i32 = 2;
 pub const EXIT_SEND_FAILED: i32 = 3;
 
-const RT_STRUCTURE_SET_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.3";
 const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
 const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
 

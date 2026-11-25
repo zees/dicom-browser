@@ -191,7 +191,7 @@ dicom_browser rt2seg --rtstruct RS.dcm --images <folder|file>... -o SEG.dcm
 dicom_browser rt2seg --help
 ```
 
-The SEG is written on the grid of the image series the RTSTRUCT references and joins the same study. It has one segment per converted ROI and one frame per segment and image slice.
+The SEG is written on the grid of the image series the RTSTRUCT references and joins the same study. It has one segment per converted ROI and one frame per segment and image slice. Each segment points back to its ROI through a Definition Source Sequence (0008,1156): the RTSTRUCT's SOP Class and Instance UID and the ROI's number as Referenced ROI Number (3006,0084).
 
 - **Images:** `--images` takes folders (searched recursively) and files. Only images of the referenced series are used; the others are counted as ignored. Only the headers are read.
 - **What converts:** ROIs with closed contours (`CLOSED_PLANAR`, `CLOSEDPLANAR_XOR`). All closed contours of an ROI on one slice are combined even-odd, so a ring's hole stays empty. `POINT` and open contours, and ROIs without a closed contour (markers, isocentres), are skipped and listed in the report. `--roi` (name, case-insensitive, or number; repeatable) converts only the ROIs it names.
