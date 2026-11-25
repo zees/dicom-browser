@@ -150,7 +150,7 @@ only inside the accessors.
 ### Phase 4 — DICOM reading in one place (M, then incremental) — F5, F6
 
 **Done.** Landed as one commit per step and migration group, not one PR
-each. Notes in §7; the manual check in §5 is still to be run.
+each. Manual check (§5) passed. Notes in §7.
 
 1. New `dicomhelper::read`: `prim_str`, `sequence_items`, `int_at`, `float_at`,
    `floats_at`, `str_at`. Before writing it, diff the 17 `prim_str` bodies. If
