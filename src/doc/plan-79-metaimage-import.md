@@ -72,7 +72,7 @@ a byte offset to skip.
 | `ElementSpacing` (`ElementSize`) | `dx dy dz` mm | reject: spacing is what MPR exists for |
 | `Offset` (`Position`, `Origin`) | IPP of voxel (0,0,0), LPS mm | `0 0 0`, warn |
 | `TransformMatrix` (`Rotation`, `Orientation`) | direction cosines → `iop` + slice normal (§3.1) | identity, warn |
-| `ElementType` | `MET_UCHAR/CHAR/USHORT/SHORT/UINT/INT/FLOAT/DOUBLE`; `ULONG/LONG` are read as 64-bit | reject anything else |
+| `ElementType` | `MET_UCHAR/CHAR/USHORT/SHORT/UINT/INT/FLOAT/DOUBLE`, `MET_LONG/ULONG` (4 bytes, per MetaIO's `MET_ValueTypeSize`), `MET_LONG_LONG/ULONG_LONG` (8 bytes) | reject anything else |
 | `ElementNumberOfChannels` | must be 1 | reject (§7 O4) |
 | `BinaryDataByteOrderMSB` (`ElementByteOrderMSB`) | byte order | little-endian |
 | `CompressedData` / `CompressedDataSize` | zlib stream (`flate2::read::ZlibDecoder`) | uncompressed |
@@ -102,13 +102,15 @@ directions of the i, j and k axes.
 
 **Risk: `TransformMatrix` element order.** MetaIO's storage order relative to
 ITK's direction matrix is a well-known source of transposition errors, and
-axis-aligned data hides the mistake completely. The plan assumes the nine values
-are the i direction, then j, then k (so `values[0..3]` is the i-axis direction). This has
-to be **confirmed against an oblique file written by ITK/SimpleITK** with a
-known `GetDirection()`, through an opt-in test (`MHA_TEST_FILE` plus an
-expected-IOP sidecar, no-op when unset, following the `KO_TEST_FILE`
-convention), before Phase 1 is called done. If the assumption turns out wrong,
-transposing in one place in the parser fixes it.
+axis-aligned data hides the mistake completely. The parser takes the nine values
+as the i direction, then j, then k (`values[0..3]` is the i-axis direction),
+which is how ITK's `MetaImageIO` reads them (`SetDirection(i, values[3i..])`).
+This still has to be **confirmed against an oblique file written by
+ITK/SimpleITK** with a known `GetDirection()`: the opt-in test
+`itk_written_file_orientation` takes `MHA_TEST_FILE` and `MHA_TEST_IOP` (six
+comma-separated values, `GetDirection()` columns 0 and 1) and is a no-op when
+unset. If the assumption turns out wrong, transposing in one place in
+`parse_fields` fixes it.
 
 ### 3.2 Values, modality, window
 
@@ -117,13 +119,21 @@ MetaImage has no rescale and no modality. `ImageVolume.data` is `f32` "HU".
 - Values are copied unscaled into `f32`.
 - Modality guess: `Modality = MET_MOD_CT` → CT; `MET_MOD_MR` → MR; otherwise
   CT if the signed minimum is ≤ −900 and the 99th percentile is ≤ 4000, else
-  MR. The guess is shown in the tab detail and can be changed by the user
-  (a *Modality: CT / MR* toggle on the tab; changing it rebuilds the volume and
-  window). It sets `ImageVolume::modality`, which the 3-D pane reads.
+  MR. It sets `ImageVolume::modality`, which the 3-D pane and the info pane
+  read. **As built:** the override is an *Open as Auto / CT / MR* choice per
+  row of the list tab (§5.2), not a toggle on the MPR tab, which would need a
+  volume replacement path in `MprViewer`. A file already open is focused; the
+  status line says to close its tab to reopen it as another modality.
 - Initial window: CT → the soft-tissue preset (40 / 400); MR → 1st–99th
   percentile of the non-zero voxels.
 
-## 4. Phase 0 — parser (`src/model/metaimage.rs`)
+## 4. Phase 0 — parser (`src/model/metaimage.rs`) — done
+
+Built as planned. Differences: `read_voxels` takes the header path too (the
+inline data is in it), errors are a `MetaImageError(String)`, and
+`ModalityChoice` lives here too (`resolve` = guess or the user's pick). The header
+read is capped at 1 MiB, so a large binary file without newlines is never read
+whole.
 
 Pure: no egui, no dicom-rs (it belongs in `model`).
 
@@ -163,7 +173,19 @@ Tests (synthetic, written to a `tempfile` dir by the test itself; no fixtures):
   not panics.
 - Opt-in `MHA_TEST_FILE` (the §3.1 orientation check).
 
-## 5. Phase 1 — view
+## 5. Phase 1 — view — implemented, manual check pending
+
+As built (`app/metaimage_worker.rs`, `ui/metaimage_list.rs`,
+`TabContent::MetaImageList`, `TabAction::MetaImageList`):
+
+- The header of a single file is read on the UI thread before the tab
+  opens (a few hundred bytes), so an unreadable file reports in the status
+  line instead of opening an empty tab. Header notices go to the MPR viewer's
+  warning banner, and the summary to the tab's hover detail.
+- Recent items: single files only. A MetaImage folder is not recorded, since
+  reopening a recent folder would go to the DICOM folder scan.
+- §5.3's review of MPR menu items has not been done. MetaImage tabs behave like
+  phantom tabs, which already have no archive identity.
 
 ### 5.1 One file
 

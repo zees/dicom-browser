@@ -5,6 +5,7 @@ pub mod extract_data;
 pub mod fluence;
 pub mod image_volume;
 pub mod matrix4;
+pub mod metaimage;
 pub mod mlc_dynamics;
 pub mod mr_acquisition;
 pub mod object_download;

@@ -110,6 +110,16 @@ impl eframe::App for DicomBrowserApp {
                             }
                             ui.close();
                         }
+                        if ui
+                            .button("Open MetaImage Folder...")
+                            .on_hover_text("List the .mha / .mhd files of a folder")
+                            .clicked()
+                        {
+                            if let Some(path) = FileDialog::new().pick_folder() {
+                                self.open_metaimage_folder(path);
+                            }
+                            ui.close();
+                        }
                         ui.separator();
                         if ui.button("Open Recent...").clicked() {
                             self.show_recent_items_dialog = true;

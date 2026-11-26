@@ -50,6 +50,11 @@ pub(in crate::app) enum TabAction {
         tab_idx: usize,
         action: crate::ui::trace_view::TraceAction,
     },
+    /// A MetaImage list tab's request: open files, list again (plan-79).
+    MetaImageList {
+        tab_idx: usize,
+        action: crate::ui::metaimage_list::MetaImageListAction,
+    },
     StartDelete {
         tab_idx: usize,
         request: crate::ui::delete_tab::ConfirmedDelete,
@@ -733,6 +738,7 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         TabContent::Selection { .. } => false,
         TabContent::Phantom { .. } => false,
         TabContent::Trace { viewer, .. } => viewer.busy(),
+        TabContent::MetaImageList { viewer } => viewer.busy(),
         TabContent::Anonymize { .. } => false,
         TabContent::Delete { .. } => false,
         TabContent::DoseReference { loading, .. } => *loading,
@@ -787,6 +793,7 @@ fn tab_hover_base(tab: &ViewerTab) -> String {
         TabContent::Selection { viewer, .. } => viewer.context_label.clone(),
         TabContent::Phantom { viewer } => viewer.context_label(),
         TabContent::Trace { viewer, .. } => viewer.title(),
+        TabContent::MetaImageList { viewer } => viewer.context_label(),
         TabContent::Anonymize { viewer, .. } => viewer.context_label.clone(),
         TabContent::Delete { viewer, .. } => viewer.context_label.clone(),
         TabContent::DoseReference { sop_uid, .. } => sop_uid.clone(),

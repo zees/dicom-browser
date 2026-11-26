@@ -1277,6 +1277,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "flate2",
  "gethostname",
  "hayro",
  "hex",
