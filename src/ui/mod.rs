@@ -13,6 +13,7 @@ pub mod fhir_notifications_view;
 pub mod fhir_resource_view;
 pub mod fhir_subscriptions_dialog;
 pub mod hex_grid;
+pub mod metaimage_list;
 pub mod mlc_dynamics;
 pub mod mlc_fluence;
 pub mod mlc_view;

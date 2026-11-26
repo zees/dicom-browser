@@ -311,6 +311,14 @@ pub(super) fn show_active_tab_content(
                     });
                 }
             }
+            TabContent::MetaImageList { viewer } => {
+                if let Some(action) = viewer.show(ui) {
+                    actions.push(TabAction::MetaImageList {
+                        tab_idx: active,
+                        action,
+                    });
+                }
+            }
             TabContent::Anonymize { viewer, .. } => {
                 use crate::ui::anonymize_tab::TabRequest;
                 viewer.set_open_tabs(open_ids);

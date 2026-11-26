@@ -160,6 +160,11 @@ impl DicomBrowserApp {
                         self.handle_trace_action(tab_id, action);
                     }
                 }
+                TabAction::MetaImageList { tab_idx, action } => {
+                    if let Some(tab_id) = self.instance_tabs.get(tab_idx).map(|t| t.id) {
+                        self.handle_metaimage_list_action(tab_id, action);
+                    }
+                }
                 TabAction::StartExtraction { tab_idx, request } => {
                     self.start_tab_extraction(tab_idx, request, ui.ctx());
                 }

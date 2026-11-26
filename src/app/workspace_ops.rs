@@ -244,6 +244,14 @@ impl DicomBrowserApp {
                 log::debug!("[WORKSPACE] skipping phantom tab '{}'", tab.label);
                 None
             }
+            // A MetaImage volume is in memory only, with no archive identity
+            // to restore it from (plan-79 §9 O5).
+            TabContent::Mpr { series_uid, .. }
+                if series_uid.starts_with(super::metaimage_worker::METAIMAGE_TAB_PREFIX) =>
+            {
+                log::debug!("[WORKSPACE] skipping MetaImage tab '{}'", tab.label);
+                None
+            }
             TabContent::Mpr {
                 series_uid,
                 viewer,

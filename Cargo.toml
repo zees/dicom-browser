@@ -39,6 +39,8 @@ bytes = "1"
 memmap2 = "0.9"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 walkdir = "2"
+# zlib-compressed MetaImage data (plan-79); already in the tree via dicom-trace.
+flate2 = "1"
 dicom-pixeldata = { version = "0.10", features = ["openjp2", "jpegxl"] }
 image = "0.25.10"
 ndarray = { version = "0.17.2", features = ["rayon"] }

@@ -992,6 +992,11 @@ pub(super) enum TabContent {
     Phantom {
         viewer: Box<crate::ui::phantom_tab::PhantomTab>,
     },
+    /// *File → Open MetaImage Folder…*: the folder's `.mha` / `.mhd` files
+    /// (plan-79). Opening one makes an in-memory MPR tab.
+    MetaImageList {
+        viewer: Box<crate::ui::metaimage_list::MetaImageListTab>,
+    },
     /// A decoded capture file (plan-65). `spill` holds the captured C-STORE
     /// instances; it is deleted once the tab and its pipeline are both gone.
     Trace {

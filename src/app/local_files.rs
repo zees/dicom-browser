@@ -333,6 +333,10 @@ impl DicomBrowserApp {
                 self.open_trace_file(path);
                 return;
             }
+            if crate::model::metaimage::is_metaimage_path(&path) {
+                self.open_metaimage_file(path);
+                return;
+            }
             self.open_local_instance_file(path.clone());
             self.status = format!("Opened file: {}", path.display());
             return;

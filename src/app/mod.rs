@@ -22,6 +22,7 @@ mod instance_title;
 mod kos_refs;
 mod kos_worker;
 mod local_files;
+mod metaimage_worker;
 mod navigation;
 mod object_download;
 mod pdf_external;
