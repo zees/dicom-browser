@@ -102,6 +102,15 @@ the UI thread on network/disk.
   `None` means the tab was closed and the result is dropped. Positions
   (`active_tab`, `TabAction`, patient groups) are fine within one frame. New
   tabs go through `push_tab`, removals through `remove_tab` (`app/tab_ids.rs`).
+- **Browser-tree nodes, likewise, by identity across frames.** A tree position
+  `(pi, si, ri, ii)` is valid within one frame only: reloads, partial merges and
+  the folder watcher insert, remove and re-sort rows. Anything that outlives the
+  frame names the node by UID — `StudyKey` in a `TaskResult`, `NodeKey` in
+  state (resolved with `BrowserTab::find_node`), `InstanceRef`, or plain UIDs —
+  and treats a failed lookup as "gone", dropping the result. Browser tabs
+  themselves go by `BrowserTab::id`. `TreeAction` may carry positions (produced
+  and consumed in one frame); selection and expansion are kept in step by
+  `TreeCursor`; `SearchMarks` is positional and cleared on every reshape.
 - Workers signal completion carefully: streamed-frame paths need
   `SeriesViewerTotal`/`SeriesViewerDone`; in-memory volumes use `MprVolumeReady` and
   must NOT send `SeriesViewerDone` (it would rebuild from an empty frame inbox).

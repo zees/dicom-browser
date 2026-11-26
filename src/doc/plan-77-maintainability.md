@@ -1,6 +1,6 @@
 # Plan 77 — Maintainability: dispatchers, instance references, DICOM reading, viewer state
 
-Status: **phases 0–4 done**; 5–7 open.
+Status: **phases 0–4 done**, phase 5 implemented (manual check pending); 6–7 open.
 
 ## Goal
 
@@ -184,6 +184,8 @@ Done when: one definition of each helper, zero duplicate-named tags, and the
 layering script rejects new `ui → app` imports.
 
 ### Phase 5 — Tree identity by UID (M) — F4, part 2
+
+**Implemented**; manual check (§5) pending. Audit and notes in §7.
 
 Apply plan-54's rule to the tree: anything that outlives a frame names a node
 by UID, not by position.
@@ -462,6 +464,50 @@ Updated as phases land.
   (as planned) and `deface_coverage`, which is pure coverage logic but reads
   registrations through `app::for_graph`; both move together later (with
   phase 5 or 7, or on their own).
+
+- **Phase 5, audit.** Every `spawn` closure in the crate was scanned for a
+  captured tree position (none), and every struct field, `TaskResult` and
+  `TabContent` variant for a stored one. Already by identity, no change:
+  - every `TaskResult` — `StudyKey` (plan-45), `patient_id`, `browser_id`;
+  - `MultiSelection` (UIDs), `PendingNavigation` (UIDs), `DiffSelection`
+    (`InstanceRef`, phase 1);
+  - `RtBundleState`: the `pi` plan-08 §5 flagged is gone; the Patient
+    Overview re-resolves its patient's `pi` by identity every frame
+    (`PatientOverviewCtx::pi`);
+  - browser tabs: `BrowserTab::id` everywhere a tab is named across frames.
+
+  Positional but kept in step by the tree's own merge code (`TreeCursor`):
+  `selection`, `tree_state` (open flags, `refs_open`). Positional and cleared
+  on every reshape: `SearchMarks`.
+
+  Two holders were left, both fixed:
+  1. **The running search's scope** (`SearchUiState::scope_pi/si/ri/ii`). A
+     scoped patient reload or the folder watcher could reshape the tree while
+     the search's C-FINDs were out; marks were cleared, but the scope kept the
+     old positions, and `finalize_search` then marked whatever sat there.
+     Now `scope: Option<NodeKey>`, resolved by `BrowserTab::search_scope()` in
+     `finalize_search` and *Show results*. `on_search_series_loaded` matches
+     the arriving `StudyKey` by identity instead of comparing positions.
+  2. **The Extract Data tab** (`ExtractionScope { pi, si, ri }`). Resolved on
+     *Extract* against whichever browser tab was active *then*, with that
+     tab's backend. `ExtractionScope` now carries the study / series UIDs and
+     replaces the worker's identical `ScopeRequest`; `TabContent::ExtractData`
+     holds the backend captured at open time, like `Delete` / `Anonymize`.
+     One edge differs: with no backend the tab is not opened (status line)
+     rather than opened and failing on *Extract*.
+
+- **Phase 5, rule.** `NodeKey` (patient ID + optional study / series / SOP
+  UID) and `BrowserTab::node_key` / `find_node` sit next to the phase-3
+  accessors in `app/browser_tab.rs`; a patient ID shown twice resolves to the
+  first row holding the whole key, as `StudyKey::resolve` does. The rule is in
+  CLAUDE.md § Invariants after the `TabId` entry. `(patient_id, issuer)` was
+  not used: no tree node carries an issuer, and `StudyKey` already identifies
+  patients by ID alone.
+
+  `browser_tabs[self.active_browser]` stays at 4: the extraction start lost
+  one, and plan-78's *Select with references* had added one. The
+  `loading_patients` guard on starting a search was kept; its reason is now that the scope's subtree may still be incomplete,
+  not that the scope is positional.
 
 ## 8. Not planned: workspace crates
 

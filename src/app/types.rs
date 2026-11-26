@@ -987,6 +987,10 @@ pub(super) enum TabContent {
     },
     ExtractData {
         viewer: Box<ExtractDataTab>,
+        /// Backend the scope was picked on, captured at open time like
+        /// `Delete`/`Anonymize`: *Extract* must read the archive the study
+        /// came from, whichever browser tab is active by then.
+        backend: std::sync::Arc<dyn crate::backend::DicomBackend>,
     },
     /// *Tools → Generate Phantom…*: the synthetic-phantom form (plan-58).
     Phantom {

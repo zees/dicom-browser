@@ -272,7 +272,7 @@ pub(super) fn show_active_tab_content(
                     });
                 }
             }
-            TabContent::ExtractData { viewer } => {
+            TabContent::ExtractData { viewer, .. } => {
                 if let Some(request) = viewer.show_inline(ui) {
                     actions.push(TabAction::StartExtraction {
                         tab_idx: active,

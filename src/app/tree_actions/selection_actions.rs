@@ -244,15 +244,15 @@ impl DicomBrowserApp {
         };
         let backend = Arc::clone(backend);
         let browser_id = tab.id;
-        let pi = tab.search.scope_pi;
+        // Active marks were computed against the positions the scope resolves
+        // to now: every reshape that could move it clears them.
+        let Some((pi, si, ri, ii)) = tab.search_scope() else {
+            return;
+        };
         let Some(patient) = tab.patients.get(pi) else {
             return;
         };
-        let scope = SearchScope {
-            si: tab.search.scope_si,
-            ri: tab.search.scope_ri,
-            ii: tab.search.scope_ii,
-        };
+        let scope = SearchScope { si, ri, ii };
         let tree = results_tree(&tab.patients, pi, scope, &tab.search_marks, SCOPE_TREE_SALT);
         let (_, scope_label) = scope_labels(patient, scope.si, scope.ri, scope.ii, "");
         let needle = &tab.search_marks.needle;

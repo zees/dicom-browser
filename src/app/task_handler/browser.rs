@@ -1111,7 +1111,7 @@ impl DicomBrowserApp {
         // A running search may have requested this series list
         // (study was unexpanded when the search started); let it
         // continue with the study's instance queries.
-        self.on_search_series_loaded(bi, pi, si, ui.ctx());
+        self.on_search_series_loaded(bi, study, ui.ctx());
         self.note_study_read(bi, &study.study_uid, ui.ctx());
     }
 

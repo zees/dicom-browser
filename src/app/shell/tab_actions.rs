@@ -637,55 +637,29 @@ impl DicomBrowserApp {
         request: crate::model::extract_data::ExtractionRequest,
         ctx: &egui::Context,
     ) {
-        use crate::app::extract_data_worker::{ScopeRequest, parse_tag_string, run_extraction};
-        use crate::model::extract_data::ExtractionScope;
+        use crate::app::extract_data_worker::{parse_tag_string, run_extraction};
         use std::sync::Arc;
 
-        let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
-            self.status = "Extract Data: no active backend.".to_owned();
-            return;
-        };
         let parsed_tags: Vec<Option<dicom_core::Tag>> = request
             .tags
             .iter()
             .map(|t| parse_tag_string(&t.tag))
             .collect();
-        let scope_req = match request.scope {
-            // The extraction tab kept these positions since it opened: the
-            // tree may have been refreshed since.
-            ExtractionScope::Study { pi, si } => {
-                let Some(study) = self.browser().study(pi, si) else {
-                    self.tree_node_gone();
-                    return;
-                };
-                ScopeRequest::Study {
-                    study_uid: study.study_instance_uid.clone(),
-                }
-            }
-            ExtractionScope::Series { pi, si, ri } => {
-                let (Some(study), Some(series)) = (
-                    self.browser().study(pi, si),
-                    self.browser().series(pi, si, ri),
-                ) else {
-                    self.tree_node_gone();
-                    return;
-                };
-                ScopeRequest::Series {
-                    study_uid: study.study_instance_uid.clone(),
-                    series_uid: series.series_instance_uid.clone(),
-                }
-            }
-        };
+        // The scope is UIDs and the backend the tab's own, both fixed when it
+        // opened: no tree lookup, so a refresh or a browser-tab switch since
+        // cannot redirect the extraction.
         let (tx, rx) = std::sync::mpsc::channel();
-        if let Some(super::super::types::TabContent::ExtractData { viewer }) =
+        let Some(super::super::types::TabContent::ExtractData { viewer, backend }) =
             self.instance_tabs.get_mut(tab_idx).map(|t| &mut t.content)
-        {
-            viewer.receive_results(rx);
-        }
+        else {
+            return;
+        };
+        viewer.receive_results(rx);
         let backend = Arc::clone(backend);
+        let scope = request.scope;
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            run_extraction(backend, scope_req, parsed_tags, tx, ctx_clone);
+            run_extraction(backend, scope, parsed_tags, tx, ctx_clone);
         });
     }
 

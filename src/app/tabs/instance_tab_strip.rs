@@ -788,7 +788,7 @@ fn tab_hover_base(tab: &ViewerTab) -> String {
         } => format!("{} vs {}", left_sop_uid, right_sop_uid),
         TabContent::StructuredReport { sop_uid, .. }
         | TabContent::EncapsulatedPdf { sop_uid, .. } => sop_uid.clone(),
-        TabContent::ExtractData { viewer } => viewer.context_label.clone(),
+        TabContent::ExtractData { viewer, .. } => viewer.context_label.clone(),
         TabContent::CreateZip { viewer } => viewer.context_label.clone(),
         TabContent::Selection { viewer, .. } => viewer.context_label.clone(),
         TabContent::Phantom { viewer } => viewer.context_label(),

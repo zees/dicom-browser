@@ -5,6 +5,7 @@ use crate::backend::{LoadState, Patient};
 use crate::ui::tree_view::{MarkKey, MatchReason, SearchMarks, TreeSelection};
 
 use super::DicomBrowserApp;
+use super::browser_tab::NodeKey;
 use super::tree_update::StudyKey;
 use super::types::TaskResult;
 
@@ -15,11 +16,12 @@ pub(super) struct SearchUiState {
     /// One-shot request to move keyboard focus into the search text field
     /// (set when the panel is opened via the context menu or Ctrl+F).
     pub(super) focus_request: bool,
-    /// Scope (indices into patients/studies/series, set when user opens search).
-    pub(super) scope_pi: usize,
-    pub(super) scope_si: Option<usize>,
-    pub(super) scope_ri: Option<usize>,
-    pub(super) scope_ii: Option<usize>,
+    /// The node the last search ran over, by identity: the search outlives
+    /// the frame it started in, and its C-FINDs land after the tree may have
+    /// been reloaded or reshaped. Resolve it with [`BrowserTab::search_scope`].
+    ///
+    /// [`BrowserTab::search_scope`]: super::browser_tab::BrowserTab::search_scope
+    pub(super) scope: Option<NodeKey>,
     /// Text field buffer shared between the sidebar and the running search.
     pub(super) text: String,
     /// True while background C-FIND queries are in flight.
@@ -44,9 +46,9 @@ impl DicomBrowserApp {
         let Some(_backend) = self.browser_tabs[tab_idx].backend.as_ref() else {
             return;
         };
-        // The scope below is positional and held for the length of the search,
-        // while a streaming top-level query keeps inserting patients above it
-        // (plan-45 §2.4).
+        // A streaming top-level query is still merging patients and studies
+        // into the tree (plan-45 §2.4), so the scope's subtree may be
+        // incomplete.
         if self.browser_tabs[tab_idx].loading_patients {
             self.status = "Search is available once the patient list has loaded.".to_owned();
             return;
@@ -55,15 +57,12 @@ impl DicomBrowserApp {
         // Re-derive the search scope from the current tree selection so a search
         // always matches what the panel displays, not the (possibly stale) scope
         // captured when the panel was first opened.
-        let Some(pi) = self.browser_tabs[tab_idx].selection.patient_idx else {
+        let sel = &self.browser_tabs[tab_idx].selection;
+        let Some(pi) = sel.patient_idx else {
             return; // nothing selected — nothing to search
         };
-        self.browser_tabs[tab_idx].search.scope_pi = pi;
-        self.browser_tabs[tab_idx].search.scope_si = self.browser_tabs[tab_idx].selection.study_idx;
-        self.browser_tabs[tab_idx].search.scope_ri =
-            self.browser_tabs[tab_idx].selection.series_idx;
-        self.browser_tabs[tab_idx].search.scope_ii =
-            self.browser_tabs[tab_idx].selection.instance_idx;
+        let (scope_si, scope_ri, scope_ii) = (sel.study_idx, sel.series_idx, sel.instance_idx);
+        let scope = self.browser_tabs[tab_idx].node_key(pi, scope_si, scope_ri, scope_ii);
 
         self.browser_tabs[tab_idx].search.running = true;
         self.browser_tabs[tab_idx].search.generation += 1;
@@ -71,14 +70,15 @@ impl DicomBrowserApp {
         self.browser_tabs[tab_idx].search.pending_series = 0;
         self.browser_tabs[tab_idx].search.total = 0;
         self.browser_tabs[tab_idx].search_marks.clear();
+        self.browser_tabs[tab_idx].search.scope = scope;
 
         let generation = self.browser_tabs[tab_idx].search.generation;
-        let pi = self.browser_tabs[tab_idx].search.scope_pi;
-        let scope_si = self.browser_tabs[tab_idx].search.scope_si;
-        let scope_ri = self.browser_tabs[tab_idx].search.scope_ri;
-        let scope_ii = self.browser_tabs[tab_idx].search.scope_ii;
+        // The positions are this frame's; everything that runs later resolves
+        // `search.scope` again.
         let Some(patient) = self.browser_tabs[tab_idx]
-            .has_node(pi, scope_si, scope_ri, scope_ii)
+            .search
+            .scope
+            .is_some()
             .then(|| self.browser_tabs[tab_idx].patient(pi))
             .flatten()
         else {
@@ -248,8 +248,7 @@ impl DicomBrowserApp {
     pub(super) fn on_search_series_loaded(
         &mut self,
         tab_idx: usize,
-        pi: usize,
-        si: usize,
+        study: &StudyKey,
         ctx: &egui::Context,
     ) {
         if !self.browser_tabs[tab_idx].search.running
@@ -257,14 +256,23 @@ impl DicomBrowserApp {
         {
             return;
         }
-        if pi != self.browser_tabs[tab_idx].search.scope_pi
-            || self.browser_tabs[tab_idx]
-                .search
-                .scope_si
-                .is_some_and(|s| s != si)
-        {
+        let in_scope = self.browser_tabs[tab_idx]
+            .search
+            .scope
+            .as_ref()
+            .is_some_and(|scope| {
+                scope.patient_id == study.patient_id
+                    && scope
+                        .study_uid
+                        .as_ref()
+                        .is_none_or(|uid| *uid == study.study_uid)
+            });
+        if !in_scope {
             return;
         }
+        let Some((pi, si)) = study.resolve(&self.browser_tabs[tab_idx].patients) else {
+            return;
+        };
         self.browser_tabs[tab_idx].search.pending_series -= 1;
 
         let generation = self.browser_tabs[tab_idx].search.generation;
@@ -295,9 +303,9 @@ impl DicomBrowserApp {
         }
     }
 
-    /// Stop a running search whose scope no longer exists — a node it was
-    /// waiting on left the tree. Its positional scope cannot be trusted, so it
-    /// is dropped rather than finalized over whatever now sits at those indices.
+    /// Stop a running search — a node it was waiting on left the tree. The
+    /// query for that node will never be counted off, so the search could not
+    /// finish; it is dropped rather than left running forever.
     pub(super) fn abandon_search(&mut self, tab_idx: usize) {
         let tab = &mut self.browser_tabs[tab_idx];
         if !tab.search.running {
@@ -319,24 +327,14 @@ impl DicomBrowserApp {
         if needle.is_empty() {
             return;
         }
-        // The scope is positional; if the tree shrank under it, there is
-        // nothing trustworthy to mark.
-        let (pi, si, ri, ii) = (
-            tab.search.scope_pi,
-            tab.search.scope_si,
-            tab.search.scope_ri,
-            tab.search.scope_ii,
-        );
-        if !tab.has_node(pi, si, ri, ii) {
+        // Where the scope node is now — the tree may have been reshaped while
+        // the search's queries ran. Gone: nothing to mark.
+        let Some((pi, scope_si, scope_ri, scope_ii)) = tab.search_scope() else {
             return;
-        }
+        };
 
         tab.search_marks.active = true;
         tab.search_marks.needle = tab.search.text.clone();
-        let pi = tab.search.scope_pi;
-        let scope_si = tab.search.scope_si;
-        let scope_ri = tab.search.scope_ri;
-        let scope_ii = tab.search.scope_ii;
 
         let first_match = |attrs: &[crate::backend::DicomAttribute]| -> Option<MatchReason> {
             attrs

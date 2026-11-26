@@ -360,6 +360,95 @@ impl BrowserTab {
     }
 }
 
+/// A scope node's position `(pi, si?, ri?, ii?)`, levels below the node `None`.
+pub type NodePos = (usize, Option<usize>, Option<usize>, Option<usize>);
+
+/// A tree node by identity (plan-77 phase 5): the patient, and below it the
+/// UIDs down to the node's level, `None` below it. State that outlives the
+/// frame it was taken in holds this, not a [`NodePos`], and resolves it with
+/// [`BrowserTab::find_node`] where it is used — positions shift whenever the
+/// tree is reloaded, merged or re-sorted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeKey {
+    pub patient_id: String,
+    pub study_uid: Option<String>,
+    pub series_uid: Option<String>,
+    pub sop_uid: Option<String>,
+}
+
+impl BrowserTab {
+    /// The identity of the node at `(pi, si?, ri?, ii?)`, or `None` if it does
+    /// not exist. Levels below the first `None` are ignored, as in
+    /// [`has_node`](Self::has_node).
+    pub fn node_key(
+        &self,
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    ) -> Option<NodeKey> {
+        let mut key = NodeKey {
+            patient_id: self.patient(pi)?.patient_id.clone(),
+            ..NodeKey::default()
+        };
+        let Some(si) = si else {
+            return Some(key);
+        };
+        key.study_uid = Some(self.study(pi, si)?.study_instance_uid.clone());
+        let Some(ri) = ri else {
+            return Some(key);
+        };
+        key.series_uid = Some(self.series(pi, si, ri)?.series_instance_uid.clone());
+        let Some(ii) = ii else {
+            return Some(key);
+        };
+        key.sop_uid = Some(self.instance(pi, si, ri, ii)?.sop_instance_uid.clone());
+        Some(key)
+    }
+
+    /// Where the node `key` names sits in the tree now, or `None` if it has
+    /// left it. A patient ID shown twice (two issuers) resolves to the first
+    /// row that holds the whole key, as [`StudyKey::resolve`] does.
+    ///
+    /// [`StudyKey::resolve`]: super::tree_update::StudyKey::resolve
+    pub fn find_node(&self, key: &NodeKey) -> Option<NodePos> {
+        self.patients
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.patient_id == key.patient_id)
+            .find_map(|(pi, patient)| {
+                let Some(study_uid) = &key.study_uid else {
+                    return Some((pi, None, None, None));
+                };
+                let si = patient
+                    .studies
+                    .iter()
+                    .position(|s| s.study_instance_uid == *study_uid)?;
+                let Some(series_uid) = &key.series_uid else {
+                    return Some((pi, Some(si), None, None));
+                };
+                let series = &patient.studies[si].series;
+                let ri = series
+                    .iter()
+                    .position(|s| s.series_instance_uid == *series_uid)?;
+                let Some(sop_uid) = &key.sop_uid else {
+                    return Some((pi, Some(si), Some(ri), None));
+                };
+                let ii = series[ri]
+                    .instances
+                    .iter()
+                    .position(|i| i.sop_instance_uid == *sop_uid)?;
+                Some((pi, Some(si), Some(ri), Some(ii)))
+            })
+    }
+
+    /// Where the search's scope node sits now; `None` if no search has run
+    /// or its node has left the tree.
+    pub(super) fn search_scope(&self) -> Option<NodePos> {
+        self.find_node(self.search.scope.as_ref()?)
+    }
+}
+
 #[cfg(test)]
 mod accessor_tests {
     use super::*;
@@ -441,5 +530,46 @@ mod accessor_tests {
         assert!(!tab.has_node(1, None, None, None));
         // Levels below a `None` are not looked at, as in a scope action.
         assert!(tab.has_node(0, None, Some(9), Some(9)));
+    }
+
+    #[test]
+    fn a_node_key_resolves_back_to_its_position_at_every_level() {
+        let tab = tab_with_one_instance();
+        for pos in [
+            (0, None, None, None),
+            (0, Some(0), None, None),
+            (0, Some(0), Some(0), None),
+            (0, Some(0), Some(0), Some(0)),
+        ] {
+            let key = tab.node_key(pos.0, pos.1, pos.2, pos.3).unwrap();
+            assert_eq!(tab.find_node(&key), Some(pos));
+        }
+        assert!(tab.node_key(0, Some(1), None, None).is_none());
+    }
+
+    #[test]
+    fn a_node_key_follows_its_node_when_the_tree_shifts() {
+        let mut tab = tab_with_one_instance();
+        let key = tab.node_key(0, Some(0), Some(0), Some(0)).unwrap();
+        let mut other = tab.patients[0].clone();
+        other.patient_id = "OTHER".to_owned();
+        tab.patients.insert(0, other);
+        assert_eq!(
+            tab.find_node(&key),
+            Some((1, Some(0), Some(0), Some(0))),
+            "the node moved down a row; its key follows it"
+        );
+        tab.patients.remove(1);
+        assert_eq!(tab.find_node(&key), None, "gone, not the row now at 1");
+    }
+
+    #[test]
+    fn a_shared_patient_id_resolves_to_the_row_holding_the_study() {
+        let mut tab = tab_with_one_instance();
+        let key = tab.node_key(0, Some(0), None, None).unwrap();
+        let mut same_id = tab.patients[0].clone();
+        same_id.studies[0].study_instance_uid = "ST2".to_owned();
+        tab.patients.insert(0, same_id);
+        assert_eq!(tab.find_node(&key), Some((1, Some(0), None, None)));
     }
 }
