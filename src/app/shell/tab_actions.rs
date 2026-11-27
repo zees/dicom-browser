@@ -166,6 +166,16 @@ impl DicomBrowserApp {
                         self.handle_metaimage_list_action(tab_id, action);
                     }
                 }
+                TabAction::AddMetaImageLabelMap(tab_idx) => {
+                    if let Some(tab_id) = self.instance_tabs.get(tab_idx).map(|t| t.id) {
+                        self.pick_metaimage_label_map(tab_id);
+                    }
+                }
+                TabAction::ConvertMetaImage(tab_idx) => {
+                    if let Some(tab_id) = self.instance_tabs.get(tab_idx).map(|t| t.id) {
+                        self.convert_metaimage_tab(tab_id);
+                    }
+                }
                 TabAction::StartExtraction { tab_idx, request } => {
                     self.start_tab_extraction(tab_idx, request, ui.ctx());
                 }

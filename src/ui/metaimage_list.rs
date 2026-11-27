@@ -1,15 +1,55 @@
 //! *File → Open MetaImage Folder…*: the `.mha` / `.mhd` files of a folder,
 //! listed from their headers, each opened into an MPR tab on request
-//! (plan-79 §5.2). Pure view: returns actions, the app applies them.
+//! (plan-79 §5.2), or converted to DICOM (§7.3). Pure view: returns actions,
+//! the app applies them.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use egui::{Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 
+use super::export_job::{DestinationKind, ExportDestination, ExportEvent};
 use crate::model::metaimage::{MetaImageHeader, ModalityChoice};
+
+/// A conversion job, handed to the app (which owns the connections).
+pub struct ConvertRequest {
+    /// The files, each with the modality to write it as.
+    pub files: Vec<(PathBuf, ModalityChoice)>,
+    /// The listed folder: one study spans it unless `study_per_file`.
+    pub folder: PathBuf,
+    pub patient_id: String,
+    pub patient_name: String,
+    pub study_per_file: bool,
+    pub destination: ExportDestination,
+    /// Progress back to this tab.
+    pub reply: mpsc::Sender<ExportEvent>,
+    /// Set when the tab closes or the user cancels.
+    pub cancel: Arc<AtomicBool>,
+}
+
+enum ConvertState {
+    Idle,
+    Running { label: String, fraction: f32 },
+    Done(String),
+    Failed(String),
+}
+
+/// The *Convert to DICOM* form and its job.
+struct ConvertForm {
+    open: bool,
+    patient_id: String,
+    patient_name: String,
+    study_per_file: bool,
+    destination: DestinationKind,
+    state: ConvertState,
+    notices: Vec<String>,
+    rx: Option<mpsc::Receiver<ExportEvent>>,
+    cancel: Arc<AtomicBool>,
+}
 
 /// One file of the folder, as its header read.
 pub struct MetaImageEntry {
@@ -25,6 +65,8 @@ pub enum MetaImageListAction {
     Open(Vec<(PathBuf, ModalityChoice)>),
     /// List the folder again.
     Refresh,
+    /// Convert files to DICOM.
+    Convert(ConvertRequest),
 }
 
 pub struct MetaImageListTab {
@@ -36,10 +78,27 @@ pub struct MetaImageListTab {
     filter: String,
     /// The listing in flight, if any.
     listing: Option<mpsc::Receiver<Vec<MetaImageEntry>>>,
+    /// A file to select once the listing is in (*Convert to DICOM…* from a
+    /// MetaImage viewer tab).
+    select_when_listed: Option<PathBuf>,
+    convert: ConvertForm,
+}
+
+impl Drop for MetaImageListTab {
+    fn drop(&mut self) {
+        // Closing the tab stops a running conversion.
+        self.convert.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 impl MetaImageListTab {
-    pub fn new(folder: PathBuf, listing: mpsc::Receiver<Vec<MetaImageEntry>>) -> Self {
+    /// `patient`: the placeholder `(id, name)` the folder's viewer tabs show,
+    /// the conversion's default identity.
+    pub fn new(
+        folder: PathBuf,
+        listing: mpsc::Receiver<Vec<MetaImageEntry>>,
+        patient: (String, String),
+    ) -> Self {
         Self {
             folder,
             entries: Vec::new(),
@@ -47,6 +106,18 @@ impl MetaImageListTab {
             selected: BTreeSet::new(),
             filter: String::new(),
             listing: Some(listing),
+            select_when_listed: None,
+            convert: ConvertForm {
+                open: false,
+                patient_id: patient.0,
+                patient_name: patient.1,
+                study_per_file: false,
+                destination: DestinationKind::Folder,
+                state: ConvertState::Idle,
+                notices: Vec::new(),
+                rx: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
         }
     }
 
@@ -55,15 +126,33 @@ impl MetaImageListTab {
         self.listing = Some(listing);
     }
 
+    /// Reading headers or converting.
     pub fn busy(&self) -> bool {
-        self.listing.is_some()
+        self.listing.is_some() || self.converting()
+    }
+
+    fn converting(&self) -> bool {
+        self.convert.rx.is_some()
     }
 
     pub fn context_label(&self) -> String {
         format!("MetaImage files in {}", self.folder.display())
     }
 
+    /// Select `path` (now, or once listed) and open the conversion form.
+    pub fn prepare_convert(&mut self, path: PathBuf) {
+        self.convert.open = true;
+        match self.entries.iter().position(|e| e.path == path) {
+            Some(i) if self.listing.is_none() => {
+                self.selected.clear();
+                self.selected.insert(i);
+            }
+            _ => self.select_when_listed = Some(path),
+        }
+    }
+
     fn poll(&mut self) {
+        self.poll_convert();
         let Some(rx) = &self.listing else {
             return;
         };
@@ -86,6 +175,11 @@ impl MetaImageListTab {
                     .collect();
                 self.entries = entries;
                 self.selected.clear();
+                if let Some(path) = self.select_when_listed.take()
+                    && let Some(i) = self.entries.iter().position(|e| e.path == path)
+                {
+                    self.selected.insert(i);
+                }
                 self.listing = None;
             }
             Err(mpsc::TryRecvError::Empty) => {}
@@ -99,7 +193,7 @@ impl MetaImageListTab {
 
         ui.horizontal(|ui| {
             ui.strong(self.folder.display().to_string());
-            if self.busy() {
+            if self.listing.is_some() {
                 ui.add(egui::Spinner::new());
                 ui.label("Reading headers…");
                 ui.ctx().request_repaint();
@@ -138,9 +232,25 @@ impl MetaImageListTab {
                 action = Some(MetaImageListAction::Refresh);
             }
             ui.separator();
+            if ui
+                .selectable_label(self.convert.open, "Convert to DICOM…")
+                .on_hover_text(
+                    "Write the selected files as DICOM CT or MR series (the \
+                     Modality column), to a folder, a zip or the active connection.",
+                )
+                .clicked()
+            {
+                self.convert.open = !self.convert.open;
+            }
+            ui.separator();
             ui.label("Filter:");
             ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(160.0));
         });
+        if self.convert.open
+            && let Some(request) = self.show_convert(ui)
+        {
+            action = Some(MetaImageListAction::Convert(request));
+        }
         ui.separator();
 
         if self.entries.is_empty() && !self.busy() {
@@ -182,7 +292,7 @@ impl MetaImageListTab {
                             "Type",
                             "Orientation",
                             "Size",
-                            "Open as",
+                            "Modality",
                             "",
                         ] {
                             h.col(|ui| {
@@ -302,6 +412,172 @@ impl MetaImageListTab {
             action = Some(self.open([i]));
         }
         action
+    }
+
+    /// The conversion form: identity, study scope, destination, and the
+    /// running job's progress. Returns the request when the user starts one.
+    fn show_convert(&mut self, ui: &mut egui::Ui) -> Option<ConvertRequest> {
+        let files: Vec<(PathBuf, ModalityChoice)> = self
+            .selected
+            .iter()
+            .filter(|&&i| self.entries[i].header.is_ok())
+            .map(|&i| (self.entries[i].path.clone(), self.modality[i]))
+            .collect();
+        let running = self.converting();
+        let mut request = None;
+        let f = &mut self.convert;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.strong(format!("Convert {} selected file(s) to DICOM", files.len()));
+            ui.add_enabled_ui(!running, |ui| {
+                egui::Grid::new("metaimage_convert_form")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label("Patient ID");
+                        ui.add(egui::TextEdit::singleline(&mut f.patient_id).desired_width(220.0));
+                        ui.end_row();
+                        ui.label("Patient name");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut f.patient_name).desired_width(220.0),
+                        )
+                        .on_hover_text("DICOM person name: Family^Given");
+                        ui.end_row();
+                        ui.label("Study");
+                        ui.checkbox(&mut f.study_per_file, "One study per file")
+                            .on_hover_text(
+                                "Off: every file of this folder goes into one study with \
+                                 one frame of reference (one session). On: each file is \
+                                 its own study, for a folder holding one case per file.",
+                            );
+                        ui.end_row();
+                        ui.label("Destination");
+                        ui.horizontal(|ui| {
+                            for kind in DestinationKind::ALL {
+                                ui.radio_value(&mut f.destination, kind, kind.label());
+                            }
+                        });
+                        ui.end_row();
+                    });
+            });
+            ui.label(
+                RichText::new(
+                    "Converted series are DERIVED\\SECONDARY with PatientIdentityRemoved = \
+                     YES. Floating-point or wide-integer data are quantised to 16 bits; \
+                     for MR this writes Rescale Slope/Intercept, which the MR Image IOD \
+                     does not define. The same file converts to the same UIDs.",
+                )
+                .small()
+                .weak(),
+            );
+            ui.horizontal(|ui| {
+                let ready = !files.is_empty() && !f.patient_id.trim().is_empty();
+                if running {
+                    if ui.button("Cancel").clicked() {
+                        f.cancel.store(true, Ordering::Relaxed);
+                    }
+                } else if ui
+                    .add_enabled(ready, egui::Button::new("Convert…"))
+                    .on_disabled_hover_text("Select files and give a patient ID.")
+                    .clicked()
+                {
+                    let zip_name = format!(
+                        "{}.zip",
+                        self.folder
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "metaimage".to_owned())
+                    );
+                    if let Some(destination) = f.destination.pick("Convert to DICOM", &zip_name) {
+                        f.cancel.store(true, Ordering::Relaxed);
+                        f.cancel = Arc::new(AtomicBool::new(false));
+                        let (tx, rx) = mpsc::channel();
+                        f.rx = Some(rx);
+                        f.notices.clear();
+                        f.state = ConvertState::Running {
+                            label: "Starting".to_owned(),
+                            fraction: 0.0,
+                        };
+                        request = Some(ConvertRequest {
+                            files: files.clone(),
+                            folder: self.folder.clone(),
+                            patient_id: f.patient_id.clone(),
+                            patient_name: f.patient_name.clone(),
+                            study_per_file: f.study_per_file,
+                            destination,
+                            reply: tx,
+                            cancel: Arc::clone(&f.cancel),
+                        });
+                    }
+                }
+                match &f.state {
+                    ConvertState::Idle => {}
+                    ConvertState::Running { label, fraction } => {
+                        ui.add(
+                            egui::ProgressBar::new(*fraction)
+                                .text(label.as_str())
+                                .desired_width(360.0)
+                                .animate(true),
+                        );
+                    }
+                    ConvertState::Done(msg) => {
+                        ui.label(msg);
+                    }
+                    ConvertState::Failed(msg) => {
+                        ui.label(RichText::new(msg).color(ui.visuals().error_fg_color));
+                    }
+                }
+            });
+            for n in &f.notices {
+                ui.label(RichText::new(format!("⚠ {n}")).color(ui.visuals().warn_fg_color));
+            }
+        });
+        request
+    }
+
+    fn poll_convert(&mut self) {
+        let f = &mut self.convert;
+        let Some(rx) = &f.rx else {
+            return;
+        };
+        let mut finished = false;
+        loop {
+            match rx.try_recv() {
+                Ok(ExportEvent::Progress { label, fraction }) => {
+                    f.state = ConvertState::Running { label, fraction };
+                }
+                Ok(ExportEvent::Notice(n)) => f.notices.push(n),
+                Ok(ExportEvent::Done {
+                    written,
+                    failed,
+                    location,
+                }) => {
+                    f.state = ConvertState::Done(if failed == 0 {
+                        format!("{written} instances written to {location}")
+                    } else {
+                        format!("{written} instances written to {location}, {failed} failed")
+                    });
+                    finished = true;
+                }
+                Ok(ExportEvent::Failed(e)) => {
+                    f.state = ConvertState::Failed(format!("Conversion failed: {e}"));
+                    finished = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if matches!(f.state, ConvertState::Running { .. }) {
+                        f.state = if f.cancel.load(Ordering::Relaxed) {
+                            ConvertState::Failed("Conversion cancelled.".to_owned())
+                        } else {
+                            ConvertState::Failed("Conversion stopped unexpectedly.".to_owned())
+                        };
+                    }
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if finished {
+            f.rx = None;
+        }
     }
 
     /// Indices of the entries passing the filter.

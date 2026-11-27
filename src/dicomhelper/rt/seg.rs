@@ -7,6 +7,7 @@
 
 use crate::dicomhelper::read::{int_at, prim_str, sequence_items};
 use crate::dicomhelper::seg_geometry;
+use crate::model::structures::fallback_color;
 use dicom_core::{Tag, value::Value as DicomValue};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
@@ -694,21 +695,6 @@ pub(crate) fn is_axial(iop: [f32; 6]) -> bool {
 
 fn nx_ny_nz(nx: usize, ny: usize, nz: usize) -> usize {
     nx.saturating_mul(ny).saturating_mul(nz)
-}
-
-/// Distinct fallback colors for segments lacking Recommended Display CIELab.
-fn fallback_color(index: usize) -> Color32 {
-    const PALETTE: [Color32; 8] = [
-        Color32::from_rgb(255, 96, 96),
-        Color32::from_rgb(96, 200, 96),
-        Color32::from_rgb(96, 160, 255),
-        Color32::from_rgb(255, 200, 64),
-        Color32::from_rgb(200, 96, 255),
-        Color32::from_rgb(64, 220, 220),
-        Color32::from_rgb(255, 140, 64),
-        Color32::from_rgb(180, 180, 180),
-    ];
-    PALETTE[index % PALETTE.len()]
 }
 
 /// Convert a DICOM Recommended Display CIELab triple (three 16-bit values) to

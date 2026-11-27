@@ -14,26 +14,25 @@ mod rtplan;
 pub(super) mod rtstruct;
 pub(super) mod seg;
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
-use dicom_core::value::{DataSetSequence, Value as DicomValue};
-use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
-use dicom_object::{DefaultDicomObject, FileMetaTableBuilder, InMemDicomObject};
+use dicom_core::{PrimitiveValue, VR};
+use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use log::{info, warn};
 use phantom::glam::DVec3;
 use phantom::{CtRenderer, Grid, RenderError, Volume, render_labels};
 use sha2::{Digest, Sha256};
 
-use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
-use crate::backend::{BackendError, DicomBackend};
-use crate::backend::{StoreItem, StoreOutcome, StoreShardError};
+// The element helpers moved to `dicom_export`; re-exported so the RT
+// writers here and `rtstruct_to_seg` keep their paths.
+use super::dicom_export::{ExportItem, ObjectSet, deliver, derive_uid};
+pub(crate) use super::dicom_export::{code, ds, finish, put, put_seq, sop_ref, strs, text};
+use crate::backend::DicomBackend;
 use crate::config::StoreLayout;
 use crate::dicomhelper::store_layout::{PathParts, relative_dirs};
-use crate::dicomhelper::write::write_atomic;
 use crate::model::phantom::{PhantomExportSettings, PhantomRecipe, StructureSetProfile};
-use crate::ui::phantom_tab::{ExportDestination, ExportEvent, PhantomExportRequest};
+use crate::ui::phantom_tab::{ExportEvent, PhantomExportRequest};
 use dicom_dictionary_std::tags;
 
 pub(super) const CT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
@@ -41,7 +40,6 @@ pub(crate) const SEGMENTATION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.66.4";
 const RT_STRUCTURE_SET_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.3";
 const RT_PLAN_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.5";
 const RT_DOSE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.2";
-pub(crate) const EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
 
 /// Folder layout of a folder or zip export: the one the filesystem store and
 /// the zip export use, so all three look alike.
@@ -149,98 +147,9 @@ impl ExportUids {
     }
 }
 
-fn derive_uid(key: &[u8; 32], role: &str, index: u64) -> String {
-    let h = Sha256::new()
-        .chain_update(key)
-        .chain_update(role)
-        .chain_update(index.to_be_bytes())
-        .finalize();
-    let mut n = [0u8; 16];
-    n.copy_from_slice(&h[..16]);
-    format!("2.25.{}", u128::from_be_bytes(n))
-}
-
-/// A DS value: the shortest decimal that round-trips, cut to the 16
-/// characters the VR allows.
-pub(crate) fn ds(v: f64) -> String {
-    let v = if v == 0.0 { 0.0 } else { v }; // no "-0"
-    let s = format!("{v}");
-    if s.len() <= 16 {
-        return s;
-    }
-    (0..=10)
-        .rev()
-        .map(|d| format!("{v:.d$}"))
-        .find(|s| s.len() <= 16)
-        .unwrap_or_else(|| format!("{v:.0}"))
-}
-
 /// A grid's slice thickness, e.g. "5 mm", for series descriptions.
 fn grid_label(g: &Grid) -> String {
     format!("{} mm", ds(g.slab_thickness_mm))
-}
-
-pub(crate) fn text(v: &str) -> PrimitiveValue {
-    PrimitiveValue::from(v.to_owned())
-}
-
-pub(crate) fn strs(values: impl IntoIterator<Item = String>) -> PrimitiveValue {
-    PrimitiveValue::Strs(values.into_iter().collect())
-}
-
-pub(crate) fn put(obj: &mut InMemDicomObject, tag: Tag, vr: VR, value: PrimitiveValue) {
-    obj.put(DataElement::new(tag, vr, value));
-}
-
-pub(crate) fn put_seq(obj: &mut InMemDicomObject, tag: Tag, items: Vec<InMemDicomObject>) {
-    obj.put(DataElement::new(
-        tag,
-        VR::SQ,
-        DicomValue::Sequence(DataSetSequence::from(items)),
-    ));
-}
-
-/// A code sequence item: value, scheme, meaning.
-pub(crate) fn code(value: &str, scheme: &str, meaning: &str) -> InMemDicomObject {
-    let mut item = InMemDicomObject::new_empty();
-    put(&mut item, tags::CODE_VALUE, VR::SH, text(value));
-    put(
-        &mut item,
-        tags::CODING_SCHEME_DESIGNATOR,
-        VR::SH,
-        text(scheme),
-    );
-    put(&mut item, tags::CODE_MEANING, VR::LO, text(meaning));
-    item
-}
-
-/// A Referenced SOP Class / Instance UID pair.
-pub(crate) fn sop_ref(class: &str, instance: &str) -> InMemDicomObject {
-    let mut item = InMemDicomObject::new_empty();
-    put(
-        &mut item,
-        tags::REFERENCED_SOP_CLASS_UID,
-        VR::UI,
-        text(class),
-    );
-    put(
-        &mut item,
-        tags::REFERENCED_SOP_INSTANCE_UID,
-        VR::UI,
-        text(instance),
-    );
-    item
-}
-
-/// Wrap a data set in its file meta group.
-pub(crate) fn finish(obj: InMemDicomObject, sop_class: &str, sop_uid: &str) -> DefaultDicomObject {
-    let meta = FileMetaTableBuilder::new()
-        .media_storage_sop_class_uid(sop_class)
-        .media_storage_sop_instance_uid(sop_uid)
-        .transfer_syntax(EXPLICIT_VR_LE)
-        .build()
-        .expect("complete file meta");
-    obj.with_exact_meta(meta)
 }
 
 /// What every instance of one export shares: patient, study, dates,
@@ -694,18 +603,33 @@ pub(super) struct ExportSet<'a> {
     pub extras: Vec<Extra>,
 }
 
-impl ExportSet<'_> {
-    pub fn len(&self) -> usize {
+impl ObjectSet for ExportSet<'_> {
+    fn len(&self) -> usize {
         self.ct.len() + self.extras.len()
     }
 
-    /// Folder names, file name and object of item `n`.
-    fn item(&self, n: usize, ct_dirs: &[String]) -> (Vec<String>, String, DefaultDicomObject) {
-        if n < self.ct.len() {
-            (ct_dirs.to_vec(), slice_file_name(n), self.ct.slice(n))
-        } else {
-            let e = &self.extras[n - self.ct.len()];
-            (e.dirs.clone(), e.file_name.clone(), e.object.clone())
+    fn sop_class(&self, n: usize) -> &str {
+        match n.checked_sub(self.ct.len()) {
+            None => CT_IMAGE_STORAGE,
+            Some(e) => self.extras[e].sop_class,
+        }
+    }
+
+    fn item(&self, n: usize) -> ExportItem {
+        match n.checked_sub(self.ct.len()) {
+            None => ExportItem {
+                dirs: self.ct.dirs(),
+                file_name: slice_file_name(n),
+                object: self.ct.slice(n),
+            },
+            Some(e) => {
+                let e = &self.extras[e];
+                ExportItem {
+                    dirs: e.dirs.clone(),
+                    file_name: e.file_name.clone(),
+                    object: e.object.clone(),
+                }
+            }
         }
     }
 }
@@ -716,7 +640,7 @@ fn slice_file_name(k: usize) -> String {
 
 /// Render the request's recipe and write it to its destination, reporting
 /// to the phantom tab. `connection` is the active connection and its address,
-/// for [`ExportDestination::ActiveConnection`].
+/// for [`crate::ui::export_job::ExportDestination::ActiveConnection`].
 pub(super) fn run_export(
     req: PhantomExportRequest,
     connection: Option<(Arc<dyn DicomBackend>, String)>,
@@ -839,18 +763,14 @@ pub(super) fn run_export(
         let f = written_from + (1.0 - written_from) * done as f32 / set.len() as f32;
         progress("Writing", f);
     };
-    let result = match &destination {
-        ExportDestination::Folder(root) => write_files(&set, root, &cancel, on_write)
-            .map(|files| (files.len(), 0, root.display().to_string())),
-        ExportDestination::Zip(path) => {
-            write_zip(&set, path, &cancel, on_write).map(|n| (n, 0, path.display().to_string()))
-        }
-        ExportDestination::ActiveConnection => match &connection {
-            Some((be, address)) => store_set(&set, be.as_ref(), &cancel, on_write)
-                .map(|(ok, failed)| (ok, failed, address.clone())),
-            None => Err("no browser tab is connected".to_owned()),
-        },
-    };
+    let result = deliver(
+        &set,
+        &destination,
+        connection.as_ref(),
+        "phantom",
+        &cancel,
+        on_write,
+    );
     match result {
         Ok((written, failed, location)) => {
             info!(
@@ -872,139 +792,20 @@ pub(super) fn run_export(
     }
 }
 
-/// Write every object under `root` in the store layout. Returns the files
-/// written, CT slices first.
-fn write_files(
-    set: &ExportSet,
-    root: &Path,
-    cancel: &AtomicBool,
-    on_write: impl Fn(usize),
-) -> Result<Vec<PathBuf>, String> {
-    let ct_dirs = set.ct.dirs();
-    let mut written = Vec::with_capacity(set.len());
-    for n in 0..set.len() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".to_owned());
-        }
-        let (dirs, file_name, object) = set.item(n, &ct_dirs);
-        let dir = dirs.iter().fold(root.to_path_buf(), |p, d| p.join(d));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-        let path = dir.join(file_name);
-        write_atomic(&object, &path)?;
-        written.push(path);
-        on_write(n + 1);
-    }
-    Ok(written)
-}
-
-/// Stage the files in a temp folder in the store layout, then zip them.
-fn write_zip(
-    set: &ExportSet,
-    dest: &Path,
-    cancel: &AtomicBool,
-    on_write: impl Fn(usize),
-) -> Result<usize, String> {
-    let stage =
-        std::env::temp_dir().join(format!("dicom-browser-phantom-{}", uuid::Uuid::new_v4()));
-    let result = write_files(set, &stage, cancel, on_write).and_then(|files| {
-        let entries: Vec<ZipEntry> = files
-            .iter()
-            .map(|path| ZipEntry {
-                archive_path: path
-                    .strip_prefix(&stage)
-                    .unwrap_or(path)
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/"),
-                source: path.clone(),
-            })
-            .collect();
-        let n = entries.len();
-        let (tx, rx) = std::sync::mpsc::channel();
-        run_zip(entries, dest.to_owned(), tx, || {});
-        // `run_zip` is synchronous: every message is waiting.
-        while let Ok(msg) = rx.try_recv() {
-            if let ZipResult::Error(e) = msg {
-                return Err(format!("writing {}: {e}", dest.display()));
-            }
-        }
-        Ok(n)
-    });
-    let _ = std::fs::remove_dir_all(&stage);
-    result
-}
-
-/// Store every object into `backend`: the CT in shards of the backend's
-/// preferred size (one association per shard on DIMSE), then each extra
-/// object on its own (a shard holds one SOP class). Returns
-/// `(stored, failed)`.
-fn store_set(
-    set: &ExportSet,
-    backend: &dyn DicomBackend,
-    cancel: &AtomicBool,
-    on_write: impl Fn(usize),
-) -> Result<(usize, usize), String> {
-    let chunk = backend.store_chunk_size().max(1);
-    let n_ct = set.ct.len();
-    // (first item, end, SOP class) per shard.
-    let mut shards: Vec<(usize, usize, &str)> = (0..n_ct)
-        .step_by(chunk)
-        .map(|start| (start, (start + chunk).min(n_ct), CT_IMAGE_STORAGE))
-        .collect();
-    for (i, e) in set.extras.iter().enumerate() {
-        shards.push((n_ct + i, n_ct + i + 1, e.sop_class));
-    }
-
-    let ct_dirs = Vec::new();
-    let (mut stored, mut failed) = (0usize, 0usize);
-    let mut first_error: Option<String> = None;
-    for (start, end, sop_class) in shards {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".to_owned());
-        }
-        let mut items = (start..end).map(|n| StoreItem {
-            number: (n + 1).to_string(),
-            object: Ok(set.item(n, &ct_dirs).2),
-        });
-        let mut reported = 0usize;
-        let result = backend.store_shard(
-            sop_class,
-            &[EXPLICIT_VR_LE.to_owned()],
-            &mut items,
-            &mut |o: StoreOutcome| {
-                reported += 1;
-                match o.error {
-                    None => stored += 1,
-                    Some(e) => {
-                        failed += 1;
-                        first_error.get_or_insert(e);
-                    }
-                }
-                on_write(start + reported);
-            },
-        );
-        if let Err(e) = result {
-            let e = match e {
-                StoreShardError::Retryable(e) | StoreShardError::Fatal(BackendError(e)) => e,
-            };
-            failed += end - start - reported;
-            first_error.get_or_insert(e);
-        }
-    }
-    if stored == 0 && failed > 0 {
-        return Err(first_error.unwrap_or_else(|| "store failed".to_owned()));
-    }
-    Ok((stored, failed))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dicom_core::Tag;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
+
+    use dicom_dictionary_std::tags;
+
     use crate::backend::filesystem::FilesystemBackend;
     use crate::backend::watch::WatchableRoot;
     use crate::config::FileSystemConfig;
     use crate::model::SliceOrigin;
+    use crate::ui::export_job::ExportDestination;
     use phantom::glam::DMat3;
     use phantom::{CtOutput, CtParams, Grid, Phantom, PhantomParams, roi_masks};
 
@@ -2838,7 +2639,7 @@ mod tests {
         let written = rx.try_iter().find_map(|e| match e {
             ExportEvent::Done { written, .. } => Some(written),
             ExportEvent::Failed(e) => panic!("{e}"),
-            ExportEvent::Progress { .. } => None,
+            ExportEvent::Progress { .. } | ExportEvent::Notice(_) => None,
         });
 
         let bounds = recipe.build().bounds();

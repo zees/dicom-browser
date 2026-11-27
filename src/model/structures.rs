@@ -275,6 +275,22 @@ pub struct StructureSource {
     pub key: String,
 }
 
+/// Distinct colours for structures whose source gives none (SEG segments
+/// without Recommended Display CIELab, MetaImage labels), by index.
+pub fn fallback_color(index: usize) -> Color32 {
+    const PALETTE: [Color32; 8] = [
+        Color32::from_rgb(255, 96, 96),
+        Color32::from_rgb(96, 200, 96),
+        Color32::from_rgb(96, 160, 255),
+        Color32::from_rgb(255, 200, 64),
+        Color32::from_rgb(200, 96, 255),
+        Color32::from_rgb(64, 220, 220),
+        Color32::from_rgb(255, 140, 64),
+        Color32::from_rgb(180, 180, 180),
+    ];
+    PALETTE[index % PALETTE.len()]
+}
+
 /// A single source-agnostic 3D structure shown in the MPR viewer.
 #[derive(Clone)]
 pub struct Structure3D {
