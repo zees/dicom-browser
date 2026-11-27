@@ -2814,3 +2814,51 @@ fn replace_mode_row(
     });
     changed
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hint each failure kind gets, pinned before the failures became
+    /// typed (plan-77 phase 7 step 3). `None` where the run gives none.
+    #[test]
+    fn every_failure_kind_gets_the_hint_it_had() {
+        let burned = "Check the images for burned-in text";
+        let confirm = "Open the series in a viewer";
+        let deface = "Deface this frame of reference";
+        let pseudonym = "Choose a Patient ID";
+        let section = "Add the Defacing section";
+        let log = "See the log";
+        let expected: [Option<&str>; 16] = [
+            Some(burned),    // Burned In Annotation is YES
+            Some(burned),    // US without Burned In Annotation
+            Some(burned),    // secondary capture without it
+            Some(pseudonym), // replacement Patient ID
+            None,            // encapsulated document
+            Some(section),   // no defacing job
+            Some(deface),    // may show the face, not defaced
+            Some(deface),    // (twice)
+            Some(confirm),   // no Body Part Examined, unconfirmed
+            None,            // nested too deep
+            Some(deface),    // frame of reference not covered
+            Some(deface),    // ROI: not covered
+            None,            // enhanced multi-frame
+            None,            // cannot be masked
+            Some(log),       // unreadable
+            Some(log),       // unwritable
+        ];
+        let fixture = crate::dicomhelper::deident::report::failure_fixture();
+        assert_eq!(fixture.len(), expected.len());
+        for ((_, error), want) in fixture.iter().zip(expected) {
+            let reason = crate::dicomhelper::deident::report::failure_reason(error);
+            let got = fix_hint(&reason);
+            match want {
+                Some(prefix) => assert!(
+                    got.is_some_and(|h| h.starts_with(prefix)),
+                    "{reason}: {got:?}"
+                ),
+                None => assert_eq!(got, None, "{reason}"),
+            }
+        }
+    }
+}

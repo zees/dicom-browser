@@ -1165,6 +1165,87 @@ impl DeidReport {
     }
 }
 
+/// One failure of every kind the anonymize worker records, as the worker
+/// words it today (plan-77 phase 7 step 3 pins the report on these
+/// before the failures become typed).
+#[cfg(test)]
+pub(crate) fn failure_fixture() -> Vec<(&'static str, String)> {
+    let refused = |why: &str| format!("{REFUSED_PREFIX}{why}");
+    let defacing = |why: &str| format!("{DEFACE_PREFIX}{why}");
+    vec![
+        ("1.2.10", refused("Burned In Annotation is YES")),
+        (
+            "1.2.11",
+            refused("a US image without Burned In Annotation (0028,0301) may carry burned-in text"),
+        ),
+        (
+            "1.2.12",
+            refused(
+                "a secondary capture without Burned In Annotation (0028,0301) may carry \
+                 burned-in text",
+            ),
+        ),
+        (
+            "1.2.13",
+            refused("the replacement Patient ID contains the original Patient ID"),
+        ),
+        (
+            "1.2.14",
+            refused("an encapsulated document's content cannot be de-identified"),
+        ),
+        (
+            "1.2.15",
+            refused("Strict requires a defacing job, and this run has none"),
+        ),
+        (
+            "1.2.16",
+            refused("the image may show the face and was not defaced"),
+        ),
+        (
+            "1.2.17",
+            refused("the image may show the face and was not defaced"),
+        ),
+        (
+            "1.2.18",
+            refused(
+                "the image has no Body Part Examined, was not defaced, and was not \
+                 confirmed to show no face",
+            ),
+        ),
+        (
+            "1.2.19",
+            refused(
+                "sequences are nested deeper than 32 levels; what lies below was not \
+                 processed",
+            ),
+        ),
+        (
+            "1.2.20",
+            defacing("frame of reference …99.7 is not covered by the defacing job"),
+        ),
+        (
+            "1.2.21",
+            defacing("ROI 3: frame of reference …99.7 is not covered by the defacing job"),
+        ),
+        (
+            "1.2.22",
+            defacing("enhanced multi-frame is not supported for defacing"),
+        ),
+        (
+            "1.2.23",
+            defacing("cannot be masked (no pixel data); leave it out or write it unmasked"),
+        ),
+        (
+            "1.2.24",
+            "open /data/in/1.2.24.dcm: No such file or directory".to_owned(),
+        ),
+        (
+            "1.2.25",
+            "writing /data/out/x.dcm.part: No space left on device".to_owned(),
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1588,5 +1669,41 @@ mod tests {
             "- `113102` Clean Recognizable Visual Features: claimed by defaced objects\n"
         ));
         assert!(!md.contains("Codes claimed"));
+    }
+
+    /// The whole Strict report of a run that failed in every way the worker
+    /// records, against the snapshot taken before the failures became typed.
+    #[test]
+    fn a_run_with_every_failure_kind_reports_as_before() {
+        let mut run = RunReport::new(
+            "2026-10-14 09:00:00".into(),
+            "Strict (locked)".into(),
+            vec![],
+        );
+        run.audit = Some(RunAudit {
+            operator: r"CLINIC\jdoe".into(),
+            workstation: "WS-RT-07".into(),
+            finished: "2026-10-14 09:05:12 +02:00".into(),
+        });
+        run.add(&instance("1.2.3", &[(PATIENT_NAME, 0, Action::Zero)], &[]));
+        run.deface = Some(DefaceSummary::new(
+            &crate::model::deface::DefaceJob::default(),
+            vec![],
+        ));
+        for (sop, error) in super::failure_fixture() {
+            run.add_failure(sop.into(), error);
+        }
+        let md = run.to_markdown();
+        if std::env::var_os("UPDATE_REPORT_SNAPSHOT").is_some() {
+            std::fs::write(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/src/dicomhelper/deident/testdata/failures_report.md"
+                ),
+                &md,
+            )
+            .unwrap();
+        }
+        assert_eq!(md, include_str!("testdata/failures_report.md"));
     }
 }
