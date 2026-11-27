@@ -1,7 +1,8 @@
 # Plan 77 — Maintainability: dispatchers, instance references, DICOM reading, viewer state
 
 Status: **phases 0–5 done**; phase 6 in progress (`Display3dOptions`,
-`RegistrationState`, `BaseImageState` landed); 7 open.
+`RegistrationState`, `BaseImageState`, `DvhState` landed; `StructureSet`
+open); 7 open.
 
 ## Goal
 
@@ -207,8 +208,8 @@ the same frame.
 ### Phase 6 — `MprViewer` sub-states (L) — F7
 
 **In progress**: round-trip test, `Display3dOptions` (manual check passed),
-`RegistrationState` and `BaseImageState` landed; `DvhState` and
-`StructureSet` open. Notes in §7.
+`RegistrationState`, `BaseImageState` and `DvhState` landed; `StructureSet`
+open. Consumer read-through and open point 3 in §7.
 
 The highest-value and highest-risk phase. One sub-state per PR, in this order
 (least entangled first):
@@ -329,10 +330,14 @@ GUI checks are manual, by the user. Per phase:
    `dicomhelper`, but whether they import `dicom_object` directly was not
    measured. If `model` is to stay DICOM-free, the parsers go to a new
    `dicomhelper::rt` instead.
-3. **`StructureSet` and the caches (phase 6).** The DVH cache and structure
-   mask cache are keyed by structure index. Whether they move inside
-   `StructureSet` or stay outside, keyed by index plus the existing build
-   generation, is decided after the consumer read-through.
+3. **`StructureSet` and the caches (phase 6).** *Closed, after the
+   read-through (§7):* the structure mask cache and its build bookkeeping
+   (dirty flag, pending receiver, progress, generation) move inside
+   `StructureSet` — sized at build start and keyed by a generation that a
+   replace bumps, so they belong to the list. The DVH and conformity caches
+   stay outside, in `DvhState`: they also go stale when the *dose* changes,
+   are grown lazily only once the DVH pane is shown, and are cleared on every
+   structure replace through `invalidate_structure_cache`.
 4. **`-D warnings` in CI (phase 0).** If clippy is not currently clean on
    `--all-targets`, start without `-D warnings`, fix, then turn it on.
 
@@ -351,7 +356,7 @@ Updated as phases land.
 | `fn prim_str` definitions | 17 (18 by phase 4) | 1 — reached in phase 4 |
 | Local `TAG_*` constants | 820 (904 by phase 4) | < 60 — 14 after phase 4 |
 | `ui → app` references | 13 | 0 — 8 after phase 4, all allow-listed (`TabId`, `TempDirGuard`, `deface_coverage`) |
-| `MprViewer` fields | 112 | < 50 — 105 after `Display3dOptions`, 86 after `RegistrationState`, 80 after `BaseImageState` |
+| `MprViewer` fields | 112 | < 50 — 105 after `Display3dOptions`, 86 after `RegistrationState`, 80 after `BaseImageState`, 76 after `DvhState` |
 | Raw `thread::spawn` in `src/app` | ~110 | < 25 |
 
 ### Phase notes
@@ -548,6 +553,38 @@ Updated as phases land.
   `set_bundle_image_sets_status` and `has_alt_base_sets`, and the
   `BundleImageSets` re-export is gone. The seven `image_sets` tests (load,
   switch, rebuild by series UID, saved selection) pass unchanged.
+- **Phase 6, `StructureSet` read-through.** Every use of `structures`, the
+  five side arrays (`structure_visibility_touched`, `_deferred_large`,
+  `_volume_mm3`, `_auto_activate_pending`, `_dvh_selected`), the DVH /
+  conformity caches and the mask cache was read, crate-wide.
+  - *Length.* Only `set_structures` changes it, by replacing the whole list
+    (`task_handler/rt.rs::on_structures3d_ready`, the one app caller; a KOS
+    combines its sources in the worker first). Nothing pushes, retains,
+    sorts or removes. Element mutation: `visible` (ROI table, auto-deferral,
+    auto-activation, workspace restore) and `color` (workspace restore).
+  - *Side arrays.* `set_structures` builds all five in lockstep. Three other
+    resizes exist, all defensive, none growing one array on purpose:
+    `ensure_structure_masks` resets each whose length is off,
+    `roi_table.rs` (twice) resizes `_dvh_selected`, and
+    `poll_structure_cache_build` grows `_volume_mm3` to a `RoiReady` index —
+    unreachable, since a replace bumps the build generation and a stale
+    message is dropped. `_volume_mm3` is also reset (not resized) when the
+    mask grid changes. Reads are `.get(i)` with a default everywhere except
+    `ensure_structure_masks`, which indexes after its resets.
+  - *Lazily grown.* `dvh_cache` / `conformity_cache`: empty until the DVH
+    pane runs `ensure_dvh_cache`, then sized to the count; cleared on every
+    replace and on a dose change. This is the "lazily grown" case the plan
+    warned about — it stays outside `StructureSet` (open point 3).
+  - *Other index-keyed holders,* all already guarded by the generation or
+    the count and untouched by this phase: `hovered_structure`,
+    `three_d_state.structure_surfaces`, `reference_check` (key holds
+    generation and count), the MLC pane's ROI shadows (`mask_generation`).
+  - Outside `mpr_viewer` nothing reads the fields; `structures` is `pub` only
+    by history.
+- **Phase 6, `DvhState`.** In `dvh.rs`, as the private `MprViewer::dvh`:
+  `cache`, `conformity`, `dirty`, `sort_alphabetical`, `dose_axis_gy`.
+  Consumers: `viewer_structures.rs`, `structure_masks.rs`, `dvh_pane.rs`,
+  `info_pane/mod.rs`, `workspace_state.rs`.
 
 ## 8. Not planned: workspace crates
 

@@ -207,21 +207,9 @@ pub struct MprViewer {
     /// `structure_dvh_selected` by mirroring the post-deferral visibility.
     /// Subsequent passes leave the user's choices alone.
     structure_dvh_selection_initialized: bool,
-    /// Cumulative DVH per structure (filled lazily when the DVH pane is shown).
-    dvh_cache: Vec<Option<dvh::Dvh>>,
-    /// Conformity metrics per structure, filled lazily for the DVH-selected
-    /// prescription targets. Outer `None`: not computed yet; inner `None`:
-    /// computed, but the target misses the dose grid. Keyed and cleared like
-    /// `dvh_cache`.
-    conformity_cache: Vec<Option<Option<conformity::Conformity>>>,
-    /// Set when the DVH cache should be discarded (structures or dose changed).
-    dvh_dirty: bool,
-    /// When `true`, the DVH tooltip sorts entries alphabetically by name.
-    /// When `false` (default), sorts by volume fraction at cursor (largest first).
-    dvh_sort_alphabetical: bool,
-    /// When `true`, the DVH plot labels its dose axis in absolute Gy.
-    /// When `false` (default), as a percentage of the maximum dose.
-    dvh_dose_axis_gy: bool,
+    /// DVH and conformity caches, keyed by structure index, and the DVH
+    /// plot's display toggles.
+    dvh: dvh::DvhState,
 
     /// Point markers placed by double-clicking in any viewport.
     pub markers: Vec<PointMarker>,
@@ -408,11 +396,7 @@ impl MprViewer {
             structure_auto_activate_pending: Vec::new(),
             structure_dvh_selected: Vec::new(),
             structure_dvh_selection_initialized: false,
-            dvh_cache: Vec::new(),
-            conformity_cache: Vec::new(),
-            dvh_dirty: true,
-            dvh_sort_alphabetical: false,
-            dvh_dose_axis_gy: false,
+            dvh: dvh::DvhState::default(),
             markers: Vec::new(),
             geometry_items: Vec::new(),
             active_geometry_tool: GeometryTool::None,

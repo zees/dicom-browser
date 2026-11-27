@@ -151,8 +151,8 @@ impl MprViewer {
             show_setup_beams: self.display_3d.show_setup_beams,
             show_isodose_surfaces: self.display_3d.show_isodose_surfaces,
             isodose_alpha: self.display_3d.isodose_alpha,
-            dvh_sort_alphabetical: self.dvh_sort_alphabetical,
-            dvh_dose_axis_gy: self.dvh_dose_axis_gy,
+            dvh_sort_alphabetical: self.dvh.sort_alphabetical,
+            dvh_dose_axis_gy: self.dvh.dose_axis_gy,
             selected_base_label,
             selected_base_series_uid,
             dose_shown: self.rt_dose_selection.as_ref().map(|d| d.shown.clone()),
@@ -224,8 +224,8 @@ impl MprViewer {
             *super::ISODOSE_ALPHA_RANGE.start(),
             *super::ISODOSE_ALPHA_RANGE.end(),
         );
-        self.dvh_sort_alphabetical = st.dvh_sort_alphabetical;
-        self.dvh_dose_axis_gy = st.dvh_dose_axis_gy;
+        self.dvh.sort_alphabetical = st.dvh_sort_alphabetical;
+        self.dvh.dose_axis_gy = st.dvh_dose_axis_gy;
 
         if let Some(b) = st.reg_blend {
             self.reg.blend = b;
@@ -330,7 +330,7 @@ impl MprViewer {
             // and rebuild masks/DVH so the restored visibility/colors show.
             self.structure_dvh_selection_initialized = true;
             self.structure_masks_dirty = true;
-            self.dvh_dirty = true;
+            self.dvh.dirty = true;
         }
 
         // Restore the placed markers and measurements (drawing-only state).
@@ -507,8 +507,8 @@ mod tests {
         v.display_3d.show_setup_beams = true;
         v.display_3d.show_isodose_surfaces = true;
         v.display_3d.isodose_alpha = 0.6;
-        v.dvh_sort_alphabetical = true;
-        v.dvh_dose_axis_gy = true;
+        v.dvh.sort_alphabetical = true;
+        v.dvh.dose_axis_gy = true;
 
         v.reg.blend = 0.8;
         v.reg.show_primary = false;

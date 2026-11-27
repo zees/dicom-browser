@@ -175,12 +175,12 @@ impl MprViewer {
     }
 
     pub(super) fn invalidate_dvh_cache(&mut self) {
-        self.dvh_cache.clear();
-        self.conformity_cache.clear();
-        self.dvh_dirty = true;
+        self.dvh.cache.clear();
+        self.dvh.conformity.clear();
+        self.dvh.dirty = true;
     }
 
-    /// Lazily fill `dvh_cache` for the structures selected for the DVH, using
+    /// Lazily fill `dvh.cache` for the structures selected for the DVH, using
     /// the dose overlay at `dose_idx`. Idempotent and cheap when nothing has
     /// changed.
     ///
@@ -190,16 +190,16 @@ impl MprViewer {
     /// must request a repaint while this returns `true`.
     pub(super) fn ensure_dvh_cache(&mut self, dose_idx: usize) -> bool {
         let n = self.structures.len();
-        if self.dvh_dirty {
-            self.dvh_cache.clear();
-            self.dvh_cache.resize_with(n, || None);
-            self.conformity_cache.clear();
-            self.dvh_dirty = false;
-        } else if self.dvh_cache.len() != n {
-            self.dvh_cache.resize_with(n, || None);
+        if self.dvh.dirty {
+            self.dvh.cache.clear();
+            self.dvh.cache.resize_with(n, || None);
+            self.dvh.conformity.clear();
+            self.dvh.dirty = false;
+        } else if self.dvh.cache.len() != n {
+            self.dvh.cache.resize_with(n, || None);
         }
-        if self.conformity_cache.len() != n {
-            self.conformity_cache.resize_with(n, || None);
+        if self.dvh.conformity.len() != n {
+            self.dvh.conformity.resize_with(n, || None);
         }
 
         let Some(overlay) = self.overlays.get(dose_idx) else {
@@ -225,7 +225,7 @@ impl MprViewer {
             {
                 continue;
             }
-            if self.dvh_cache[si].is_some() {
+            if self.dvh.cache[si].is_some() {
                 continue;
             }
             let Some(mesh) = cache.per_structure.get(si).and_then(|m| m.as_ref()) else {
@@ -243,7 +243,7 @@ impl MprViewer {
                 mesh_frame_origin,
                 self.dose_interpolation,
             );
-            self.dvh_cache[si] = Some(d);
+            self.dvh.cache[si] = Some(d);
             computed_one = true;
         }
         false
@@ -296,21 +296,22 @@ impl MprViewer {
     /// Conformity metrics of structure `si`: `None` while not computed yet,
     /// `Some(None)` when the target misses the dose grid.
     pub(super) fn conformity(&self, si: usize) -> Option<Option<&conformity::Conformity>> {
-        self.conformity_cache
+        self.dvh
+            .conformity
             .get(si)
             .and_then(|c| c.as_ref())
             .map(|c| c.as_ref())
     }
 
-    /// Lazily fill `conformity_cache` for the DVH-selected prescription
+    /// Lazily fill `dvh.conformity` for the DVH-selected prescription
     /// targets, from the dose overlay at `dose_idx`. Like
     /// [`Self::ensure_dvh_cache`], computes at most one target per call and
     /// returns whether more work remains. Call it after `ensure_dvh_cache`
     /// has cleared its dirty flag, which also discards this cache.
     pub(super) fn ensure_conformity_cache(&mut self, dose_idx: usize) -> bool {
         let n = self.structures.len();
-        if self.conformity_cache.len() != n {
-            self.conformity_cache.resize_with(n, || None);
+        if self.dvh.conformity.len() != n {
+            self.dvh.conformity.resize_with(n, || None);
         }
         let (Some(overlay), Some(cache)) =
             (self.overlays.get(dose_idx), self.structure_masks.as_ref())
@@ -325,7 +326,7 @@ impl MprViewer {
                 .get(*si)
                 .copied()
                 .unwrap_or(false)
-                && self.conformity_cache[*si].is_none()
+                && self.dvh.conformity[*si].is_none()
                 && mesh(*si).is_some()
         });
         let Some(&(si, target)) = pending else {
@@ -362,7 +363,7 @@ impl MprViewer {
                 self.structures[si].name
             );
         }
-        self.conformity_cache[si] = Some(result);
+        self.dvh.conformity[si] = Some(result);
         true
     }
 

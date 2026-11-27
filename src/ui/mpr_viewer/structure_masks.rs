@@ -75,7 +75,7 @@ impl MprViewer {
                                 .iter()
                                 .any(|(si, _)| *si == index);
                         if feeds_conformity {
-                            self.conformity_cache.clear();
+                            self.dvh.conformity.clear();
                         }
                         if self
                             .structure_auto_activate_pending
