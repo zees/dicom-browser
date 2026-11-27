@@ -60,9 +60,7 @@ use types::{
 // ---------------------------------------------------------------------------
 
 pub use image_grid_layer::ImageGrid;
-pub use image_sets::{
-    BaseImageSet, BaseSetState, BundleImageSets, BundleImageSetsStatus, LoadedBaseSet,
-};
+pub use image_sets::{BaseImageSet, BaseSetState, BundleImageSetsStatus, LoadedBaseSet};
 pub use orientation_figure::{draw_patient_badge, set_hand_colors as set_figure_hand_colors};
 pub use types::{
     GeometryItem, GeometryTool, LoadedInstanceRef, PatientInfo, PendingVolumeMeta, PointMarker,
@@ -287,24 +285,9 @@ pub struct MprViewer {
     image_grid_visible: bool,
 
     // ── Alternate background image sets (registration base swap) ──────────────
-    /// Other referenced image sets that can be swapped into the background. The
-    /// native (canvas) volume is `selected_base == 0`; alternates are indexed
-    /// `1..=alt_bases.len()`.
-    pub alt_bases: Vec<BaseImageSet>,
-    /// 0 = native `self.volume`; `k` = `alt_bases[k-1]`.
-    pub selected_base: usize,
-    /// An on-demand set the app should start loading (drained after `show`).
-    pending_base_load: Option<image_sets::BaseSetLoadRequest>,
-    /// Series UID of the set to show as soon as it has loaded.
-    base_select_pending: Option<String>,
-    /// Workspace-restored selection, held until the candidate list holds it.
-    pending_base_selection: Option<String>,
-    /// Set on RT bundle tabs: the Patient Overview that lists their
-    /// registered image sets (plan-52). `None` on every other tab.
-    pub bundle_image_sets: Option<image_sets::BundleImageSets>,
-    /// Native window/level of the MPR views and of the MLC view's image,
-    /// saved when switching to an alternate so they can be restored on return.
-    native_wl: Option<((f64, f64), (f64, f64))>,
+    /// Other image sets that can be swapped in behind the overlays, and which
+    /// one is shown.
+    bases: image_sets::BaseImageState,
 
     /// Texture filter for displayed slice imagery. Controlled via File→Settings.
     pub image_interpolation: ImageInterpolation,
@@ -458,13 +441,7 @@ impl MprViewer {
             reg: registration::RegistrationState::default(),
             image_grid: None,
             image_grid_visible: true,
-            alt_bases: Vec::new(),
-            selected_base: 0,
-            pending_base_load: None,
-            base_select_pending: None,
-            pending_base_selection: None,
-            bundle_image_sets: None,
-            native_wl: None,
+            bases: image_sets::BaseImageState::default(),
             image_interpolation: crate::config::AppSettings::load_or_default().image_interpolation,
             dose_interpolation: crate::config::AppSettings::load_or_default().dose_interpolation,
             orientation_marker: crate::config::AppSettings::load_or_default().orientation_marker,

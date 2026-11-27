@@ -12,7 +12,7 @@ use super::{MprViewer, TEXT_MUTED, TEXT_SECONDARY};
 /// The pane is offered on any tab with alternates, and on every bundle tab so
 /// it can say why there are none.
 pub(super) fn images_pane_visible(viewer: &MprViewer) -> bool {
-    !viewer.alt_bases.is_empty() || viewer.bundle_image_sets.is_some()
+    !viewer.bases.sets.is_empty() || viewer.bases.bundle.is_some()
 }
 
 pub(super) fn render_images(
@@ -22,8 +22,8 @@ pub(super) fn render_images(
     _geom: &crate::model::VolumeGeometry,
     _dirty: &mut PaneDirtyFlags,
 ) {
-    if viewer.alt_bases.is_empty() {
-        let msg = match viewer.bundle_image_sets.map(|b| b.status) {
+    if viewer.bases.sets.is_empty() {
+        let msg = match viewer.bases.bundle.map(|b| b.status) {
             Some(BundleImageSetsStatus::NoOverview) => {
                 "Open the Patient Overview to list the image sets registered to this one."
             }
@@ -84,12 +84,12 @@ pub(super) fn show_base_image_selector(viewer: &mut MprViewer, ui: &mut Ui, id_s
         .truncate()
         .show_ui(ui, |ui| {
             if ui
-                .selectable_label(viewer.selected_base == 0, &native_label)
+                .selectable_label(viewer.bases.selected == 0, &native_label)
                 .clicked()
             {
                 new_sel = Some(0);
             }
-            for (i, base) in viewer.alt_bases.iter().enumerate() {
+            for (i, base) in viewer.bases.sets.iter().enumerate() {
                 let idx = i + 1;
                 let indent = "    ".repeat(base.depth);
                 let marker = match &base.state {
@@ -103,7 +103,7 @@ pub(super) fn show_base_image_selector(viewer: &mut MprViewer, ui: &mut Ui, id_s
                         .on_disabled_hover_text(why);
                     continue;
                 }
-                let resp = ui.selectable_label(viewer.selected_base == idx, text);
+                let resp = ui.selectable_label(viewer.bases.selected == idx, text);
                 let resp = match &base.state {
                     BaseSetState::Failed(e) => resp.on_hover_text(format!("Loading failed: {e}")),
                     BaseSetState::Loading => resp.on_hover_text("Loading…"),
@@ -117,7 +117,8 @@ pub(super) fn show_base_image_selector(viewer: &mut MprViewer, ui: &mut Ui, id_s
 
     if let Some(uid) = viewer.base_select_pending() {
         let label = viewer
-            .alt_bases
+            .bases
+            .sets
             .iter()
             .find(|b| b.series_uid == uid)
             .map(|b| b.label.clone())

@@ -25,9 +25,7 @@ use crate::model::{
     ImageSetCandidate, RtBundle, RtBundlePhase, SeriesOverviewPhase, SeriesPreviewRow,
     build_forest, registered_image_sets,
 };
-use crate::ui::mpr_viewer::{
-    BaseImageSet, BaseSetState, BundleImageSets, BundleImageSetsStatus, LoadedBaseSet,
-};
+use crate::ui::mpr_viewer::{BaseImageSet, BaseSetState, BundleImageSetsStatus, LoadedBaseSet};
 
 use super::DicomBrowserApp;
 use super::types::{TabContent, TabGroup, TaskResult};
@@ -88,12 +86,7 @@ impl DicomBrowserApp {
         let TabContent::Mpr { viewer, .. } = &mut tab.content else {
             return;
         };
-        if viewer.bundle_image_sets.is_none() {
-            viewer.bundle_image_sets = Some(BundleImageSets {
-                browser_id,
-                status: BundleImageSetsStatus::NoOverview,
-            });
-        }
+        viewer.attach_bundle_image_sets(browser_id);
         let group = tab.group.clone();
         self.refresh_bundle_image_sets(&group, browser_id);
     }
@@ -122,7 +115,7 @@ impl DicomBrowserApp {
             .filter_map(|(i, t)| match &t.content {
                 TabContent::Mpr { viewer, .. }
                     if viewer
-                        .bundle_image_sets
+                        .bundle_image_sets()
                         .is_some_and(|b| b.browser_id == browser_id) =>
                 {
                     Some(i)
@@ -161,12 +154,10 @@ impl DicomBrowserApp {
         }) else {
             for i in bundle_tabs {
                 if let TabContent::Mpr { viewer, .. } = &mut self.instance_tabs[i].content
-                    && let Some(b) = viewer.bundle_image_sets.as_mut()
-                {
                     // Keep a list already built; just say where it came from.
-                    if viewer.alt_bases.is_empty() {
-                        b.status = BundleImageSetsStatus::NoOverview;
-                    }
+                    && !viewer.has_alt_base_sets()
+                {
+                    viewer.set_bundle_image_sets_status(BundleImageSetsStatus::NoOverview);
                 }
             }
             return;
@@ -213,9 +204,7 @@ impl DicomBrowserApp {
 
         for (i, sets, status) in updates {
             if let TabContent::Mpr { viewer, .. } = &mut self.instance_tabs[i].content {
-                if let Some(b) = viewer.bundle_image_sets.as_mut() {
-                    b.status = status;
-                }
+                viewer.set_bundle_image_sets_status(status);
                 let n = sets.len();
                 viewer.update_bundle_image_sets(sets);
                 debug!("[images] bundle tab {i}: {n} registered image set(s), {status:?}");
@@ -256,7 +245,7 @@ impl DicomBrowserApp {
         let TabContent::Mpr { viewer, .. } = &tab.content else {
             return None;
         };
-        let id = viewer.bundle_image_sets.map(|b| b.browser_id)?;
+        let id = viewer.bundle_image_sets().map(|b| b.browser_id)?;
         self.instance_tabs.iter().find_map(|t| match &t.content {
             TabContent::PatientOverview {
                 backend,

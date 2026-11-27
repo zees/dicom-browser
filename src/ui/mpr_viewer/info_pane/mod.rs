@@ -175,7 +175,7 @@ pub(super) fn show_info_sidebar(
                 .show(ui, |ui| show_loaded_instances(viewer, ui));
         }
 
-        if !viewer.alt_bases.is_empty() {
+        if !viewer.bases.sets.is_empty() {
             ui.separator();
             ui.label(RichText::new("Base Image").strong().color(TEXT_PRIMARY));
             ui.add_space(4.0);

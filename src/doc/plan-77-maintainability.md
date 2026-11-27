@@ -1,7 +1,7 @@
 # Plan 77 — Maintainability: dispatchers, instance references, DICOM reading, viewer state
 
 Status: **phases 0–5 done**; phase 6 in progress (`Display3dOptions`,
-`RegistrationState` landed); 7 open.
+`RegistrationState`, `BaseImageState` landed); 7 open.
 
 ## Goal
 
@@ -206,8 +206,9 @@ the same frame.
 
 ### Phase 6 — `MprViewer` sub-states (L) — F7
 
-**In progress**: round-trip test, `Display3dOptions` (manual check passed) and
-`RegistrationState` landed. Notes in §7.
+**In progress**: round-trip test, `Display3dOptions` (manual check passed),
+`RegistrationState` and `BaseImageState` landed; `DvhState` and
+`StructureSet` open. Notes in §7.
 
 The highest-value and highest-risk phase. One sub-state per PR, in this order
 (least entangled first):
@@ -350,7 +351,7 @@ Updated as phases land.
 | `fn prim_str` definitions | 17 (18 by phase 4) | 1 — reached in phase 4 |
 | Local `TAG_*` constants | 820 (904 by phase 4) | < 60 — 14 after phase 4 |
 | `ui → app` references | 13 | 0 — 8 after phase 4, all allow-listed (`TabId`, `TempDirGuard`, `deface_coverage`) |
-| `MprViewer` fields | 112 | < 50 — 105 after `Display3dOptions`, 86 after `RegistrationState` |
+| `MprViewer` fields | 112 | < 50 — 105 after `Display3dOptions`, 86 after `RegistrationState`, 80 after `BaseImageState` |
 | Raw `thread::spawn` in `src/app` | ~110 | < 25 |
 
 ### Phase notes
@@ -537,6 +538,16 @@ Updated as phases land.
   `adjust_registration`, …) stay on `MprViewer`: several also touch the
   viewports or the info pane, and their call sites are unchanged. `image_grid`,
   which sat between the registration fields, is not part of it.
+- **Phase 6, `BaseImageState`.** In `image_sets.rs`, the module that already
+  held its logic, as the private `MprViewer::bases`: `sets`, `selected`,
+  `pending_load`, `select_pending`, `pending_selection`, `bundle`, and
+  `native_wl` — not in the table above, but it is the native W/L saved on a
+  base swap and nothing else uses it. The app read `bundle_image_sets` and
+  `alt_bases` directly (`app/bundle_image_sets.rs`); it now goes through
+  `attach_bundle_image_sets`, `bundle_image_sets()`,
+  `set_bundle_image_sets_status` and `has_alt_base_sets`, and the
+  `BundleImageSets` re-export is gone. The seven `image_sets` tests (load,
+  switch, rebuild by series UID, saved selection) pass unchanged.
 
 ## 8. Not planned: workspace crates
 

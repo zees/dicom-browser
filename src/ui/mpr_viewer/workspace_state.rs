@@ -363,7 +363,7 @@ impl MprViewer {
 
         // Alternate base swap (needs the alternate volumes to be loaded).
         if let Some(label) = &st.selected_base_label
-            && let Some(idx) = self.alt_bases.iter().position(|b| &b.label == label)
+            && let Some(idx) = self.bases.sets.iter().position(|b| &b.label == label)
         {
             self.select_base(idx + 1);
         }
