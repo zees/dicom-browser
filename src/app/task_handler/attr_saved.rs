@@ -2,6 +2,7 @@
 //! (plan-55 §7.3): the edited tab, every browser tree on that folder, the
 //! persistent caches, and the other open tabs.
 
+use crate::app::spawn::spawn_detached;
 use std::collections::HashSet;
 
 use crate::app::instance_title::instance_title;
@@ -11,9 +12,10 @@ use crate::app::types::{PatientTag, SavedInstance, TabContent, TabGroup, TabId};
 use crate::backend::LoadState;
 
 use super::super::DicomBrowserApp;
+use dicom_dictionary_std::tags;
 
 fn sop_instance_uid(obj: &dicom_object::DefaultDicomObject) -> String {
-    obj.element(dicom_core::Tag(0x0008, 0x0018))
+    obj.element(tags::SOP_INSTANCE_UID)
         .ok()
         .and_then(|e| {
             e.to_str()
@@ -28,7 +30,6 @@ impl DicomBrowserApp {
         &mut self,
         tab_id: TabId,
         result: Result<Box<SavedInstance>, String>,
-        ctx: &egui::Context,
     ) {
         let saved = match result {
             Ok(saved) => saved,
@@ -77,8 +78,8 @@ impl DicomBrowserApp {
                 })
                 .unwrap_or_default()
         };
-        let new_study = uid_of(dicom_core::Tag(0x0020, 0x000D));
-        let new_series = uid_of(dicom_core::Tag(0x0020, 0x000E));
+        let new_study = uid_of(tags::STUDY_INSTANCE_UID);
+        let new_series = uid_of(tags::SERIES_INSTANCE_UID);
         if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id) {
             tab.label = title.label;
             tab.detail = title.detail;
@@ -103,9 +104,9 @@ impl DicomBrowserApp {
                     ..
                 } = diff_source
                 {
-                    selection.sop_uid = new_sop.clone();
-                    selection.study_uid = new_study;
-                    selection.series_uid = new_series;
+                    selection.instance.sop_uid = new_sop.clone();
+                    selection.instance.study_uid = new_study;
+                    selection.instance.series_uid = new_series;
                     *source_group = group;
                 }
                 if let Some(target) = edit {
@@ -123,7 +124,7 @@ impl DicomBrowserApp {
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect();
-        let marked = self.apply_rewrite(updates, &touched, &changed_sops, Some(tab_id), ctx);
+        let marked = self.apply_rewrite(updates, &touched, &changed_sops, Some(tab_id));
         if marked > 0 {
             self.status.push_str(&format!(
                 " {marked} other tab(s) show data from before the change."
@@ -145,7 +146,6 @@ impl DicomBrowserApp {
         touched: &[crate::backend::watch::TouchedSeries],
         changed_sops: &HashSet<String>,
         skip_tab: Option<TabId>,
-        ctx: &egui::Context,
     ) -> usize {
         let touched_studies: Vec<String> = {
             let mut v: Vec<String> = touched
@@ -203,7 +203,7 @@ impl DicomBrowserApp {
                 }
             }
             if !jobs.is_empty() {
-                self.spawn_study_reread(tab.id, tab.query_generation, backend, jobs, ctx);
+                self.spawn_study_reread(tab.id, tab.query_generation, backend, jobs);
             }
 
             // ── Persistent caches of this archive ───────────────────────
@@ -221,7 +221,7 @@ impl DicomBrowserApp {
                         ((*pid).to_owned(), studies)
                     })
                     .collect();
-                std::thread::spawn(move || {
+                spawn_detached("cache-forget-studies", move || {
                     crate::rt_bundle_cache::RtBundleCache::open_default()
                         .forget_studies(&archive_key, &studies);
                     let previews = crate::preview_cache::PreviewCache::open_default();

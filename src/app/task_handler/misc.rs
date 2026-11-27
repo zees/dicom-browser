@@ -66,7 +66,7 @@ impl DicomBrowserApp {
     ) {
         // Like a folder, an archive opens in its own tree tab rather than
         // replacing what is browsed (see `process_local_paths`).
-        if self.browser_tabs[self.active_browser].connection.is_some() {
+        if self.browser().connection.is_some() {
             self.new_browser_tab();
         }
         let dir_path = temp_guard.path.to_string_lossy().into_owned();
@@ -77,7 +77,7 @@ impl DicomBrowserApp {
         // connect_to_address() drops any previous zip guard; set the
         // new one afterwards so it outlives the background scan.
         self.connect_to_address();
-        self.browser_tabs[self.active_browser].backend_zip_guard = Some(temp_guard);
+        self.browser_mut().backend_zip_guard = Some(temp_guard);
     }
 
     pub(super) fn on_zip_extract_failed(&mut self, error: String) {
@@ -190,7 +190,6 @@ impl DicomBrowserApp {
         written: usize,
         failed: usize,
         rewrite: Option<Box<crate::app::types::Rewrite>>,
-        ctx: &egui::Context,
     ) {
         let mut status = if failed == 0 {
             format!("Rewrote {written} instance(s) in place; the originals are in the recycle bin.")
@@ -203,7 +202,7 @@ impl DicomBrowserApp {
         match rewrite {
             Some(rewrite) => {
                 let marked =
-                    self.apply_rewrite(rewrite.updates, &rewrite.touched, &rewrite.sops, None, ctx);
+                    self.apply_rewrite(rewrite.updates, &rewrite.touched, &rewrite.sops, None);
                 if marked > 0 {
                     status.push_str(&format!(
                         " {marked} open tab(s) show data from before the change."

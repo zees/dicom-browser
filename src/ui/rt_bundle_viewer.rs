@@ -460,10 +460,7 @@ fn view_action(bundle: &RtBundle, pi: usize, images: &Arc<RtImageLocations>) -> 
             .as_ref()
             .map(|ss| TreeAction::ViewRtStructureSetFromBundle {
                 pi,
-                study_uid: ss.study_uid.clone(),
-                series_uid: ss.series_uid.clone(),
-                sop_uid: ss.sop_uid.clone(),
-                sop_class_uid: ss.sop_class_uid.clone(),
+                rtstruct: ss.into(),
             })
     }
 }
@@ -492,12 +489,7 @@ fn view_baseline_action(bundle: &RtBundle, initial: &RtDoseInfo, pi: usize) -> O
     let kos = &bundle.baseline.as_ref()?.kos;
     Some(TreeAction::ViewBaselineBundle {
         pi,
-        kos: crate::backend::RetrieveRef::new(
-            &kos.study_uid,
-            &kos.series_uid,
-            &kos.sop_uid,
-            &kos.sop_class_uid,
-        ),
+        kos: kos.into(),
         primary_dose_sop_uid: bundle.key()?.to_owned(),
         initial_dose_sop_uid: initial.sop_uid.clone(),
     })
@@ -512,25 +504,14 @@ fn view_doses_action(
     pi: usize,
     images: &Arc<RtImageLocations>,
 ) -> TreeAction {
-    let ss = bundle.structure_set.as_ref();
-    let plan = bundle.plan.as_ref();
-    TreeAction::ViewRtDose {
+    TreeAction::ViewRtDose(crate::ui::tree_view::RtDoseView {
         pi,
-        study_uid: anchor.study_uid.clone(),
-        series_uid: anchor.series_uid.clone(),
-        sop_uid: anchor.sop_uid.clone(),
-        sop_class_uid: anchor.sop_class_uid.clone(),
+        dose: anchor.into(),
         initial_dose_sop_uids,
-        rtplan_study_uid: plan.map(|p| p.study_uid.clone()),
-        rtplan_series_uid: plan.map(|p| p.series_uid.clone()),
-        rtplan_sop_uid: plan.map(|p| p.sop_uid.clone()),
-        rtplan_sop_class_uid: plan.map(|p| p.sop_class_uid.clone()),
-        rtstruct_study_uid: ss.map(|s| s.study_uid.clone()),
-        rtstruct_series_uid: ss.map(|s| s.series_uid.clone()),
-        rtstruct_sop_uid: ss.map(|s| s.sop_uid.clone()),
-        rtstruct_sop_class_uid: ss.map(|s| s.sop_class_uid.clone()),
+        plan: bundle.plan.as_ref().map(Into::into),
+        rtstruct: bundle.structure_set.as_ref().map(Into::into),
         rt_image_locations: Arc::clone(images),
-    }
+    })
 }
 
 /// View the plan with the bundle's structure set.
@@ -540,36 +521,19 @@ fn view_plan_action(
     pi: usize,
     images: &Arc<RtImageLocations>,
 ) -> TreeAction {
-    let ss = bundle.structure_set.as_ref();
     TreeAction::ViewRtPlan {
         pi,
-        study_uid: plan.study_uid.clone(),
-        series_uid: plan.series_uid.clone(),
-        sop_uid: plan.sop_uid.clone(),
-        sop_class_uid: plan.sop_class_uid.clone(),
-        rtstruct_study_uid: ss.map(|s| s.study_uid.clone()),
-        rtstruct_series_uid: ss.map(|s| s.series_uid.clone()),
-        rtstruct_sop_uid: ss.map(|s| s.sop_uid.clone()),
-        rtstruct_sop_class_uid: ss.map(|s| s.sop_class_uid.clone()),
+        plan: plan.into(),
+        rtstruct: bundle.structure_set.as_ref().map(Into::into),
         rt_image_locations: Arc::clone(images),
     }
 }
 
 /// "Open attributes" for one component of a bundle.
-fn open_attributes(
-    study_uid: &str,
-    series_uid: &str,
-    sop_uid: &str,
-    sop_class_uid: &str,
-    modality: &str,
-    pi: usize,
-) -> TreeAction {
+fn open_attributes(instance: crate::backend::InstanceRef, modality: &str, pi: usize) -> TreeAction {
     TreeAction::OpenInstanceAttributesByUid {
         pi,
-        study_uid: study_uid.to_owned(),
-        series_uid: series_uid.to_owned(),
-        sop_uid: sop_uid.to_owned(),
-        sop_class_uid: sop_class_uid.to_owned(),
+        instance,
         modality: modality.to_owned(),
     }
 }
@@ -688,40 +652,19 @@ fn bundle_menu(
     if let Some(b) = &bundle.baseline
         && ui.button("Open Key Object Selection attributes").clicked()
     {
-        actions.push(open_attributes(
-            &b.kos.study_uid,
-            &b.kos.series_uid,
-            &b.kos.sop_uid,
-            &b.kos.sop_class_uid,
-            "KO",
-            pi,
-        ));
+        actions.push(open_attributes((&b.kos).into(), "KO", pi));
         ui.close();
     }
     if let Some(p) = &bundle.plan
         && ui.button("Open RT Plan attributes").clicked()
     {
-        actions.push(open_attributes(
-            &p.study_uid,
-            &p.series_uid,
-            &p.sop_uid,
-            &p.sop_class_uid,
-            "RTPLAN",
-            pi,
-        ));
+        actions.push(open_attributes(p.into(), "RTPLAN", pi));
         ui.close();
     }
     if let Some(s) = &bundle.structure_set
         && ui.button("Open RT Structure Set attributes").clicked()
     {
-        actions.push(open_attributes(
-            &s.study_uid,
-            &s.series_uid,
-            &s.sop_uid,
-            &s.sop_class_uid,
-            "RTSTRUCT",
-            pi,
-        ));
+        actions.push(open_attributes(s.into(), "RTSTRUCT", pi));
         ui.close();
     }
     for (n, dose) in bundle.doses.iter().enumerate() {
@@ -739,14 +682,7 @@ fn bundle_menu(
             .on_hover_text(dose.selection_label())
             .clicked()
         {
-            actions.push(open_attributes(
-                &dose.study_uid,
-                &dose.series_uid,
-                &dose.sop_uid,
-                &dose.sop_class_uid,
-                modality,
-                pi,
-            ));
+            actions.push(open_attributes(dose.into(), modality, pi));
             ui.close();
         }
     }

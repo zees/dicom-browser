@@ -65,8 +65,11 @@ impl AttributeEditorDialog {
     pub fn open_file(&mut self, path: impl AsRef<std::path::Path>) {
         match DicomFileState::load(path) {
             Ok(state) => {
-                self.hex_pane
-                    .set_file(state.path.clone(), RawOrigin::File, state.obj.meta().transfer_syntax());
+                self.hex_pane.set_file(
+                    state.path.clone(),
+                    RawOrigin::File,
+                    state.obj.meta().transfer_syntax(),
+                );
                 self.file = Some(state);
                 self.edit = edit::EditState::fresh(self.edit.review_before_save);
                 self.view_tree = None;

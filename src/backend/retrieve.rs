@@ -6,18 +6,22 @@ use dicom_object::DefaultDicomObject;
 
 use crate::backend::BackendError;
 
-/// One instance queued for a batched retrieval
-/// ([`DicomBackend::get_instance_objects`]). Mirrors the argument list of
-/// [`DicomBackend::get_instance_object`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RetrieveRef {
+/// The address of one DICOM instance: the four UIDs every retrieval needs
+/// (plan-77 phase 1). Mirrors the argument list of
+/// [`DicomBackend::get_instance_object`]; a batch
+/// ([`DicomBackend::get_instance_objects`]) is a slice of these.
+///
+/// Pass this instead of four loose strings: an optional instance is one
+/// `Option<InstanceRef>`, never four `Option<String>`s that must agree.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct InstanceRef {
     pub study_uid: String,
     pub series_uid: String,
     pub sop_uid: String,
     pub sop_class_uid: String,
 }
 
-impl RetrieveRef {
+impl InstanceRef {
     pub fn new(
         study_uid: impl Into<String>,
         series_uid: impl Into<String>,
@@ -38,7 +42,7 @@ impl RetrieveRef {
 /// which request this answers.
 pub struct RetrieveOutcome<'a> {
     /// The request this result answers.
-    pub item: &'a RetrieveRef,
+    pub item: &'a InstanceRef,
     /// Position of `item` in the batch slice, for callers that keep parallel
     /// side-arrays rather than matching on SOP Instance UID.
     pub index: usize,
@@ -60,12 +64,12 @@ pub struct RetrieveOutcome<'a> {
 /// backend enforces internally (the DIMSE association semaphore) still applies
 /// and remains the single authority on real concurrency.
 pub fn run_batch<F>(
-    items: &[RetrieveRef],
+    items: &[InstanceRef],
     workers: usize,
     fetch: F,
     on_instance: &mut dyn FnMut(RetrieveOutcome),
 ) where
-    F: Fn(&RetrieveRef) -> Result<DefaultDicomObject, BackendError> + Sync,
+    F: Fn(&InstanceRef) -> Result<DefaultDicomObject, BackendError> + Sync,
 {
     run_batch_with(items, workers, fetch, &mut |index, item, object| {
         on_instance(RetrieveOutcome {
@@ -102,20 +106,20 @@ pub fn is_scratch_retrieval(path: &std::path::Path) -> bool {
 
 /// Sink for [`run_batch_with`] results: `(index in the batch, the request, its
 /// outcome)`.
-pub type OnBatchResult<'f, T> = dyn FnMut(usize, &RetrieveRef, Result<T, BackendError>) + 'f;
+pub type OnBatchResult<'f, T> = dyn FnMut(usize, &InstanceRef, Result<T, BackendError>) + 'f;
 
 /// [`run_batch`] generalised over what each retrieval yields, for callers that
 /// want something other than a parsed object — notably a Part-10 **file path**
 /// via `get_instance`, where the filesystem backend hands back the real file
 /// instead of copying it to a temp location.
 pub fn run_batch_with<T, F>(
-    items: &[RetrieveRef],
+    items: &[InstanceRef],
     workers: usize,
     fetch: F,
     on_result: &mut OnBatchResult<'_, T>,
 ) where
     T: Send,
-    F: Fn(&RetrieveRef) -> Result<T, BackendError> + Sync,
+    F: Fn(&InstanceRef) -> Result<T, BackendError> + Sync,
 {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -172,9 +176,9 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn refs(n: usize) -> Vec<RetrieveRef> {
+    fn refs(n: usize) -> Vec<InstanceRef> {
         (0..n)
-            .map(|i| RetrieveRef::new("study", "series", format!("sop{i}"), "class"))
+            .map(|i| InstanceRef::new("study", "series", format!("sop{i}"), "class"))
             .collect()
     }
 

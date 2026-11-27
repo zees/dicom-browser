@@ -10,7 +10,7 @@ mod echo;
 mod pdu;
 
 use dicom_core::value::PrimitiveValue;
-use dicom_core::{DataElement, Tag, VR};
+use dicom_core::{DataElement, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use log::{debug, error, info};
@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicBool, AtomicU16};
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::{
-    BackendError, DicomAttribute, DicomBackend, Instance, InstanceTransfer, LoadState,
-    OnBatchResult, Patient, QueryCancel, RetrieveOutcome, RetrieveRef, Series, Study, StudyQuery,
+    BackendError, DicomAttribute, DicomBackend, Instance, InstanceRef, InstanceTransfer, LoadState,
+    OnBatchResult, Patient, QueryCancel, RetrieveOutcome, Series, Study, StudyQuery,
     StudyQueryObserver, TransferMeter, is_image_modality, is_rtdose, is_rtplan, is_rtstruct,
     run_batch_with, write_scratch_file,
 };
@@ -213,7 +213,7 @@ impl DimseBackend {
     /// neither and receives the instance whole.
     fn retrieve_one(
         &self,
-        item: &RetrieveRef,
+        item: &InstanceRef,
         stop_tag: Option<dicom_core::Tag>,
         transfer: Option<&InstanceTransfer>,
     ) -> Result<DefaultDicomObject, BackendError> {
@@ -246,7 +246,7 @@ impl DimseBackend {
     /// `label` only tags the log lines with the calling path.
     fn do_retrieve_batch(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         label: &str,
         stop_tag: Option<dicom_core::Tag>,
         meter: Option<&TransferMeter>,
@@ -332,10 +332,10 @@ impl DimseBackend {
             return Ok(());
         }
 
-        let items: Vec<RetrieveRef> = instances
+        let items: Vec<InstanceRef> = instances
             .into_iter()
             .map(|inst| {
-                RetrieveRef::new(
+                InstanceRef::new(
                     study_uid,
                     series_uid,
                     inst.sop_instance_uid,
@@ -452,30 +452,30 @@ fn instance_identifier(
     ];
     if is_rtstruct(modality) {
         elems.extend([
-            DataElement::new(Tag(0x3006, 0x0002), VR::LO, ""), // StructureSetLabel
-            DataElement::new(Tag(0x3006, 0x0004), VR::LO, ""), // StructureSetName
-            DataElement::new(Tag(0x3006, 0x0008), VR::DA, ""), // StructureSetDate
-            DataElement::new(Tag(0x3006, 0x0009), VR::TM, ""), // StructureSetTime
+            DataElement::new(tags::STRUCTURE_SET_LABEL, VR::LO, ""), // StructureSetLabel
+            DataElement::new(tags::STRUCTURE_SET_NAME, VR::LO, ""),  // StructureSetName
+            DataElement::new(tags::STRUCTURE_SET_DATE, VR::DA, ""),  // StructureSetDate
+            DataElement::new(tags::STRUCTURE_SET_TIME, VR::TM, ""),  // StructureSetTime
         ]);
     }
     if is_rtplan(modality) {
         elems.extend([
-            DataElement::new(Tag(0x300A, 0x0002), VR::SH, ""), // RTPlanLabel
-            DataElement::new(Tag(0x300A, 0x0003), VR::LO, ""), // RTPlanName
-            DataElement::new(Tag(0x300A, 0x0004), VR::ST, ""), // RTPlanDescription
-            DataElement::new(Tag(0x300A, 0x0006), VR::DA, ""), // RTPlanDate
-            DataElement::new(Tag(0x300A, 0x0007), VR::TM, ""), // RTPlanTime
-            DataElement::new(Tag(0x300A, 0x000A), VR::CS, ""), // PlanIntent
-            DataElement::new(Tag(0x3010, 0x0077), VR::LO, ""), // TreatmentSite
+            DataElement::new(tags::RT_PLAN_LABEL, VR::SH, ""), // RTPlanLabel
+            DataElement::new(tags::RT_PLAN_NAME, VR::LO, ""),  // RTPlanName
+            DataElement::new(tags::RT_PLAN_DESCRIPTION, VR::ST, ""), // RTPlanDescription
+            DataElement::new(tags::RT_PLAN_DATE, VR::DA, ""),  // RTPlanDate
+            DataElement::new(tags::RT_PLAN_TIME, VR::TM, ""),  // RTPlanTime
+            DataElement::new(tags::PLAN_INTENT, VR::CS, ""),   // PlanIntent
+            DataElement::new(tags::TREATMENT_SITE, VR::LO, ""), // TreatmentSite
         ]);
     }
     if is_rtdose(modality) {
         elems.extend([
             DataElement::new(tags::CONTENT_DATE, VR::DA, ""),
             DataElement::new(tags::CONTENT_TIME, VR::TM, ""),
-            DataElement::new(Tag(0x3004, 0x0004), VR::CS, ""), // DoseType
-            DataElement::new(Tag(0x3004, 0x0006), VR::LO, ""), // DoseComment
-            DataElement::new(Tag(0x3004, 0x000A), VR::CS, ""), // DoseSummationType
+            DataElement::new(tags::DOSE_TYPE, VR::CS, ""), // DoseType
+            DataElement::new(tags::DOSE_COMMENT, VR::LO, ""), // DoseComment
+            DataElement::new(tags::DOSE_SUMMATION_TYPE, VR::CS, ""), // DoseSummationType
         ]);
     }
     if is_image_modality(modality) {
@@ -672,7 +672,7 @@ impl DicomBackend for DimseBackend {
         stop_tag: dicom_core::Tag,
     ) -> Result<DefaultDicomObject, BackendError> {
         self.retrieve_one(
-            &RetrieveRef::new(
+            &InstanceRef::new(
                 study_instance_uid,
                 series_instance_uid,
                 sop_instance_uid,
@@ -734,7 +734,7 @@ impl DicomBackend for DimseBackend {
 
     fn get_instance_objects(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         // C-MOVE receives the whole instance; C-GET honours it (`do_cget`).
         stop_tag: Option<dicom_core::Tag>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
@@ -749,7 +749,7 @@ impl DicomBackend for DimseBackend {
 
     fn get_instance_objects_metered(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<dicom_core::Tag>,
         meter: &TransferMeter,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
@@ -773,7 +773,7 @@ impl DicomBackend for DimseBackend {
     /// scratch file. C-GET keeps the trait's per-instance pool.
     fn get_instance_files(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         on_file: &mut OnBatchResult<'_, std::path::PathBuf>,
     ) {
         match self.config.retrieve_method {

@@ -1,3 +1,4 @@
+use crate::app::spawn::spawn_stream;
 use std::sync::Arc;
 
 use dicom_object::DefaultDicomObject;
@@ -179,23 +180,19 @@ impl DicomBrowserApp {
         backend: Arc<dyn crate::backend::DicomBackend>,
         primary_series_uid: String,
         primary_study_uid: String,
-        ui: &mut egui::Ui,
     ) {
         if tab_mut(&mut self.instance_tabs, tab_id).is_none() {
             return;
         }
         // Kick off primary series loading through the normal MPR
         // pipeline, on the backend the REG instance came from.
-        let tx = self.task_tx.clone();
-        let ctx = ui.ctx().clone();
-        std::thread::spawn(move || {
+        spawn_stream("decode_series_frames", self.worker(), move |w| {
             super::super::series_worker::decode_series_frames(
                 backend,
                 primary_study_uid,
                 primary_series_uid,
                 tab_id,
-                tx,
-                ctx,
+                w,
             );
         });
         self.status = "REG parsed — loading primary series…".to_owned();

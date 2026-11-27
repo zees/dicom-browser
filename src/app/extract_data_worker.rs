@@ -3,22 +3,8 @@ use std::sync::Arc;
 use dicom_core::Tag;
 use dicom_core::value::Value as DicomValue;
 
-use crate::backend::{DicomBackend, RetrieveRef};
-use crate::model::extract_data::ExtractRow;
-
-// ---------------------------------------------------------------------------
-// Scope input for the worker
-// ---------------------------------------------------------------------------
-
-pub enum ScopeRequest {
-    Series {
-        study_uid: String,
-        series_uid: String,
-    },
-    Study {
-        study_uid: String,
-    },
-}
+use crate::backend::{DicomBackend, InstanceRef};
+use crate::model::extract_data::{ExtractRow, ExtractionScope};
 
 // ---------------------------------------------------------------------------
 // Tag string parser: "(GGGG,EEEE)" → Tag
@@ -38,17 +24,17 @@ pub fn parse_tag_string(s: &str) -> Option<Tag> {
 
 pub fn run_extraction(
     backend: Arc<dyn DicomBackend>,
-    scope: ScopeRequest,
+    scope: ExtractionScope,
     tags: Vec<Option<Tag>>,
     tx: std::sync::mpsc::Sender<Result<Vec<ExtractRow>, String>>,
     ctx: egui::Context,
 ) {
     let series_pairs: Vec<(String, String)> = match scope {
-        ScopeRequest::Series {
+        ExtractionScope::Series {
             study_uid,
             series_uid,
         } => vec![(study_uid, series_uid)],
-        ScopeRequest::Study { study_uid } => match backend.query_series(&study_uid) {
+        ExtractionScope::Study { study_uid } => match backend.query_series(&study_uid) {
             Ok(series) => series
                 .into_iter()
                 .map(|s| (study_uid.clone(), s.series_instance_uid))
@@ -76,10 +62,10 @@ pub fn run_extraction(
         // One batch per series (plan-32 §4). Rows are collected with their
         // batch index and sorted afterwards, because the row order is shown to
         // the user and must not depend on which retrieval finished first.
-        let items: Vec<RetrieveRef> = instances
+        let items: Vec<InstanceRef> = instances
             .iter()
             .map(|inst| {
-                RetrieveRef::new(
+                InstanceRef::new(
                     study_uid,
                     series_uid,
                     &inst.sop_instance_uid,

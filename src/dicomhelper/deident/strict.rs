@@ -7,20 +7,10 @@
 //! the engine refuse the object: Strict never writes a copy with
 //! `PatientIdentityRemoved = NO` in place of a clean one.
 
-use dicom_core::Tag;
 use dicom_object::mem::InMemDicomObject;
 
 use super::deface::text;
-
-const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
-const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
-const TAG_BODY_PART_EXAMINED: Tag = Tag(0x0018, 0x0015);
-const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
-const TAG_BURNED_IN_ANNOTATION: Tag = Tag(0x0028, 0x0301);
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
-const TAG_FLOAT_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0008);
-const TAG_DOUBLE_FLOAT_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0009);
-const TAG_ENCAPSULATED_DOCUMENT: Tag = Tag(0x0042, 0x0011);
+use dicom_dictionary_std::tags;
 
 /// Modalities whose images reconstruct a face in 3-D.
 const VOLUMETRIC_MODALITIES: [&str; 3] = ["CT", "MR", "PT"];
@@ -99,14 +89,14 @@ pub enum FaceRisk {
 
 /// How likely an image is to show the face, from its header alone.
 pub fn face_risk(obj: &InMemDicomObject) -> FaceRisk {
-    if obj.get(TAG_ROWS).is_none() {
+    if obj.get(tags::ROWS).is_none() {
         return FaceRisk::No;
     }
-    let modality = text(obj, TAG_MODALITY).to_uppercase();
+    let modality = text(obj, tags::MODALITY).to_uppercase();
     if !VOLUMETRIC_MODALITIES.contains(&modality.as_str()) {
         return FaceRisk::No;
     }
-    let part = text(obj, TAG_BODY_PART_EXAMINED).to_uppercase();
+    let part = text(obj, tags::BODY_PART_EXAMINED).to_uppercase();
     if part.is_empty() {
         FaceRisk::Unknown
     } else if FACE_BODY_PARTS.contains(&part.as_str()) {
@@ -122,21 +112,24 @@ pub fn face_risk(obj: &InMemDicomObject) -> FaceRisk {
 /// and SOP classes where burned-in text is common.
 pub fn burned_in_risk(obj: &InMemDicomObject) -> Option<String> {
     let has_pixels = [
-        TAG_PIXEL_DATA,
-        TAG_FLOAT_PIXEL_DATA,
-        TAG_DOUBLE_FLOAT_PIXEL_DATA,
+        tags::PIXEL_DATA,
+        tags::FLOAT_PIXEL_DATA,
+        tags::DOUBLE_FLOAT_PIXEL_DATA,
     ]
     .into_iter()
     .any(|tag| obj.get(tag).is_some());
     if !has_pixels {
         return None;
     }
-    match text(obj, TAG_BURNED_IN_ANNOTATION).to_uppercase().as_str() {
+    match text(obj, tags::BURNED_IN_ANNOTATION)
+        .to_uppercase()
+        .as_str()
+    {
         "YES" => Some("Burned In Annotation is YES".to_owned()),
         "NO" => None,
         _ => {
-            let modality = text(obj, TAG_MODALITY).to_uppercase();
-            let secondary = text(obj, TAG_SOP_CLASS_UID).starts_with(SECONDARY_CAPTURE_ROOT);
+            let modality = text(obj, tags::MODALITY).to_uppercase();
+            let secondary = text(obj, tags::SOP_CLASS_UID).starts_with(SECONDARY_CAPTURE_ROOT);
             (secondary || BURNED_IN_MODALITIES.contains(&modality.as_str())).then(|| {
                 let what = if secondary {
                     "a secondary capture".to_owned()
@@ -158,12 +151,13 @@ pub fn burned_in_risk(obj: &InMemDicomObject) -> Option<String> {
 /// one. Matched by SOP class or by the attribute itself, since a document can
 /// arrive in a class that is not an Encapsulated Document one.
 pub fn is_encapsulated_document(obj: &InMemDicomObject) -> bool {
-    text(obj, TAG_SOP_CLASS_UID).starts_with(ENCAPSULATED_DOCUMENT_ROOT)
-        || obj.get(TAG_ENCAPSULATED_DOCUMENT).is_some()
+    text(obj, tags::SOP_CLASS_UID).starts_with(ENCAPSULATED_DOCUMENT_ROOT)
+        || obj.get(tags::ENCAPSULATED_DOCUMENT).is_some()
 }
 
 #[cfg(test)]
 mod tests {
+    use dicom_core::Tag;
     use dicom_core::{DataElement, PrimitiveValue, VR};
 
     use super::*;
@@ -176,12 +170,12 @@ mod tests {
         );
         if pixels {
             obj.put(DataElement::new(
-                TAG_ROWS,
+                tags::ROWS,
                 VR::US,
                 PrimitiveValue::from(8u16),
             ));
             obj.put(DataElement::new(
-                TAG_PIXEL_DATA,
+                tags::PIXEL_DATA,
                 VR::OW,
                 PrimitiveValue::U16(vec![0u16; 4].into()),
             ));
@@ -203,8 +197,8 @@ mod tests {
         let ct = |part: &str| {
             obj(
                 &[
-                    (TAG_MODALITY, VR::CS, "CT"),
-                    (TAG_BODY_PART_EXAMINED, VR::CS, part),
+                    (tags::MODALITY, VR::CS, "CT"),
+                    (tags::BODY_PART_EXAMINED, VR::CS, part),
                 ],
                 true,
             )
@@ -221,23 +215,23 @@ mod tests {
         // Not a volumetric modality.
         let us = obj(
             &[
-                (TAG_MODALITY, VR::CS, "US"),
-                (TAG_BODY_PART_EXAMINED, VR::CS, "HEAD"),
+                (tags::MODALITY, VR::CS, "US"),
+                (tags::BODY_PART_EXAMINED, VR::CS, "HEAD"),
             ],
             true,
         );
         assert_eq!(face_risk(&us), FaceRisk::No);
         // No image at all (an RTSTRUCT).
-        let rs = obj(&[(TAG_MODALITY, VR::CS, "CT")], false);
+        let rs = obj(&[(tags::MODALITY, VR::CS, "CT")], false);
         assert_eq!(face_risk(&rs), FaceRisk::No);
     }
 
     #[test]
     fn burned_in_annotation_decides() {
         let with = |modality: &str, flag: Option<&str>| {
-            let mut elements = vec![(TAG_MODALITY, VR::CS, modality)];
+            let mut elements = vec![(tags::MODALITY, VR::CS, modality)];
             if let Some(flag) = flag {
-                elements.push((TAG_BURNED_IN_ANNOTATION, VR::CS, flag));
+                elements.push((tags::BURNED_IN_ANNOTATION, VR::CS, flag));
             }
             obj(&elements, true)
         };
@@ -249,45 +243,45 @@ mod tests {
         // A secondary capture is refused whatever its modality says.
         let sc = obj(
             &[
-                (TAG_MODALITY, VR::CS, "CT"),
-                (TAG_SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.7"),
+                (tags::MODALITY, VR::CS, "CT"),
+                (tags::SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.7"),
             ],
             true,
         );
         assert!(burned_in_risk(&sc).is_some());
         // No pixel data, nothing to burn text into.
-        let sr = obj(&[(TAG_MODALITY, VR::CS, "US")], false);
+        let sr = obj(&[(tags::MODALITY, VR::CS, "US")], false);
         assert!(burned_in_risk(&sr).is_none());
     }
 
     #[test]
     fn encapsulated_documents_by_class_or_attribute() {
         let pdf = obj(
-            &[(TAG_SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.104.1")],
+            &[(tags::SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.104.1")],
             false,
         );
         assert!(is_encapsulated_document(&pdf));
         let stl = obj(
-            &[(TAG_SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.104.3")],
+            &[(tags::SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.104.3")],
             false,
         );
         assert!(is_encapsulated_document(&stl));
         // The document itself, in a class that is not an Encapsulated one.
-        let mut other = obj(&[(TAG_SOP_CLASS_UID, VR::UI, "1.2.3.4")], false);
+        let mut other = obj(&[(tags::SOP_CLASS_UID, VR::UI, "1.2.3.4")], false);
         other.put(DataElement::new(
-            TAG_ENCAPSULATED_DOCUMENT,
+            tags::ENCAPSULATED_DOCUMENT,
             VR::OB,
             PrimitiveValue::from(b"%PDF-".to_vec()),
         ));
         assert!(is_encapsulated_document(&other));
         // A CT is not; nor is a class that merely shares the digits.
         let ct = obj(
-            &[(TAG_SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.2")],
+            &[(tags::SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.2")],
             true,
         );
         assert!(!is_encapsulated_document(&ct));
         let near = obj(
-            &[(TAG_SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.1041")],
+            &[(tags::SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.1041")],
             false,
         );
         assert!(!is_encapsulated_document(&near));

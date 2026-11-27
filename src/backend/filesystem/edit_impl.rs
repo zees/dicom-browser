@@ -40,7 +40,8 @@ mod tests {
     use super::*;
     use crate::backend::watch::WatchableRoot;
     use crate::config::{FileSystemConfig, StoreLayout};
-    use dicom_core::{DataElement, Tag, VR};
+    use dicom_core::{DataElement, VR};
+    use dicom_dictionary_std::tags;
     use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
 
     const CT: &str = "1.2.840.10008.5.1.4.1.1.2";
@@ -69,25 +70,29 @@ mod tests {
 
     fn write(path: &std::path::Path, sop: &str, study: &str, series: &str, refs: &[&str]) {
         let mut obj = InMemDicomObject::new_empty();
-        obj.put(DataElement::new(Tag(0x0008, 0x0016), VR::UI, CT));
-        obj.put(DataElement::new(Tag(0x0008, 0x0018), VR::UI, sop));
-        obj.put(DataElement::new(Tag(0x0010, 0x0020), VR::LO, "PAT"));
-        obj.put(DataElement::new(Tag(0x0020, 0x000D), VR::UI, study));
-        obj.put(DataElement::new(Tag(0x0020, 0x000E), VR::UI, series));
-        obj.put(DataElement::new(Tag(0x0008, 0x0060), VR::CS, "CT"));
+        obj.put(DataElement::new(tags::SOP_CLASS_UID, VR::UI, CT));
+        obj.put(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, sop));
+        obj.put(DataElement::new(tags::PATIENT_ID, VR::LO, "PAT"));
+        obj.put(DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, study));
+        obj.put(DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, series));
+        obj.put(DataElement::new(tags::MODALITY, VR::CS, "CT"));
         if !refs.is_empty() {
             // Referenced Image Sequence > Referenced SOP Instance UID.
             let items: Vec<InMemDicomObject> = refs
                 .iter()
                 .map(|r| {
                     let mut item = InMemDicomObject::new_empty();
-                    item.put(DataElement::new(Tag(0x0008, 0x1150), VR::UI, CT));
-                    item.put(DataElement::new(Tag(0x0008, 0x1155), VR::UI, *r));
+                    item.put(DataElement::new(tags::REFERENCED_SOP_CLASS_UID, VR::UI, CT));
+                    item.put(DataElement::new(
+                        tags::REFERENCED_SOP_INSTANCE_UID,
+                        VR::UI,
+                        *r,
+                    ));
                     item
                 })
                 .collect();
             obj.put(DataElement::new(
-                Tag(0x0008, 0x1140),
+                tags::REFERENCED_IMAGE_SEQUENCE,
                 VR::SQ,
                 dicom_core::value::DataSetSequence::from(items),
             ));

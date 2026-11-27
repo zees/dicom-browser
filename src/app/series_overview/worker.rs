@@ -1,12 +1,13 @@
 //! The Series Overview worker: metadata sweep, then a thumbnail pool.
 
+use crate::app::spawn::{WorkerCtx, spawn_stream};
 use crate::app::types::TabId;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
 use log::{debug, info, warn};
 
-use crate::backend::{DicomBackend, Instance, QueryCancel, Series, is_image_modality};
+use crate::backend::{DicomBackend, Instance, InstanceRef, QueryCancel, Series, is_image_modality};
 use crate::model::{SeriesPreviewRow, ThumbImage, ThumbState, sort_newest_first};
 use crate::preview_cache::{CachedPreview, CachedThumb, PreviewCache};
 
@@ -46,13 +47,13 @@ pub(in crate::app) struct SeriesOverviewRequest {
     pub cancel: QueryCancel,
     pub queue: Arc<ThumbQueue>,
     pub cache: PreviewCache,
-    pub tx: mpsc::Sender<TaskResult>,
-    pub ctx: egui::Context,
+    pub wctx: WorkerCtx,
 }
 
 /// Start the run on a coordinator thread. Returns immediately.
 pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
-    std::thread::spawn(move || {
+    let wctx = req.wctx.clone();
+    spawn_stream("series-overview", wctx, move |_| {
         let SeriesOverviewRequest {
             backend,
             tab_id,
@@ -66,8 +67,7 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
             cancel,
             queue,
             cache,
-            tx,
-            ctx,
+            wctx,
         } = req;
 
         // ── Instant paint from the cache ────────────────────────────────────
@@ -83,18 +83,14 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
             .collect();
         if !cached_rows.is_empty() {
             sort_newest_first(&mut cached_rows);
-            send(
-                &tx,
-                &ctx,
-                TaskResult::SeriesOverviewRows {
-                    tab_id,
-                    generation,
-                    replace: true,
-                    rows: cached_rows,
-                    study_uid: String::new(),
-                    tree_series: Vec::new(),
-                },
-            );
+            wctx.send(TaskResult::SeriesOverviewRows {
+                tab_id,
+                generation,
+                replace: true,
+                rows: cached_rows,
+                study_uid: String::new(),
+                tree_series: Vec::new(),
+            });
         }
 
         // ── Phase A: the authoritative series list ──────────────────────────
@@ -125,35 +121,27 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
             if cancel.is_cancelled() {
                 return;
             }
-            send(
-                &tx,
-                &ctx,
-                TaskResult::SeriesOverviewRows {
-                    tab_id,
-                    generation,
-                    replace: false,
-                    rows: one.rows,
-                    study_uid: study.uid.clone(),
-                    // Handing the tree the very series we just queried is what
-                    // lets a card's menu and its double-click address the
-                    // series by tree index without a second query.
-                    tree_series: one.tree_series,
-                },
-            );
+            wctx.send(TaskResult::SeriesOverviewRows {
+                tab_id,
+                generation,
+                replace: false,
+                rows: one.rows,
+                study_uid: study.uid.clone(),
+                // Handing the tree the very series we just queried is what
+                // lets a card's menu and its double-click address the
+                // series by tree index without a second query.
+                tree_series: one.tree_series,
+            });
         }
 
         let all_failed = failures > 0 && failures == studies.len();
-        send(
-            &tx,
-            &ctx,
-            TaskResult::SeriesOverviewQueryDone {
-                tab_id,
-                generation,
-                live_uids: live_uids.clone(),
-                error: all_failed
-                    .then(|| format!("No series could be queried for this scope: {last_error}")),
-            },
-        );
+        wctx.send(TaskResult::SeriesOverviewQueryDone {
+            tab_id,
+            generation,
+            live_uids: live_uids.clone(),
+            error: all_failed
+                .then(|| format!("No series could be queried for this scope: {last_error}")),
+        });
         if all_failed || cancel.is_cancelled() {
             return;
         }
@@ -179,18 +167,13 @@ pub(in crate::app) fn run_series_overview_worker(req: SeriesOverviewRequest) {
             cancel,
             queue,
             cache,
-            tx: tx.clone(),
-            ctx: ctx.clone(),
+            wctx: wctx.clone(),
         });
-        send(
-            &tx,
-            &ctx,
-            TaskResult::SeriesOverviewThumbsDone {
-                tab_id,
-                generation,
-                pool_id,
-            },
-        );
+        wctx.send(TaskResult::SeriesOverviewThumbsDone {
+            tab_id,
+            generation,
+            pool_id,
+        });
     });
 }
 
@@ -295,7 +278,8 @@ fn query_study(
 ///   whether a pool is already running is too, so the decision belongs to the
 ///   caller; this reports what it queued and stops.
 pub(in crate::app) fn refresh_studies(req: SeriesOverviewRequest) {
-    std::thread::spawn(move || {
+    let wctx = req.wctx.clone();
+    spawn_stream("overview-refresh", wctx, move |_| {
         let SeriesOverviewRequest {
             backend,
             tab_id,
@@ -305,8 +289,7 @@ pub(in crate::app) fn refresh_studies(req: SeriesOverviewRequest) {
             studies,
             cancel,
             cache,
-            tx,
-            ctx,
+            wctx,
             ..
         } = req;
 
@@ -324,18 +307,14 @@ pub(in crate::app) fn refresh_studies(req: SeriesOverviewRequest) {
                         study.uid,
                         one.rows.len()
                     );
-                    send(
-                        &tx,
-                        &ctx,
-                        TaskResult::SeriesOverviewRows {
-                            tab_id,
-                            generation,
-                            replace: false,
-                            rows: one.rows,
-                            study_uid: study.uid.clone(),
-                            tree_series: one.tree_series,
-                        },
-                    );
+                    wctx.send(TaskResult::SeriesOverviewRows {
+                        tab_id,
+                        generation,
+                        replace: false,
+                        rows: one.rows,
+                        study_uid: study.uid.clone(),
+                        tree_series: one.tree_series,
+                    });
                 }
                 Err(e) => {
                     // A failed refresh leaves the study's rows as they were,
@@ -348,15 +327,11 @@ pub(in crate::app) fn refresh_studies(req: SeriesOverviewRequest) {
             }
         }
 
-        send(
-            &tx,
-            &ctx,
-            TaskResult::SeriesOverviewRefreshDone {
-                tab_id,
-                generation,
-                study_uids: refreshed,
-            },
-        );
+        wctx.send(TaskResult::SeriesOverviewRefreshDone {
+            tab_id,
+            generation,
+            study_uids: refreshed,
+        });
     });
 }
 
@@ -366,7 +341,8 @@ pub(in crate::app) fn refresh_studies(req: SeriesOverviewRequest) {
 /// and nothing already fetched is refetched, because the caller only passes the
 /// rows still outstanding.
 pub(in crate::app) fn resume_thumbnails(req: SeriesOverviewRequest, items: Vec<QueueItem>) {
-    std::thread::spawn(move || {
+    let wctx = req.wctx.clone();
+    spawn_stream("overview-thumbs", wctx, move |_| {
         let SeriesOverviewRequest {
             backend,
             tab_id,
@@ -379,8 +355,7 @@ pub(in crate::app) fn resume_thumbnails(req: SeriesOverviewRequest, items: Vec<Q
             cancel,
             queue,
             cache,
-            tx,
-            ctx,
+            wctx,
             ..
         } = req;
         queue.extend(items);
@@ -395,18 +370,13 @@ pub(in crate::app) fn resume_thumbnails(req: SeriesOverviewRequest, items: Vec<Q
             cancel,
             queue,
             cache,
-            tx: tx.clone(),
-            ctx: ctx.clone(),
+            wctx: wctx.clone(),
         });
-        send(
-            &tx,
-            &ctx,
-            TaskResult::SeriesOverviewThumbsDone {
-                tab_id,
-                generation,
-                pool_id,
-            },
-        );
+        wctx.send(TaskResult::SeriesOverviewThumbsDone {
+            tab_id,
+            generation,
+            pool_id,
+        });
     });
 }
 
@@ -421,8 +391,7 @@ struct ThumbPool {
     cancel: QueryCancel,
     queue: Arc<ThumbQueue>,
     cache: PreviewCache,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: WorkerCtx,
 }
 
 /// Run the pool to exhaustion. Blocks the coordinator thread, not the UI.
@@ -442,20 +411,18 @@ fn run_thumb_pool(pool: ThumbPool) {
         cancel,
         queue,
         cache,
-        tx,
-        ctx,
+        wctx,
     } = pool;
 
     let n = parallelism.clamp(1, 16);
     let progress_queue = Arc::clone(&queue);
     std::thread::scope(|scope| {
         for _ in 0..n {
-            let (backend, queue, cache, tx, ctx, cancel) = (
+            let (backend, queue, cache, wctx, cancel) = (
                 Arc::clone(&backend),
                 Arc::clone(&queue),
                 cache.clone(),
-                tx.clone(),
-                ctx.clone(),
+                wctx.clone(),
                 cancel.clone(),
             );
             let (archive_key, patient_id) = (archive_key.clone(), patient_id.clone());
@@ -464,17 +431,13 @@ fn run_thumb_pool(pool: ThumbPool) {
                     if cancel.is_cancelled() {
                         return;
                     }
-                    send(
-                        &tx,
-                        &ctx,
-                        TaskResult::SeriesOverviewThumb {
-                            tab_id,
-                            generation,
-                            series_uid: item.series_uid.clone(),
-                            thumb: ThumbState::Loading,
-                            sop_uid: None,
-                        },
-                    );
+                    wctx.send(TaskResult::SeriesOverviewThumb {
+                        tab_id,
+                        generation,
+                        series_uid: item.series_uid.clone(),
+                        thumb: ThumbState::Loading,
+                        sop_uid: None,
+                    });
 
                     let outcome = build_one(
                         backend.as_ref(),
@@ -487,17 +450,13 @@ fn run_thumb_pool(pool: ThumbPool) {
                     if cancel.is_cancelled() {
                         return;
                     }
-                    send(
-                        &tx,
-                        &ctx,
-                        TaskResult::SeriesOverviewThumb {
-                            tab_id,
-                            generation,
-                            series_uid: item.series_uid.clone(),
-                            thumb: outcome.0,
-                            sop_uid: outcome.1,
-                        },
-                    );
+                    wctx.send(TaskResult::SeriesOverviewThumb {
+                        tab_id,
+                        generation,
+                        series_uid: item.series_uid.clone(),
+                        thumb: outcome.0,
+                        sop_uid: outcome.1,
+                    });
                 }
             });
         }
@@ -558,12 +517,13 @@ fn build_one(
     let chosen = middle_instance(&instances);
     let sop_uid = chosen.sop_instance_uid.clone();
 
-    let obj = match backend.get_instance_object(
+    let target = InstanceRef::new(
         &item.study_uid,
         &item.series_uid,
         &sop_uid,
         &chosen.sop_class_uid,
-    ) {
+    );
+    let obj = match backend.get_object(&target) {
         Ok(o) => o,
         Err(e) => {
             let msg = format!("retrieval failed: {e}");
@@ -708,12 +668,6 @@ fn thumb_state_from_cached(c: &CachedPreview) -> ThumbState {
         // "Nothing renderable here" — a glyph, not an error, and not retried.
         CachedThumb::None => ThumbState::NotApplicable,
         CachedThumb::Error(msg) => ThumbState::Failed(msg.clone()),
-    }
-}
-
-fn send(tx: &mpsc::Sender<TaskResult>, ctx: &egui::Context, msg: TaskResult) {
-    if tx.send(msg).is_ok() {
-        ctx.request_repaint();
     }
 }
 

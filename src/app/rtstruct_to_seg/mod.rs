@@ -25,10 +25,12 @@ use super::phantom_export::seg::{
     write_binary_seg,
 };
 use super::phantom_export::{MANUFACTURER, SEGMENTATION_STORAGE, finish, put, strs, text};
-use super::rtstruct_worker::{
-    ParsedRtStruct, parse_referenced_images, parse_rtstruct_keeping_unreferenced, struct_detail,
+use super::rtstruct_worker::parse_rtstruct_keeping_unreferenced;
+use crate::dicomhelper::rt::structure_set::{
+    ParsedRtStruct, parse_referenced_images, struct_detail,
 };
 use codes::{CodeMap, codes_for};
+use dicom_dictionary_std::tags;
 use grid::{ImageGrid, ImageHeader};
 use raster::{ContourStats, RoiRaster, SourceContour, rasterize};
 use report::{ConversionReport, RoiReport, RoiStatus};
@@ -38,72 +40,27 @@ pub(crate) const RT_STRUCTURE_SET_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.3
 const CONTENT_LABEL: &str = "RTSTRUCT_SEG";
 const MODEL_NAME: &str = "DICOM Browser";
 
-const TAG_SPECIFIC_CHARACTER_SET: Tag = Tag(0x0008, 0x0005);
-const TAG_INSTANCE_CREATION_DATE: Tag = Tag(0x0008, 0x0012);
-const TAG_INSTANCE_CREATION_TIME: Tag = Tag(0x0008, 0x0013);
-const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
-const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
-const TAG_SYNTHETIC_DATA: Tag = Tag(0x0008, 0x001C);
-const TAG_STUDY_DATE: Tag = Tag(0x0008, 0x0020);
-const TAG_SERIES_DATE: Tag = Tag(0x0008, 0x0021);
-const TAG_CONTENT_DATE: Tag = Tag(0x0008, 0x0023);
-const TAG_STUDY_TIME: Tag = Tag(0x0008, 0x0030);
-const TAG_SERIES_TIME: Tag = Tag(0x0008, 0x0031);
-const TAG_CONTENT_TIME: Tag = Tag(0x0008, 0x0033);
-const TAG_ACCESSION_NUMBER: Tag = Tag(0x0008, 0x0050);
-const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
-const TAG_MANUFACTURER: Tag = Tag(0x0008, 0x0070);
-const TAG_REFERRING_PHYSICIAN_NAME: Tag = Tag(0x0008, 0x0090);
-const TAG_STUDY_DESCRIPTION: Tag = Tag(0x0008, 0x1030);
-const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
-const TAG_MANUFACTURER_MODEL_NAME: Tag = Tag(0x0008, 0x1090);
-const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
-const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
-const TAG_ISSUER_OF_PATIENT_ID: Tag = Tag(0x0010, 0x0021);
-const TAG_PATIENT_BIRTH_DATE: Tag = Tag(0x0010, 0x0030);
-const TAG_PATIENT_SEX: Tag = Tag(0x0010, 0x0040);
-const TAG_QUALITY_CONTROL_SUBJECT: Tag = Tag(0x0010, 0x0200);
-const TAG_PATIENT_AGE: Tag = Tag(0x0010, 0x1010);
-const TAG_PATIENT_SIZE: Tag = Tag(0x0010, 0x1020);
-const TAG_PATIENT_WEIGHT: Tag = Tag(0x0010, 0x1030);
-const TAG_DEVICE_SERIAL_NUMBER: Tag = Tag(0x0018, 0x1000);
-const TAG_SOFTWARE_VERSIONS: Tag = Tag(0x0018, 0x1020);
-const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
-const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
-const TAG_STUDY_ID: Tag = Tag(0x0020, 0x0010);
-const TAG_SERIES_NUMBER: Tag = Tag(0x0020, 0x0011);
-const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
-const TAG_POSITION_REFERENCE_INDICATOR: Tag = Tag(0x0020, 0x1040);
-const TAG_INSTANCE_NUMBER: Tag = Tag(0x0020, 0x0013);
-const TAG_IMAGE_COMMENTS: Tag = Tag(0x0020, 0x4000);
-const TAG_REF_FRAME_OF_REF_SEQ: Tag = Tag(0x3006, 0x0010);
-const TAG_RT_REF_STUDY_SEQ: Tag = Tag(0x3006, 0x0012);
-const TAG_RT_REF_SERIES_SEQ: Tag = Tag(0x3006, 0x0014);
-const TAG_ROI_CONTOUR_SEQ: Tag = Tag(0x3006, 0x0039);
-const TAG_CONTOUR_SEQ: Tag = Tag(0x3006, 0x0040);
-const TAG_REF_ROI_NUMBER: Tag = Tag(0x3006, 0x0084);
-
 /// Patient, study and patient-study attributes the SEG copies from the
 /// image series (else the RTSTRUCT); when absent in both, a Type 2
 /// attribute (`true`) is written empty with the VR given.
 const COPIED: &[(Tag, VR, bool)] = &[
-    (TAG_PATIENT_NAME, VR::PN, true),
-    (TAG_PATIENT_ID, VR::LO, true),
-    (TAG_ISSUER_OF_PATIENT_ID, VR::LO, false),
-    (TAG_PATIENT_BIRTH_DATE, VR::DA, true),
-    (TAG_PATIENT_SEX, VR::CS, true),
-    (TAG_QUALITY_CONTROL_SUBJECT, VR::CS, false),
-    (TAG_PATIENT_AGE, VR::AS, false),
-    (TAG_PATIENT_SIZE, VR::DS, false),
-    (TAG_PATIENT_WEIGHT, VR::DS, false),
-    (TAG_STUDY_INSTANCE_UID, VR::UI, true),
-    (TAG_STUDY_DATE, VR::DA, true),
-    (TAG_STUDY_TIME, VR::TM, true),
-    (TAG_REFERRING_PHYSICIAN_NAME, VR::PN, true),
-    (TAG_STUDY_ID, VR::SH, true),
-    (TAG_ACCESSION_NUMBER, VR::SH, true),
-    (TAG_STUDY_DESCRIPTION, VR::LO, false),
-    (TAG_SYNTHETIC_DATA, VR::CS, false),
+    (tags::PATIENT_NAME, VR::PN, true),
+    (tags::PATIENT_ID, VR::LO, true),
+    (tags::ISSUER_OF_PATIENT_ID, VR::LO, false),
+    (tags::PATIENT_BIRTH_DATE, VR::DA, true),
+    (tags::PATIENT_SEX, VR::CS, true),
+    (tags::QUALITY_CONTROL_SUBJECT, VR::CS, false),
+    (tags::PATIENT_AGE, VR::AS, false),
+    (tags::PATIENT_SIZE, VR::DS, false),
+    (tags::PATIENT_WEIGHT, VR::DS, false),
+    (tags::STUDY_INSTANCE_UID, VR::UI, true),
+    (tags::STUDY_DATE, VR::DA, true),
+    (tags::STUDY_TIME, VR::TM, true),
+    (tags::REFERRING_PHYSICIAN_NAME, VR::PN, true),
+    (tags::STUDY_ID, VR::SH, true),
+    (tags::ACCESSION_NUMBER, VR::SH, true),
+    (tags::STUDY_DESCRIPTION, VR::LO, false),
+    (tags::SYNTHETIC_DATA, VR::CS, false),
 ];
 
 /// How to convert.
@@ -230,11 +187,11 @@ fn items(o: &InMemDicomObject, tag: Tag) -> &[InMemDicomObject] {
 /// The Series Instance UIDs of the RT Referenced Series Sequence.
 fn referenced_series(rtstruct: &InMemDicomObject) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for f in items(rtstruct, TAG_REF_FRAME_OF_REF_SEQ) {
-        for st in items(f, TAG_RT_REF_STUDY_SEQ) {
-            for se in items(st, TAG_RT_REF_SERIES_SEQ) {
+    for f in items(rtstruct, tags::REFERENCED_FRAME_OF_REFERENCE_SEQUENCE) {
+        for st in items(f, tags::RT_REFERENCED_STUDY_SEQUENCE) {
+            for se in items(st, tags::RT_REFERENCED_SERIES_SEQUENCE) {
                 let uid = se
-                    .element_opt(TAG_SERIES_INSTANCE_UID)
+                    .element_opt(tags::SERIES_INSTANCE_UID)
                     .ok()
                     .flatten()
                     .and_then(|e| e.to_str().ok())
@@ -253,14 +210,14 @@ fn referenced_series(rtstruct: &InMemDicomObject) -> Vec<String> {
 /// parser leaves out single-point contours).
 fn raw_contour_counts(rtstruct: &InMemDicomObject) -> HashMap<i32, usize> {
     let mut out = HashMap::new();
-    for r in items(rtstruct, TAG_ROI_CONTOUR_SEQ) {
+    for r in items(rtstruct, tags::ROI_CONTOUR_SEQUENCE) {
         if let Some(n) = r
-            .element_opt(TAG_REF_ROI_NUMBER)
+            .element_opt(tags::REFERENCED_ROI_NUMBER)
             .ok()
             .flatten()
             .and_then(|e| e.to_int::<i32>().ok())
         {
-            *out.entry(n).or_default() += items(r, TAG_CONTOUR_SEQ).len();
+            *out.entry(n).or_default() += items(r, tags::CONTOUR_SEQUENCE).len();
         }
     }
     out
@@ -295,7 +252,7 @@ fn rois_of(rtstruct: &DefaultDicomObject, parsed: ParsedRtStruct) -> Vec<Roi> {
             .find(|s| s.as_ref().is_some_and(|s| s.roi_number == Some(number)))
             .and_then(Option::take)
     };
-    let source = |s: super::rtstruct_worker::ParsedStructure| {
+    let source = |s: crate::dicomhelper::rt::structure_set::ParsedStructure| {
         s.contours
             .into_iter()
             .map(|c| SourceContour {
@@ -314,7 +271,11 @@ fn rois_of(rtstruct: &DefaultDicomObject, parsed: ParsedRtStruct) -> Vec<Roi> {
         let parsed = take(r.number);
         let color = r
             .color
-            .or_else(|| parsed.as_ref().map(|p| [p.color.r(), p.color.g(), p.color.b()]))
+            .or_else(|| {
+                parsed
+                    .as_ref()
+                    .map(|p| [p.color.r(), p.color.g(), p.color.b()])
+            })
             .unwrap_or([255, 220, 0]);
         let contours = parsed.map(source).unwrap_or_default();
         out.push(Roi {
@@ -402,9 +363,7 @@ pub(crate) fn convert(
             grid.frame_of_reference_uid
         ));
     }
-    let tolerance = options
-        .tolerance_mm
-        .unwrap_or(grid.nominal_spacing / 2.0);
+    let tolerance = options.tolerance_mm.unwrap_or(grid.nominal_spacing / 2.0);
     if !(tolerance.is_finite() && tolerance >= 0.0) {
         return Err(format!("invalid tolerance {tolerance}"));
     }
@@ -507,10 +466,10 @@ pub(crate) fn convert(
     let time = options.now.format("%H%M%S").to_string();
     let mut obj = InMemDicomObject::new_empty();
     let o = &mut obj;
-    put(o, TAG_SPECIFIC_CHARACTER_SET, VR::CS, text("ISO_IR 192"));
-    put(o, TAG_SOP_CLASS_UID, VR::UI, text(SEGMENTATION_STORAGE));
-    put(o, TAG_INSTANCE_CREATION_DATE, VR::DA, text(&date));
-    put(o, TAG_INSTANCE_CREATION_TIME, VR::TM, text(&time));
+    put(o, tags::SPECIFIC_CHARACTER_SET, VR::CS, text("ISO_IR 192"));
+    put(o, tags::SOP_CLASS_UID, VR::UI, text(SEGMENTATION_STORAGE));
+    put(o, tags::INSTANCE_CREATION_DATE, VR::DA, text(&date));
+    put(o, tags::INSTANCE_CREATION_TIME, VR::TM, text(&time));
     for &(tag, vr, type2) in COPIED {
         let from = |src: &InMemDicomObject| src.element_opt(tag).ok().flatten().cloned();
         match from(&grid.source).or_else(|| from(rtstruct)) {
@@ -521,17 +480,17 @@ pub(crate) fn convert(
             None => {}
         }
     }
-    for tag in [TAG_SERIES_DATE, TAG_CONTENT_DATE] {
+    for tag in [tags::SERIES_DATE, tags::CONTENT_DATE] {
         put(o, tag, VR::DA, text(&date));
     }
-    for tag in [TAG_SERIES_TIME, TAG_CONTENT_TIME] {
+    for tag in [tags::SERIES_TIME, tags::CONTENT_TIME] {
         put(o, tag, VR::TM, text(&time));
     }
-    put(o, TAG_MODALITY, VR::CS, text("SEG"));
-    put(o, TAG_SERIES_INSTANCE_UID, VR::UI, text(&series_uid));
+    put(o, tags::MODALITY, VR::CS, text("SEG"));
+    put(o, tags::SERIES_INSTANCE_UID, VR::UI, text(&series_uid));
     put(
         o,
-        TAG_SERIES_NUMBER,
+        tags::SERIES_NUMBER,
         VR::IS,
         text(&options.series_number.to_string()),
     );
@@ -542,33 +501,33 @@ pub(crate) fn convert(
     };
     put(
         o,
-        TAG_SERIES_DESCRIPTION,
+        tags::SERIES_DESCRIPTION,
         VR::LO,
         text(&cut(&format!("SEG from {label}"), 64)),
     );
     put(
         o,
-        TAG_FRAME_OF_REFERENCE_UID,
+        tags::FRAME_OF_REFERENCE_UID,
         VR::UI,
         text(&grid.frame_of_reference_uid),
     );
     match grid
         .source
-        .element_opt(TAG_POSITION_REFERENCE_INDICATOR)
+        .element_opt(tags::POSITION_REFERENCE_INDICATOR)
         .ok()
         .flatten()
     {
         Some(e) => {
             o.put(e.clone());
         }
-        None => put(o, TAG_POSITION_REFERENCE_INDICATOR, VR::LO, text("")),
+        None => put(o, tags::POSITION_REFERENCE_INDICATOR, VR::LO, text("")),
     }
-    put(o, TAG_MANUFACTURER, VR::LO, text(MANUFACTURER));
-    put(o, TAG_MANUFACTURER_MODEL_NAME, VR::LO, text(MODEL_NAME));
-    put(o, TAG_DEVICE_SERIAL_NUMBER, VR::LO, text("0"));
+    put(o, tags::MANUFACTURER, VR::LO, text(MANUFACTURER));
+    put(o, tags::MANUFACTURER_MODEL_NAME, VR::LO, text(MODEL_NAME));
+    put(o, tags::DEVICE_SERIAL_NUMBER, VR::LO, text("0"));
     put(
         o,
-        TAG_SOFTWARE_VERSIONS,
+        tags::SOFTWARE_VERSIONS,
         VR::LO,
         strs([format!("dicom-browser {}", env!("CARGO_PKG_VERSION"))]),
     );
@@ -580,7 +539,7 @@ pub(crate) fn convert(
             " Frame of Reference mismatch ignored: the RTSTRUCT's was {rtstruct_for}."
         ));
     }
-    put(o, TAG_IMAGE_COMMENTS, VR::LT, text(&comments));
+    put(o, tags::IMAGE_COMMENTS, VR::LT, text(&comments));
     let description = {
         let full = format!("RTSTRUCT {rtstruct_sop}, tol {tolerance} mm");
         if full.chars().count() <= 64 {
@@ -646,11 +605,11 @@ pub(crate) fn convert(
             })
             .collect();
         let mut obj = obj.clone();
-        put(&mut obj, TAG_SOP_INSTANCE_UID, VR::UI, text(&sop_uid));
+        put(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, text(&sop_uid));
         write_binary_seg(&mut obj, &geometry, &content, &views, &new_uid());
         put(
             &mut obj,
-            TAG_INSTANCE_NUMBER,
+            tags::INSTANCE_NUMBER,
             VR::IS,
             text(&(n + 1).to_string()),
         );

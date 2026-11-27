@@ -631,7 +631,6 @@ const MARGIN_L: f32 = 52.0;
 const MARGIN_R: f32 = 10.0;
 const X_LABEL_H: f32 = 18.0;
 
-#[allow(clippy::too_many_arguments)]
 fn draw_plot(
     ui: &mut Ui,
     rect: Rect,
@@ -1063,7 +1062,6 @@ fn frame(painter: &egui::Painter, rect: Rect) {
 
 /// The readout for the hovered segment — one box for every panel, since all of
 /// them describe the same segment.
-#[allow(clippy::too_many_arguments)]
 fn tooltip(
     painter: &egui::Painter,
     rect: Rect,

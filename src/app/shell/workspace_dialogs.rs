@@ -306,8 +306,7 @@ impl DicomBrowserApp {
 
         match choice {
             Some(Some(mode)) => {
-                let ctx = ui.ctx().clone();
-                self.finish_load_workspace(mode, &ctx);
+                self.finish_load_workspace(mode);
             }
             Some(None) => self.cancel_load_workspace(),
             None => {}

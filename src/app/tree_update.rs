@@ -81,11 +81,13 @@ pub struct StudyKey {
 }
 
 impl StudyKey {
-    pub fn of(patients: &[Patient], pi: usize, si: usize) -> Self {
-        Self {
-            patient_id: patients[pi].patient_id.clone(),
-            study_uid: patients[pi].studies[si].study_instance_uid.clone(),
-        }
+    /// The key of the study at `(pi, si)`; `None` when there is none there.
+    pub fn of(patients: &[Patient], pi: usize, si: usize) -> Option<Self> {
+        let patient = patients.get(pi)?;
+        Some(Self {
+            patient_id: patient.patient_id.clone(),
+            study_uid: patient.studies.get(si)?.study_instance_uid.clone(),
+        })
     }
 
     /// Current position of the study, if it is still in the tree.
@@ -1250,7 +1252,7 @@ mod tests {
             patient("P1", "Alpha", &["S1"]),
             patient("P3", "Gamma", &["S3", "S4"]),
         ]);
-        let key = StudyKey::of(&tree.patients, 1, 1);
+        let key = StudyKey::of(&tree.patients, 1, 1).unwrap();
         assert_eq!(key.resolve(&tree.patients), Some((1, 1)));
 
         merge_patients(&mut tree.cursor(), vec![patient("P2", "Beta", &["S2"])]);
@@ -1268,7 +1270,7 @@ mod tests {
             patient("P1", "Alpha", &["S1"]),
             patient("P2", "Beta", &["S2"]),
         ]);
-        let key = StudyKey::of(&tree.patients, 1, 0);
+        let key = StudyKey::of(&tree.patients, 1, 0).unwrap();
 
         apply_study_refresh(&mut tree.cursor(), &["S2".to_owned()], Vec::new());
 
@@ -1298,7 +1300,7 @@ mod tests {
         p.studies[0].series = vec![se1];
         let mut tree = Tree::new(vec![p]);
         tree.state.series_open[0][0] = vec![true];
-        let key = StudyKey::of(&tree.patients, 0, 0);
+        let key = StudyKey::of(&tree.patients, 0, 0).unwrap();
 
         let instance = |uid: &str| crate::backend::Instance {
             sop_instance_uid: uid.to_owned(),

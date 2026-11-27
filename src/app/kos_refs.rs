@@ -12,21 +12,13 @@
 
 use std::collections::HashSet;
 
-use dicom_core::{Tag, value::Value as DicomValue};
 use dicom_object::mem::InMemDicomObject;
 use log::warn;
 
 use crate::backend::references::ReferenceQueryable;
+use crate::dicomhelper::read::{prim_str, sequence_items};
 use crate::model::KosRefInfo;
-
-const TAG_EVIDENCE_SEQ: Tag = Tag(0x0040, 0xA375); // CurrentRequestedProcedureEvidenceSequence
-const TAG_CONTENT_SEQ: Tag = Tag(0x0040, 0xA730); // ContentSequence (recursive)
-const TAG_REF_SERIES_SEQ: Tag = Tag(0x0008, 0x1115); // ReferencedSeriesSequence
-const TAG_REF_SOP_SEQ: Tag = Tag(0x0008, 0x1199); // ReferencedSOPSequence
-const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
-const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
-const TAG_REF_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
-const TAG_REF_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
+use dicom_dictionary_std::tags;
 
 /// Resolve a single KOS object's referenced instances. Prefers the
 /// self-contained hierarchy in the evidence sequence; falls back to the
@@ -66,26 +58,17 @@ fn extract_evidence_refs(obj: &InMemDicomObject) -> Vec<KosRefInfo> {
     let mut out: Vec<KosRefInfo> = Vec::new();
     let mut seen = HashSet::new();
 
-    let Some(study_items) = sequence_items(obj, TAG_EVIDENCE_SEQ) else {
-        return out;
-    };
-    for study_item in study_items {
-        let study_uid = prim_str(study_item, TAG_STUDY_INSTANCE_UID);
-        let Some(series_items) = sequence_items(study_item, TAG_REF_SERIES_SEQ) else {
-            continue;
-        };
-        for series_item in series_items {
-            let series_uid = prim_str(series_item, TAG_SERIES_INSTANCE_UID);
-            let Some(sop_items) = sequence_items(series_item, TAG_REF_SOP_SEQ) else {
-                continue;
-            };
-            for sop_item in sop_items {
-                let sop_uid = prim_str(sop_item, TAG_REF_SOP_INSTANCE_UID);
+    for study_item in sequence_items(obj, tags::CURRENT_REQUESTED_PROCEDURE_EVIDENCE_SEQUENCE) {
+        let study_uid = prim_str(study_item, tags::STUDY_INSTANCE_UID);
+        for series_item in sequence_items(study_item, tags::REFERENCED_SERIES_SEQUENCE) {
+            let series_uid = prim_str(series_item, tags::SERIES_INSTANCE_UID);
+            for sop_item in sequence_items(series_item, tags::REFERENCED_SOP_SEQUENCE) {
+                let sop_uid = prim_str(sop_item, tags::REFERENCED_SOP_INSTANCE_UID);
                 if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
                     continue;
                 }
                 out.push(KosRefInfo {
-                    sop_class_uid: prim_str(sop_item, TAG_REF_SOP_CLASS_UID),
+                    sop_class_uid: prim_str(sop_item, tags::REFERENCED_SOP_CLASS_UID),
                     sop_uid,
                     study_uid: study_uid.clone(),
                     series_uid: series_uid.clone(),
@@ -102,54 +85,37 @@ fn extract_evidence_refs(obj: &InMemDicomObject) -> Vec<KosRefInfo> {
 fn extract_content_refs(obj: &InMemDicomObject) -> Vec<KosRefInfo> {
     fn walk(items: &[InMemDicomObject], seen: &mut HashSet<String>, out: &mut Vec<KosRefInfo>) {
         for item in items {
-            if let Some(sop_items) = sequence_items(item, TAG_REF_SOP_SEQ) {
-                for sop_item in sop_items {
-                    let sop_uid = prim_str(sop_item, TAG_REF_SOP_INSTANCE_UID);
-                    if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
-                        continue;
-                    }
-                    out.push(KosRefInfo {
-                        sop_class_uid: prim_str(sop_item, TAG_REF_SOP_CLASS_UID),
-                        sop_uid,
-                        study_uid: String::new(),
-                        series_uid: String::new(),
-                    });
+            for sop_item in sequence_items(item, tags::REFERENCED_SOP_SEQUENCE) {
+                let sop_uid = prim_str(sop_item, tags::REFERENCED_SOP_INSTANCE_UID);
+                if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
+                    continue;
                 }
+                out.push(KosRefInfo {
+                    sop_class_uid: prim_str(sop_item, tags::REFERENCED_SOP_CLASS_UID),
+                    sop_uid,
+                    study_uid: String::new(),
+                    series_uid: String::new(),
+                });
             }
-            if let Some(children) = sequence_items(item, TAG_CONTENT_SEQ) {
-                walk(children, seen, out);
-            }
+            walk(sequence_items(item, tags::CONTENT_SEQUENCE), seen, out);
         }
     }
 
     let mut out = Vec::new();
-    if let Some(root) = sequence_items(obj, TAG_CONTENT_SEQ) {
-        walk(root, &mut HashSet::new(), &mut out);
-    }
+    walk(
+        sequence_items(obj, tags::CONTENT_SEQUENCE),
+        &mut HashSet::new(),
+        &mut out,
+    );
     out
-}
-
-fn sequence_items(item: &InMemDicomObject, tag: Tag) -> Option<&[InMemDicomObject]> {
-    match item.element(tag).ok()?.value() {
-        DicomValue::Sequence(seq) => Some(seq.items()),
-        _ => None,
-    }
-}
-
-fn prim_str(item: &InMemDicomObject, tag: Tag) -> String {
-    item.element(tag)
-        .ok()
-        .and_then(|e| match e.value() {
-            DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
-            _ => None,
-        })
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
 pub(in crate::app) mod tests {
     use super::*;
+    use dicom_core::Tag;
     use dicom_core::value::DataSetSequence;
+    use dicom_core::value::Value as DicomValue;
     use dicom_core::{DataElement, VR};
 
     pub(in crate::app) fn ui(tag: Tag, val: &str) -> DataElement<InMemDicomObject> {
@@ -169,8 +135,8 @@ pub(in crate::app) mod tests {
 
     pub(in crate::app) fn ref_sop(class_uid: &str, inst_uid: &str) -> InMemDicomObject {
         InMemDicomObject::from_element_iter(vec![
-            ui(TAG_REF_SOP_CLASS_UID, class_uid),
-            ui(TAG_REF_SOP_INSTANCE_UID, inst_uid),
+            ui(tags::REFERENCED_SOP_CLASS_UID, class_uid),
+            ui(tags::REFERENCED_SOP_INSTANCE_UID, inst_uid),
         ])
     }
 
@@ -182,25 +148,28 @@ pub(in crate::app) mod tests {
         refs: &[(&str, &str)],
     ) -> InMemDicomObject {
         let series_item = InMemDicomObject::from_element_iter(vec![
-            ui(TAG_SERIES_INSTANCE_UID, series),
+            ui(tags::SERIES_INSTANCE_UID, series),
             seq(
-                TAG_REF_SOP_SEQ,
+                tags::REFERENCED_SOP_SEQUENCE,
                 refs.iter().map(|(c, s)| ref_sop(c, s)).collect(),
             ),
         ]);
         let study_item = InMemDicomObject::from_element_iter(vec![
-            ui(TAG_STUDY_INSTANCE_UID, study),
-            seq(TAG_REF_SERIES_SEQ, vec![series_item]),
+            ui(tags::STUDY_INSTANCE_UID, study),
+            seq(tags::REFERENCED_SERIES_SEQUENCE, vec![series_item]),
         ]);
-        InMemDicomObject::from_element_iter(vec![seq(TAG_EVIDENCE_SEQ, vec![study_item])])
+        InMemDicomObject::from_element_iter(vec![seq(
+            tags::CURRENT_REQUESTED_PROCEDURE_EVIDENCE_SEQUENCE,
+            vec![study_item],
+        )])
     }
 
     pub(in crate::app) fn content_tree(refs: &[(&str, &str)]) -> InMemDicomObject {
         let content_item = InMemDicomObject::from_element_iter(vec![seq(
-            TAG_REF_SOP_SEQ,
+            tags::REFERENCED_SOP_SEQUENCE,
             refs.iter().map(|(c, s)| ref_sop(c, s)).collect(),
         )]);
-        InMemDicomObject::from_element_iter(vec![seq(TAG_CONTENT_SEQ, vec![content_item])])
+        InMemDicomObject::from_element_iter(vec![seq(tags::CONTENT_SEQUENCE, vec![content_item])])
     }
 
     const SOP_CT: &str = "1.2.840.10008.5.1.4.1.1.2";

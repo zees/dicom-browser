@@ -75,8 +75,14 @@ pub(crate) fn encode_seg(native: &DefaultDicomObject) -> Result<DefaultDicomObje
     }
 
     let meta = native.meta();
-    let class = meta.media_storage_sop_class_uid().trim_end_matches('\0').to_owned();
-    let sop = meta.media_storage_sop_instance_uid().trim_end_matches('\0').to_owned();
+    let class = meta
+        .media_storage_sop_class_uid()
+        .trim_end_matches('\0')
+        .to_owned();
+    let sop = meta
+        .media_storage_sop_instance_uid()
+        .trim_end_matches('\0')
+        .to_owned();
     let mut obj = native.clone().into_inner();
     obj.put(DataElement::new(
         TAG_PIXEL_DATA,
@@ -139,7 +145,7 @@ fn pack_row(row: &[u8], out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::seg_worker::decode_rle_frame;
+    use crate::dicomhelper::rt::seg::decode_rle_frame;
 
     /// The (start, end) byte span every PackBits run of `frag` decodes to.
     fn runs(frag: &[u8]) -> Vec<(usize, usize)> {
@@ -175,7 +181,11 @@ mod tests {
         let total: usize = spans.iter().map(|(a, b)| b - a).sum();
         assert!(total >= frame.len());
         for (a, b) in spans.into_iter().filter(|(a, _)| *a < frame.len()) {
-            assert_eq!(a / row_bytes, (b - 1) / row_bytes, "run {a}..{b} crosses a row");
+            assert_eq!(
+                a / row_bytes,
+                (b - 1) / row_bytes,
+                "run {a}..{b} crosses a row"
+            );
         }
     }
 
@@ -188,12 +198,21 @@ mod tests {
                 0 => 0,
                 1 => (i * 37 % 251) as u8,
                 2 => [0, 0xF0, 0xF0, 0x0F][i % 4],
-                _ => if i % 64 < 20 { 0 } else { 0xFF },
+                _ => {
+                    if i % 64 < 20 {
+                        0
+                    } else {
+                        0xFF
+                    }
+                }
             })
             .collect();
         check(&mixed, 64);
         // Literals longer than 128 bytes and runs longer than 128 bytes.
-        let long: Vec<u8> = (0..300usize).map(|i| (i % 255) as u8 + 1).chain([7; 300]).collect();
+        let long: Vec<u8> = (0..300usize)
+            .map(|i| (i % 255) as u8 + 1)
+            .chain([7; 300])
+            .collect();
         check(&long, 600);
         check(&[1, 2, 2, 3, 3, 3, 4], 7);
         check(&[5], 1);

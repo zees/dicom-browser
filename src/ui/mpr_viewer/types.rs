@@ -557,10 +557,27 @@ pub struct LoadedInstanceRef {
     /// Short display label, e.g. "RTSTRUCT", "RTPLAN", "RTDOSE".
     pub label: String,
     pub modality: String,
-    pub study_uid: String,
-    pub series_uid: String,
-    pub sop_uid: String,
-    pub sop_class_uid: String,
+    /// Where the instance lives.
+    pub instance: crate::backend::InstanceRef,
+}
+
+impl LoadedInstanceRef {
+    pub fn new(
+        label: impl Into<String>,
+        modality: impl Into<String>,
+        instance: crate::backend::InstanceRef,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            modality: modality.into(),
+            instance,
+        }
+    }
+
+    /// An instance whose label is its modality ("RTSTRUCT", "RTPLAN", …).
+    pub fn of_modality(modality: &str, instance: crate::backend::InstanceRef) -> Self {
+        Self::new(modality, modality, instance)
+    }
 }
 
 /// Per-volume metadata staged during the streaming-build phase.

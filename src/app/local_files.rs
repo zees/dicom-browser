@@ -1,3 +1,4 @@
+use super::spawn::{spawn_stream, spawn_task};
 use log::warn;
 
 use crate::dicomhelper::open::open_lenient;
@@ -193,7 +194,6 @@ impl DicomBrowserApp {
     /// re-fetching it through a backend (which a local file lacks).
     pub(super) fn open_local_mlc_viewer(
         &mut self,
-        ctx: &egui::Context,
         sop_uid: String,
         path: std::path::PathBuf,
         // Patient of the plan tab this was opened from.
@@ -234,11 +234,13 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            super::rtplan_worker::load_rtplan_for_mlc_tab_from_path(path, tab_id, tx, ctx);
-        });
+        spawn_stream(
+            "load_rtplan_for_mlc_tab_from_path",
+            self.worker(),
+            move |w| {
+                super::rtplan_worker::load_rtplan_for_mlc_tab_from_path(path, tab_id, w);
+            },
+        );
 
         tab_id
     }
@@ -248,7 +250,6 @@ impl DicomBrowserApp {
     /// instead of re-fetching it through a backend (which a local file lacks).
     pub(super) fn open_local_dose_ref_viewer(
         &mut self,
-        ctx: &egui::Context,
         sop_uid: String,
         path: std::path::PathBuf,
         // Patient of the plan tab this was opened from.
@@ -277,11 +278,13 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            super::rtplan_worker::load_dose_ref_overview_from_path(path, tab_id, tx, ctx);
-        });
+        spawn_stream(
+            "load_dose_ref_overview_from_path",
+            self.worker(),
+            move |w| {
+                super::rtplan_worker::load_dose_ref_overview_from_path(path, tab_id, w);
+            },
+        );
 
         tab_id
     }
@@ -347,7 +350,7 @@ impl DicomBrowserApp {
         // (dropped on the exe or a shortcut), or picked from a menu: give it its
         // own tree tab unless the active one is still blank (the connection
         // picker). Replacing a tree stays the address bar's job.
-        if self.browser_tabs[self.active_browser].connection.is_some() {
+        if self.browser().connection.is_some() {
             self.new_browser_tab();
         }
 
@@ -401,25 +404,20 @@ impl DicomBrowserApp {
 
     pub(super) fn start_zip_extraction(&mut self, zip_path: std::path::PathBuf) {
         self.status = format!("Extracting {}…", zip_path.display());
-        let tx = self.task_tx.clone();
         let zip_name = zip_path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        std::thread::spawn(
-            move || match crate::app::zip_extract::extract_zip_to_temp(&zip_path) {
-                Ok(guard) => {
-                    let _ = tx.send(TaskResult::ZipExtracted {
-                        temp_guard: std::sync::Arc::new(guard),
-                        zip_name,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(TaskResult::ZipExtractFailed { error: e });
-                }
-            },
-        );
+        spawn_task("zip-extract", self.worker(), move || {
+            match crate::app::zip_extract::extract_zip_to_temp(&zip_path) {
+                Ok(guard) => TaskResult::ZipExtracted {
+                    temp_guard: std::sync::Arc::new(guard),
+                    zip_name,
+                },
+                Err(e) => TaskResult::ZipExtractFailed { error: e },
+            }
+        });
     }
 
     pub(super) fn request_foreground(&self, ctx: &egui::Context) {

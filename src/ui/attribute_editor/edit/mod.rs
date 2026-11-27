@@ -19,6 +19,7 @@ use crate::dicomhelper::dicom_edit::{
     is_binary_vr, strip_item, value_text,
 };
 use crate::dicomhelper::dicom_file::{AttrNode, NodeValue};
+use dicom_dictionary_std::tags;
 
 mod binary;
 mod panel;
@@ -379,7 +380,10 @@ impl AttributeEditorDialog {
         let request = self.edit.request.take();
         // A save replaces the file: drop the hex view's mapping first, or
         // Windows refuses the replace (plan-74). It maps again afterwards.
-        if matches!(request, Some(EditRequest::Save | EditRequest::SaveOverwrite)) {
+        if matches!(
+            request,
+            Some(EditRequest::Save | EditRequest::SaveOverwrite)
+        ) {
             self.release_hex_bytes();
         }
         request
@@ -721,7 +725,7 @@ impl AttributeEditorDialog {
         let mut warnings = Vec::new();
         let sop = f
             .obj
-            .get(Tag(0x0008, 0x0018))
+            .get(tags::SOP_INSTANCE_UID)
             .and_then(|e| {
                 e.value()
                     .to_str()

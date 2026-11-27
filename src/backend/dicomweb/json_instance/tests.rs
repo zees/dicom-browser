@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::super::json::multipart_parts;
 use super::*;
+use dicom_dictionary_std::tags;
 
 // ── Bulk reference walk ───────────────────────────────────────────────
 
@@ -28,8 +29,8 @@ fn bulk_references_are_found_top_level_and_nested() {
     let icon = &prepared.bulk[0];
     assert_eq!(icon.uri, "bulk/icon");
     assert_eq!(icon.vr, VR::OB);
-    assert_eq!(icon.path.top(), Tag(0x0088, 0x0200));
-    assert_eq!(icon.path.items, vec![(Tag(0x0088, 0x0200), 1)]);
+    assert_eq!(icon.path.top(), tags::ICON_IMAGE_SEQUENCE);
+    assert_eq!(icon.path.items, vec![(tags::ICON_IMAGE_SEQUENCE, 1)]);
     assert!(
         !icon.is_pixel_data(),
         "nested pixel data is not the object's"
@@ -42,7 +43,7 @@ fn bulk_references_are_found_top_level_and_nested() {
     // Stripped JSON deserializes cleanly and the nested value lands in
     // its item; the pixel data past the stop tag is never asked for.
     let mut asked = Vec::new();
-    let obj = assemble(prepared, Some(TAG_PIXEL_DATA), |b| {
+    let obj = assemble(prepared, Some(tags::PIXEL_DATA), |b| {
         asked.push(b.uri.clone());
         Ok(BulkValue::Native(Bytes::from_static(&[9, 9])))
     })
@@ -55,7 +56,7 @@ fn bulk_references_are_found_top_level_and_nested() {
         "1.2.3"
     );
     let icon = obj
-        .value_at((Tag(0x0088, 0x0200), 1, TAG_PIXEL_DATA))
+        .value_at((tags::ICON_IMAGE_SEQUENCE, 1, tags::PIXEL_DATA))
         .unwrap();
     assert_eq!(&icon.to_bytes().unwrap()[..], &[9, 9]);
 }
@@ -85,14 +86,14 @@ fn stop_tag_skips_bulk_fetches_past_it() {
     });
     let prepared = prepare_metadata(ds).unwrap();
     let mut fetched = 0;
-    let obj = assemble(prepared, Some(Tag(0x7FE0, 0x0010)), |_| {
+    let obj = assemble(prepared, Some(tags::PIXEL_DATA), |_| {
         fetched += 1;
         Err("must not fetch".into())
     })
     .unwrap();
     assert_eq!(fetched, 0);
-    assert!(obj.get(TAG_PIXEL_DATA).is_none());
-    assert!(obj.get(Tag(0x3004, 0x0002)).is_some());
+    assert!(obj.get(tags::PIXEL_DATA).is_none());
+    assert!(obj.get(tags::DOSE_UNITS).is_some());
 }
 
 #[test]
@@ -109,11 +110,11 @@ fn what_dicom_json_rejects_is_smoothed_over() {
     });
     let obj = assemble(prepare_metadata(ds).unwrap(), None, |_| unreachable!()).unwrap();
     assert_eq!(
-        obj.get(Tag(0x0010, 0x0010)).unwrap().value().multiplicity(),
+        obj.get(tags::PATIENT_NAME).unwrap().value().multiplicity(),
         3
     );
     assert!(
-        obj.get(Tag(0x0028, 0x0010))
+        obj.get(tags::ROWS)
             .unwrap()
             .value()
             .primitive()
@@ -121,11 +122,11 @@ fn what_dicom_json_rejects_is_smoothed_over() {
             .multiplicity()
             == 0
     );
-    let inum = obj.get(Tag(0x0020, 0x0013)).unwrap();
+    let inum = obj.get(tags::INSTANCE_NUMBER).unwrap();
     assert_eq!(inum.header().vr, VR::IS, "vr taken from the dictionary");
     assert_eq!(inum.to_int::<i32>().unwrap(), 5);
     assert!(obj.get(Tag(0x0009, 0x1001)).is_none());
-    assert!(obj.get(Tag(0x0008, 0x1030)).is_some());
+    assert!(obj.get(tags::STUDY_DESCRIPTION).is_some());
 }
 
 #[test]
@@ -134,7 +135,7 @@ fn inline_binary_of_word_vrs_is_retyped() {
     let ds = json!({"00283006": {"vr": "OW", "InlineBinary": "AQACAA=="}});
     let obj = assemble(prepare_metadata(ds).unwrap(), None, |_| unreachable!()).unwrap();
     let v = obj
-        .get(Tag(0x0028, 0x3006))
+        .get(tags::LUT_DATA)
         .unwrap()
         .value()
         .primitive()
@@ -231,14 +232,14 @@ fn transfer_syntax_media_type_table() {
 
 fn base_elements(frames: u32) -> Vec<DataElement<InMemDicomObject>> {
     vec![
-        DataElement::new(Tag(0x0008, 0x0016), VR::UI, "1.2.840.10008.5.1.4.1.1.481.2"),
-        DataElement::new(Tag(0x0008, 0x0018), VR::UI, "2.25.42"),
-        DataElement::new(Tag(0x0010, 0x0010), VR::PN, "Doe^John"),
-        DataElement::new(Tag(0x0028, 0x0008), VR::IS, frames.to_string()),
-        DataElement::new(Tag(0x0028, 0x0010), VR::US, dicom_value!(U16, [2])),
-        DataElement::new(Tag(0x0028, 0x0011), VR::US, dicom_value!(U16, [2])),
+        DataElement::new(tags::SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.481.2"),
+        DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, "2.25.42"),
+        DataElement::new(tags::PATIENT_NAME, VR::PN, "Doe^John"),
+        DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, frames.to_string()),
+        DataElement::new(tags::ROWS, VR::US, dicom_value!(U16, [2])),
+        DataElement::new(tags::COLUMNS, VR::US, dicom_value!(U16, [2])),
         DataElement::new(
-            Tag(0x3004, 0x000C),
+            tags::GRID_FRAME_OFFSET_VECTOR,
             VR::DS,
             dicom_value!(Strs, ["0".to_owned(), "2.5".to_owned()]),
         ),
@@ -255,12 +256,12 @@ fn base_elements(frames: u32) -> Vec<DataElement<InMemDicomObject>> {
             PrimitiveValue::U16((0..5000u16).collect()),
         ),
         DataElement::new(
-            Tag(0x0088, 0x0200),
+            tags::ICON_IMAGE_SEQUENCE,
             VR::SQ,
             DataSetSequence::from(vec![InMemDicomObject::from_element_iter([
-                DataElement::new(Tag(0x0028, 0x0010), VR::US, dicom_value!(U16, [64])),
+                DataElement::new(tags::ROWS, VR::US, dicom_value!(U16, [64])),
                 DataElement::new(
-                    TAG_PIXEL_DATA,
+                    tags::PIXEL_DATA,
                     VR::OB,
                     PrimitiveValue::from(vec![3u8; 64 * 64]),
                 ),
@@ -329,7 +330,7 @@ fn assert_same_dataset(a: &InMemDicomObject, b: &InMemDicomObject) {
 fn a_native_multi_frame_object_round_trips() {
     let mut elements = base_elements(3);
     elements.push(DataElement::new(
-        TAG_PIXEL_DATA,
+        tags::PIXEL_DATA,
         VR::OW,
         PrimitiveValue::U16((0..12u16).collect()),
     ));
@@ -345,7 +346,7 @@ fn a_native_multi_frame_object_round_trips() {
     assert_same_dataset(&obj, &back);
     // Word-sized bulk comes back as words, as the Part-10 reader gives it.
     assert!(matches!(
-        back.get(TAG_PIXEL_DATA).unwrap().value().primitive(),
+        back.get(tags::PIXEL_DATA).unwrap().value().primitive(),
         Some(PrimitiveValue::U16(_))
     ));
 }
@@ -354,7 +355,7 @@ fn a_native_multi_frame_object_round_trips() {
 fn an_encapsulated_multi_frame_object_round_trips() {
     let mut elements = base_elements(2);
     elements.push(DataElement::new(
-        TAG_PIXEL_DATA,
+        tags::PIXEL_DATA,
         VR::OB,
         PixelFragmentSequence::new(Vec::<u32>::new(), vec![vec![1u8, 2, 3, 4], vec![5u8, 6]]),
     ));
@@ -374,7 +375,7 @@ fn an_encapsulated_multi_frame_object_round_trips() {
 fn unsupported_sources_fail_with_a_hint_at_the_binary_encoding() {
     let mut elements = base_elements(1);
     elements.push(DataElement::new(
-        TAG_PIXEL_DATA,
+        tags::PIXEL_DATA,
         VR::OB,
         PixelFragmentSequence::new(Vec::<u32>::new(), vec![vec![1u8, 2]]),
     ));
@@ -418,13 +419,16 @@ fn a_query_answer_keeps_nested_and_empty_sequences() {
     });
     let obj = query_answer_object(ds).unwrap();
 
-    let plan = obj.element(Tag(0x300C, 0x0002)).unwrap();
+    let plan = obj.element(tags::REFERENCED_RT_PLAN_SEQUENCE).unwrap();
     let DicomValue::Sequence(items) = plan.value() else {
         panic!("not a sequence");
     };
     let item = &items.items()[0];
     assert_eq!(
-        item.element(Tag(0x0008, 0x1155)).unwrap().to_str().unwrap(),
+        item.element(tags::REFERENCED_SOP_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "P1"
     );
     let first = |o: &InMemDicomObject, tag: Tag| -> InMemDicomObject {
@@ -433,9 +437,12 @@ fn a_query_answer_keeps_nested_and_empty_sequences() {
             _ => panic!("{tag} is not a sequence"),
         }
     };
-    let beam = first(&first(item, Tag(0x300C, 0x0020)), Tag(0x300C, 0x0004));
+    let beam = first(
+        &first(item, tags::REFERENCED_FRACTION_GROUP_SEQUENCE),
+        tags::REFERENCED_BEAM_SEQUENCE,
+    );
     assert_eq!(
-        beam.element(Tag(0x300C, 0x0006))
+        beam.element(tags::REFERENCED_BEAM_NUMBER)
             .unwrap()
             .to_str()
             .unwrap()
@@ -443,7 +450,10 @@ fn a_query_answer_keeps_nested_and_empty_sequences() {
         "2"
     );
 
-    for tag in [Tag(0x300C, 0x0060), Tag(0x300C, 0x0116)] {
+    for tag in [
+        tags::REFERENCED_STRUCTURE_SET_SEQUENCE,
+        tags::PLAN_OVERVIEW_SEQUENCE,
+    ] {
         let elem = obj.element(tag).expect("an empty sequence is present");
         let empty = match elem.value() {
             DicomValue::Sequence(s) => s.items().is_empty(),
@@ -453,11 +463,11 @@ fn a_query_answer_keeps_nested_and_empty_sequences() {
         assert!(empty, "{tag} should be empty");
     }
     assert!(
-        obj.element(Tag(0x3004, 0x0006)).is_ok(),
+        obj.element(tags::DOSE_COMMENT).is_ok(),
         "an empty value is present"
     );
     assert!(
-        obj.element(Tag(0x3004, 0x0004)).is_err(),
+        obj.element(tags::DOSE_TYPE).is_err(),
         "a key left out stays absent"
     );
 }
@@ -471,7 +481,10 @@ fn a_query_answer_leaves_bulk_data_empty() {
     });
     let obj = query_answer_object(ds).unwrap();
     assert_eq!(
-        obj.element(Tag(0x0008, 0x0018)).unwrap().to_str().unwrap(),
+        obj.element(tags::SOP_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "1.2.3"
     );
 }

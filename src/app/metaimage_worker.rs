@@ -7,6 +7,7 @@
 //! patient is a placeholder named after the file's folder, so the files of one
 //! folder group together.
 
+use super::spawn::{WorkerCtx, spawn_stream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -104,10 +105,10 @@ impl DicomBrowserApp {
         self.tab_pending
             .workers
             .insert(tab_id, CancelOnDrop(Arc::clone(&cancel)));
-        let tx = self.task_tx.clone();
-        let ctx = self.egui_ctx.clone();
         self.status = format!("Reading {}…", file_name(&path));
-        std::thread::spawn(move || load_into_tab(path, header, modality, tab_id, tx, ctx, cancel));
+        spawn_stream("metaimage-load", self.worker(), move |w| {
+            load_into_tab(path, header, modality, tab_id, w, cancel)
+        });
         true
     }
 
@@ -179,7 +180,7 @@ impl DicomBrowserApp {
         });
         let ctx = self.egui_ctx.clone();
         let n = request.files.len();
-        std::thread::spawn(move || {
+        spawn_stream("metaimage-convert", self.worker(), move |_| {
             super::metaimage_export::run_conversion(request, connection, ctx)
         });
         self.status = format!("Converting {n} MetaImage file(s) to DICOM…");
@@ -268,11 +269,9 @@ impl DicomBrowserApp {
         self.tab_pending
             .workers
             .insert(tab_id, CancelOnDrop(Arc::clone(&cancel)));
-        let tx = self.task_tx.clone();
-        let ctx = self.egui_ctx.clone();
         self.status = format!("Reading label map {name}…");
-        std::thread::spawn(move || {
-            load_labels_into_tab(label_path, header, tab_id, tx, ctx, cancel)
+        spawn_stream("metaimage-labels", self.worker(), move |w| {
+            load_labels_into_tab(label_path, header, tab_id, w, cancel)
         });
     }
 
@@ -328,8 +327,7 @@ fn load_into_tab(
     header: MetaImageHeader,
     modality: ModalityChoice,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: &WorkerCtx,
     cancel: Arc<AtomicBool>,
 ) {
     let started = Instant::now();
@@ -341,20 +339,18 @@ fn load_into_tab(
         }
         Err(e) => {
             warn!("[MHA] {}: {e}", path.display());
-            let _ = tx.send(TaskResult::SeriesViewerError {
+            wctx.send(TaskResult::SeriesViewerError {
                 tab_id,
                 error: format!("Cannot read {}: {e}", file_name(&path)),
             });
-            ctx.request_repaint();
             return;
         }
     };
     let modality = modality.resolve(&header, &voxels);
     let (wc, ww) = metaimage::initial_window(modality, &voxels);
     let volume = metaimage::to_image_volume(&header, voxels, modality);
-    let _ = tx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
-    let _ = tx.send(TaskResult::MprVolumeReady { tab_id, volume });
-    ctx.request_repaint();
+    wctx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
+    wctx.send(TaskResult::MprVolumeReady { tab_id, volume });
     info!(
         "[MHA] tab {tab_id}: {} as {modality} ({}) in {:.1} s",
         path.display(),
@@ -370,8 +366,7 @@ fn load_labels_into_tab(
     path: PathBuf,
     header: MetaImageHeader,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: &WorkerCtx,
     cancel: Arc<AtomicBool>,
 ) {
     let started = Instant::now();
@@ -392,7 +387,7 @@ fn load_labels_into_tab(
                 path.display(),
                 started.elapsed().as_secs_f64()
             );
-            let _ = tx.send(TaskResult::Structures3DReady {
+            wctx.send(TaskResult::Structures3DReady {
                 tab_id,
                 structures,
                 label: String::new(),
@@ -400,17 +395,15 @@ fn load_labels_into_tab(
         }
         Err(_) if cancel.load(std::sync::atomic::Ordering::Relaxed) => {
             info!("[MHA] tab {tab_id}: label map read cancelled");
-            return;
         }
         Err(e) => {
             warn!("[MHA] label map {}: {e}", path.display());
-            let _ = tx.send(TaskResult::SeriesViewerWarning {
+            wctx.send(TaskResult::SeriesViewerWarning {
                 tab_id,
                 message: format!("Label map {name} not shown: {e}"),
             });
         }
     }
-    ctx.request_repaint();
 }
 
 /// The file a MetaImage MPR tab shows; `None` for any other tab.
@@ -489,8 +482,7 @@ mod tests {
             header,
             ModalityChoice::Auto,
             id,
-            tx,
-            egui::Context::default(),
+            &WorkerCtx::new(tx, egui::Context::default()),
             Arc::new(AtomicBool::new(false)),
         );
         let msgs: Vec<TaskResult> = rx.try_iter().collect();
@@ -535,8 +527,7 @@ mod tests {
                 path,
                 header,
                 TabId::FIRST,
-                tx,
-                egui::Context::default(),
+                &WorkerCtx::new(tx, egui::Context::default()),
                 Arc::new(AtomicBool::new(false)),
             );
             rx.try_iter().collect::<Vec<TaskResult>>()

@@ -23,8 +23,8 @@ use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
 use crate::config::StoreLayout;
 use crate::dicomhelper::deident::report_dicom::{self, ReportInstance};
 use crate::dicomhelper::deident::{
-    DatePolicy, DefaceOutcome, DefaceSummary, DeidReport, Deidentifier, JobMode, RetainUids,
-    RunAudit, RunReport, UidMapper, UidMode, UidSource,
+    DatePolicy, DefaceOutcome, DefaceSummary, DeidReport, Deidentifier, JobMode, NotWritten,
+    RetainUids, RunAudit, RunReport, UidMapper, UidMode, UidSource,
 };
 use crate::dicomhelper::store_layout::{PathParts, relative_dirs, sanitize, sanitize_or};
 use crate::dicomhelper::write::write_atomic;
@@ -34,6 +34,7 @@ use crate::ui::anonymize_tab::{
 };
 
 use super::types::{Rewrite, RewriteTargets, TaskResult};
+use dicom_dictionary_std::tags;
 
 /// Layout used for a folder or zip destination — the same one the ZIP export
 /// produces, so an anonymized folder looks like every other export.
@@ -161,7 +162,7 @@ pub(super) fn run_anonymize_worker(
             }
             Err(e) => {
                 log::warn!("anonymize {}: {e}", item.sop_uid);
-                if e.starts_with(DEFACE_FAILURE)
+                if matches!(e, NotWritten::Defacing(_))
                     && let Some(deface) = run.deface.as_mut()
                 {
                     deface.failed += 1;
@@ -362,9 +363,9 @@ fn add_study_source(studies: &mut Vec<StudySources>, written: Option<WrittenInst
 /// so no class list can go stale and a non-image never lands among images.
 fn is_image(obj: &InMemDicomObject) -> bool {
     [
-        dicom_core::Tag(0x7FE0, 0x0010),
-        dicom_core::Tag(0x7FE0, 0x0008),
-        dicom_core::Tag(0x7FE0, 0x0009),
+        tags::PIXEL_DATA,
+        tags::FLOAT_PIXEL_DATA,
+        tags::DOUBLE_FLOAT_PIXEL_DATA,
     ]
     .into_iter()
     .any(|tag| obj.element_opt(tag).ok().flatten().is_some())
@@ -526,10 +527,6 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     Ok(candidate)
 }
 
-/// Prefix of the error an instance fails with when the defacing stage refused
-/// it; the run report counts those apart.
-const DEFACE_FAILURE: &str = crate::dicomhelper::deident::report::DEFACE_PREFIX;
-
 /// One engine for a job. `ShiftToAnchor` needs the scope's earliest study date
 /// and `ShiftRandom` the patient id; neither is knowable from one object, so
 /// the date policy is resolved once here and every instance shares it.
@@ -678,24 +675,33 @@ fn anonymize_one(
     item: &AnonymizeItem,
     out_root: Option<&Path>,
     originals: Option<&std::collections::HashMap<String, PathBuf>>,
-) -> Result<Outcome, String> {
+) -> Result<Outcome, NotWritten> {
     let mut obj = crate::dicomhelper::open::open_lenient(&item.path)
-        .map_err(|e| format!("open {}: {e}", item.path.display()))?;
+        .map_err(|e| NotWritten::Unreadable(format!("open {}: {e}", item.path.display())))?;
     let report = engine.apply(&mut obj);
     // An object the defacing stage refused is not written — neither as it was
     // nor half-done (plan-57 §3.2).
     if let DefaceOutcome::Failed(why) = &report.deface {
-        return Err(format!("{DEFACE_FAILURE}{why}"));
+        return Err(NotWritten::Defacing(why.clone()));
     }
     // Nor one the engine could not finish cleanly, or a check of the Strict
     // preset refused.
     if let Some(why) = &report.refused {
-        return Err(format!(
-            "{}{why}",
-            crate::dicomhelper::deident::report::REFUSED_PREFIX
-        ));
+        return Err(NotWritten::Refused(why.clone()));
     }
+    write_out(engine, item, obj, report, out_root, originals).map_err(NotWritten::Unwritable)
+}
 
+/// Write a de-identified object to its destination: replaced in place, or
+/// under `out_root`. Every error here is a write failure.
+fn write_out(
+    engine: &Deidentifier,
+    item: &AnonymizeItem,
+    obj: dicom_object::DefaultDicomObject,
+    report: crate::dicomhelper::deident::DeidReport,
+    out_root: Option<&Path>,
+    originals: Option<&std::collections::HashMap<String, PathBuf>>,
+) -> Result<Outcome, String> {
     match (out_root, originals) {
         // Replace. With new UIDs the file is renamed (a file named after a UID
         // it no longer contains is wrong); with Retain UIDs the name is
@@ -963,21 +969,29 @@ mod tests {
     fn ct_item(dir: &Path, study: &str, n: usize) -> AnonymizeItem {
         // A 2×2 axial image of a region without a face, so Strict writes it.
         let pixels = [
-            DataElement::new(Tag(0x0018, 0x0015), VR::CS, "CHEST"),
-            DataElement::new(Tag(0x0020, 0x0032), VR::DS, format!("0\\0\\{n}").as_str()),
-            DataElement::new(Tag(0x0020, 0x0037), VR::DS, "1\\0\\0\\0\\1\\0"),
-            DataElement::new(Tag(0x0020, 0x0052), VR::UI, FRAME),
-            DataElement::new(Tag(0x0028, 0x0030), VR::DS, "1\\1"),
-            DataElement::new(Tag(0x0028, 0x0002), VR::US, PrimitiveValue::from(1_u16)),
-            DataElement::new(Tag(0x0028, 0x0004), VR::CS, "MONOCHROME2"),
-            DataElement::new(Tag(0x0028, 0x0010), VR::US, PrimitiveValue::from(2_u16)),
-            DataElement::new(Tag(0x0028, 0x0011), VR::US, PrimitiveValue::from(2_u16)),
-            DataElement::new(Tag(0x0028, 0x0100), VR::US, PrimitiveValue::from(16_u16)),
-            DataElement::new(Tag(0x0028, 0x0101), VR::US, PrimitiveValue::from(16_u16)),
-            DataElement::new(Tag(0x0028, 0x0102), VR::US, PrimitiveValue::from(15_u16)),
-            DataElement::new(Tag(0x0028, 0x0103), VR::US, PrimitiveValue::from(0_u16)),
+            DataElement::new(tags::BODY_PART_EXAMINED, VR::CS, "CHEST"),
             DataElement::new(
-                Tag(0x7FE0, 0x0010),
+                tags::IMAGE_POSITION_PATIENT,
+                VR::DS,
+                format!("0\\0\\{n}").as_str(),
+            ),
+            DataElement::new(tags::IMAGE_ORIENTATION_PATIENT, VR::DS, "1\\0\\0\\0\\1\\0"),
+            DataElement::new(tags::FRAME_OF_REFERENCE_UID, VR::UI, FRAME),
+            DataElement::new(tags::PIXEL_SPACING, VR::DS, "1\\1"),
+            DataElement::new(tags::SAMPLES_PER_PIXEL, VR::US, PrimitiveValue::from(1_u16)),
+            DataElement::new(tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME2"),
+            DataElement::new(tags::ROWS, VR::US, PrimitiveValue::from(2_u16)),
+            DataElement::new(tags::COLUMNS, VR::US, PrimitiveValue::from(2_u16)),
+            DataElement::new(tags::BITS_ALLOCATED, VR::US, PrimitiveValue::from(16_u16)),
+            DataElement::new(tags::BITS_STORED, VR::US, PrimitiveValue::from(16_u16)),
+            DataElement::new(tags::HIGH_BIT, VR::US, PrimitiveValue::from(15_u16)),
+            DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ),
+            DataElement::new(
+                tags::PIXEL_DATA,
                 VR::OW,
                 PrimitiveValue::U8(vec![0; 8].into()),
             ),
@@ -1002,18 +1016,18 @@ mod tests {
         let series = format!("{study}.{series_suffix}");
         let sop = format!("{series}.{n}");
         let mut obj = InMemDicomObject::from_element_iter(vec![
-            DataElement::new(Tag(0x0008, 0x0016), VR::UI, class),
-            DataElement::new(Tag(0x0008, 0x0018), VR::UI, sop.as_str()),
-            DataElement::new(Tag(0x0008, 0x0020), VR::DA, "20240115"),
-            DataElement::new(Tag(0x0008, 0x0060), VR::CS, modality),
+            DataElement::new(tags::SOP_CLASS_UID, VR::UI, class),
+            DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, sop.as_str()),
+            DataElement::new(tags::STUDY_DATE, VR::DA, "20240115"),
+            DataElement::new(tags::MODALITY, VR::CS, modality),
             DataElement::new(
-                Tag(0x0010, 0x0010),
+                tags::PATIENT_NAME,
                 VR::PN,
                 format!("{MARKER}^Hans").as_str(),
             ),
-            DataElement::new(Tag(0x0010, 0x0020), VR::LO, format!("{MARKER}-7").as_str()),
-            DataElement::new(Tag(0x0020, 0x000D), VR::UI, study),
-            DataElement::new(Tag(0x0020, 0x000E), VR::UI, series.as_str()),
+            DataElement::new(tags::PATIENT_ID, VR::LO, format!("{MARKER}-7").as_str()),
+            DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, study),
+            DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, series.as_str()),
         ]);
         for element in extra {
             obj.put(element);
@@ -1195,10 +1209,10 @@ mod tests {
             images.sort();
             others.sort();
             assert!(!images.is_empty());
-            assert_eq!(refs(&report, Tag(0x0008, 0x1140)), images);
-            assert_eq!(refs(&report, Tag(0x0008, 0x114A)), others);
+            assert_eq!(refs(&report, tags::REFERENCED_IMAGE_SEQUENCE), images);
+            assert_eq!(refs(&report, tags::REFERENCED_INSTANCE_SEQUENCE), others);
             if others.is_empty() {
-                assert!(report.element(Tag(0x0008, 0x114A)).is_err());
+                assert!(report.element(tags::REFERENCED_INSTANCE_SEQUENCE).is_err());
             }
             instance_refs += others.len();
         }
@@ -1282,8 +1296,8 @@ mod tests {
 
     fn file(sop: &str, name: &str) -> dicom_object::DefaultDicomObject {
         let obj = InMemDicomObject::from_element_iter(vec![
-            DataElement::new(Tag(0x0008, 0x0018), VR::UI, sop),
-            DataElement::new(Tag(0x0010, 0x0010), VR::PN, name),
+            DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, sop),
+            DataElement::new(tags::PATIENT_NAME, VR::PN, name),
         ]);
         let meta = FileMetaTableBuilder::new()
             .transfer_syntax("1.2.840.10008.1.2.1")
@@ -1309,7 +1323,7 @@ mod tests {
 
     fn name_in(path: &Path) -> String {
         let obj = dicom_object::open_file(path).unwrap();
-        obj.element(Tag(0x0010, 0x0010))
+        obj.element(tags::PATIENT_NAME)
             .unwrap()
             .to_str()
             .unwrap()

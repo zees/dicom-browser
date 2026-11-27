@@ -27,16 +27,17 @@
 // concrete image / SEG / RT leaves.
 // ---------------------------------------------------------------------------
 
+use super::spawn::{WorkerCtx, spawn_stream};
 use crate::app::types::TabId;
 use log::{debug, warn};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
 use dicom_core::Tag;
 use dicom_object::DefaultDicomObject;
 
 use crate::backend::references::ReferenceQueryable;
-use crate::backend::{DicomBackend, RetrieveRef};
+use crate::backend::{DicomBackend, InstanceRef};
 use crate::model::matrix4::identity4;
 use crate::model::{
     DoseFrame, DosePlacement, KosRefInfo, RtDoseInfo, Structure3D, StructureSource,
@@ -49,15 +50,14 @@ use super::dose_worker::{
 use super::for_graph::{ForGraph, RegItem, parse_registration_items};
 use super::kos_refs::extract_references;
 use super::reg_worker::build_series_volume;
-use super::rtstruct_worker::{
-    ReferenceOrigin, ReferencedImage, decode_reference_images, materialize_structures,
-    parse_rtstruct,
-};
-use super::seg_worker::{
-    is_image_sop_class, load_source_volume, materialize_segments_placed, parse_seg_instance,
-    synthesize_empty_volume,
-};
+use super::rtstruct_worker::{ReferenceOrigin, decode_reference_images, materialize_structures};
+use super::seg_worker::{load_source_volume, materialize_segments_placed, synthesize_empty_volume};
 use super::types::{BaseImageSetMsg, TaskResult};
+use crate::dicomhelper::read::prim_str;
+use crate::dicomhelper::rt::seg::{is_image_sop_class, parse_seg_instance};
+use crate::dicomhelper::rt::structure_set::{ReferencedImage, parse_rtstruct};
+use crate::dicomhelper::stop_tags;
+use dicom_dictionary_std::tags;
 
 /// A reference as the KOS gives it.
 type KosRef = KosRefInfo;
@@ -69,13 +69,6 @@ const SOP_RTDOSE: &str = "1.2.840.10008.5.1.4.1.1.481.2";
 const SOP_REG_SPATIAL: &str = "1.2.840.10008.5.1.4.1.1.66.1";
 const SOP_REG_DEFORMABLE: &str = "1.2.840.10008.5.1.4.1.1.66.3";
 const SOP_KOS: &str = "1.2.840.10008.5.1.4.1.1.88.59"; // Key Object Selection Document
-
-/// A Parametric Map's header: everything up to the functional groups, which
-/// is all [`dose_pm_role`] and the volume origin need — never the pixels.
-const TAG_STOP_PM_HEADER: Tag = Tag(0x5200, 0x9231);
-/// An image's header up to and including its Frame of Reference UID.
-const TAG_STOP_AFTER_FOR: Tag = Tag(0x0020, 0x0053);
-const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
 
 enum RefKind {
     Image,
@@ -133,29 +126,21 @@ enum Mode {
 
 // ── Public entry points ────────────────────────────────────────────────────────
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn load_kos_into_mpr(
     backend: Arc<dyn DicomBackend>,
     reference_backend: Option<Arc<dyn ReferenceQueryable>>,
-    study_uid: String,
-    series_uid: String,
-    sop_uid: String,
-    sop_class_uid: String,
+    kos: InstanceRef,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: &WorkerCtx,
 ) {
-    let kos = RetrieveRef::new(study_uid, series_uid, sop_uid, sop_class_uid);
     load(
         &backend,
         reference_backend.as_deref(),
         &kos,
         Mode::Viewer,
         tab_id,
-        &tx,
-        &ctx,
+        wctx,
     );
-    ctx.request_repaint();
 }
 
 /// Open a dose-baseline RT bundle (plan-73 §7): the KOS's image set in the
@@ -163,19 +148,17 @@ pub(super) fn load_kos_into_mpr(
 /// there is none), its SEGs are placed on it through its REGs, and the
 /// primary dose loads through the bundle's dose selection. Tells the tab how
 /// to place the bundle's other doses (`DosePlacementReady`).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn load_baseline_into_mpr(
     backend: Arc<dyn DicomBackend>,
     reference_backend: Option<Arc<dyn ReferenceQueryable>>,
-    kos: RetrieveRef,
+    kos: InstanceRef,
     doses: Vec<RtDoseInfo>,
     initial: usize,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: &WorkerCtx,
 ) {
     if doses.is_empty() {
-        fail(&tx, &ctx, tab_id, "The baseline has no dose.".to_owned());
+        fail(wctx, tab_id, "The baseline has no dose.".to_owned());
         return;
     }
     load(
@@ -184,34 +167,26 @@ pub(super) fn load_baseline_into_mpr(
         &kos,
         Mode::Baseline { doses, initial },
         tab_id,
-        &tx,
-        &ctx,
+        wctx,
     );
-    ctx.request_repaint();
 }
 
 fn load(
     backend: &Arc<dyn DicomBackend>,
     reference_backend: Option<&dyn ReferenceQueryable>,
-    kos: &RetrieveRef,
+    kos: &InstanceRef,
     mode: Mode,
     tab_id: TabId,
-    tx: &mpsc::Sender<TaskResult>,
-    ctx: &egui::Context,
+    wctx: &WorkerCtx,
 ) {
     let study_uid = kos.study_uid.as_str();
     let baseline = matches!(mode, Mode::Baseline { .. });
 
     // ── 1. Retrieve the KOS object ─────────────────────────────────────────
-    let kos_obj = match backend.get_instance_object(
-        &kos.study_uid,
-        &kos.series_uid,
-        &kos.sop_uid,
-        &kos.sop_class_uid,
-    ) {
+    let kos_obj = match backend.get_object(kos) {
         Ok(o) => o,
         Err(e) => {
-            fail(tx, ctx, tab_id, format!("Could not retrieve KOS: {e}"));
+            fail(wctx, tab_id, format!("Could not retrieve KOS: {e}"));
             return;
         }
     };
@@ -227,8 +202,7 @@ fn load(
     );
     if refs.is_empty() {
         fail(
-            tx,
-            ctx,
+            wctx,
             tab_id,
             "KOS contains no resolvable references.".to_owned(),
         );
@@ -285,7 +259,7 @@ fn load(
     dose_refs.extend(route_parametric_maps(backend, &pm_refs, study_uid));
 
     // ── 4. Fetch & parse the SEG / RTSTRUCT / REG objects up-front ─────────
-    let seg_parsed: Vec<super::seg_worker::ParsedSegInstance> =
+    let seg_parsed: Vec<crate::dicomhelper::rt::seg::ParsedSegInstance> =
         fetch_objects(backend, &seg_refs, study_uid, None)
             .into_iter()
             .filter_map(|obj| match parse_seg_instance(&obj) {
@@ -297,7 +271,7 @@ fn load(
             })
             .collect();
 
-    let struct_parsed: Vec<super::rtstruct_worker::ParsedRtStruct> =
+    let struct_parsed: Vec<crate::dicomhelper::rt::structure_set::ParsedRtStruct> =
         fetch_objects(backend, &struct_refs, study_uid, None)
             .into_iter()
             .map(|obj| parse_rtstruct(&obj))
@@ -344,8 +318,7 @@ fn load(
             &seg_parsed,
             &dose_refs,
             tab_id,
-            tx,
-            ctx,
+            wctx,
         ),
         Mode::Baseline { doses, .. } => build_baseline_background(
             backend,
@@ -354,8 +327,7 @@ fn load(
             &reference_images,
             &doses[0],
             tab_id,
-            tx,
-            ctx,
+            wctx,
         ),
     };
     let Some(bg) = background else {
@@ -386,7 +358,7 @@ fn load(
         } else {
             (*initial).min(doses.len() - 1)
         };
-        let _ = tx.send(TaskResult::DosePlacementReady {
+        wctx.send(TaskResult::DosePlacementReady {
             tab_id,
             placement: placement.clone(),
             as_primary,
@@ -394,10 +366,9 @@ fn load(
         let placement = Some(Arc::new(placement.clone()));
         let backend = Arc::clone(backend);
         let selection = vec![(initial, doses[initial].clone())];
-        let (tx, ctx) = (tx.clone(), ctx.clone());
         // In parallel with the structures and images below; when the dose is
         // the canvas it is the image, and nothing else comes first.
-        std::thread::spawn(move || {
+        spawn_stream("kos-dose", wctx.clone(), move |w| {
             load_dose_selection(
                 backend,
                 selection,
@@ -406,8 +377,7 @@ fn load(
                 placement,
                 FirstImageGate::open(),
                 tab_id,
-                tx,
-                ctx,
+                w,
             );
         });
     }
@@ -480,14 +450,14 @@ fn load(
     }
     if !structures.is_empty() {
         // Empty label: keep the tab label set when the tab was opened.
-        let _ = tx.send(TaskResult::Structures3DReady {
+        wctx.send(TaskResult::Structures3DReady {
             tab_id,
             structures,
             label: String::new(),
         });
     }
     if !not_shown.is_empty() {
-        let _ = tx.send(TaskResult::SeriesViewerWarning {
+        wctx.send(TaskResult::SeriesViewerWarning {
             tab_id,
             message: format!(
                 "Some structures are not shown: their frame of reference is not registered \
@@ -499,11 +469,11 @@ fn load(
 
     // ── 9. Finalize the streamed volume (if any) ───────────────────────────
     if bg.streamed {
-        let _ = tx.send(TaskResult::SeriesViewerTotal {
+        wctx.send(TaskResult::SeriesViewerTotal {
             tab_id,
             total: bg.total_frames,
         });
-        let _ = tx.send(TaskResult::SeriesViewerDone { tab_id });
+        wctx.send(TaskResult::SeriesViewerDone { tab_id });
     }
 
     // ── 10. Dose overlays (the viewer only) ────────────────────────────────
@@ -513,17 +483,7 @@ fn load(
             continue;
         }
         let ru = ref_uids(&d.r, study_uid);
-        load_dose_overlay(
-            Arc::clone(backend),
-            ru.0,
-            ru.1,
-            ru.2,
-            ru.3,
-            Some(&placement),
-            tab_id,
-            tx.clone(),
-            ctx.clone(),
-        );
+        load_dose_overlay(Arc::clone(backend), ru, Some(&placement), tab_id, wctx);
     }
 
     // ── 11. Alternate background image sets (registration swap) ────────────
@@ -541,7 +501,7 @@ fn load(
             &graph,
         );
         if !alt.is_empty() {
-            let _ = tx.send(TaskResult::BaseImageSetsReady { tab_id, sets: alt });
+            wctx.send(TaskResult::BaseImageSetsReady { tab_id, sets: alt });
         }
     }
 }
@@ -555,7 +515,12 @@ fn route_parametric_maps(
     fallback_study: &str,
 ) -> Vec<DoseRef> {
     let mut out = Vec::new();
-    let headers = fetch_slots(backend, pm_refs, fallback_study, Some(TAG_STOP_PM_HEADER));
+    let headers = fetch_slots(
+        backend,
+        pm_refs,
+        fallback_study,
+        Some(stop_tags::PARAMETRIC_MAP_HEADER),
+    );
     for (r, header) in pm_refs.iter().zip(headers) {
         let Some(header) = header else { continue };
         match dose_pm_role(&header) {
@@ -563,7 +528,7 @@ fn route_parametric_maps(
                 debug!("KOS: dose Parametric Map {} ({content_label})", r.sop_uid);
                 out.push(DoseRef {
                     r: r.clone(),
-                    for_uid: prim_str(&header, TAG_FRAME_OF_REFERENCE_UID),
+                    for_uid: prim_str(&header, tags::FRAME_OF_REFERENCE_UID),
                     header: Some(header),
                 });
             }
@@ -630,12 +595,11 @@ fn build_background(
     kos_study_uid: &str,
     kos_origin: &ReferenceOrigin,
     images: &[ReferencedImage],
-    struct_parsed: &[super::rtstruct_worker::ParsedRtStruct],
-    seg_parsed: &[super::seg_worker::ParsedSegInstance],
+    struct_parsed: &[crate::dicomhelper::rt::structure_set::ParsedRtStruct],
+    seg_parsed: &[crate::dicomhelper::rt::seg::ParsedSegInstance],
     dose_refs: &[DoseRef],
     tab_id: TabId,
-    tx: &mpsc::Sender<TaskResult>,
-    ctx: &egui::Context,
+    wctx: &WorkerCtx,
 ) -> Option<Background> {
     let empty_geom = std::collections::HashMap::new();
     let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_owned());
@@ -643,7 +607,7 @@ fn build_background(
     // (a) KOS references images directly — the common case.
     if !images.is_empty() {
         let decoded =
-            decode_reference_images(backend, images, kos_study_uid, kos_origin, tab_id, tx, ctx)?;
+            decode_reference_images(backend, images, kos_study_uid, kos_origin, tab_id, wctx)?;
         return Some(Background {
             origin_mm: decoded.origin_mm,
             ref_image_geometry: decoded.ref_image_geometry,
@@ -668,8 +632,7 @@ fn build_background(
             kos_study_uid,
             &origin,
             tab_id,
-            tx,
-            ctx,
+            wctx,
         )?;
         return Some(Background {
             origin_mm: decoded.origin_mm,
@@ -692,8 +655,8 @@ fn build_background(
                 load_source_volume(backend, kos_study_uid, &parsed.source_series_uids)
             {
                 let (wc, ww) = window.unwrap_or((40.0, 400.0));
-                let _ = tx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
-                let _ = tx.send(TaskResult::MprVolumeReady { tab_id, volume });
+                wctx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
+                wctx.send(TaskResult::MprVolumeReady { tab_id, volume });
                 return Some(Background {
                     origin_mm: origin,
                     ref_image_geometry: empty_geom,
@@ -715,7 +678,7 @@ fn build_background(
         if !all_segments.is_empty() {
             let volume = synthesize_empty_volume(&all_segments);
             let origin = volume.origin;
-            let _ = tx.send(TaskResult::MprVolumeReady { tab_id, volume });
+            wctx.send(TaskResult::MprVolumeReady { tab_id, volume });
             return Some(Background {
                 origin_mm: origin,
                 ref_image_geometry: empty_geom,
@@ -730,16 +693,7 @@ fn build_background(
     // (d) Dose-only KOS: load the first dose as the primary volume.
     if let Some(first) = dose_refs.first() {
         let ru = ref_uids(&first.r, kos_study_uid);
-        load_dose_as_primary(
-            Arc::clone(backend),
-            ru.0,
-            ru.1,
-            ru.2,
-            ru.3,
-            tab_id,
-            tx.clone(),
-            ctx.clone(),
-        );
+        load_dose_as_primary(Arc::clone(backend), ru, tab_id, wctx);
         return Some(Background {
             origin_mm: first
                 .header
@@ -755,8 +709,7 @@ fn build_background(
     }
 
     fail(
-        tx,
-        ctx,
+        wctx,
         tab_id,
         "KOS references no viewable image, segmentation, structure set, or dose.".to_owned(),
     );
@@ -767,7 +720,6 @@ fn build_background(
 /// reference when the KOS has one, else the dose itself — whose volume the
 /// dose selection delivers; only its origin is needed here, read from its
 /// header.
-#[allow(clippy::too_many_arguments)]
 fn build_baseline_background(
     backend: &Arc<dyn DicomBackend>,
     kos_study_uid: &str,
@@ -775,14 +727,13 @@ fn build_baseline_background(
     images: &[ReferencedImage],
     primary: &RtDoseInfo,
     tab_id: TabId,
-    tx: &mpsc::Sender<TaskResult>,
-    ctx: &egui::Context,
+    wctx: &WorkerCtx,
 ) -> Option<Background> {
     let dose_for = (!primary.frame_of_reference_uid.is_empty())
         .then(|| primary.frame_of_reference_uid.clone());
     if !images.is_empty() {
         let decoded =
-            decode_reference_images(backend, images, kos_study_uid, kos_origin, tab_id, tx, ctx)?;
+            decode_reference_images(backend, images, kos_study_uid, kos_origin, tab_id, wctx)?;
         return Some(Background {
             origin_mm: decoded.origin_mm,
             ref_image_geometry: decoded.ref_image_geometry,
@@ -798,14 +749,13 @@ fn build_baseline_background(
             &primary.series_uid,
             &primary.sop_uid,
             &primary.sop_class_uid,
-            TAG_STOP_PM_HEADER,
+            stop_tags::PARAMETRIC_MAP_HEADER,
         )
         .map_err(|e| warn!("KOS: primary dose header unavailable: {e}"))
         .ok();
     let Some(origin_mm) = header.as_ref().and_then(|h| pm_volume_origin(h)) else {
         fail(
-            tx,
-            ctx,
+            wctx,
             tab_id,
             "The baseline's dose has no usable geometry and no image set shares its frame \
              of reference."
@@ -857,8 +807,8 @@ fn group_images_by_series(images: &[ReferencedImage]) -> Vec<ImageGroup> {
 /// images. Returns `None` when there are no image groups.
 fn choose_reference_group(
     groups: &[ImageGroup],
-    struct_parsed: &[super::rtstruct_worker::ParsedRtStruct],
-    seg_parsed: &[super::seg_worker::ParsedSegInstance],
+    struct_parsed: &[crate::dicomhelper::rt::structure_set::ParsedRtStruct],
+    seg_parsed: &[crate::dicomhelper::rt::seg::ParsedSegInstance],
 ) -> Option<usize> {
     if groups.is_empty() {
         return None;
@@ -905,13 +855,18 @@ fn group_frames_of_reference(
             series_uid: img.series_instance_uid.clone(),
         })
         .collect();
-    fetch_slots(backend, &firsts, fallback_study, Some(TAG_STOP_AFTER_FOR))
-        .into_iter()
-        .map(|h| {
-            h.map(|h| prim_str(&h, TAG_FRAME_OF_REFERENCE_UID))
-                .filter(|f: &String| !f.is_empty())
-        })
-        .collect()
+    fetch_slots(
+        backend,
+        &firsts,
+        fallback_study,
+        Some(stop_tags::AFTER_FRAME_OF_REFERENCE),
+    )
+    .into_iter()
+    .map(|h| {
+        h.map(|h| prim_str(&h, tags::FRAME_OF_REFERENCE_UID))
+            .filter(|f: &String| !f.is_empty())
+    })
+    .collect()
 }
 
 /// Build the non-canvas image series into swappable base sets, each placed under
@@ -979,18 +934,13 @@ fn build_alt_bases(
 
 /// (study, series, sop, class) tuple to feed the per-type loaders, falling back
 /// to the KOS's own study UID when the reference didn't carry one.
-fn ref_uids(r: &KosRef, fallback_study: &str) -> (String, String, String, String) {
+fn ref_uids(r: &KosRef, fallback_study: &str) -> InstanceRef {
     let study = if r.study_uid.is_empty() {
-        fallback_study.to_owned()
+        fallback_study
     } else {
-        r.study_uid.clone()
+        &r.study_uid
     };
-    (
-        study,
-        r.series_uid.clone(),
-        r.sop_uid.clone(),
-        r.sop_class_uid.clone(),
-    )
+    InstanceRef::new(study, &r.series_uid, &r.sop_uid, &r.sop_class_uid)
 }
 
 /// Retrieve every referenced object in one batch (plan-32 §4), so a KOS that
@@ -1018,13 +968,7 @@ fn fetch_slots(
     fallback_study: &str,
     stop_tag: Option<Tag>,
 ) -> Vec<Option<DefaultDicomObject>> {
-    let items: Vec<RetrieveRef> = refs
-        .iter()
-        .map(|r| {
-            let (study, series, sop, class) = ref_uids(r, fallback_study);
-            RetrieveRef::new(study, series, sop, class)
-        })
-        .collect();
+    let items: Vec<InstanceRef> = refs.iter().map(|r| ref_uids(r, fallback_study)).collect();
     let mut slots: Vec<Option<DefaultDicomObject>> =
         std::iter::repeat_with(|| None).take(items.len()).collect();
     if items.is_empty() {
@@ -1042,18 +986,8 @@ fn fetch_slots(
     slots
 }
 
-fn fail(tx: &mpsc::Sender<TaskResult>, ctx: &egui::Context, tab_id: TabId, error: String) {
-    let _ = tx.send(TaskResult::SeriesViewerError { tab_id, error });
-    ctx.request_repaint();
-}
-
-fn prim_str(obj: &DefaultDicomObject, tag: Tag) -> String {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_str().ok())
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
+fn fail(wctx: &WorkerCtx, tab_id: TabId, error: String) {
+    wctx.send(TaskResult::SeriesViewerError { tab_id, error });
 }
 
 // ── Reference extraction ────────────────────────────────────────────────────────
@@ -1088,12 +1022,13 @@ fn collect_references(
     );
 
     while let Some(kref) = pending.pop() {
-        let (study, series, sop, class) = ref_uids(&kref, fallback_study_uid);
-        if series.is_empty() {
+        let nested_ref = ref_uids(&kref, fallback_study_uid);
+        let sop = &nested_ref.sop_uid;
+        if nested_ref.series_uid.is_empty() {
             warn!("KOS: cannot expand nested KOS {sop} without a series UID");
             continue;
         }
-        let nested = match backend.get_instance_object(&study, &series, &sop, &class) {
+        let nested = match backend.get_object(&nested_ref) {
             Ok(o) => o,
             Err(e) => {
                 warn!("KOS: nested KOS {sop} unavailable: {e}");
@@ -1101,7 +1036,7 @@ fn collect_references(
             }
         };
         ingest(
-            extract_references(&nested, &sop, ref_backend),
+            extract_references(&nested, sop, ref_backend),
             &mut result,
             &mut seen_sop,
             &mut visited_kos,

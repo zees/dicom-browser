@@ -17,7 +17,6 @@
 
 use std::path::{Path, PathBuf};
 
-use dicom_core::Tag;
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -28,6 +27,7 @@ use crate::app::rtstruct_to_seg::{
 };
 use crate::dicomhelper::open::{open_lenient, open_lenient_until};
 use crate::dicomhelper::write::write_atomic;
+use dicom_dictionary_std::tags;
 
 /// The first argument that selects this mode.
 pub const RT2SEG: &str = "rt2seg";
@@ -36,9 +36,6 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_WARNINGS: i32 = 2;
 pub const EXIT_SEND_FAILED: i32 = 3;
-
-const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
 
 const HELP: &str = "\
 dicom_browser rt2seg: convert an RT Structure Set to a binary DICOM Segmentation
@@ -301,8 +298,7 @@ pub(crate) fn run(a: &Rt2SegArgs, out: &mut dyn std::io::Write) -> i32 {
             if let Some(map) = json.as_object_mut() {
                 map.insert("status".into(), status(code).into());
                 map.insert("exit_code".into(), code.into());
-                let outputs: Vec<String> =
-                    paths.iter().map(|p| p.display().to_string()).collect();
+                let outputs: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
                 map.insert("outputs".into(), outputs.into());
                 map.insert("encoding".into(), encoding_name(rle.is_some()).into());
                 map.insert(
@@ -373,7 +369,7 @@ fn encoding_name(rle: bool) -> &'static str {
 
 /// Bytes of Pixel Data: native, or the sum of the fragments.
 fn pixel_bytes(obj: &dicom_object::DefaultDicomObject) -> usize {
-    let Ok(e) = obj.element(TAG_PIXEL_DATA) else {
+    let Ok(e) = obj.element(tags::PIXEL_DATA) else {
         return 0;
     };
     match e.value().fragments() {
@@ -483,10 +479,10 @@ fn convert(a: &Rt2SegArgs) -> Result<Converted, String> {
     if let Some(output) = &a.output {
         check_output(output, a.split)?;
     }
-    let rtstruct = open_lenient(&a.rtstruct)
-        .map_err(|e| format!("reading {}: {e}", a.rtstruct.display()))?;
+    let rtstruct =
+        open_lenient(&a.rtstruct).map_err(|e| format!("reading {}: {e}", a.rtstruct.display()))?;
     let class = rtstruct
-        .element_opt(TAG_SOP_CLASS_UID)
+        .element_opt(tags::SOP_CLASS_UID)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok())
@@ -505,7 +501,7 @@ fn convert(a: &Rt2SegArgs) -> Result<Converted, String> {
     let files = image_files(&a.images, &skip)?;
     let headers: Vec<ImageHeader> = files
         .par_iter()
-        .filter_map(|path| match open_lenient_until(path, TAG_PIXEL_DATA) {
+        .filter_map(|path| match open_lenient_until(path, tags::PIXEL_DATA) {
             Ok(obj) => Some(ImageHeader::from_object(&obj)),
             Err(e) => {
                 log::debug!("[RT2SEG] skipping {}: {e}", path.display());
@@ -738,7 +734,10 @@ mod tests {
                 rtstruct: "RS.dcm".into(),
                 images: vec!["ct".into(), "more/CT1.dcm".into(), "extra".into()],
                 output: Some("SEG.dcm".into()),
-                c_store: vec!["PACS@pacs.example:104".into(), "OTHER@10.0.0.1:11112".into()],
+                c_store: vec![
+                    "PACS@pacs.example:104".into(),
+                    "OTHER@10.0.0.1:11112".into()
+                ],
                 stow_rs: vec!["https://host/dicom-web".into()],
                 calling_aet: Some("RT2SEG".into()),
                 rois: vec!["PTV".into(), "7".into()],
@@ -792,7 +791,14 @@ mod tests {
         assert!(err(&["--calling-aet", "A\\B"]).contains("AE title"));
         // A destination alone is enough; -o is not required.
         assert!(matches!(
-            parse_args(&args(&["--rtstruct", "a", "--images", "ct", "--stow-rs", "http://h"])),
+            parse_args(&args(&[
+                "--rtstruct",
+                "a",
+                "--images",
+                "ct",
+                "--stow-rs",
+                "http://h"
+            ])),
             Ok(Command::Run(_))
         ));
         assert!(err(&["--rtstruct", "a", "-o", "x"]).contains("--images"));
@@ -833,8 +839,13 @@ mod tests {
         assert_eq!(json["exit_code"], code);
         assert_eq!(json["status"], status(code));
         assert!(json["segments"].as_u64().unwrap() > 3);
-        assert!(json["rois"].as_array().unwrap().len() >= json["segments"].as_u64().unwrap() as usize);
-        assert_eq!(json["images_ignored"], 1, "the RTSTRUCT is skipped, the .txt ignored");
+        assert!(
+            json["rois"].as_array().unwrap().len() >= json["segments"].as_u64().unwrap() as usize
+        );
+        assert_eq!(
+            json["images_ignored"], 1,
+            "the RTSTRUCT is skipped, the .txt ignored"
+        );
         assert!(text.contains("written:"));
 
         // An existing folder as the output: the SEG goes into it.
@@ -881,7 +892,10 @@ mod tests {
             json["seg_sop_instance_uids"].as_array().unwrap().len(),
             outputs.len()
         );
-        assert_eq!(std::fs::read_dir(&split_dir).unwrap().count(), outputs.len());
+        assert_eq!(
+            std::fs::read_dir(&split_dir).unwrap().count(),
+            outputs.len()
+        );
         assert!(outputs[0].as_str().unwrap().contains("SEG_001_"));
         // A file is no folder for --split.
         let a_file = Rt2SegArgs {
@@ -890,7 +904,11 @@ mod tests {
         };
         let mut text = Vec::new();
         assert_eq!(run(&a_file, &mut text), EXIT_ERROR);
-        assert!(String::from_utf8(text).unwrap().contains("must be a folder"));
+        assert!(
+            String::from_utf8(text)
+                .unwrap()
+                .contains("must be a folder")
+        );
 
         // A missing output folder fails before any work.
         let a_missing = Rt2SegArgs {
@@ -1001,14 +1019,20 @@ mod tests {
         assert_eq!(requests.len(), n);
         for (path, content_type, len) in &requests {
             assert_eq!(path, "/dicom-web/studies");
-            assert!(content_type.starts_with("multipart/related"), "{content_type}");
+            assert!(
+                content_type.starts_with("multipart/related"),
+                "{content_type}"
+            );
             assert!(*len > 1000);
         }
         let sent = json["sent"].as_array().unwrap();
         assert_eq!(sent.len(), n);
         assert!(sent.iter().all(|s| s["status"] == "stored"), "{sent:?}");
         assert!(json["outputs"].as_array().unwrap().is_empty());
-        assert!(text.contains(&format!("{n} of {n} instance(s) stored")), "{text}");
+        assert!(
+            text.contains(&format!("{n} of {n} instance(s) stored")),
+            "{text}"
+        );
 
         let (url, rx) = stow_server(400);
         let a = Rt2SegArgs {
@@ -1016,7 +1040,11 @@ mod tests {
             ..a
         };
         assert_eq!(run(&a, &mut Vec::new()), EXIT_SEND_FAILED);
-        assert_eq!(rx.try_iter().count(), 1, "no further instance after a refusal");
+        assert_eq!(
+            rx.try_iter().count(),
+            1,
+            "no further instance after a refusal"
+        );
         let json = read_json(&report);
         assert_eq!(json["status"], "send_failed");
         let sent = json["sent"].as_array().unwrap();
@@ -1078,7 +1106,13 @@ mod tests {
                 obj.meta().transfer_syntax().trim_end_matches('\0'),
                 rt2seg::rle::RLE_LOSSLESS
             );
-            assert!(obj.element(TAG_PIXEL_DATA).unwrap().value().fragments().is_some());
+            assert!(
+                obj.element(tags::PIXEL_DATA)
+                    .unwrap()
+                    .value()
+                    .fragments()
+                    .is_some()
+            );
         }
         let sent = json["sent"].as_array().unwrap();
         assert_eq!(sent.len(), outputs.len());
@@ -1089,7 +1123,10 @@ mod tests {
             .iter()
             .map(|p| std::fs::metadata(p.as_str().unwrap()).unwrap().len())
             .sum();
-        assert!((posted as u64) < on_disk + 4096 * outputs.len() as u64, "{posted} vs {on_disk}");
+        assert!(
+            (posted as u64) < on_disk + 4096 * outputs.len() as u64,
+            "{posted} vs {on_disk}"
+        );
 
         // The 45-column coarse export: refused before anything is written.
         let narrow = dir.join("narrow");
@@ -1132,7 +1169,10 @@ mod tests {
             .expect("spawn storescp");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(std::time::Instant::now() < deadline, "storescp did not start");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "storescp did not start"
+            );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         let a = Rt2SegArgs {
@@ -1152,7 +1192,10 @@ mod tests {
         let text = String::from_utf8(text).unwrap();
         assert!(code == EXIT_OK || code == EXIT_WARNINGS, "{text}");
         let json = read_json(&dir.join("report.json"));
-        assert_eq!(stored, json["seg_sop_instance_uids"].as_array().unwrap().len());
+        assert_eq!(
+            stored,
+            json["seg_sop_instance_uids"].as_array().unwrap().len()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

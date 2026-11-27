@@ -1,5 +1,5 @@
 [toolchain]
 channel = "1.96.0"
-# rustfmt is needed by the fmt CI check (and `cargo fmt` locally); declaring it
-# here makes rustup provision it with the pinned toolchain instead of failing.
-components = ["rustfmt"]
+# rustfmt and clippy are needed by the fmt / check CI jobs; declaring them
+# here makes rustup provision them with the pinned toolchain instead of failing.
+components = ["rustfmt", "clippy"]

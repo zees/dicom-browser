@@ -61,6 +61,7 @@ mod preview;
 mod preview_pass;
 mod query;
 
+use crate::app::spawn::{WorkerCtx, spawn_stream};
 use crate::app::types::TabId;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -70,7 +71,7 @@ use std::time::{Duration, Instant};
 use log::{debug, error, info, warn};
 
 use crate::backend::{
-    DicomBackend, QueryCancel, RetrieveRef, Series, TransferMeter, is_rtdose, is_rtimage,
+    DicomBackend, InstanceRef, QueryCancel, Series, TransferMeter, is_rtdose, is_rtimage,
     is_rtplan, is_rtstruct,
 };
 use crate::model::rt_bundle::SOP_PARAMETRIC_MAP;
@@ -82,13 +83,15 @@ use crate::rt_bundle_cache::{CachedRtScope, DetailRow, PreviewBlob, RtBundleCach
 
 use self::diff::{RtInstanceLookup, ScopeDiff, diff_scope};
 use self::extract::{
-    TAG_STOP_KOS, TAG_STOP_PM_HEADER, TAG_STOP_RTDOSE, TAG_STOP_RTDOSE_HEADER, TAG_STOP_RTPLAN,
-    TAG_STOP_RTSTRUCT, TAG_STOP_RTSTRUCT_HEADER,
+    TAG_STOP_KOS, TAG_STOP_RTDOSE, TAG_STOP_RTDOSE_HEADER, TAG_STOP_RTPLAN, TAG_STOP_RTSTRUCT,
+    TAG_STOP_RTSTRUCT_HEADER,
 };
 #[cfg(test)]
 pub(in crate::app) use self::extract::{dose_info, plan_info, rtstruct_info};
 
 use super::types::{RtBundleUpdate, TaskResult};
+use crate::dicomhelper::stop_tags;
+use dicom_dictionary_std::tags;
 
 /// Minimum gap between two progress updates. Each one re-assembles and
 /// re-sends every bundle, so a fast link retrieving hundreds of objects must
@@ -96,14 +99,11 @@ use super::types::{RtBundleUpdate, TaskResult};
 /// it lands.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
-const TAG_PIXEL_DATA: dicom_core::Tag = dicom_core::Tag(0x7FE0, 0x0010);
-
 /// The modality of the series that hold dose Parametric Maps (beside a
 /// vendor's private plan objects, which are never read), and of Key Object
 /// Selections — as the sweep files them in its live lookup (plan-73).
 const MODALITY_RT: &str = "RT";
 const MODALITY_KO: &str = "KO";
-const TAG_ROI_CONTOUR_SEQ: dicom_core::Tag = dicom_core::Tag(0x3006, 0x0039);
 
 /// Everything one RT bundle run needs. Assembled by `tree_actions`, which is
 /// the only place that knows about the browser tab.
@@ -408,7 +408,10 @@ fn canonical_rt_modality(modality: &str) -> Option<&'static str> {
 // ---------------------------------------------------------------------------
 
 pub(in crate::app) fn run_rt_bundle_worker(req: RtBundleRequest) {
-    std::thread::spawn(move || run(req));
+    // `PreviewPass` still carries the channel and context separately; the
+    // wrapper's own `WorkerCtx` is there for the thread name and a panic.
+    let wctx = WorkerCtx::new(req.tx.clone(), req.ctx.clone());
+    spawn_stream("rt-bundle-scan", wctx, move |_| run(req));
 }
 
 fn run(req: RtBundleRequest) {
@@ -794,7 +797,7 @@ fn run(req: RtBundleRequest) {
         RtFetchStage::Doses,
         RtKind::Dose,
         &by_modality(|m| m == MODALITY_RT),
-        TAG_STOP_PM_HEADER,
+        stop_tags::PARAMETRIC_MAP_HEADER,
     );
     fetch_stage(
         &mut work,
@@ -909,11 +912,11 @@ fn retrieve(
     if sop_uids.is_empty() {
         return;
     }
-    let items: Vec<RetrieveRef> = sop_uids
+    let items: Vec<InstanceRef> = sop_uids
         .iter()
         .filter_map(|sop_uid| {
             let (study_uid, series_uid, sop_class_uid, _) = live.get(sop_uid)?;
-            Some(RetrieveRef::new(
+            Some(InstanceRef::new(
                 study_uid,
                 series_uid,
                 sop_uid,
@@ -941,7 +944,8 @@ fn retrieve(
                     let info = extract::plan_info(out.item, &obj);
                     // `TAG_STOP_RTPLAN` already reads past the dose references,
                     // fraction groups and beams: the tree's detail is free.
-                    let detail = RtObjectDetail::Plan(crate::app::rtplan_worker::plan_detail(&obj));
+                    let detail =
+                        RtObjectDetail::Plan(crate::dicomhelper::rt::plan::plan_detail(&obj));
                     keep_detail(
                         &mut details,
                         &mut work.details,
@@ -959,7 +963,7 @@ fn retrieve(
                     // for Phase 2's doses to draw over. A header-only read
                     // leaves both to the preview pass.
                     let has_contours = obj
-                        .element_opt(TAG_ROI_CONTOUR_SEQ)
+                        .element_opt(tags::ROI_CONTOUR_SEQUENCE)
                         .ok()
                         .flatten()
                         .is_some();
@@ -978,7 +982,7 @@ fn retrieve(
                     }
                     if struct_read_in_full {
                         let detail = RtObjectDetail::Struct(
-                            crate::app::rtstruct_worker::struct_detail(&obj),
+                            crate::dicomhelper::rt::structure_set::struct_detail(&obj),
                         );
                         keep_detail(
                             &mut details,
@@ -1008,7 +1012,7 @@ fn retrieve(
                     // A header-only read has no grid to draw: the preview
                     // pass fetches it later. Asked only when there is one,
                     // since `wants_dose_preview` books the bundle as covered.
-                    let has_grid = obj.element_opt(TAG_PIXEL_DATA).ok().flatten().is_some();
+                    let has_grid = obj.element_opt(tags::PIXEL_DATA).ok().flatten().is_some();
                     if has_grid && work.wants_dose_preview(&info) {
                         match preview::render_dose_preview(&obj, work.outlines_for_dose(&info)) {
                             Ok(rendered) => keep_preview(

@@ -2,47 +2,22 @@ use dicom_core::Tag;
 use dicom_core::value::Value as DicomValue;
 
 use super::record::RefTuple;
+use crate::dicomhelper::read::prim_str;
+use dicom_dictionary_std::tags;
 
 // ---------------------------------------------------------------------------
 // DICOM tag constants (reference sequences)
 // ---------------------------------------------------------------------------
 
 // Reference sequences (RT chain)
-/// Reachable from `parser::mod` (`parse_dicom_file` passes these to the extractors
-/// below), unlike the rest of this file's tags which are only used locally.
-pub(super) const TAG_REF_STRUCTURE_SET_SEQ: Tag = Tag(0x300C, 0x0060); // RTPLAN → RTSTRUCT
-pub(super) const TAG_REF_RT_PLAN_SEQ: Tag = Tag(0x300C, 0x0002); // RTDOSE → RTPLAN
-const TAG_PLAN_OVERVIEW_SEQ: Tag = Tag(0x300C, 0x0116); // RTDOSE Plan Overview Sequence (may nest a struct-set ref)
-const TAG_REF_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
-const TAG_REF_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
 // RTSTRUCT → image references (nested 4 levels deep)
-const TAG_REF_FRAME_OF_REF_SEQ: Tag = Tag(0x3006, 0x0010); // ReferencedFrameOfReferenceSequence
-const TAG_RT_REF_STUDY_SEQ: Tag = Tag(0x3006, 0x0012); // RTReferencedStudySequence
-const TAG_RT_REF_SERIES_SEQ: Tag = Tag(0x3006, 0x0014); // RTReferencedSeriesSequence
-const TAG_CONTOUR_IMAGE_SEQ: Tag = Tag(0x3006, 0x0016); // ContourImageSequence
 // Generic image reference sequence
-const TAG_REF_IMAGE_SEQ: Tag = Tag(0x0008, 0x1140); // ReferencedImageSequence
 // General Reference Module
-const TAG_SOURCE_IMAGE_SEQ: Tag = Tag(0x0008, 0x2112); // SourceImageSequence
 // Spatial Registration
-const TAG_REGISTRATION_SEQ: Tag = Tag(0x0070, 0x0308); // RegistrationSequence
 // Common Instance Reference Module
-const TAG_STUDIES_OTHER_REF_SEQ: Tag = Tag(0x0008, 0x1200); // StudiesContainingOtherReferencedInstancesSequence
-const TAG_REF_SERIES_SEQ: Tag = Tag(0x0008, 0x1115); // ReferencedSeriesSequence
-const TAG_REF_INSTANCE_SEQ: Tag = Tag(0x0008, 0x114A); // ReferencedInstanceSequence
-const TAG_STUDY_INSTANCE_UID_TAG: Tag = Tag(0x0020, 0x000D); // StudyInstanceUID (within sequence items)
-const TAG_SERIES_INSTANCE_UID_TAG: Tag = Tag(0x0020, 0x000E); // SeriesInstanceUID (within sequence items)
 // RTPLAN → RTIMAGE references (nested inside BeamSequence, or IonBeamSequence
 // in an RT Ion Plan)
-const TAG_BEAM_SEQ: Tag = Tag(0x300A, 0x00B0); // BeamSequence
-const TAG_ION_BEAM_SEQ: Tag = Tag(0x300A, 0x03A2); // IonBeamSequence
-/// Reachable from `parser::mod` (`parse_dicom_file` passes these to
-/// `extract_rtplan_image_refs`).
-pub(super) const TAG_PLANNED_VERIF_IMAGE_SEQ: Tag = Tag(0x300A, 0x00CA); // PlannedVerificationImageSequence
-pub(super) const TAG_REF_REF_IMAGE_SEQ: Tag = Tag(0x300C, 0x0042); // ReferencedReferenceImageSequence
 // Structured Report (SR/KO) content tree
-const TAG_CONTENT_SEQ: Tag = Tag(0x0040, 0xA730); // ContentSequence (recursive)
-const TAG_REF_SOP_SEQ: Tag = Tag(0x0008, 0x1199); // ReferencedSOPSequence (within a content item)
 
 // ---------------------------------------------------------------------------
 // Reference extractors
@@ -64,7 +39,7 @@ pub(super) fn extract_sequence_refs(
         .iter()
         .filter_map(|item| {
             let sop_uid = item
-                .element(TAG_REF_SOP_INSTANCE_UID)
+                .element(tags::REFERENCED_SOP_INSTANCE_UID)
                 .ok()
                 .and_then(|e| match e.value() {
                     DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
@@ -72,7 +47,7 @@ pub(super) fn extract_sequence_refs(
                 })
                 .unwrap_or_default();
             let class_uid = item
-                .element(TAG_REF_SOP_CLASS_UID)
+                .element(tags::REFERENCED_SOP_CLASS_UID)
                 .ok()
                 .and_then(|e| match e.value() {
                     DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
@@ -101,36 +76,27 @@ pub(super) fn extract_common_instance_refs(
     let mut seen: HashSet<String> = HashSet::new();
     let mut result: Vec<RefTuple> = Vec::new();
 
-    fn prim_str(item: &dicom_object::mem::InMemDicomObject, tag: Tag) -> String {
-        item.element(tag)
-            .ok()
-            .and_then(|e| match e.value() {
-                DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
-                _ => None,
-            })
-            .unwrap_or_default()
-    }
-
     // 1. StudiesContainingOtherReferencedInstancesSequence (0008,1200)
-    if let Ok(studies_elem) = obj.element(TAG_STUDIES_OTHER_REF_SEQ)
+    if let Ok(studies_elem) =
+        obj.element(tags::STUDIES_CONTAINING_OTHER_REFERENCED_INSTANCES_SEQUENCE)
         && let DicomValue::Sequence(studies_seq) = studies_elem.value()
     {
         for study_item in studies_seq.items() {
-            let study_uid = prim_str(study_item, TAG_STUDY_INSTANCE_UID_TAG);
-            if let Ok(series_elem) = study_item.element(TAG_REF_SERIES_SEQ)
+            let study_uid = prim_str(study_item, tags::STUDY_INSTANCE_UID);
+            if let Ok(series_elem) = study_item.element(tags::REFERENCED_SERIES_SEQUENCE)
                 && let DicomValue::Sequence(series_seq) = series_elem.value()
             {
                 for series_item in series_seq.items() {
-                    let series_uid = prim_str(series_item, TAG_SERIES_INSTANCE_UID_TAG);
-                    if let Ok(inst_elem) = series_item.element(TAG_REF_INSTANCE_SEQ)
+                    let series_uid = prim_str(series_item, tags::SERIES_INSTANCE_UID);
+                    if let Ok(inst_elem) = series_item.element(tags::REFERENCED_INSTANCE_SEQUENCE)
                         && let DicomValue::Sequence(inst_seq) = inst_elem.value()
                     {
                         for inst_item in inst_seq.items() {
-                            let sop_uid = prim_str(inst_item, TAG_REF_SOP_INSTANCE_UID);
+                            let sop_uid = prim_str(inst_item, tags::REFERENCED_SOP_INSTANCE_UID);
                             if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
                                 continue;
                             }
-                            let class_uid = prim_str(inst_item, TAG_REF_SOP_CLASS_UID);
+                            let class_uid = prim_str(inst_item, tags::REFERENCED_SOP_CLASS_UID);
                             result.push((
                                 sop_uid,
                                 class_uid,
@@ -148,20 +114,20 @@ pub(super) fn extract_common_instance_refs(
     }
 
     // 2. ReferencedSeriesSequence (0008,1115) at top level — no study UID available
-    if let Ok(series_elem) = obj.element(TAG_REF_SERIES_SEQ)
+    if let Ok(series_elem) = obj.element(tags::REFERENCED_SERIES_SEQUENCE)
         && let DicomValue::Sequence(series_seq) = series_elem.value()
     {
         for series_item in series_seq.items() {
-            let series_uid = prim_str(series_item, TAG_SERIES_INSTANCE_UID_TAG);
-            if let Ok(inst_elem) = series_item.element(TAG_REF_INSTANCE_SEQ)
+            let series_uid = prim_str(series_item, tags::SERIES_INSTANCE_UID);
+            if let Ok(inst_elem) = series_item.element(tags::REFERENCED_INSTANCE_SEQUENCE)
                 && let DicomValue::Sequence(inst_seq) = inst_elem.value()
             {
                 for inst_item in inst_seq.items() {
-                    let sop_uid = prim_str(inst_item, TAG_REF_SOP_INSTANCE_UID);
+                    let sop_uid = prim_str(inst_item, tags::REFERENCED_SOP_INSTANCE_UID);
                     if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
                         continue;
                     }
-                    let class_uid = prim_str(inst_item, TAG_REF_SOP_CLASS_UID);
+                    let class_uid = prim_str(inst_item, tags::REFERENCED_SOP_CLASS_UID);
                     result.push((sop_uid, class_uid, String::new(), series_uid.clone()));
                 }
             }
@@ -172,7 +138,7 @@ pub(super) fn extract_common_instance_refs(
     }
 
     // 3. ReferencedImageSequence (0008,1140) — instance only, no study/series
-    extract_sequence_refs(obj, TAG_REF_IMAGE_SEQ)
+    extract_sequence_refs(obj, tags::REFERENCED_IMAGE_SEQUENCE)
 }
 
 /// Extract image references from an RTSTRUCT via the 4-level nested path:
@@ -183,7 +149,7 @@ pub(super) fn extract_rtstruct_image_refs(obj: &dicom_object::DefaultDicomObject
     let mut seen: HashSet<String> = HashSet::new();
     let mut result: Vec<RefTuple> = Vec::new();
 
-    let Ok(fof_elem) = obj.element(TAG_REF_FRAME_OF_REF_SEQ) else {
+    let Ok(fof_elem) = obj.element(tags::REFERENCED_FRAME_OF_REFERENCE_SEQUENCE) else {
         return result;
     };
     let DicomValue::Sequence(fof_seq) = fof_elem.value() else {
@@ -191,7 +157,7 @@ pub(super) fn extract_rtstruct_image_refs(obj: &dicom_object::DefaultDicomObject
     };
 
     for fof_item in fof_seq.items() {
-        let Ok(study_elem) = fof_item.element(TAG_RT_REF_STUDY_SEQ) else {
+        let Ok(study_elem) = fof_item.element(tags::RT_REFERENCED_STUDY_SEQUENCE) else {
             continue;
         };
         let DicomValue::Sequence(study_seq) = study_elem.value() else {
@@ -201,7 +167,7 @@ pub(super) fn extract_rtstruct_image_refs(obj: &dicom_object::DefaultDicomObject
         for study_item in study_seq.items() {
             // In RTReferencedStudySequence, ReferencedSOPInstanceUID holds the Study Instance UID.
             let study_uid = study_item
-                .element(TAG_REF_SOP_INSTANCE_UID)
+                .element(tags::REFERENCED_SOP_INSTANCE_UID)
                 .ok()
                 .and_then(|e| match e.value() {
                     DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
@@ -209,7 +175,7 @@ pub(super) fn extract_rtstruct_image_refs(obj: &dicom_object::DefaultDicomObject
                 })
                 .unwrap_or_default();
 
-            let Ok(series_elem) = study_item.element(TAG_RT_REF_SERIES_SEQ) else {
+            let Ok(series_elem) = study_item.element(tags::RT_REFERENCED_SERIES_SEQUENCE) else {
                 continue;
             };
             let DicomValue::Sequence(series_seq) = series_elem.value() else {
@@ -218,7 +184,7 @@ pub(super) fn extract_rtstruct_image_refs(obj: &dicom_object::DefaultDicomObject
 
             for series_item in series_seq.items() {
                 let series_uid = series_item
-                    .element(TAG_SERIES_INSTANCE_UID_TAG)
+                    .element(tags::SERIES_INSTANCE_UID)
                     .ok()
                     .and_then(|e| match e.value() {
                         DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
@@ -226,7 +192,7 @@ pub(super) fn extract_rtstruct_image_refs(obj: &dicom_object::DefaultDicomObject
                     })
                     .unwrap_or_default();
 
-                let Ok(img_elem) = series_item.element(TAG_CONTOUR_IMAGE_SEQ) else {
+                let Ok(img_elem) = series_item.element(tags::CONTOUR_IMAGE_SEQUENCE) else {
                     continue;
                 };
                 let DicomValue::Sequence(img_seq) = img_elem.value() else {
@@ -235,7 +201,7 @@ pub(super) fn extract_rtstruct_image_refs(obj: &dicom_object::DefaultDicomObject
 
                 for img_item in img_seq.items() {
                     let sop_uid = img_item
-                        .element(TAG_REF_SOP_INSTANCE_UID)
+                        .element(tags::REFERENCED_SOP_INSTANCE_UID)
                         .ok()
                         .and_then(|e| match e.value() {
                             DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
@@ -246,7 +212,7 @@ pub(super) fn extract_rtstruct_image_refs(obj: &dicom_object::DefaultDicomObject
                         continue;
                     }
                     let class_uid = img_item
-                        .element(TAG_REF_SOP_CLASS_UID)
+                        .element(tags::REFERENCED_SOP_CLASS_UID)
                         .ok()
                         .and_then(|e| match e.value() {
                             DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
@@ -274,17 +240,7 @@ pub(super) fn extract_plan_overview_refs(obj: &dicom_object::DefaultDicomObject)
     let mut seen: HashSet<String> = HashSet::new();
     let mut result: Vec<RefTuple> = Vec::new();
 
-    fn prim_str(item: &dicom_object::mem::InMemDicomObject, tag: Tag) -> String {
-        item.element(tag)
-            .ok()
-            .and_then(|e| match e.value() {
-                DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
-                _ => None,
-            })
-            .unwrap_or_default()
-    }
-
-    let Ok(po_elem) = obj.element(TAG_PLAN_OVERVIEW_SEQ) else {
+    let Ok(po_elem) = obj.element(tags::PLAN_OVERVIEW_SEQUENCE) else {
         return result;
     };
     let DicomValue::Sequence(po_seq) = po_elem.value() else {
@@ -292,7 +248,10 @@ pub(super) fn extract_plan_overview_refs(obj: &dicom_object::DefaultDicomObject)
     };
 
     for po_item in po_seq.items() {
-        for nested_tag in &[TAG_REF_STRUCTURE_SET_SEQ, TAG_REF_IMAGE_SEQ] {
+        for nested_tag in &[
+            tags::REFERENCED_STRUCTURE_SET_SEQUENCE,
+            tags::REFERENCED_IMAGE_SEQUENCE,
+        ] {
             let Ok(nested_elem) = po_item.element(*nested_tag) else {
                 continue;
             };
@@ -300,11 +259,11 @@ pub(super) fn extract_plan_overview_refs(obj: &dicom_object::DefaultDicomObject)
                 continue;
             };
             for ref_item in nested_seq.items() {
-                let sop_uid = prim_str(ref_item, TAG_REF_SOP_INSTANCE_UID);
+                let sop_uid = prim_str(ref_item, tags::REFERENCED_SOP_INSTANCE_UID);
                 if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
                     continue;
                 }
-                let class_uid = prim_str(ref_item, TAG_REF_SOP_CLASS_UID);
+                let class_uid = prim_str(ref_item, tags::REFERENCED_SOP_CLASS_UID);
                 result.push((sop_uid, class_uid, String::new(), String::new()));
             }
         }
@@ -324,8 +283,8 @@ pub(super) fn extract_rtplan_image_refs(
     let mut result: Vec<RefTuple> = Vec::new();
 
     let Ok(beam_elem) = obj
-        .element(TAG_BEAM_SEQ)
-        .or_else(|_| obj.element(TAG_ION_BEAM_SEQ))
+        .element(tags::BEAM_SEQUENCE)
+        .or_else(|_| obj.element(tags::ION_BEAM_SEQUENCE))
     else {
         return result;
     };
@@ -343,7 +302,7 @@ pub(super) fn extract_rtplan_image_refs(
 
         for ref_item in inner_seq.items() {
             let sop_uid = ref_item
-                .element(TAG_REF_SOP_INSTANCE_UID)
+                .element(tags::REFERENCED_SOP_INSTANCE_UID)
                 .ok()
                 .and_then(|e| match e.value() {
                     DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
@@ -354,7 +313,7 @@ pub(super) fn extract_rtplan_image_refs(
                 continue;
             }
             let class_uid = ref_item
-                .element(TAG_REF_SOP_CLASS_UID)
+                .element(tags::REFERENCED_SOP_CLASS_UID)
                 .ok()
                 .and_then(|e| match e.value() {
                     DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
@@ -374,7 +333,7 @@ pub(super) fn extract_spatial_reg_refs(obj: &dicom_object::DefaultDicomObject) -
     let mut seen: HashSet<String> = HashSet::new();
     let mut result: Vec<RefTuple> = Vec::new();
 
-    let Ok(reg_elem) = obj.element(TAG_REGISTRATION_SEQ) else {
+    let Ok(reg_elem) = obj.element(tags::REGISTRATION_SEQUENCE) else {
         return result;
     };
     let DicomValue::Sequence(reg_seq) = reg_elem.value() else {
@@ -382,7 +341,7 @@ pub(super) fn extract_spatial_reg_refs(obj: &dicom_object::DefaultDicomObject) -
     };
 
     for reg_item in reg_seq.items() {
-        let Ok(img_elem) = reg_item.element(TAG_REF_IMAGE_SEQ) else {
+        let Ok(img_elem) = reg_item.element(tags::REFERENCED_IMAGE_SEQUENCE) else {
             continue;
         };
         let DicomValue::Sequence(img_seq) = img_elem.value() else {
@@ -391,7 +350,7 @@ pub(super) fn extract_spatial_reg_refs(obj: &dicom_object::DefaultDicomObject) -
 
         for ref_item in img_seq.items() {
             let sop_uid = ref_item
-                .element(TAG_REF_SOP_INSTANCE_UID)
+                .element(tags::REFERENCED_SOP_INSTANCE_UID)
                 .ok()
                 .and_then(|e| match e.value() {
                     DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
@@ -402,7 +361,7 @@ pub(super) fn extract_spatial_reg_refs(obj: &dicom_object::DefaultDicomObject) -
                 continue;
             }
             let class_uid = ref_item
-                .element(TAG_REF_SOP_CLASS_UID)
+                .element(tags::REFERENCED_SOP_CLASS_UID)
                 .ok()
                 .and_then(|e| match e.value() {
                     DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
@@ -425,16 +384,6 @@ pub(super) fn extract_sr_content_refs(obj: &dicom_object::DefaultDicomObject) ->
     let mut seen: HashSet<String> = HashSet::new();
     let mut result: Vec<RefTuple> = Vec::new();
 
-    fn prim_str(item: &dicom_object::mem::InMemDicomObject, tag: Tag) -> String {
-        item.element(tag)
-            .ok()
-            .and_then(|e| match e.value() {
-                DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
-                _ => None,
-            })
-            .unwrap_or_default()
-    }
-
     /// Pull Referenced SOP Class/Instance UID pairs from a Referenced SOP Sequence
     /// (0008,1199) held directly by `item`.
     fn collect_ref_sop(
@@ -442,18 +391,18 @@ pub(super) fn extract_sr_content_refs(obj: &dicom_object::DefaultDicomObject) ->
         seen: &mut HashSet<String>,
         result: &mut Vec<RefTuple>,
     ) {
-        let Ok(elem) = item.element(TAG_REF_SOP_SEQ) else {
+        let Ok(elem) = item.element(tags::REFERENCED_SOP_SEQUENCE) else {
             return;
         };
         let DicomValue::Sequence(seq) = elem.value() else {
             return;
         };
         for ref_item in seq.items() {
-            let sop_uid = prim_str(ref_item, TAG_REF_SOP_INSTANCE_UID);
+            let sop_uid = prim_str(ref_item, tags::REFERENCED_SOP_INSTANCE_UID);
             if sop_uid.is_empty() || !seen.insert(sop_uid.clone()) {
                 continue;
             }
-            let class_uid = prim_str(ref_item, TAG_REF_SOP_CLASS_UID);
+            let class_uid = prim_str(ref_item, tags::REFERENCED_SOP_CLASS_UID);
             result.push((sop_uid, class_uid, String::new(), String::new()));
         }
     }
@@ -467,7 +416,7 @@ pub(super) fn extract_sr_content_refs(obj: &dicom_object::DefaultDicomObject) ->
     ) {
         for item in items {
             collect_ref_sop(item, seen, result);
-            if let Ok(child_elem) = item.element(TAG_CONTENT_SEQ)
+            if let Ok(child_elem) = item.element(tags::CONTENT_SEQUENCE)
                 && let DicomValue::Sequence(child_seq) = child_elem.value()
             {
                 walk(child_seq.items(), seen, result);
@@ -475,7 +424,7 @@ pub(super) fn extract_sr_content_refs(obj: &dicom_object::DefaultDicomObject) ->
         }
     }
 
-    if let Ok(root_elem) = obj.element(TAG_CONTENT_SEQ)
+    if let Ok(root_elem) = obj.element(tags::CONTENT_SEQUENCE)
         && let DicomValue::Sequence(root_seq) = root_elem.value()
     {
         walk(root_seq.items(), &mut seen, &mut result);
@@ -510,9 +459,9 @@ pub(super) fn extract_general_or_common_refs(
     // 2. General Reference Module — flat, no study/series context.
     //    Only add UIDs not already covered by the Common module above.
     for seq_tag in &[
-        TAG_REF_IMAGE_SEQ,
-        TAG_REF_INSTANCE_SEQ,
-        TAG_SOURCE_IMAGE_SEQ,
+        tags::REFERENCED_IMAGE_SEQUENCE,
+        tags::REFERENCED_INSTANCE_SEQUENCE,
+        tags::SOURCE_IMAGE_SEQUENCE,
     ] {
         let Ok(elem) = obj.element(*seq_tag) else {
             continue;
@@ -522,7 +471,7 @@ pub(super) fn extract_general_or_common_refs(
         };
         for item in seq.items() {
             let sop_uid = item
-                .element(TAG_REF_SOP_INSTANCE_UID)
+                .element(tags::REFERENCED_SOP_INSTANCE_UID)
                 .ok()
                 .and_then(|e| match e.value() {
                     DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
@@ -533,7 +482,7 @@ pub(super) fn extract_general_or_common_refs(
                 continue;
             }
             let class_uid = item
-                .element(TAG_REF_SOP_CLASS_UID)
+                .element(tags::REFERENCED_SOP_CLASS_UID)
                 .ok()
                 .and_then(|e| match e.value() {
                     DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
@@ -556,16 +505,16 @@ mod ko_ref_tests {
 
     fn ref_sop_item(class_uid: &str, inst_uid: &str) -> InMemDicomObject {
         InMemDicomObject::from_element_iter(vec![
-            DataElement::new(TAG_REF_SOP_CLASS_UID, VR::UI, class_uid),
-            DataElement::new(TAG_REF_SOP_INSTANCE_UID, VR::UI, inst_uid),
+            DataElement::new(tags::REFERENCED_SOP_CLASS_UID, VR::UI, class_uid),
+            DataElement::new(tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, inst_uid),
         ])
     }
 
     fn content_item(value_type: &str, class_uid: &str, inst_uid: &str) -> InMemDicomObject {
         InMemDicomObject::from_element_iter(vec![
-            DataElement::new(Tag(0x0040, 0xA040), VR::CS, value_type),
+            DataElement::new(tags::VALUE_TYPE, VR::CS, value_type),
             DataElement::new(
-                TAG_REF_SOP_SEQ,
+                tags::REFERENCED_SOP_SEQUENCE,
                 VR::SQ,
                 DicomValue::Sequence(DataSetSequence::from(vec![ref_sop_item(
                     class_uid, inst_uid,
@@ -614,7 +563,7 @@ mod ko_ref_tests {
             ),
         ]);
         let inner = InMemDicomObject::from_element_iter(vec![DataElement::new(
-            TAG_CONTENT_SEQ,
+            tags::CONTENT_SEQUENCE,
             VR::SQ,
             DicomValue::Sequence(content_seq),
         )]);
@@ -645,12 +594,12 @@ mod ko_ref_tests {
             "1.22.rtstruct",
         )]);
         let po_item = InMemDicomObject::from_element_iter(vec![DataElement::new(
-            TAG_REF_STRUCTURE_SET_SEQ,
+            tags::REFERENCED_STRUCTURE_SET_SEQUENCE,
             VR::SQ,
             DicomValue::Sequence(ss_seq),
         )]);
         let root = InMemDicomObject::from_element_iter(vec![DataElement::new(
-            TAG_PLAN_OVERVIEW_SEQ,
+            tags::PLAN_OVERVIEW_SEQUENCE,
             VR::SQ,
             DicomValue::Sequence(DataSetSequence::from(vec![po_item])),
         )]);

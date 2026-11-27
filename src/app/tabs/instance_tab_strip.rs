@@ -157,7 +157,6 @@ pub(in crate::app) enum TabAction {
 /// in a `TabAction`, in `active_tab` — stays a global index into `tabs`, valid
 /// for this frame only. Tabs closed here are removed from `tabs` directly; the
 /// caller then drops their per-tab app state (`forget_closed_tabs`).
-#[allow(clippy::too_many_arguments)]
 pub(in crate::app) fn show_instance_tabs(
     tabs: &mut Vec<ViewerTab>,
     active_tab: &mut usize,
@@ -822,7 +821,7 @@ fn tab_hover_base(tab: &ViewerTab) -> String {
         } => format!("{} vs {}", left_sop_uid, right_sop_uid),
         TabContent::StructuredReport { sop_uid, .. }
         | TabContent::EncapsulatedPdf { sop_uid, .. } => sop_uid.clone(),
-        TabContent::ExtractData { viewer } => viewer.context_label.clone(),
+        TabContent::ExtractData { viewer, .. } => viewer.context_label.clone(),
         TabContent::CreateZip { viewer } => viewer.context_label.clone(),
         TabContent::Selection { viewer, .. } => viewer.context_label.clone(),
         TabContent::Phantom { viewer } => viewer.context_label(),

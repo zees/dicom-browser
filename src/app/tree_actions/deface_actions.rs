@@ -2,6 +2,7 @@
 //! §6). The anonymize tab is the hub; viewers author geometry for it. Both
 //! sides address each other by [`TabId`] — positions shift when a tab closes.
 
+use crate::app::spawn::spawn_stream;
 use std::sync::Arc;
 
 use crate::model::deface::DefaceSpec;
@@ -21,10 +22,14 @@ impl DicomBrowserApp {
         pi: usize,
         si: usize,
         ri: usize,
-        ctx: &egui::Context,
     ) -> Option<usize> {
-        let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
-        let series = &study.series[ri];
+        let (Some(study), Some(series)) = (
+            self.browser().study(pi, si),
+            self.browser().series(pi, si, ri),
+        ) else {
+            self.tree_node_gone();
+            return None;
+        };
         let head = SeriesHead {
             study_uid: study.study_instance_uid.clone(),
             series_uid: series.series_instance_uid.clone(),
@@ -36,15 +41,15 @@ impl DicomBrowserApp {
             // (updated as frames arrive).
             total_instances: series.instances.len(),
         };
-        self.open_mpr_on(pi, head, ctx)
+        self.open_mpr_on(pi, head)
     }
 
     /// Open (or bring forward) the MPR viewer of a series of patient `pi` of
     /// the active browser tab. The series need not be in the tree: a study
     /// loads its series list only when expanded, and the viewer streams from
     /// the backend by UID either way.
-    fn open_mpr_on(&mut self, pi: usize, head: SeriesHead, ctx: &egui::Context) -> Option<usize> {
-        let backend = Arc::clone(self.browser_tabs[self.active_browser].backend.as_ref()?);
+    fn open_mpr_on(&mut self, pi: usize, head: SeriesHead) -> Option<usize> {
+        let backend = Arc::clone(self.browser().backend.as_ref()?);
         let SeriesHead {
             study_uid,
             series_uid,
@@ -70,7 +75,10 @@ impl DicomBrowserApp {
         } else {
             series_desc.clone()
         };
-        let patient = &self.browser_tabs[self.active_browser].patients[pi];
+        let Some(patient) = self.browser().patient(pi) else {
+            self.tree_node_gone();
+            return None;
+        };
         let mut mpr_viewer = MprViewer::new(patient_info_of(patient));
         // The series-metadata modality is also a fine hint for the
         // streaming-build path; the worker will also send a
@@ -103,10 +111,8 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            decode_series_frames(backend, study_uid, series_uid, tab_id, tx, ctx);
+        spawn_stream("decode_series_frames", self.worker(), move |w| {
+            decode_series_frames(backend, study_uid, series_uid, tab_id, w);
         });
         Some(tab_idx)
     }
@@ -118,7 +124,6 @@ impl DicomBrowserApp {
         &mut self,
         anon_tab_idx: usize,
         request: DefineRequest,
-        ctx: &egui::Context,
     ) {
         let Some((target, browser_id)) =
             self.instance_tabs
@@ -153,7 +158,7 @@ impl DicomBrowserApp {
         let previous = self.active_browser;
         self.active_browser = bi;
         let opened = match at {
-            Some((si, ri)) => self.open_series_mpr(pi, si, ri, ctx),
+            Some((si, ri)) => self.open_series_mpr(pi, si, ri),
             None => self.open_mpr_on(
                 pi,
                 SeriesHead {
@@ -165,7 +170,6 @@ impl DicomBrowserApp {
                     modality: request.modality.clone(),
                     total_instances: 0,
                 },
-                ctx,
             ),
         };
         self.active_browser = previous;
@@ -197,7 +201,6 @@ impl DicomBrowserApp {
         viewer_idx: usize,
         target: Option<TabId>,
         spec: DefaceSpec,
-        ui: &mut egui::Ui,
     ) {
         let Some(viewer_id) = self.instance_tabs.get(viewer_idx).map(|t| t.id) else {
             return;
@@ -223,7 +226,7 @@ impl DicomBrowserApp {
                 TabContent::Mpr { viewer, .. } => viewer
                     .native_instance_ref
                     .as_ref()
-                    .map(|r| r.study_uid.clone()),
+                    .map(|r| r.instance.study_uid.clone()),
                 _ => None,
             })
         else {
@@ -237,7 +240,7 @@ impl DicomBrowserApp {
         let previous = self.active_browser;
         self.active_browser = bi;
         let before = self.instance_tabs.len();
-        self.handle_anonymize(pi, Some(si), None, None, ui);
+        self.handle_anonymize(pi, Some(si), None, None);
         self.active_browser = previous;
         if self.instance_tabs.len() <= before {
             return;

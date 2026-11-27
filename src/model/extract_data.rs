@@ -54,10 +54,18 @@ impl ExtractPresets {
     }
 }
 
+/// What an Extract Data tab extracts from, by UID: the tab outlives the frame
+/// it was opened in, so a tree position would name whatever sits there by the
+/// time *Extract* is clicked.
 #[derive(Clone, Debug)]
 pub enum ExtractionScope {
-    Study { pi: usize, si: usize },
-    Series { pi: usize, si: usize, ri: usize },
+    Study {
+        study_uid: String,
+    },
+    Series {
+        study_uid: String,
+        series_uid: String,
+    },
 }
 
 /// One output row produced by the extraction worker.

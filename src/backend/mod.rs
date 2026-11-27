@@ -320,6 +320,19 @@ pub trait DicomBackend: Send + Sync {
         crate::dicomhelper::open::open_lenient(&path).map_err(BackendError)
     }
 
+    /// [`get_instance_object`](Self::get_instance_object) for an
+    /// [`InstanceRef`] (plan-77 phase 1). Provided, never overridden: a
+    /// backend implements the four-string form, callers that hold an
+    /// `InstanceRef` use this one.
+    fn get_object(&self, instance: &InstanceRef) -> Result<DefaultDicomObject, BackendError> {
+        self.get_instance_object(
+            &instance.study_uid,
+            &instance.series_uid,
+            &instance.sop_uid,
+            &instance.sop_class_uid,
+        )
+    }
+
     /// [`get_instance_object`](Self::get_instance_object), plus the
     /// instance's encoded bytes as this backend got them, when it has them
     /// (plan-74): the file of a folder connection, the Part-10 body of a
@@ -380,7 +393,7 @@ pub trait DicomBackend: Send + Sync {
     /// Retrieve a set of instances, delivering each as it completes (plan-32).
     ///
     /// Results arrive in **completion order, not submission order** — every
-    /// [`RetrieveOutcome`] carries the `RetrieveRef` (and its index in `items`)
+    /// [`RetrieveOutcome`] carries the `InstanceRef` (and its index in `items`)
     /// that it answers, so callers can re-associate an out-of-order object with
     /// the reference that asked for it.
     ///
@@ -394,7 +407,7 @@ pub trait DicomBackend: Send + Sync {
     /// through [`retrieve_parallelism`](Self::retrieve_parallelism).
     fn get_instance_objects(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<dicom_core::Tag>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
     ) -> Result<(), BackendError> {
@@ -430,7 +443,7 @@ pub trait DicomBackend: Send + Sync {
     /// wrappers must forward it.
     fn get_instance_objects_metered(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<dicom_core::Tag>,
         _meter: &TransferMeter,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
@@ -450,7 +463,7 @@ pub trait DicomBackend: Send + Sync {
     /// [`retrieve_parallelism`](Self::retrieve_parallelism) workers. The DIMSE
     /// backend overrides it so a C-MOVE connection can move a whole series in
     /// one request.
-    fn get_instance_files(&self, items: &[RetrieveRef], on_file: &mut OnBatchResult<'_, PathBuf>) {
+    fn get_instance_files(&self, items: &[InstanceRef], on_file: &mut OnBatchResult<'_, PathBuf>) {
         run_batch_with(
             items,
             self.retrieve_parallelism(),
@@ -530,10 +543,10 @@ pub trait DicomBackend: Send + Sync {
         on_instance: &mut dyn FnMut(DefaultDicomObject),
     ) -> Result<(), BackendError> {
         let instances = self.query_instances(study_instance_uid, series_instance_uid, "")?;
-        let items: Vec<RetrieveRef> = instances
+        let items: Vec<InstanceRef> = instances
             .iter()
             .map(|inst| {
-                RetrieveRef::new(
+                InstanceRef::new(
                     study_instance_uid,
                     series_instance_uid,
                     &inst.sop_instance_uid,

@@ -23,27 +23,10 @@ use crate::model::{DecodedDose, ImageVolume};
 
 use super::{cross3, dose_grid_from_pixels, frame_lattice, normalize3};
 
+use crate::dicomhelper::read::prim_str;
 use crate::model::rt_bundle::PM_LABEL_DVH_CUTOUT as LABEL_DVH_CUTOUT;
 pub(in crate::app) use crate::model::rt_bundle::SOP_PARAMETRIC_MAP;
-
-const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
-const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
-const TAG_COLS: Tag = Tag(0x0028, 0x0011);
-const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
-const TAG_BITS_ALLOCATED: Tag = Tag(0x0028, 0x0100);
-const TAG_PIXEL_REPRESENTATION: Tag = Tag(0x0028, 0x0103);
-const TAG_DOSE_TYPE: Tag = Tag(0x3004, 0x0004);
-const TAG_CONTENT_LABEL: Tag = Tag(0x0070, 0x0080);
-const TAG_SHARED_FG_SEQ: Tag = Tag(0x5200, 0x9229);
-const TAG_PER_FRAME_FG_SEQ: Tag = Tag(0x5200, 0x9230);
-const TAG_RWVM_SEQ: Tag = Tag(0x0040, 0x9096);
-const TAG_RWVM_SLOPE: Tag = Tag(0x0040, 0x9225);
-const TAG_RWVM_INTERCEPT: Tag = Tag(0x0040, 0x9224);
-const TAG_MEASUREMENT_UNITS_SEQ: Tag = Tag(0x0040, 0x08EA);
-const TAG_CODE_VALUE: Tag = Tag(0x0008, 0x0100);
-const TAG_FLOAT_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0008);
-const TAG_DOUBLE_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0009);
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
+use dicom_dictionary_std::tags;
 
 /// What a dose Parametric Map is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,16 +45,16 @@ pub(in crate::app) enum DosePmRole {
 /// in Gy, and a Dose Type. Modality is not tested. Reads nothing past the
 /// functional groups, so a header-only object is enough.
 pub(in crate::app) fn dose_pm_role(obj: &InMemDicomObject) -> Option<DosePmRole> {
-    if prim_str(obj, TAG_SOP_CLASS_UID) != SOP_PARAMETRIC_MAP {
+    if prim_str(obj, tags::SOP_CLASS_UID) != SOP_PARAMETRIC_MAP {
         return None;
     }
-    if prim_str(obj, TAG_DOSE_TYPE).is_empty() {
+    if prim_str(obj, tags::DOSE_TYPE).is_empty() {
         return None;
     }
     if !rwvm(obj).is_some_and(|m| m.unit_is_gy) {
         return None;
     }
-    let content_label = prim_str(obj, TAG_CONTENT_LABEL);
+    let content_label = prim_str(obj, tags::CONTENT_LABEL);
     Some(if content_label == LABEL_DVH_CUTOUT {
         DosePmRole::DvhCutout
     } else {
@@ -90,22 +73,22 @@ pub(in crate::app) struct Rwvm {
 /// The mapping in the shared functional groups, else in the first frame's.
 pub(in crate::app) fn rwvm(obj: &InMemDicomObject) -> Option<Rwvm> {
     let from_group = |group: &InMemDicomObject| -> Option<Rwvm> {
-        let item = items(group, TAG_RWVM_SEQ).first()?;
-        let unit = items(item, TAG_MEASUREMENT_UNITS_SEQ)
+        let item = items(group, tags::REAL_WORLD_VALUE_MAPPING_SEQUENCE).first()?;
+        let unit = items(item, tags::MEASUREMENT_UNITS_CODE_SEQUENCE)
             .first()
-            .map(|u| prim_str(u, TAG_CODE_VALUE))
+            .map(|u| prim_str(u, tags::CODE_VALUE))
             .unwrap_or_default();
         Some(Rwvm {
-            slope: float(item, TAG_RWVM_SLOPE).unwrap_or(1.0),
-            intercept: float(item, TAG_RWVM_INTERCEPT).unwrap_or(0.0),
+            slope: float(item, tags::REAL_WORLD_VALUE_SLOPE).unwrap_or(1.0),
+            intercept: float(item, tags::REAL_WORLD_VALUE_INTERCEPT).unwrap_or(0.0),
             unit_is_gy: unit.eq_ignore_ascii_case("Gy"),
         })
     };
-    items(obj, TAG_SHARED_FG_SEQ)
+    items(obj, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE)
         .first()
         .and_then(from_group)
         .or_else(|| {
-            items(obj, TAG_PER_FRAME_FG_SEQ)
+            items(obj, tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
                 .first()
                 .and_then(from_group)
         })
@@ -128,8 +111,8 @@ pub(in crate::app) fn pm_geometry(
     obj: &InMemDicomObject,
     nframes: usize,
 ) -> Result<PmGeometry, String> {
-    let shared = items(obj, TAG_SHARED_FG_SEQ).first();
-    let per_frame = items(obj, TAG_PER_FRAME_FG_SEQ);
+    let shared = items(obj, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE).first();
+    let per_frame = items(obj, tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE);
     let first = per_frame.first();
     let iop = shared
         .and_then(seg_geometry::plane_orientation)
@@ -184,7 +167,7 @@ impl PmGeometry {
 /// the grid normal — the origin [`decode_dose_pm_object`] gives it — from the
 /// header alone. `None` when a frame has no position.
 pub(in crate::app) fn pm_volume_origin(obj: &InMemDicomObject) -> Option<[f32; 3]> {
-    let nframes = int(obj, TAG_NUMBER_OF_FRAMES).unwrap_or(1).max(1) as usize;
+    let nframes = int(obj, tags::NUMBER_OF_FRAMES).unwrap_or(1).max(1) as usize;
     let geometry = pm_geometry(obj, nframes).ok()?;
     let lattice = frame_lattice(&geometry.frame_offsets(), nframes);
     let normal = geometry.normal();
@@ -201,9 +184,9 @@ pub(in crate::app) fn pm_volume_origin(obj: &InMemDicomObject) -> Option<[f32; 3
 pub(in crate::app) fn decode_dose_pm_object(
     obj: &InMemDicomObject,
 ) -> Result<(DecodedDose, String), String> {
-    let rows = int(obj, TAG_ROWS).ok_or("Missing Rows tag")? as usize;
-    let cols = int(obj, TAG_COLS).ok_or("Missing Columns tag")? as usize;
-    let nframes = int(obj, TAG_NUMBER_OF_FRAMES).unwrap_or(1).max(1) as usize;
+    let rows = int(obj, tags::ROWS).ok_or("Missing Rows tag")? as usize;
+    let cols = int(obj, tags::COLUMNS).ok_or("Missing Columns tag")? as usize;
+    let nframes = int(obj, tags::NUMBER_OF_FRAMES).unwrap_or(1).max(1) as usize;
     if rows == 0 || cols == 0 {
         return Err("degenerate frame size".to_owned());
     }
@@ -243,7 +226,7 @@ pub(in crate::app) fn decode_dose_pm_object(
             iop,
             max_gy,
         },
-        prim_str(obj, TAG_CONTENT_LABEL),
+        prim_str(obj, tags::CONTENT_LABEL),
     ))
 }
 
@@ -274,25 +257,25 @@ fn pm_pixels(obj: &InMemDicomObject, dims: [usize; 3]) -> Result<ndarray::Array3
                 .collect(),
         })
     };
-    let values = if let Some(e) = element(TAG_FLOAT_PIXEL_DATA) {
+    let values = if let Some(e) = element(tags::FLOAT_PIXEL_DATA) {
         let bytes = e
             .to_bytes()
             .map_err(|e| format!("Could not read Float Pixel Data: {e}"))?;
         floats(&bytes, 4)?
-    } else if let Some(e) = element(TAG_DOUBLE_PIXEL_DATA) {
+    } else if let Some(e) = element(tags::DOUBLE_FLOAT_PIXEL_DATA) {
         let bytes = e
             .to_bytes()
             .map_err(|e| format!("Could not read Double Float Pixel Data: {e}"))?;
         floats(&bytes, 8)?
-    } else if let Some(e) = element(TAG_PIXEL_DATA) {
+    } else if let Some(e) = element(tags::PIXEL_DATA) {
         if e.value().fragments().is_some() {
             return Err("compressed Parametric Map pixel data is not supported".to_owned());
         }
         let bytes = e
             .to_bytes()
             .map_err(|e| format!("Could not read pixel data: {e}"))?;
-        let bits = int(obj, TAG_BITS_ALLOCATED).unwrap_or(16) as u16;
-        let signed = int(obj, TAG_PIXEL_REPRESENTATION) == Some(1);
+        let bits = int(obj, tags::BITS_ALLOCATED).unwrap_or(16) as u16;
+        let signed = int(obj, tags::PIXEL_REPRESENTATION) == Some(1);
         return dose_grid_from_pixels(&bytes, dims, bits, signed, 1.0).map(|(grid, _)| grid);
     } else {
         return Err("Parametric Map has no pixel data".to_owned());
@@ -307,13 +290,6 @@ fn items(obj: &InMemDicomObject, tag: Tag) -> &[InMemDicomObject] {
         Some(DicomValue::Sequence(seq)) => seq.items(),
         _ => &[],
     }
-}
-
-fn prim_str(obj: &InMemDicomObject, tag: Tag) -> String {
-    obj.get(tag)
-        .and_then(|e| e.to_str().ok())
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
 }
 
 fn int(obj: &InMemDicomObject, tag: Tag) -> Option<i64> {
@@ -392,48 +368,59 @@ pub(in crate::app) mod tests {
                 .join("\\")
         };
         let units = obj(vec![
-            DataElement::new(TAG_CODE_VALUE, VR::SH, spec.unit),
-            DataElement::new(Tag(0x0008, 0x0102), VR::SH, "UCUM"),
+            DataElement::new(tags::CODE_VALUE, VR::SH, spec.unit),
+            DataElement::new(tags::CODING_SCHEME_DESIGNATOR, VR::SH, "UCUM"),
         ]);
         let rwvm = obj(vec![
-            DataElement::new(TAG_RWVM_SLOPE, VR::FD, PrimitiveValue::from(spec.slope)),
-            DataElement::new(TAG_RWVM_INTERCEPT, VR::FD, PrimitiveValue::from(0.0_f64)),
-            sq(TAG_MEASUREMENT_UNITS_SEQ, vec![units]),
+            DataElement::new(
+                tags::REAL_WORLD_VALUE_SLOPE,
+                VR::FD,
+                PrimitiveValue::from(spec.slope),
+            ),
+            DataElement::new(
+                tags::REAL_WORLD_VALUE_INTERCEPT,
+                VR::FD,
+                PrimitiveValue::from(0.0_f64),
+            ),
+            sq(tags::MEASUREMENT_UNITS_CODE_SEQUENCE, vec![units]),
         ]);
         let shared = obj(vec![
             sq(
-                Tag(0x0028, 0x9110),
-                vec![obj(vec![ds(Tag(0x0028, 0x0030), "2\\1")])],
+                tags::PIXEL_MEASURES_SEQUENCE,
+                vec![obj(vec![ds(tags::PIXEL_SPACING, "2\\1")])],
             ),
             sq(
-                Tag(0x0020, 0x9116),
-                vec![obj(vec![ds(Tag(0x0020, 0x0037), &fmt(&spec.iop))])],
+                tags::PLANE_ORIENTATION_SEQUENCE,
+                vec![obj(vec![ds(
+                    tags::IMAGE_ORIENTATION_PATIENT,
+                    &fmt(&spec.iop),
+                )])],
             ),
-            sq(TAG_RWVM_SEQ, vec![rwvm]),
+            sq(tags::REAL_WORLD_VALUE_MAPPING_SEQUENCE, vec![rwvm]),
         ]);
         let per_frame: Vec<InMemDicomObject> = spec
             .positions
             .iter()
             .map(|p| {
                 obj(vec![sq(
-                    Tag(0x0020, 0x9113),
-                    vec![obj(vec![ds(Tag(0x0020, 0x0032), &fmt(p))])],
+                    tags::PLANE_POSITION_SEQUENCE,
+                    vec![obj(vec![ds(tags::IMAGE_POSITION_PATIENT, &fmt(p))])],
                 )])
             })
             .collect();
         let pixels = match &spec.pixels {
             Pixels::F32(v) => DataElement::new(
-                TAG_FLOAT_PIXEL_DATA,
+                tags::FLOAT_PIXEL_DATA,
                 VR::OF,
                 PrimitiveValue::F32(v.iter().copied().collect()),
             ),
             Pixels::F64(v) => DataElement::new(
-                TAG_DOUBLE_PIXEL_DATA,
+                tags::DOUBLE_FLOAT_PIXEL_DATA,
                 VR::OD,
                 PrimitiveValue::F64(v.iter().copied().collect()),
             ),
             Pixels::U16(v) => DataElement::new(
-                TAG_PIXEL_DATA,
+                tags::PIXEL_DATA,
                 VR::OW,
                 PrimitiveValue::U16(v.iter().copied().collect()),
             ),
@@ -444,21 +431,25 @@ pub(in crate::app) mod tests {
             Pixels::U16(_) => 16,
         };
         obj(vec![
-            DataElement::new(TAG_SOP_CLASS_UID, VR::UI, SOP_PARAMETRIC_MAP),
-            DataElement::new(Tag(0x0008, 0x0060), VR::CS, "RT"),
-            DataElement::new(Tag(0x0020, 0x0052), VR::UI, spec.frame_of_reference),
+            DataElement::new(tags::SOP_CLASS_UID, VR::UI, SOP_PARAMETRIC_MAP),
+            DataElement::new(tags::MODALITY, VR::CS, "RT"),
             DataElement::new(
-                TAG_NUMBER_OF_FRAMES,
+                tags::FRAME_OF_REFERENCE_UID,
+                VR::UI,
+                spec.frame_of_reference,
+            ),
+            DataElement::new(
+                tags::NUMBER_OF_FRAMES,
                 VR::IS,
                 spec.positions.len().to_string(),
             ),
-            DataElement::new(TAG_ROWS, VR::US, PrimitiveValue::from(spec.rows)),
-            DataElement::new(TAG_COLS, VR::US, PrimitiveValue::from(spec.cols)),
-            DataElement::new(TAG_BITS_ALLOCATED, VR::US, PrimitiveValue::from(bits)),
-            DataElement::new(TAG_DOSE_TYPE, VR::CS, spec.dose_type),
-            DataElement::new(TAG_CONTENT_LABEL, VR::CS, spec.label),
-            sq(TAG_SHARED_FG_SEQ, vec![shared]),
-            sq(TAG_PER_FRAME_FG_SEQ, per_frame),
+            DataElement::new(tags::ROWS, VR::US, PrimitiveValue::from(spec.rows)),
+            DataElement::new(tags::COLUMNS, VR::US, PrimitiveValue::from(spec.cols)),
+            DataElement::new(tags::BITS_ALLOCATED, VR::US, PrimitiveValue::from(bits)),
+            DataElement::new(tags::DOSE_TYPE, VR::CS, spec.dose_type),
+            DataElement::new(tags::CONTENT_LABEL, VR::CS, spec.label),
+            sq(tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE, vec![shared]),
+            sq(tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE, per_frame),
             pixels,
         ])
     }
@@ -504,7 +495,7 @@ pub(in crate::app) mod tests {
         assert_eq!(dose_pm_role(&no_type), None);
         let mut other_class = dose_pm(&PmSpec::default());
         other_class.put(DataElement::new(
-            TAG_SOP_CLASS_UID,
+            tags::SOP_CLASS_UID,
             VR::UI,
             "1.2.840.10008.5.1.4.1.1.2",
         ));

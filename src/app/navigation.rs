@@ -1,3 +1,4 @@
+use super::spawn::{WorkerCtx, spawn_detached, spawn_stream, spawn_task};
 use std::sync::Arc;
 
 use log::info;
@@ -25,14 +26,14 @@ use super::types::{
 /// Forwards what a running top-level query learns to the UI thread, where the
 /// tab batches partials into the tree (plan-45 §3.3).
 struct QueryForwarder {
-    tx: std::sync::mpsc::Sender<TaskResult>,
+    wctx: WorkerCtx,
     browser_id: u64,
     query_gen: u64,
 }
 
 impl StudyQueryObserver for QueryForwarder {
     fn progress(&mut self, processed: usize, total: usize, parsed: usize) {
-        let _ = self.tx.send(TaskResult::PatientsLoadProgress {
+        self.wctx.send(TaskResult::PatientsLoadProgress {
             browser_id: self.browser_id,
             query_gen: self.query_gen,
             processed,
@@ -45,7 +46,7 @@ impl StudyQueryObserver for QueryForwarder {
         if patients.is_empty() {
             return;
         }
-        let _ = self.tx.send(TaskResult::PatientsPartial {
+        self.wctx.send(TaskResult::PatientsPartial {
             browser_id: self.browser_id,
             query_gen: self.query_gen,
             patients,
@@ -469,14 +470,13 @@ impl DicomBrowserApp {
         tab.loading_patients = true;
         self.status = "Checking archive availability…".to_owned();
 
-        let tx = self.task_tx.clone();
-        std::thread::spawn(move || {
+        spawn_task("archive-echo", self.worker(), move || {
             let result = crate::backend::echo_connection(&connection);
-            let _ = tx.send(TaskResult::AvailabilityChecked {
+            TaskResult::AvailabilityChecked {
                 browser_id,
                 query_gen,
                 result,
-            });
+            }
         });
     }
 
@@ -519,7 +519,7 @@ impl DicomBrowserApp {
 
     /// The global address bar always shows the active tab's connection.
     fn sync_address_bar_to_active_tab(&mut self) {
-        let addr = self.browser_tabs[self.active_browser].address.clone();
+        let addr = self.browser().address.clone();
         self.address_bar.current = addr.clone();
         self.address_bar.editing = addr;
         self.address_bar.search.clear();
@@ -559,7 +559,7 @@ impl DicomBrowserApp {
         }
         self.status = format!("Cleared cached data for {} archive(s)", keys.len());
         // Off the UI thread: two DELETEs plus a VACUUM.
-        std::thread::spawn(move || {
+        spawn_detached("cache-forget-archives", move || {
             let previews = crate::preview_cache::PreviewCache::open_default();
             let rt = crate::rt_bundle_cache::RtBundleCache::open_default();
             let trees = ArchiveTreeCache::open_default();
@@ -706,14 +706,11 @@ impl DicomBrowserApp {
             "Querying…".to_owned()
         };
 
-        let tx = self.task_tx.clone();
-        // The spinner in the tree area calls request_repaint() every frame, so
-        // the channel will be drained promptly once the query result arrives.
-        std::thread::spawn(move || {
+        spawn_stream("archive-query", self.worker(), move |w| {
             // Reading the snapshot, probing and sweeping all happen here, in
             // that order, and every step is allowed to fall through to the next
             // (plan-46 §4.3 and §4.4).
-            let sweep_reason = run_cached_connect(&cache_job, &backend, &tx, browser_id, query_gen);
+            let sweep_reason = run_cached_connect(&cache_job, &backend, w, browser_id, query_gen);
             let Some(reason) = sweep_reason else {
                 return; // a probe answered; no top-level query runs at all
             };
@@ -725,12 +722,12 @@ impl DicomBrowserApp {
                 ..StudyQuery::default()
             };
             let mut forwarder = QueryForwarder {
-                tx: tx.clone(),
+                wctx: w.clone(),
                 browser_id,
                 query_gen,
             };
             let result = backend.query_studies_cancellable(&query, &cancel, &mut forwarder);
-            let _ = tx.send(TaskResult::PatientsLoaded {
+            w.send(TaskResult::PatientsLoaded {
                 browser_id,
                 query_gen,
                 result,
@@ -757,13 +754,12 @@ impl DicomBrowserApp {
         };
         let browser_id = tab.id;
         let query_gen = tab.query_generation;
-        let tx = self.task_tx.clone();
         self.status = "Showing the last known view…".to_owned();
-        std::thread::spawn(move || {
+        spawn_stream("tree-cache-load", self.worker(), move |w| {
             let Some(cached) = ArchiveTreeCache::open_default().load(&key) else {
                 return;
             };
-            let _ = tx.send(TaskResult::CachedTreeLoaded {
+            w.send(TaskResult::CachedTreeLoaded {
                 browser_id,
                 query_gen,
                 patients: cached.patients,
@@ -794,7 +790,7 @@ impl DicomBrowserApp {
         }
         let patients = tab.patients.clone();
         // Off the UI thread: one transaction over every patient and study.
-        std::thread::spawn(move || {
+        spawn_detached("tree-cache-store", move || {
             // `None`: this thread never held the probe state, and a sweep is no
             // evidence that a stored cursor became invalid.
             ArchiveTreeCache::open_default().store(&key, &patients, complete, None, origin);
@@ -822,7 +818,7 @@ impl DicomBrowserApp {
         if dropped > 0 {
             self.status = format!("Stopped remembering {dropped} archive(s)");
         }
-        std::thread::spawn(move || {
+        spawn_detached("tree-cache-modes", move || {
             let cache = ArchiveTreeCache::open_default();
             for (key, mode) in jobs {
                 match mode {
@@ -863,7 +859,7 @@ impl DicomBrowserApp {
 
         let deletes_old = (was_on && !s.instance_cache) || old_root != root;
         let now = global();
-        std::thread::spawn(move || {
+        spawn_detached("instance-cache-apply", move || {
             crate::backend::activity::run_in_background(|| {
                 if deletes_old {
                     old_store.clear();
@@ -909,7 +905,9 @@ impl DicomBrowserApp {
         let Some((cache, key)) = self.tab_instance_cache(bi) else {
             return;
         };
-        std::thread::spawn(move || cache.forget_studies(&key, &study_uids));
+        spawn_detached("instance-cache-forget", move || {
+            cache.forget_studies(&key, &study_uids)
+        });
     }
 
     /// Apply a changed *Cache retrieved images* switch (plan-50 §5.3).
@@ -933,7 +931,7 @@ impl DicomBrowserApp {
             return;
         }
         self.status = format!("Deleting cached images of {} archive(s)", dropped.len());
-        std::thread::spawn(move || {
+        spawn_detached("instance-cache-drop", move || {
             for key in dropped {
                 cache.forget_archive(&key);
             }
@@ -1012,7 +1010,7 @@ impl DicomBrowserApp {
     /// The browser tab is matched by the backend the instance was fetched
     /// through, falling back to its address (the connection may have been
     /// rebuilt since, e.g. by a reconnect).
-    pub(super) fn find_tab_instance_in_tree(&mut self, tab_idx: usize, ctx: &egui::Context) {
+    pub(super) fn find_tab_instance_in_tree(&mut self, tab_idx: usize) {
         let Some(DiffSource::Remote {
             selection, backend, ..
         }) = self.diff_source_for_tab(tab_idx)
@@ -1033,14 +1031,14 @@ impl DicomBrowserApp {
         self.activate_browser_tab(bi);
         self.show_browser = true;
         self.browser_tabs[bi].pending_navigation = Some(PendingNavigation::Remote {
-            study_uid: Some(selection.study_uid),
-            series_uid: Some(selection.series_uid),
-            sop_uid: Some(selection.sop_uid),
+            study_uid: Some(selection.instance.study_uid),
+            series_uid: Some(selection.instance.series_uid),
+            sop_uid: Some(selection.instance.sop_uid),
         });
-        self.try_progress_pending_navigation(bi, ctx);
+        self.try_progress_pending_navigation(bi);
     }
 
-    pub(super) fn try_progress_pending_navigation(&mut self, tab_idx: usize, ctx: &egui::Context) {
+    pub(super) fn try_progress_pending_navigation(&mut self, tab_idx: usize) {
         let Some(PendingNavigation::Remote {
             study_uid,
             series_uid,
@@ -1085,46 +1083,29 @@ impl DicomBrowserApp {
         self.browser_tabs[tab_idx].tree_state.patients_open[pi] = true;
         self.browser_tabs[tab_idx].tree_state.studies_open[pi][si] = true;
 
-        if self.browser_tabs[tab_idx].patients[pi].studies[si].load_state == LoadState::NotLoaded {
-            let uid = self.browser_tabs[tab_idx].patients[pi].studies[si]
-                .study_instance_uid
-                .clone();
-            self.browser_tabs[tab_idx].patients[pi].studies[si].load_state = LoadState::Loading;
+        // `(pi, si)` was found just above, in this same call.
+        let Some(study_key) = StudyKey::of(&self.browser_tabs[tab_idx].patients, pi, si) else {
+            return;
+        };
+        let Some(study) = self.browser_tabs[tab_idx].study_mut(pi, si) else {
+            return;
+        };
+        if study.load_state == LoadState::NotLoaded {
+            let uid = study.study_instance_uid.clone();
+            study.load_state = LoadState::Loading;
             let browser_id = self.browser_tabs[tab_idx].id;
             let query_gen = self.browser_tabs[tab_idx].query_generation;
-            let tx = self.task_tx.clone();
             let backend = Arc::clone(
                 self.browser_tabs[tab_idx]
                     .backend
                     .as_ref()
                     .expect("backend should exist"),
             );
-            let ctx = ctx.clone();
-            let study = StudyKey::of(&self.browser_tabs[tab_idx].patients, pi, si);
-            std::thread::spawn(move || {
-                let tx_item = tx.clone();
-                let ctx_item = ctx.clone();
-                let result = backend.query_series_stream(&uid, &mut |series| {
-                    let _ = tx_item.send(TaskResult::SeriesStreamItem {
-                        browser_id,
-                        query_gen,
-                        study: study.clone(),
-                        series,
-                    });
-                    ctx_item.request_repaint();
-                });
-                let _ = tx.send(TaskResult::SeriesStreamDone {
-                    browser_id,
-                    query_gen,
-                    study,
-                    result,
-                });
-                ctx.request_repaint();
-            });
+            self.spawn_series_stream(backend, uid, browser_id, query_gen, study_key);
             return;
         }
 
-        if self.browser_tabs[tab_idx].patients[pi].studies[si].load_state == LoadState::Loading {
+        if study.load_state == LoadState::Loading {
             return;
         }
 
@@ -1134,7 +1115,7 @@ impl DicomBrowserApp {
             return;
         };
 
-        let Some(ri) = self.browser_tabs[tab_idx].patients[pi].studies[si]
+        let Some(ri) = study
             .series
             .iter()
             .position(|series| series.series_instance_uid == target_series_uid)
@@ -1147,49 +1128,42 @@ impl DicomBrowserApp {
         self.browser_tabs[tab_idx].selection.series_idx = Some(ri);
         self.browser_tabs[tab_idx].tree_state.series_open[pi][si][ri] = true;
 
-        if self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri].load_state
-            == LoadState::NotLoaded
-        {
-            let study_uid = self.browser_tabs[tab_idx].patients[pi].studies[si]
-                .study_instance_uid
-                .clone();
-            let series_uid = self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri]
-                .series_instance_uid
-                .clone();
-            let modality = self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri]
-                .modality
-                .clone();
-            self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri].load_state =
-                LoadState::Loading;
+        let Some(study) = self.browser_tabs[tab_idx].study_mut(pi, si) else {
+            return;
+        };
+        let study_uid = study.study_instance_uid.clone();
+        // `ri` is a position in this same study, taken just above.
+        let Some(series) = study.series.get_mut(ri) else {
+            return;
+        };
+        if series.load_state == LoadState::NotLoaded {
+            let series_uid = series.series_instance_uid.clone();
+            let modality = series.modality.clone();
+            series.load_state = LoadState::Loading;
             let browser_id = self.browser_tabs[tab_idx].id;
             let query_gen = self.browser_tabs[tab_idx].query_generation;
-            let tx = self.task_tx.clone();
             let backend = Arc::clone(
                 self.browser_tabs[tab_idx]
                     .backend
                     .as_ref()
                     .expect("backend should exist"),
             );
-            let ctx = ctx.clone();
-            let study = StudyKey::of(&self.browser_tabs[tab_idx].patients, pi, si);
-            std::thread::spawn(move || {
+            let study = study_key;
+            spawn_task("instances-query", self.worker(), move || {
                 let result = backend.query_instances(&study_uid, &series_uid, &modality);
-                let _ = tx.send(TaskResult::InstancesLoaded {
+                TaskResult::InstancesLoaded {
                     browser_id,
                     query_gen,
                     study,
                     series_uid,
                     search_gen: None,
                     result,
-                });
-                ctx.request_repaint();
+                }
             });
             return;
         }
 
-        if self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri].load_state
-            == LoadState::Loading
-        {
+        if series.load_state == LoadState::Loading {
             return;
         }
 
@@ -1199,7 +1173,7 @@ impl DicomBrowserApp {
             return;
         };
 
-        let Some(ii) = self.browser_tabs[tab_idx].patients[pi].studies[si].series[ri]
+        let Some(ii) = series
             .instances
             .iter()
             .position(|inst| inst.sop_instance_uid == target_sop_uid)
@@ -1216,19 +1190,26 @@ impl DicomBrowserApp {
             .refs_open
             .insert((pi, si, ri, ii), true);
 
-        let study = &self.browser_tabs[tab_idx].patients[pi].studies[si];
-        let series = &study.series[ri];
-        let instance = &series.instances[ii];
-        let study_uid = study.study_instance_uid.clone();
-        let series_uid = series.series_instance_uid.clone();
-        let sop_uid = instance.sop_instance_uid.clone();
-        let sop_class_uid = instance.sop_class_uid.clone();
+        let tab = &self.browser_tabs[tab_idx];
+        let (Some(patient), Some(study), Some(series), Some(instance)) = (
+            tab.patient(pi),
+            tab.study(pi, si),
+            tab.series(pi, si, ri),
+            tab.instance(pi, si, ri, ii),
+        ) else {
+            return;
+        };
+        let target = crate::backend::InstanceRef::new(
+            &study.study_instance_uid,
+            &series.series_instance_uid,
+            &instance.sop_instance_uid,
+            &instance.sop_class_uid,
+        );
+        let sop_uid = target.sop_uid.clone();
         let modality = series.modality.clone();
         let series_desc = series.series_description.clone();
         let inst_num = instance.instance_number.clone();
-        let group = TabGroup::of(PatientTag::from_patient(
-            &self.browser_tabs[tab_idx].patients[pi],
-        ));
+        let group = TabGroup::of(PatientTag::from_patient(patient));
 
         let already_open = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::Attribute { sop_uid: u, .. } if *u == sop_uid),
@@ -1249,10 +1230,7 @@ impl DicomBrowserApp {
                     path: std::path::PathBuf::new(),
                     diff_source: DiffSource::Remote {
                         selection: DiffSelection {
-                            study_uid: study_uid.clone(),
-                            series_uid: series_uid.clone(),
-                            sop_uid: sop_uid.clone(),
-                            sop_class_uid: sop_class_uid.clone(),
+                            instance: target.clone(),
                             label: format!("{} #{}", series.modality, instance.instance_number),
                         },
                         backend: Arc::clone(
@@ -1265,7 +1243,7 @@ impl DicomBrowserApp {
                     },
                     specialized_view: SpecializedViewAction::for_instance(
                         &modality,
-                        &sop_class_uid,
+                        &target.sop_class_uid,
                     ),
                     viewer: Box::new(AttributeEditorDialog::default()),
                     loading: true,
@@ -1275,7 +1253,6 @@ impl DicomBrowserApp {
             self.active_tab = new_tab_idx;
             self.show_viewer = true;
 
-            let tx = self.task_tx.clone();
             let backend = Arc::clone(
                 self.browser_tabs[tab_idx]
                     .backend
@@ -1283,30 +1260,17 @@ impl DicomBrowserApp {
                     .expect("backend should exist"),
             );
             let edit_store = self.browser_tabs[tab_idx].edit_backend.clone();
-            let ctx = ctx.clone();
-            std::thread::spawn(move || {
-                let (result, raw) = super::tree_actions::retrieve_for_view(
-                    &*backend,
-                    &study_uid,
-                    &series_uid,
-                    &sop_uid,
-                    &sop_class_uid,
-                );
-                let edit_path = super::attr_edit::locate_for_edit(
-                    edit_store.as_ref(),
-                    &study_uid,
-                    &series_uid,
-                    &sop_uid,
-                );
-                let _ = tx.send(TaskResult::InstanceFileReady {
+            spawn_task("instance-view", self.worker(), move || {
+                let (result, raw) = super::tree_actions::retrieve_for_view(&*backend, &target);
+                let edit_path = super::attr_edit::locate_for_edit(edit_store.as_ref(), &target);
+                TaskResult::InstanceFileReady {
                     series_desc,
                     inst_num,
                     tab_id: new_tab_id,
                     result,
                     edit_path,
                     raw,
-                });
-                ctx.request_repaint();
+                }
             });
         }
 
@@ -1478,7 +1442,7 @@ const NOTHING_TO_PROBE: &str = "no stored view";
 fn run_cached_connect(
     job: &QueryCacheJob,
     backend: &Arc<dyn DicomBackend>,
-    tx: &std::sync::mpsc::Sender<TaskResult>,
+    wctx: &WorkerCtx,
     browser_id: u64,
     query_gen: u64,
 ) -> Option<&'static str> {
@@ -1500,7 +1464,7 @@ fn run_cached_connect(
     };
 
     if let Some(cached) = &cached {
-        let _ = tx.send(TaskResult::CachedTreeLoaded {
+        wctx.send(TaskResult::CachedTreeLoaded {
             browser_id,
             query_gen,
             patients: cached.patients.clone(),
@@ -1516,7 +1480,7 @@ fn run_cached_connect(
             if job.policy.probe_state {
                 cache.set_probe_state(key, &probe);
             }
-            let _ = tx.send(TaskResult::ArchiveDeltaApplied {
+            wctx.send(TaskResult::ArchiveDeltaApplied {
                 browser_id,
                 query_gen,
                 summary: DeltaOutcome::UpToDate { probe }.summary(),
@@ -1536,7 +1500,7 @@ fn run_cached_connect(
                     if job.policy.probe_state {
                         cache.set_probe_state(key, &probe);
                     }
-                    let _ = tx.send(TaskResult::ArchiveDeltaApplied {
+                    wctx.send(TaskResult::ArchiveDeltaApplied {
                         browser_id,
                         query_gen,
                         summary,

@@ -4,19 +4,9 @@
 use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
 
+use crate::dicomhelper::read::{int_at, prim_str};
 use crate::model::RawFrame;
-
-const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
-const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
-const TAG_SLICE_THICKNESS: Tag = Tag(0x0018, 0x0050);
-const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
-const TAG_IMAGE_POSITION_PATIENT: Tag = Tag(0x0020, 0x0032);
-const TAG_IMAGE_ORIENTATION_PATIENT: Tag = Tag(0x0020, 0x0037);
-const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
-const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
-const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
-const TAG_COLUMNS: Tag = Tag(0x0028, 0x0011);
-const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
+use dicom_dictionary_std::tags;
 
 /// Pixel spacing and orientation cosines must agree to this.
 const GEOMETRY_TOL: f64 = 1e-4;
@@ -42,15 +32,6 @@ pub(crate) struct ImageHeader {
     pub object: InMemDicomObject,
 }
 
-fn prim_str(obj: &InMemDicomObject, tag: Tag) -> String {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_str().ok())
-        .map(|s| s.trim().trim_end_matches('\0').to_owned())
-        .unwrap_or_default()
-}
-
 fn floats(obj: &InMemDicomObject, tag: Tag) -> Vec<f64> {
     obj.element_opt(tag)
         .ok()
@@ -59,28 +40,22 @@ fn floats(obj: &InMemDicomObject, tag: Tag) -> Vec<f64> {
         .unwrap_or_default()
 }
 
-fn int_at(obj: &InMemDicomObject, tag: Tag) -> Option<i64> {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_int::<i64>().ok())
-}
-
 impl ImageHeader {
     pub fn from_object(obj: &InMemDicomObject) -> Self {
         let f = |tag, n: usize| Some(floats(obj, tag)).filter(|v| v.len() >= n);
         Self {
-            sop_class_uid: prim_str(obj, TAG_SOP_CLASS_UID),
-            sop_instance_uid: prim_str(obj, TAG_SOP_INSTANCE_UID),
-            series_uid: prim_str(obj, TAG_SERIES_INSTANCE_UID),
-            frame_of_reference_uid: prim_str(obj, TAG_FRAME_OF_REFERENCE_UID),
-            rows: int_at(obj, TAG_ROWS).unwrap_or(0).max(0) as usize,
-            cols: int_at(obj, TAG_COLUMNS).unwrap_or(0).max(0) as usize,
-            frames: int_at(obj, TAG_NUMBER_OF_FRAMES).unwrap_or(1).max(1) as usize,
-            pixel_spacing: f(TAG_PIXEL_SPACING, 2).map(|v| [v[0], v[1]]),
-            iop: f(TAG_IMAGE_ORIENTATION_PATIENT, 6).map(|v| [v[0], v[1], v[2], v[3], v[4], v[5]]),
-            ipp: f(TAG_IMAGE_POSITION_PATIENT, 3).map(|v| [v[0], v[1], v[2]]),
-            slice_thickness: f(TAG_SLICE_THICKNESS, 1)
+            sop_class_uid: prim_str(obj, tags::SOP_CLASS_UID),
+            sop_instance_uid: prim_str(obj, tags::SOP_INSTANCE_UID),
+            series_uid: prim_str(obj, tags::SERIES_INSTANCE_UID),
+            frame_of_reference_uid: prim_str(obj, tags::FRAME_OF_REFERENCE_UID),
+            rows: int_at(obj, tags::ROWS).unwrap_or(0).max(0) as usize,
+            cols: int_at(obj, tags::COLUMNS).unwrap_or(0).max(0) as usize,
+            frames: int_at(obj, tags::NUMBER_OF_FRAMES).unwrap_or(1).max(1) as usize,
+            pixel_spacing: f(tags::PIXEL_SPACING, 2).map(|v| [v[0], v[1]]),
+            iop: f(tags::IMAGE_ORIENTATION_PATIENT, 6)
+                .map(|v| [v[0], v[1], v[2], v[3], v[4], v[5]]),
+            ipp: f(tags::IMAGE_POSITION_PATIENT, 3).map(|v| [v[0], v[1], v[2]]),
+            slice_thickness: f(tags::SLICE_THICKNESS, 1)
                 .map(|v| v[0])
                 .filter(|t| *t > 0.0),
             object: obj.clone(),
@@ -152,7 +127,9 @@ fn close(a: &[f64], b: &[f64]) -> bool {
 impl ImageGrid {
     /// Validate `headers` (one series' images) and sort them into a grid.
     pub fn from_headers(headers: &[ImageHeader]) -> Result<Self, String> {
-        let first = headers.first().ok_or("no images of the referenced series")?;
+        let first = headers
+            .first()
+            .ok_or("no images of the referenced series")?;
         if let Some(h) = headers.iter().find(|h| h.frames > 1) {
             return Err(format!(
                 "image {} has {} frames: multi-frame images are not supported",
@@ -162,9 +139,8 @@ impl ImageGrid {
         if headers.iter().any(|h| h.series_uid != first.series_uid) {
             return Err("the images belong to more than one series".to_owned());
         }
-        let missing = |what: &str, h: &ImageHeader| {
-            format!("image {} has no {what}", h.sop_instance_uid)
-        };
+        let missing =
+            |what: &str, h: &ImageHeader| format!("image {} has no {what}", h.sop_instance_uid);
         for h in headers {
             if h.rows == 0 || h.cols == 0 {
                 return Err(missing("Rows/Columns", h));
@@ -243,11 +219,10 @@ impl ImageGrid {
                 slices[i + 1].sop_instance_uid
             ));
         }
-        let uniform_spacing = steps.first().copied().filter(|s0| {
-            steps
-                .iter()
-                .all(|s| (s - s0).abs() <= 1e-3 * s0.max(1.0))
-        });
+        let uniform_spacing = steps
+            .first()
+            .copied()
+            .filter(|s0| steps.iter().all(|s| (s - s0).abs() <= 1e-3 * s0.max(1.0)));
         let nominal_spacing = if steps.is_empty() {
             first.slice_thickness.unwrap_or(1.0)
         } else {
@@ -290,7 +265,10 @@ impl ImageGrid {
             .slices
             .partition_point(|s| s.position < position)
             .min(self.slices.len() - 1);
-        if i > 0 && (position - self.slices[i - 1].position).abs() <= (self.slices[i].position - position).abs() {
+        if i > 0
+            && (position - self.slices[i - 1].position).abs()
+                <= (self.slices[i].position - position).abs()
+        {
             i - 1
         } else {
             i
@@ -336,16 +314,20 @@ pub(crate) mod tests {
         let mut o = InMemDicomObject::new_empty();
         let mut put = |tag: Tag, vr: VR, v: PrimitiveValue| o.put(DataElement::new(tag, vr, v));
         let ds = |v: &[f64]| PrimitiveValue::Strs(v.iter().map(|x| format!("{x}")).collect());
-        put(TAG_SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.2".into());
-        put(TAG_SOP_INSTANCE_UID, VR::UI, sop.into());
-        put(Tag(0x0020, 0x000D), VR::UI, "1.2.3".into());
-        put(TAG_SERIES_INSTANCE_UID, VR::UI, series.into());
-        put(TAG_FRAME_OF_REFERENCE_UID, VR::UI, "1.2.3.9".into());
-        put(TAG_ROWS, VR::US, PrimitiveValue::from(size.0 as u16));
-        put(TAG_COLUMNS, VR::US, PrimitiveValue::from(size.1 as u16));
-        put(TAG_PIXEL_SPACING, VR::DS, ds(&spacing));
-        put(TAG_IMAGE_ORIENTATION_PATIENT, VR::DS, ds(&iop));
-        put(TAG_IMAGE_POSITION_PATIENT, VR::DS, ds(&ipp));
+        put(
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            "1.2.840.10008.5.1.4.1.1.2".into(),
+        );
+        put(tags::SOP_INSTANCE_UID, VR::UI, sop.into());
+        put(tags::STUDY_INSTANCE_UID, VR::UI, "1.2.3".into());
+        put(tags::SERIES_INSTANCE_UID, VR::UI, series.into());
+        put(tags::FRAME_OF_REFERENCE_UID, VR::UI, "1.2.3.9".into());
+        put(tags::ROWS, VR::US, PrimitiveValue::from(size.0 as u16));
+        put(tags::COLUMNS, VR::US, PrimitiveValue::from(size.1 as u16));
+        put(tags::PIXEL_SPACING, VR::DS, ds(&spacing));
+        put(tags::IMAGE_ORIENTATION_PATIENT, VR::DS, ds(&iop));
+        put(tags::IMAGE_POSITION_PATIENT, VR::DS, ds(&ipp));
         o
     }
 
@@ -385,11 +367,21 @@ pub(crate) mod tests {
     fn mixed_geometry_is_refused() {
         let mut h = axial_stack(3, 2.0, 8);
         h[1].pixel_spacing = Some([0.5, 0.5]);
-        assert!(ImageGrid::from_headers(&h).err().unwrap().contains("Pixel Spacing"));
+        assert!(
+            ImageGrid::from_headers(&h)
+                .err()
+                .unwrap()
+                .contains("Pixel Spacing")
+        );
 
         let mut h = axial_stack(3, 2.0, 8);
         h[2].iop = Some([1.0, 0.0, 0.0, 0.0, 0.0, -1.0]);
-        assert!(ImageGrid::from_headers(&h).err().unwrap().contains("Orientation"));
+        assert!(
+            ImageGrid::from_headers(&h)
+                .err()
+                .unwrap()
+                .contains("Orientation")
+        );
 
         let mut h = axial_stack(3, 2.0, 8);
         h[0].rows = 16;
@@ -397,11 +389,21 @@ pub(crate) mod tests {
 
         let mut h = axial_stack(3, 2.0, 8);
         h[1].frame_of_reference_uid = "9.9".to_owned();
-        assert!(ImageGrid::from_headers(&h).err().unwrap().contains("Frame of Reference"));
+        assert!(
+            ImageGrid::from_headers(&h)
+                .err()
+                .unwrap()
+                .contains("Frame of Reference")
+        );
 
         let mut h = axial_stack(3, 2.0, 8);
         h[1].ipp = h[0].ipp;
-        assert!(ImageGrid::from_headers(&h).err().unwrap().contains("same position"));
+        assert!(
+            ImageGrid::from_headers(&h)
+                .err()
+                .unwrap()
+                .contains("same position")
+        );
     }
 
     #[test]
@@ -420,7 +422,12 @@ pub(crate) mod tests {
                 ))
             })
             .collect();
-        assert!(ImageGrid::from_headers(&h).err().unwrap().contains("radial"));
+        assert!(
+            ImageGrid::from_headers(&h)
+                .err()
+                .unwrap()
+                .contains("radial")
+        );
     }
 
     #[test]

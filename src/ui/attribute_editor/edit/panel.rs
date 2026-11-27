@@ -13,15 +13,16 @@ use crate::dicomhelper::dicom_edit::{
     declared_charset, dictionary_keyword, dictionary_vr, is_binary_vr, is_text_vr, parse_tag,
     parse_value, sequence_element, value_text, value_warnings,
 };
+use dicom_dictionary_std::tags;
 
 /// Attributes whose edit changes an instance's identity or place in the tree.
 const IDENTITY_TAGS: &[Tag] = &[
-    Tag(0x0008, 0x0016), // SOPClassUID
-    Tag(0x0008, 0x0018), // SOPInstanceUID
-    Tag(0x0020, 0x000D), // StudyInstanceUID
-    Tag(0x0020, 0x000E), // SeriesInstanceUID
-    Tag(0x0020, 0x0052), // FrameOfReferenceUID
-    Tag(0x0010, 0x0020), // PatientID
+    tags::SOP_CLASS_UID,          // SOPClassUID
+    tags::SOP_INSTANCE_UID,       // SOPInstanceUID
+    tags::STUDY_INSTANCE_UID,     // StudyInstanceUID
+    tags::SERIES_INSTANCE_UID,    // SeriesInstanceUID
+    tags::FRAME_OF_REFERENCE_UID, // FrameOfReferenceUID
+    tags::PATIENT_ID,             // PatientID
 ];
 
 /// The private creator element that owns `tag`'s block, for private data

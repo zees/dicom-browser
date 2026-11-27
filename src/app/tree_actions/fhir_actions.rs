@@ -1,12 +1,13 @@
 use super::super::DicomBrowserApp;
 use super::super::types::{TabContent, TabGroup, TabId, TaskResult, ViewerTabInit};
+use crate::app::spawn::spawn_task;
 
 impl DicomBrowserApp {
     /// The `FhirConfig` of the active browser tab, if it is a FHIR connection.
     /// Used both to gate the "Create Notification" menu item and to resolve the
     /// target server for the created subscription.
     pub(in crate::app) fn active_fhir_config(&self) -> Option<crate::config::FhirConfig> {
-        let tab = &self.browser_tabs[self.active_browser];
+        let tab = self.browser();
         // Only when a backend is actually connected.
         tab.backend.as_ref()?;
         match tab.connection.as_ref() {
@@ -25,7 +26,7 @@ impl DicomBrowserApp {
             self.status = "Create Notification requires an active FHIR connection.".to_owned();
             return;
         };
-        let Some(patient) = self.browser_tabs[self.active_browser].patients.get(pi) else {
+        let Some(patient) = self.browser().patients.get(pi) else {
             return;
         };
 
@@ -99,7 +100,6 @@ impl DicomBrowserApp {
     /// per-study query if it isn't cached.
     pub(in crate::app) fn open_fhir_imaging_study(
         &mut self,
-        ctx: &egui::Context,
         study_uid: String,
         group: TabGroup,
     ) -> Option<TabId> {
@@ -113,7 +113,8 @@ impl DicomBrowserApp {
 
         // Preferred path: the raw ImagingStudy is already cached in the backend
         // from when the study tree was populated. Open the tab fully loaded.
-        if let Some(resource) = self.browser_tabs[self.active_browser]
+        if let Some(resource) = self
+            .browser()
             .backend
             .as_ref()
             .and_then(|b| b.fhir_imaging_study(&study_uid))
@@ -162,14 +163,11 @@ impl DicomBrowserApp {
 
         let base = cfg.address.trim_end_matches('/').to_owned();
         let auth = crate::backend::dicomweb::http::HttpAuth::from(&cfg);
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        spawn_task("fhir-imaging-study", self.worker(), move || {
             let url = format!("{base}/ImagingStudy?identifier=urn:dicom:uid|{study_uid}");
             let result = crate::backend::fhir::updates::get_fhir_json(&url, &auth)
                 .and_then(|bundle| extract_imaging_study(&bundle, &study_uid));
-            let _ = tx.send(TaskResult::FhirResourceReady { tab_id, result });
-            ctx.request_repaint();
+            TaskResult::FhirResourceReady { tab_id, result }
         });
         Some(tab_id)
     }
@@ -202,4 +200,21 @@ fn extract_imaging_study(
         }
     }
     first.ok_or_else(|| format!("ImagingStudy with StudyInstanceUID {uid} not found."))
+}
+
+impl DicomBrowserApp {
+    pub(super) fn view_imaging_study(&mut self, pi: usize, si: usize) {
+        if let Some(uid) = self
+            .browser()
+            .patients
+            .get(pi)
+            .and_then(|p| p.studies.get(si))
+            .map(|s| s.study_instance_uid.clone())
+            .filter(|u| !u.is_empty())
+        {
+            self.open_fhir_imaging_study(uid, self.patient_group(pi));
+        } else {
+            self.status = "Study has no Study Instance UID.".to_owned();
+        }
+    }
 }

@@ -25,12 +25,13 @@ use egui::{Color32, RichText, Ui};
 use crate::app::{TabId, TempDirGuard};
 use crate::backend::scope_fetch::ScopeFetchMsg;
 use crate::dicomhelper::deident::{
-    BirthDateMode, ChangeAction, ChangeRow, DateMode, DeidConfig, DeidProfiles, JobMode, Preset,
-    PrivateMode, ReplaceMode, RunReport, UidMode, parse_job_rules, rules,
+    BirthDateMode, ChangeAction, ChangeRow, DateMode, DeidConfig, DeidProfiles, JobMode,
+    NotWritten, Preset, PrivateMode, ReplaceMode, RunReport, UidMode, parse_job_rules, rules,
 };
 use crate::model::deface::{DefaceJob, DefaceSpec};
 use crate::ui::attribute_lookup_dialog::AttributeLookupDialog;
 use crate::ui::scope_tree::ScopeTree;
+use dicom_dictionary_std::tags;
 
 mod deface;
 pub use deface::DefineRequest;
@@ -62,13 +63,13 @@ impl ScopeLevel {
 /// Study-level attributes (plan-56 §4): changing one below study scope leaves
 /// the study's other series disagreeing with it.
 const STUDY_LEVEL_TAGS: &[Tag] = &[
-    Tag(0x0020, 0x000D), // StudyInstanceUID
-    Tag(0x0008, 0x0020), // StudyDate
-    Tag(0x0008, 0x0030), // StudyTime
-    Tag(0x0008, 0x1030), // StudyDescription
-    Tag(0x0008, 0x0050), // AccessionNumber
-    Tag(0x0020, 0x0010), // StudyID
-    Tag(0x0008, 0x0090), // ReferringPhysicianName
+    tags::STUDY_INSTANCE_UID,       // StudyInstanceUID
+    tags::STUDY_DATE,               // StudyDate
+    tags::STUDY_TIME,               // StudyTime
+    tags::STUDY_DESCRIPTION,        // StudyDescription
+    tags::ACCESSION_NUMBER,         // AccessionNumber
+    tags::STUDY_ID,                 // StudyID
+    tags::REFERRING_PHYSICIAN_NAME, // ReferringPhysicianName
 ];
 
 /// What the tab asks the app to do this frame.
@@ -267,7 +268,7 @@ pub enum AnonMsg {
     InstanceError {
         series_uid: String,
         sop_uid: String,
-        error: String,
+        error: NotWritten,
     },
     /// The whole job finished; the report is what the job did, aggregated.
     Done {
@@ -296,7 +297,7 @@ enum RunStatus {
 struct FailedInstance {
     series_uid: String,
     sop_uid: String,
-    error: String,
+    error: NotWritten,
 }
 
 /// The instances of one series the run did not write, as the tab shows them
@@ -306,34 +307,43 @@ struct NotIncludedSeries {
     series_uid: String,
     /// Modality and description, from the scope tree.
     label: String,
-    /// `(reason, count)`, most frequent first — the report's wording.
-    reasons: Vec<(String, usize)>,
+    /// `(reason, what to do about it, count)`, most frequent first — the
+    /// report's wording.
+    reasons: Vec<(String, Option<&'static str>, usize)>,
     /// `(original SOP Instance UID, full error)`.
     instances: Vec<(String, String)>,
 }
 
-/// What the operator can do about a reason the run gave.
-fn fix_hint(reason: &str) -> Option<&'static str> {
-    if reason.contains("Burned In Annotation") || reason.contains("burned-in") {
-        Some(
-            "Check the images for burned-in text. Leave the series out, or correct \
-             Burned In Annotation (0028,0301) in the source if it is wrong.",
-        )
-    } else if reason.contains("confirmed to show no face") {
-        Some(
-            "Open the series in a viewer and, in its defacing options, confirm that \
-             it shows no face — or deface it.",
-        )
-    } else if reason.contains("not defaced") || reason.contains("not covered by the defacing") {
-        Some("Deface this frame of reference in the Defacing section.")
-    } else if reason.contains("replacement Patient ID") {
-        Some("Choose a Patient ID that does not contain the original one.")
-    } else if reason.contains("defacing job") {
-        Some("Add the Defacing section and cover every frame of reference.")
-    } else if reason.contains("could not be") {
-        Some("See the log for the error; then run again.")
-    } else {
-        None
+/// What the operator can do about an instance the run did not write.
+fn fix_hint(error: &NotWritten) -> Option<&'static str> {
+    use crate::dicomhelper::deident::{DefaceFailureKind, RefusalKind};
+    let deface = "Deface this frame of reference in the Defacing section.";
+    match error {
+        NotWritten::Refused(r) => match r.kind {
+            RefusalKind::BurnedIn => Some(
+                "Check the images for burned-in text. Leave the series out, or correct \
+                 Burned In Annotation (0028,0301) in the source if it is wrong.",
+            ),
+            RefusalKind::FaceUnconfirmed => Some(
+                "Open the series in a viewer and, in its defacing options, confirm that \
+                 it shows no face — or deface it.",
+            ),
+            RefusalKind::FaceNotDefaced => Some(deface),
+            RefusalKind::PseudonymConflict => {
+                Some("Choose a Patient ID that does not contain the original one.")
+            }
+            RefusalKind::NoDefacingJob => {
+                Some("Add the Defacing section and cover every frame of reference.")
+            }
+            RefusalKind::EncapsulatedDocument | RefusalKind::TooDeep => None,
+        },
+        NotWritten::Defacing(d) => match d.kind {
+            DefaceFailureKind::NotCovered => Some(deface),
+            DefaceFailureKind::Other => None,
+        },
+        NotWritten::Unreadable(_) | NotWritten::Unwritable(_) => {
+            Some("See the log for the error; then run again.")
+        }
     }
 }
 
@@ -565,19 +575,21 @@ impl AnonymizeTab {
                 }
             };
             let group = &mut groups[idx];
+            // One reason text is one kind of failure, so its first instance
+            // decides the hint.
             let reason = failure_reason(&failed.error);
-            match group.reasons.iter_mut().find(|(r, _)| *r == reason) {
-                Some((_, count)) => *count += 1,
-                None => group.reasons.push((reason, 1)),
+            match group.reasons.iter_mut().find(|(r, _, _)| *r == reason) {
+                Some((_, _, count)) => *count += 1,
+                None => group.reasons.push((reason, fix_hint(&failed.error), 1)),
             }
             group
                 .instances
-                .push((failed.sop_uid.clone(), failed.error.clone()));
+                .push((failed.sop_uid.clone(), failed.error.to_string()));
         }
         let order = |uid: &str| labels.iter().position(|(u, _)| u == uid);
         groups.sort_by_key(|g| order(&g.series_uid));
         for group in &mut groups {
-            group.reasons.sort_by_key(|r| std::cmp::Reverse(r.1));
+            group.reasons.sort_by_key(|r| std::cmp::Reverse(r.2));
         }
         groups
     }
@@ -628,9 +640,9 @@ impl AnonymizeTab {
                             deselect.push(group.series_uid.clone());
                         }
                     });
-                    for (reason, count) in &group.reasons {
+                    for (reason, hint, count) in &group.reasons {
                         ui.label(format!("• {reason} ({count})"));
-                        if let Some(hint) = fix_hint(reason) {
+                        if let Some(hint) = hint {
                             ui.indent(("anon_fix_hint", &group.series_uid, reason), |ui| {
                                 ui.label(RichText::new(format!("→ {hint}")).weak());
                             });
@@ -2053,20 +2065,20 @@ impl AnonymizeTab {
             out.insert(rule.path.leaf);
         }
         if !matches!(self.config.patient_name, ReplaceMode::Keep) {
-            out.insert(Tag(0x0010, 0x0010));
+            out.insert(tags::PATIENT_NAME);
         }
         if !matches!(self.config.patient_id, ReplaceMode::Keep) {
-            out.insert(Tag(0x0010, 0x0020));
+            out.insert(tags::PATIENT_ID);
         }
         if self.config.birth_date != BirthDateMode::Keep {
-            out.insert(Tag(0x0010, 0x0030));
+            out.insert(tags::PATIENT_BIRTH_DATE);
         }
         if self.config.other_ids {
-            out.insert(Tag(0x0008, 0x0050));
-            out.insert(Tag(0x0020, 0x0010));
+            out.insert(tags::ACCESSION_NUMBER);
+            out.insert(tags::STUDY_ID);
         }
         if !matches!(self.config.dates, DateMode::Keep) {
-            out.insert(Tag(0x0008, 0x0020));
+            out.insert(tags::STUDY_DATE);
         }
         out
     }
@@ -2812,4 +2824,52 @@ fn replace_mode_row(
         }
     });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hint each failure kind gets, pinned before the failures became
+    /// typed (plan-77 phase 7 step 3). `None` where the run gives none.
+    #[test]
+    fn every_failure_kind_gets_the_hint_it_had() {
+        let burned = "Check the images for burned-in text";
+        let confirm = "Open the series in a viewer";
+        let deface = "Deface this frame of reference";
+        let pseudonym = "Choose a Patient ID";
+        let section = "Add the Defacing section";
+        let log = "See the log";
+        let expected: [Option<&str>; 16] = [
+            Some(burned),    // Burned In Annotation is YES
+            Some(burned),    // US without Burned In Annotation
+            Some(burned),    // secondary capture without it
+            Some(pseudonym), // replacement Patient ID
+            None,            // encapsulated document
+            Some(section),   // no defacing job
+            Some(deface),    // may show the face, not defaced
+            Some(deface),    // (twice)
+            Some(confirm),   // no Body Part Examined, unconfirmed
+            None,            // nested too deep
+            Some(deface),    // frame of reference not covered
+            Some(deface),    // ROI: not covered
+            None,            // enhanced multi-frame
+            None,            // cannot be masked
+            Some(log),       // unreadable
+            Some(log),       // unwritable
+        ];
+        let fixture = crate::dicomhelper::deident::report::failure_fixture();
+        assert_eq!(fixture.len(), expected.len());
+        for ((_, error, _), want) in fixture.iter().zip(expected) {
+            let reason = crate::dicomhelper::deident::report::failure_reason(error);
+            let got = fix_hint(error);
+            match want {
+                Some(prefix) => assert!(
+                    got.is_some_and(|h| h.starts_with(prefix)),
+                    "{reason}: {got:?}"
+                ),
+                None => assert_eq!(got, None, "{reason}"),
+            }
+        }
+    }
 }

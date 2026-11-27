@@ -1,3 +1,4 @@
+use crate::app::spawn::spawn_stream;
 use crate::model::{ImageVolume, RawFrame};
 use crate::ui::mpr_viewer::LoadedInstanceRef;
 use crate::ui::radial_viewer::RadialViewer;
@@ -185,15 +186,10 @@ impl DicomBrowserApp {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn on_series_viewer_native_ref(
         &mut self,
         tab_id: TabId,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        instance: crate::backend::InstanceRef,
         modality: String,
         frame_of_reference_uid: String,
     ) {
@@ -204,14 +200,7 @@ impl DicomBrowserApp {
             if !frame_of_reference_uid.is_empty() {
                 viewer.deface.frame_of_reference_uid = Some(frame_of_reference_uid);
             }
-            viewer.native_instance_ref = Some(LoadedInstanceRef {
-                label: modality.clone(),
-                modality,
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-            });
+            viewer.native_instance_ref = Some(LoadedInstanceRef::of_modality(&modality, instance));
         }
     }
 
@@ -357,7 +346,7 @@ impl DicomBrowserApp {
         true
     }
 
-    pub(super) fn finalize_completed_mpr_builds(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn finalize_completed_mpr_builds(&mut self) {
         let pending = &self.tab_pending;
         let finalized: Vec<TabId> = pending
             .done
@@ -376,6 +365,7 @@ impl DicomBrowserApp {
                 self.status = "Radial series — opened in the spoke viewer".to_owned();
                 continue;
             }
+            let worker = self.worker();
             if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
                 && let TabContent::Mpr {
                     loading, viewer, ..
@@ -385,13 +375,11 @@ impl DicomBrowserApp {
                 // the UI stays responsive (the spinner keeps animating).
                 let (frames, order, spacing_mm, iop, modality, sop_uids, mr) =
                     viewer.prepare_for_build();
-                let tx = self.task_tx.clone();
-                let ctx = ui.ctx().clone();
                 // Read once here rather than per volume inside the thread; it
                 // only takes effect for series opened from now on either way.
                 let fill_single_slice_gaps =
                     crate::config::AppSettings::load_or_default().fill_single_slice_gaps;
-                std::thread::spawn(move || {
+                spawn_stream("mpr-volume-build", worker, move |w| {
                     let t_build = std::time::Instant::now();
                     // Compute slice normal from IOP via cross product of
                     // the row and column direction cosines.  Falls back
@@ -453,10 +441,8 @@ impl DicomBrowserApp {
                         }
                     });
                     // Report progress at most ~50 times to avoid flooding the channel.
-                    // Sender is not Sync, so wrap it in a Mutex for multi-thread access.
                     let step = (total / 50).max(1);
-                    let tx_prog = std::sync::Arc::new(std::sync::Mutex::new(tx.clone()));
-                    let ctx_prog = ctx.clone();
+                    let w_prog = w.clone();
                     let volume = crate::model::ImageVolume::build(
                         &sorted,
                         spacing_mm,
@@ -465,14 +451,11 @@ impl DicomBrowserApp {
                         modality,
                         move |done| {
                             if done % step == 0 || done == total {
-                                if let Ok(guard) = tx_prog.lock() {
-                                    let _ = guard.send(TaskResult::MprBuildProgress {
-                                        tab_id,
-                                        done,
-                                        total,
-                                    });
-                                }
-                                ctx_prog.request_repaint();
+                                w_prog.send(TaskResult::MprBuildProgress {
+                                    tab_id,
+                                    done,
+                                    total,
+                                });
                             }
                         },
                     );
@@ -504,9 +487,8 @@ impl DicomBrowserApp {
                             "[load-timing] tab {tab_id}: volume built from {total} frame(s) in {:.0} ms (sort + build)",
                             t_build.elapsed().as_secs_f64() * 1000.0
                         );
-                        let _ = tx.send(TaskResult::MprVolumeReady { tab_id, volume });
-                        let _ = tx.send(TaskResult::MprSliceSopUids { tab_id, sop_uids });
-                        ctx.request_repaint();
+                        w.send(TaskResult::MprVolumeReady { tab_id, volume });
+                        w.send(TaskResult::MprSliceSopUids { tab_id, sop_uids });
                     }
                 });
                 *loading = true; // stays loading until MprVolumeReady arrives

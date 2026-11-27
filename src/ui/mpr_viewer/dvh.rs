@@ -34,6 +34,43 @@ use super::geometry::{cross3, dot3, normalize3};
 use super::slice_extraction::dose_sample;
 use super::structure_mesh::{StructureMesh, point_in_mesh};
 
+/// The DVH pane's per-structure caches and display toggles.
+///
+/// Both caches are keyed by structure index — `cache[i]` belongs to
+/// `MprViewer::structures[i]` — but are grown lazily, to the structure count,
+/// only once the DVH pane is shown. They are cleared whenever the structures
+/// are replaced or the dose changes (`MprViewer::invalidate_dvh_cache`), so a
+/// stale index never outlives the list it was computed for.
+pub(super) struct DvhState {
+    /// Cumulative DVH per structure.
+    pub(super) cache: Vec<Option<Dvh>>,
+    /// Conformity metrics per structure, filled lazily for the DVH-selected
+    /// prescription targets. Outer `None`: not computed yet; inner `None`:
+    /// computed, but the target misses the dose grid. Keyed and cleared like
+    /// `cache`.
+    pub(super) conformity: Vec<Option<Option<super::conformity::Conformity>>>,
+    /// Set when the caches should be discarded (structures or dose changed).
+    pub(super) dirty: bool,
+    /// When `true`, the DVH tooltip sorts entries alphabetically by name.
+    /// When `false` (default), sorts by volume fraction at cursor (largest first).
+    pub(super) sort_alphabetical: bool,
+    /// When `true`, the DVH plot labels its dose axis in absolute Gy.
+    /// When `false` (default), as a percentage of the maximum dose.
+    pub(super) dose_axis_gy: bool,
+}
+
+impl Default for DvhState {
+    fn default() -> Self {
+        Self {
+            cache: Vec::new(),
+            conformity: Vec::new(),
+            dirty: true,
+            sort_alphabetical: false,
+            dose_axis_gy: false,
+        }
+    }
+}
+
 /// One cumulative DVH curve.
 pub(super) struct Dvh {
     /// `(dose_gy, volume_fraction)` pairs. Sorted by ascending dose.

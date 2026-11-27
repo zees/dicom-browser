@@ -6,23 +6,10 @@ use super::{TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
 
 pub(super) fn show_loaded_instances(viewer: &mut MprViewer, ui: &mut Ui) {
     // Snapshot to avoid borrow conflicts when setting pending_open_instance.
-    let instances: Vec<(String, String, String, String, String, String)> = viewer
-        .loaded_instances
-        .iter()
-        .map(|r| {
-            (
-                r.label.clone(),
-                r.modality.clone(),
-                r.study_uid.clone(),
-                r.series_uid.clone(),
-                r.sop_uid.clone(),
-                r.sop_class_uid.clone(),
-            )
-        })
-        .collect();
+    let instances = viewer.loaded_instances.clone();
 
     let mut open_idx: Option<usize> = None;
-    for (i, (label, ..)) in instances.iter().enumerate() {
+    for (i, label) in instances.iter().map(|r| &r.label).enumerate() {
         // Right-to-left so the View button keeps its room in the narrow sidebar
         // and the variable-length label truncates into whatever is left instead
         // of running past the pane edge. A truncated label already shows its
@@ -46,15 +33,7 @@ pub(super) fn show_loaded_instances(viewer: &mut MprViewer, ui: &mut Ui) {
     }
 
     if let Some(i) = open_idx {
-        let (label, modality, study_uid, series_uid, sop_uid, sop_class_uid) = instances[i].clone();
-        viewer.pending_open_instance = Some(super::super::types::LoadedInstanceRef {
-            label,
-            modality,
-            study_uid,
-            series_uid,
-            sop_uid,
-            sop_class_uid,
-        });
+        viewer.pending_open_instance = Some(instances[i].clone());
     }
 }
 

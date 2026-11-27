@@ -78,12 +78,11 @@ impl MprViewer {
                 name: s.name.clone(),
                 visible: s.visible,
                 color: s.color.to_array(),
-                dvh_selected: self.structure_dvh_selected.get(i).copied().unwrap_or(false),
+                dvh_selected: self.structures.state(i).is_some_and(|s| s.dvh_selected),
                 visibility_touched: self
-                    .structure_visibility_touched
-                    .get(i)
-                    .copied()
-                    .unwrap_or(false),
+                    .structures
+                    .state(i)
+                    .is_some_and(|s| s.visibility_touched),
             })
             .collect();
 
@@ -143,28 +142,28 @@ impl MprViewer {
             show_contour_vertices: self.show_contour_vertices,
             contour_capture: self.contour_capture,
             contour_capture_mm: self.contour_capture_mm,
-            iso_smoothing: self.iso_smoothing,
-            show_bone_surface: self.show_bone_surface,
-            mr_bone_surface: self.mr_bone_surface,
-            show_skin_surface: self.show_skin_surface,
-            show_treatment_beams: self.show_treatment_beams,
-            show_setup_beams: self.show_setup_beams,
-            show_isodose_surfaces: self.show_isodose_surfaces,
-            isodose_alpha: self.isodose_alpha,
-            dvh_sort_alphabetical: self.dvh_sort_alphabetical,
-            dvh_dose_axis_gy: self.dvh_dose_axis_gy,
+            iso_smoothing: self.display_3d.iso_smoothing,
+            show_bone_surface: self.display_3d.show_bone_surface,
+            mr_bone_surface: self.display_3d.mr_bone_surface,
+            show_skin_surface: self.display_3d.show_skin_surface,
+            show_treatment_beams: self.display_3d.show_treatment_beams,
+            show_setup_beams: self.display_3d.show_setup_beams,
+            show_isodose_surfaces: self.display_3d.show_isodose_surfaces,
+            isodose_alpha: self.display_3d.isodose_alpha,
+            dvh_sort_alphabetical: self.dvh.sort_alphabetical,
+            dvh_dose_axis_gy: self.dvh.dose_axis_gy,
             selected_base_label,
             selected_base_series_uid,
             dose_shown: self.rt_dose_selection.as_ref().map(|d| d.shown.clone()),
-            reg_blend: Some(self.reg_blend),
-            reg_show_primary: Some(self.reg_show_primary),
-            reg_show_secondary: Some(self.reg_show_secondary),
-            reg_secondary_wc: self.reg_secondary.as_ref().map(|_| self.reg_secondary_wc),
-            reg_secondary_ww: self.reg_secondary.as_ref().map(|_| self.reg_secondary_ww),
-            reg_drag_secondary: Some(self.reg_drag_secondary),
-            reg_edit_mode: Some(self.reg_edit_mode),
-            reg_adjustment: self.reg_adjusted().then(|| self.reg_adjustment.to_matrix()),
-            reg_show_original: Some(self.reg_show_original),
+            reg_blend: Some(self.reg.blend),
+            reg_show_primary: Some(self.reg.show_primary),
+            reg_show_secondary: Some(self.reg.show_secondary),
+            reg_secondary_wc: self.reg.secondary.as_ref().map(|_| self.reg.secondary_wc),
+            reg_secondary_ww: self.reg.secondary.as_ref().map(|_| self.reg.secondary_ww),
+            reg_drag_secondary: Some(self.reg.drag_secondary),
+            reg_edit_mode: Some(self.reg.edit_mode),
+            reg_adjustment: self.reg_adjusted().then(|| self.reg.adjustment.to_matrix()),
+            reg_show_original: Some(self.reg.show_original),
             bev: Some(BevCamera {
                 active_beam: self.bev_state.active_beam,
                 active_control_point: self.bev_state.active_control_point,
@@ -211,36 +210,36 @@ impl MprViewer {
         self.show_contour_vertices = st.show_contour_vertices;
         self.contour_capture = st.contour_capture;
         self.contour_capture_mm = st.contour_capture_mm;
-        self.iso_smoothing = st.iso_smoothing;
-        self.show_bone_surface = st.show_bone_surface;
-        self.mr_bone_surface = st.mr_bone_surface;
-        self.show_skin_surface = st.show_skin_surface;
-        self.show_treatment_beams = st.show_treatment_beams;
-        self.show_setup_beams = st.show_setup_beams;
-        self.show_isodose_surfaces = st.show_isodose_surfaces;
+        self.display_3d.iso_smoothing = st.iso_smoothing;
+        self.display_3d.show_bone_surface = st.show_bone_surface;
+        self.display_3d.mr_bone_surface = st.mr_bone_surface;
+        self.display_3d.show_skin_surface = st.show_skin_surface;
+        self.display_3d.show_treatment_beams = st.show_treatment_beams;
+        self.display_3d.show_setup_beams = st.show_setup_beams;
+        self.display_3d.show_isodose_surfaces = st.show_isodose_surfaces;
         // Clamp rather than trust the file: a hand-edited 0 would restore
         // shells that are switched on but invisible.
-        self.isodose_alpha = st.isodose_alpha.clamp(
+        self.display_3d.isodose_alpha = st.isodose_alpha.clamp(
             *super::ISODOSE_ALPHA_RANGE.start(),
             *super::ISODOSE_ALPHA_RANGE.end(),
         );
-        self.dvh_sort_alphabetical = st.dvh_sort_alphabetical;
-        self.dvh_dose_axis_gy = st.dvh_dose_axis_gy;
+        self.dvh.sort_alphabetical = st.dvh_sort_alphabetical;
+        self.dvh.dose_axis_gy = st.dvh_dose_axis_gy;
 
         if let Some(b) = st.reg_blend {
-            self.reg_blend = b;
+            self.reg.blend = b;
         }
         if let Some(v) = st.reg_show_primary {
-            self.reg_show_primary = v;
+            self.reg.show_primary = v;
         }
         if let Some(v) = st.reg_show_secondary {
-            self.reg_show_secondary = v;
+            self.reg.show_secondary = v;
         }
         if let Some(v) = st.reg_drag_secondary {
-            self.reg_drag_secondary = v;
+            self.reg.drag_secondary = v;
         }
         if let Some(v) = st.reg_edit_mode {
-            self.reg_edit_mode = v;
+            self.reg.edit_mode = v;
         }
         // The registration edit. A non-rigid matrix (hand-edited file) is
         // dropped with a warning rather than allowed to shear the overlay.
@@ -256,9 +255,9 @@ impl MprViewer {
         };
         if let Some(adj) = adjustment {
             let show_original = st.reg_show_original.unwrap_or(false);
-            if self.reg_matrix_loaded.is_some() {
-                self.reg_adjustment = adj;
-                self.reg_show_original = show_original;
+            if self.reg.matrix_loaded.is_some() {
+                self.reg.adjustment = adj;
+                self.reg.show_original = show_original;
                 self.refresh_reg_matrices();
                 for vp in &mut self.viewports {
                     vp.invalidate();
@@ -266,18 +265,18 @@ impl MprViewer {
             } else {
                 // The REG loads in parallel with the primary volume and may
                 // arrive after this call; `apply_reg_overlay` then picks it up.
-                self.pending_reg_adjustment = Some((adj, show_original));
+                self.reg.pending_adjustment = Some((adj, show_original));
             }
         }
 
         if let (Some(wc), Some(ww)) = (st.reg_secondary_wc, st.reg_secondary_ww) {
             // The secondary volume loads in parallel with the primary and may
             // arrive after this call; `apply_reg_overlay` then picks it up.
-            if self.reg_secondary.is_some() {
-                self.reg_secondary_wc = wc;
-                self.reg_secondary_ww = ww.max(1.0);
+            if self.reg.secondary.is_some() {
+                self.reg.secondary_wc = wc;
+                self.reg.secondary_ww = ww.max(1.0);
             } else {
-                self.pending_reg_secondary_wl = Some((wc, ww.max(1.0)));
+                self.reg.pending_secondary_wl = Some((wc, ww.max(1.0)));
             }
         }
 
@@ -309,7 +308,7 @@ impl MprViewer {
 
         // Per-structure settings, matched by stable identity.
         if !st.structures.is_empty() && !self.structures.is_empty() {
-            for (i, s) in self.structures.iter_mut().enumerate() {
+            for (s, state) in self.structures.entries_mut() {
                 if let Some(setting) = st
                     .structures
                     .iter()
@@ -318,19 +317,15 @@ impl MprViewer {
                     s.visible = setting.visible;
                     let [r, g, b, a] = setting.color;
                     s.color = Color32::from_rgba_premultiplied(r, g, b, a);
-                    if let Some(slot) = self.structure_dvh_selected.get_mut(i) {
-                        *slot = setting.dvh_selected;
-                    }
-                    if let Some(slot) = self.structure_visibility_touched.get_mut(i) {
-                        *slot = setting.visibility_touched;
-                    }
+                    state.dvh_selected = setting.dvh_selected;
+                    state.visibility_touched = setting.visibility_touched;
                 }
             }
             // Honor the restored DVH selection instead of re-mirroring visibility,
             // and rebuild masks/DVH so the restored visibility/colors show.
-            self.structure_dvh_selection_initialized = true;
-            self.structure_masks_dirty = true;
-            self.dvh_dirty = true;
+            self.structures.dvh_selection_initialized = true;
+            self.structures.masks_dirty = true;
+            self.dvh.dirty = true;
         }
 
         // Restore the placed markers and measurements (drawing-only state).
@@ -363,7 +358,7 @@ impl MprViewer {
 
         // Alternate base swap (needs the alternate volumes to be loaded).
         if let Some(label) = &st.selected_base_label
-            && let Some(idx) = self.alt_bases.iter().position(|b| &b.label == label)
+            && let Some(idx) = self.bases.sets.iter().position(|b| &b.label == label)
         {
             self.select_base(idx + 1);
         }
@@ -384,6 +379,256 @@ impl MprViewer {
                 .filter_map(|(i, &s)| s.then_some(i))
                 .collect();
             sel.pending_apply = Some(indices);
+        }
+    }
+}
+
+/// Round trip of the workspace state through JSON (plan-77 phase 6): the
+/// viewer fields that `capture_state` / `apply_state` touch are being regrouped
+/// into sub-states, and the saved format must not notice.
+///
+/// Not covered: the alternate-base selection and the dose subset, which need
+/// loaded base sets / a multi-dose bundle to be meaningful.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{
+        ContourCapture, ContourDisplay, DoseInterpolation, ImageInterpolation, IsoSurfaceSmoothing,
+        OrientationMarker,
+    };
+    use crate::model::{
+        ContourGeometry, ImageVolume, RegMapping, Structure3D, StructureGeometry, StructureSource,
+    };
+    use crate::ui::mpr_viewer::types::PatientInfo;
+    use ndarray::Array3;
+
+    const IDENTITY: [[f32; 4]; 4] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+
+    fn structure(name: &str, key: &str) -> Structure3D {
+        Structure3D {
+            name: name.to_owned(),
+            interpreted_type: "ORGAN".to_owned(),
+            roi_number: None,
+            color: Color32::from_rgb(10, 20, 30),
+            visible: false,
+            geometry: StructureGeometry::Contours(ContourGeometry {
+                sampling_geometry: None,
+                contours: Vec::new(),
+                contour_sampling: Vec::new(),
+            }),
+            source: StructureSource {
+                modality: "RTSTRUCT".to_owned(),
+                label: String::new(),
+                key: key.to_owned(),
+            },
+        }
+    }
+
+    /// What a load delivers before the restore: structures and the REG.
+    fn load_structures(v: &mut MprViewer) {
+        v.set_structures(vec![structure("PTV", "rs1"), structure("Lung", "rs1")]);
+    }
+
+    fn load_reg(v: &mut MprViewer) {
+        let secondary = ImageVolume::uniform(
+            Array3::zeros((2, 2, 2)),
+            (1.0, 1.0, 1.0),
+            [0.0; 3],
+            Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            Some("CT".to_owned()),
+        );
+        let mapping = RegMapping::Rigid {
+            fwd: IDENTITY,
+            inv: IDENTITY,
+        };
+        v.apply_reg_overlay(
+            secondary,
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            mapping,
+            40.0,
+            400.0,
+        );
+    }
+
+    /// A new viewer seeded from the default settings, not from this machine's
+    /// settings file, which `MprViewer::new` reads.
+    fn fresh_viewer() -> MprViewer {
+        let s = crate::config::AppSettings::default();
+        let mut v = MprViewer::new(PatientInfo::default());
+        v.image_interpolation = s.image_interpolation;
+        v.dose_interpolation = s.dose_interpolation;
+        v.orientation_marker = s.orientation_marker;
+        v.contour_display = s.contour_display;
+        v.show_contour_vertices = s.show_contour_vertices;
+        v.contour_capture = s.contour_capture;
+        v.contour_capture_mm = s.contour_capture_mm;
+        v.display_3d = super::super::three_d::Display3dOptions::from_settings(&s);
+        v
+    }
+
+    /// A viewer with every captured setting off its default, so a field the
+    /// restore drops shows up as a difference.
+    fn edited_viewer() -> MprViewer {
+        let mut v = fresh_viewer();
+        load_structures(&mut v);
+        load_reg(&mut v);
+
+        v.window_center = 123.0;
+        v.window_width = 456.0;
+        v.cursor.x = 1.5;
+        v.cursor.y = 2.5;
+        v.cursor.z = 3.5;
+        v.zoom = 2.25;
+        v.maximized_quadrant = Some(MaximizedQuadrant::Coronal);
+        v.active_info_pane = InfoPaneKind::Dvh;
+
+        v.image_interpolation = ImageInterpolation::Nearest;
+        v.dose_interpolation = DoseInterpolation::Nearest;
+        v.orientation_marker = OrientationMarker::LettersOnly;
+        v.contour_display = ContourDisplay::Raw;
+        v.show_contour_vertices = true;
+        v.contour_capture = ContourCapture::Custom;
+        v.contour_capture_mm = 1.75;
+        v.display_3d.iso_smoothing = IsoSurfaceSmoothing::Smooth;
+        v.display_3d.show_bone_surface = false;
+        v.display_3d.mr_bone_surface = true;
+        v.display_3d.show_skin_surface = false;
+        v.display_3d.show_treatment_beams = false;
+        v.display_3d.show_setup_beams = true;
+        v.display_3d.show_isodose_surfaces = true;
+        v.display_3d.isodose_alpha = 0.6;
+        v.dvh.sort_alphabetical = true;
+        v.dvh.dose_axis_gy = true;
+
+        v.reg.blend = 0.8;
+        v.reg.show_primary = false;
+        v.reg.show_secondary = false;
+        v.reg.secondary_wc = -50.0;
+        v.reg.secondary_ww = 900.0;
+        v.reg.drag_secondary = true;
+        v.reg.edit_mode = true;
+        v.adjust_registration(|adj| {
+            *adj = RigidAdjustment::from_matrix([
+                [1.0, 0.0, 0.0, 4.0],
+                [0.0, 1.0, 0.0, -2.0],
+                [0.0, 0.0, 1.0, 0.5],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .expect("a translation is rigid");
+        });
+        v.reg.show_original = true;
+
+        v.bev_state.active_beam = 2;
+        v.bev_state.active_control_point = 7;
+        v.bev_state.window_center = 11.0;
+        v.bev_state.window_width = 22.0;
+        v.bev_state.mlc_view_zoom = 1.5;
+        v.bev_state.mlc_full_leaves = true;
+        v.bev_state.mlc_background = MlcBackground::RoiProjection;
+        v.three_d_state.azimuth_deg = 33.0;
+        v.three_d_state.elevation_deg = -12.0;
+        v.three_d_state.radius = 250.0;
+        v.three_d_state.target = [1.0, 2.0, 3.0];
+
+        v.structures[0].visible = true;
+        v.structures[1].color = Color32::from_rgb(200, 100, 50);
+        for (i, (dvh, touched)) in [(false, true), (true, false)].into_iter().enumerate() {
+            let state = v.structures.state_mut(i).expect("two structures");
+            state.dvh_selected = dvh;
+            state.visibility_touched = touched;
+        }
+
+        v.markers.push(super::super::types::PointMarker {
+            x_mm: 1.0,
+            y_mm: 2.0,
+            z_mm: 3.0,
+            hu: 0.0,
+            dose_gy: None,
+            kind: MarkerKind::UserDefined {
+                label: "M1".to_owned(),
+            },
+        });
+        v.geometry_items.push(GeometryItem::Distance {
+            p1: [0.0, 0.0, 0.0],
+            p2: [10.0, 0.0, 0.0],
+        });
+        v.geometry_items.push(GeometryItem::Angle {
+            arm1: [1.0, 0.0, 0.0],
+            apex: [0.0, 0.0, 0.0],
+            arm2: [0.0, 1.0, 0.0],
+        });
+        v
+    }
+
+    /// Capture, through JSON text as a saved workspace holds it.
+    fn saved(v: &MprViewer) -> (MprState, serde_json::Value) {
+        let text = serde_json::to_string(&v.capture_state()).expect("serialize");
+        let st: MprState = serde_json::from_str(&text).expect("deserialize");
+        let value = serde_json::from_str(&text).expect("parse");
+        (st, value)
+    }
+
+    /// Field-by-field comparison, so a failure names the field.
+    fn assert_same(restored: &serde_json::Value, saved: &serde_json::Value) {
+        let (restored, saved) = (restored.as_object().unwrap(), saved.as_object().unwrap());
+        for (key, value) in saved {
+            assert_eq!(restored.get(key), Some(value), "`{key}` not restored");
+        }
+        assert_eq!(restored.len(), saved.len());
+    }
+
+    #[test]
+    fn restore_after_load_reproduces_the_saved_state() {
+        let (st, before) = saved(&edited_viewer());
+
+        let mut restored = fresh_viewer();
+        load_structures(&mut restored);
+        load_reg(&mut restored);
+        restored.apply_state(&st);
+
+        assert_same(&saved(&restored).1, &before);
+    }
+
+    /// The REG loads in parallel and may land after the restore; its edit and
+    /// secondary window are held until then.
+    #[test]
+    fn restore_before_reg_arrives_reproduces_the_saved_state() {
+        let (st, before) = saved(&edited_viewer());
+
+        let mut restored = fresh_viewer();
+        load_structures(&mut restored);
+        restored.apply_state(&st);
+        load_reg(&mut restored);
+
+        assert_same(&saved(&restored).1, &before);
+    }
+
+    /// The edited viewer differs from a fresh one in every captured field
+    /// that a fresh viewer can hold, so the tests above are not vacuous.
+    #[test]
+    fn edited_viewer_differs_from_fresh() {
+        let (_, edited) = saved(&edited_viewer());
+        let mut fresh = fresh_viewer();
+        load_structures(&mut fresh);
+        load_reg(&mut fresh);
+        let (_, fresh) = saved(&fresh);
+        let (edited, fresh) = (edited.as_object().unwrap(), fresh.as_object().unwrap());
+        // Unset in both: no alternate base, no multi-dose bundle.
+        let not_exercised = [
+            "selected_base_label",
+            "selected_base_series_uid",
+            "dose_shown",
+        ];
+        for (key, value) in edited {
+            if not_exercised.contains(&key.as_str()) {
+                continue;
+            }
+            assert_ne!(Some(value), fresh.get(key), "`{key}` is at its default");
         }
     }
 }

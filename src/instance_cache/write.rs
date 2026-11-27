@@ -20,11 +20,8 @@ use rusqlite::Connection;
 
 use super::schema::{now_secs, open_db};
 use super::{INSTANCE_CACHE_GEN, Inner, InstanceCache, blob_rel_path, lock, soft_fail};
+use dicom_dictionary_std::tags;
 
-const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
-const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
-const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
-const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
 /// Just past Series Instance UID: enough to read every identifying UID.
 const IDENTITY_STOP_TAG: Tag = Tag(0x0020, 0x000F);
 
@@ -70,7 +67,7 @@ impl EntryMeta {
                 .map(|s| s.trim_end_matches(['\0', ' ']).trim().to_owned())
                 .unwrap_or_default()
         };
-        let own_sop = read(TAG_SOP_INSTANCE_UID);
+        let own_sop = read(tags::SOP_INSTANCE_UID);
         if !own_sop.is_empty() && !self.sop_uid.is_empty() && own_sop != self.sop_uid {
             debug!(
                 "[instance_cache] not storing {}: object says it is {own_sop}",
@@ -79,10 +76,10 @@ impl EntryMeta {
             return None;
         }
         for (field, tag) in [
-            (&mut self.sop_uid, TAG_SOP_INSTANCE_UID),
-            (&mut self.sop_class_uid, TAG_SOP_CLASS_UID),
-            (&mut self.study_uid, TAG_STUDY_INSTANCE_UID),
-            (&mut self.series_uid, TAG_SERIES_INSTANCE_UID),
+            (&mut self.sop_uid, tags::SOP_INSTANCE_UID),
+            (&mut self.sop_class_uid, tags::SOP_CLASS_UID),
+            (&mut self.study_uid, tags::STUDY_INSTANCE_UID),
+            (&mut self.series_uid, tags::SERIES_INSTANCE_UID),
         ] {
             if field.is_empty() {
                 *field = read(tag);

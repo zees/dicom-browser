@@ -12,6 +12,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
+use crate::config::{AppSettings, IsoSurfaceSmoothing};
 use crate::model::deface::DefaceSpec;
 
 use super::structure_mesh::StructureMesh;
@@ -44,6 +45,54 @@ pub(super) fn fresh_generation() -> u64 {
 }
 
 // ── Public state owned by MprViewer ──────────────────────────────────────────
+
+/// What the 3D pane draws, and how its iso-surfaces are built. The first
+/// three are seeded from File→Settings; the rest are per-viewer toggles.
+pub(super) struct Display3dOptions {
+    /// How heavily the iso-surfaces are smoothed: a pre-blur of the image
+    /// volume on the CT/Otsu paths, of the body's distance field on the MR
+    /// path. A change forces a fresh iso-surface build.
+    pub(super) iso_smoothing: IsoSurfaceSmoothing,
+    /// Whether the bone iso-surface is drawn — the calibrated one on CT, or
+    /// the MR estimate where [`Self::mr_bone_surface`] built one. Takes effect
+    /// immediately (no rebuild: the bone mesh stays cached on the GPU and is
+    /// simply skipped during the paint callback while this is `false`).
+    pub(super) show_bone_surface: bool,
+    /// Whether the experimental bone estimate is attempted on MR volumes.
+    /// Unlike `show_bone_surface` this is not a display flag: the mesh does
+    /// not exist until it is on, so a change forces a fresh iso-surface build.
+    pub(super) mr_bone_surface: bool,
+    /// Whether the skin (outer body) iso-surface is drawn. Like
+    /// `show_bone_surface`, the toggle takes effect immediately.
+    pub(super) show_skin_surface: bool,
+    /// Whether treatment beam overlays are drawn.
+    pub(super) show_treatment_beams: bool,
+    /// Whether setup beam overlays are drawn.
+    pub(super) show_setup_beams: bool,
+    /// Whether translucent isodose shells are drawn. One shell per dose-wash
+    /// colour stop, so the 3D levels and the 2D wash always agree. The meshes
+    /// are built only while this is on — see `spawn_isodose_build`.
+    pub(super) show_isodose_surfaces: bool,
+    /// Opacity of those shells in [`super::ISODOSE_ALPHA_RANGE`], edited from
+    /// the checkbox's hover tooltip. Applied per frame through the 3D camera
+    /// uniform, so dragging it never rebuilds or re-uploads a mesh.
+    pub(super) isodose_alpha: f32,
+}
+
+impl Display3dOptions {
+    pub(super) fn from_settings(s: &AppSettings) -> Self {
+        Self {
+            iso_smoothing: s.iso_smoothing,
+            show_bone_surface: s.show_bone_surface,
+            mr_bone_surface: s.mr_bone_surface,
+            show_skin_surface: true,
+            show_treatment_beams: true,
+            show_setup_beams: false,
+            show_isodose_surfaces: false,
+            isodose_alpha: super::DEFAULT_ISODOSE_ALPHA,
+        }
+    }
+}
 
 pub(super) struct ThreeDState {
     // Camera (orbit around `target`, distance `radius`).

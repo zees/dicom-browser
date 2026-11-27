@@ -34,8 +34,8 @@ pub enum PhantomRequest {
     Export(PhantomExportRequest),
 }
 
-pub use super::export_job::{ExportDestination, ExportEvent};
 use super::export_job::DestinationKind;
+pub use super::export_job::{ExportDestination, ExportEvent};
 
 /// An export job, handed to the app (which owns the connections).
 pub struct PhantomExportRequest {

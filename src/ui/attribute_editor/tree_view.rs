@@ -11,9 +11,8 @@ use crate::dicomhelper::dicom_file::{AttrNode, NodeValue};
 use crate::ui::attribute_renderers::RenderContext;
 use crate::ui::table_selection::{SELECTION_BG, handle_cell, in_selection};
 use dicom_core::Tag;
+use dicom_dictionary_std::tags;
 use egui_extras::{Column, TableBuilder};
-
-const TAG_SPECIFIC_CHARACTER_SET: Tag = Tag(0x0008, 0x0005);
 
 /// Height of every tree row.
 const ROW_HEIGHT: f32 = 20.0;
@@ -258,7 +257,7 @@ impl AttributeEditorDialog {
                                         display,
                                         multiplicity,
                                     } => {
-                                        if tag == TAG_SPECIFIC_CHARACTER_SET {
+                                        if tag == tags::SPECIFIC_CHARACTER_SET {
                                             truncate_preview(
                                                 &crate::dicomhelper::character_set::format_specific_character_set(display),
                                                 VALUE_PREVIEW_MAX_CHARS,

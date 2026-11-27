@@ -48,10 +48,7 @@ pub enum SeriesOverviewAction {
     /// indexes the origin browser tab's patients, like a card's tree actions.
     OpenRegistration {
         pi: usize,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        reg: crate::backend::InstanceRef,
     },
     /// Select this series in the browser tree, loading its study if needed.
     /// Emitted on a single click, and as the fallback for a double click on a

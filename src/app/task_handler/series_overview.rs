@@ -86,7 +86,6 @@ impl DicomBrowserApp {
         tab_id: TabId,
         generation: u64,
         study_uids: &[String],
-        ctx: &egui::Context,
     ) {
         self.clear_series_refreshing(tab_id, study_uids);
         // A run this old has been superseded by a full re-open; its rows were
@@ -94,9 +93,9 @@ impl DicomBrowserApp {
         if self.series_overview_for(tab_id, generation).is_none() {
             return;
         }
-        self.pick_up_new_thumbnails(tab_id, ctx);
+        self.pick_up_new_thumbnails(tab_id);
         // A new REG series, or one that gained an instance, is scanned here.
-        self.pick_up_registrations(tab_id, ctx);
+        self.pick_up_registrations(tab_id);
     }
 
     /// A registration scan finished (plan-44): merge it, then start whatever
@@ -107,7 +106,6 @@ impl DicomBrowserApp {
         tab_id: TabId,
         generation: u64,
         batch: RegistrationBatch,
-        ctx: &egui::Context,
     ) {
         let Some(state) = self.series_overview_for(tab_id, generation) else {
             return;
@@ -119,7 +117,7 @@ impl DicomBrowserApp {
             self.status =
                 format!("Series overview: {failures} registration read(s) failed — see the log");
         }
-        self.pick_up_registrations(tab_id, ctx);
+        self.pick_up_registrations(tab_id);
         self.refresh_bundle_image_sets_for_overview(tab_id);
     }
 
@@ -149,12 +147,16 @@ impl DicomBrowserApp {
         else {
             return; // tree rebuilt under us
         };
-        if tab.patients[pi].studies[si].load_state != LoadState::NotLoaded {
+        let n = series.len();
+        let Some(study) = tab.study_mut(pi, si) else {
+            return;
+        };
+        if study.load_state != LoadState::NotLoaded {
             return;
         }
-        tab.tree_state.series_open[pi][si] = vec![false; series.len()];
-        tab.patients[pi].studies[si].series = series;
-        tab.patients[pi].studies[si].load_state = LoadState::Loaded;
+        study.series = series;
+        study.load_state = LoadState::Loaded;
+        tab.tree_state.series_open[pi][si] = vec![false; n];
     }
 
     pub(super) fn on_series_overview_query_done(
@@ -163,7 +165,6 @@ impl DicomBrowserApp {
         generation: u64,
         live_uids: Vec<String>,
         error: Option<String>,
-        ctx: &egui::Context,
     ) {
         let Some(state) = self.series_overview_for(tab_id, generation) else {
             return;
@@ -192,7 +193,7 @@ impl DicomBrowserApp {
             )
         };
         // Only now is every REG series of the scope known.
-        self.pick_up_registrations(tab_id, ctx);
+        self.pick_up_registrations(tab_id);
         self.refresh_bundle_image_sets_for_overview(tab_id);
     }
 

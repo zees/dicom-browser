@@ -15,6 +15,7 @@
 //! loaded. Never load what was not loaded; a collapsed study stays
 //! `NotLoaded` and is fetched on expand, as always.
 
+use crate::app::spawn::{spawn_stream, spawn_task};
 use std::sync::Arc;
 
 use crate::app::browser_tab::BrowserTab;
@@ -96,27 +97,16 @@ fn reload_from_index(
 
 impl DicomBrowserApp {
     /// Reload one patient's subtree, addressed by patient ID (plan-47 §4.2).
-    pub(in crate::app) fn start_patient_reload(
-        &mut self,
-        bi: usize,
-        pi: usize,
-        ctx: &egui::Context,
-    ) {
+    pub(in crate::app) fn start_patient_reload(&mut self, bi: usize, pi: usize) {
         let Some(patient) = self.browser_tabs[bi].patients.get(pi) else {
             return; // the row went away between the click and this frame
         };
         let patient_id = patient.patient_id.clone();
-        self.start_scoped_reload(bi, patient_id, None, ctx);
+        self.start_scoped_reload(bi, patient_id, None);
     }
 
     /// Reload one study — the same machinery narrowed (plan-47 §7 phase 4).
-    pub(in crate::app) fn start_study_reload(
-        &mut self,
-        bi: usize,
-        pi: usize,
-        si: usize,
-        ctx: &egui::Context,
-    ) {
+    pub(in crate::app) fn start_study_reload(&mut self, bi: usize, pi: usize, si: usize) {
         let Some(study) = self.browser_tabs[bi]
             .patients
             .get(pi)
@@ -125,19 +115,16 @@ impl DicomBrowserApp {
             return;
         };
         let study_uid = study.study_instance_uid.clone();
-        let patient_id = self.browser_tabs[bi].patients[pi].patient_id.clone();
-        self.start_scoped_reload(bi, patient_id, Some(study_uid), ctx);
+        let Some(patient) = self.browser_tabs[bi].patient(pi) else {
+            return;
+        };
+        let patient_id = patient.patient_id.clone();
+        self.start_scoped_reload(bi, patient_id, Some(study_uid));
     }
 
     /// Start the scoped re-query. Positional indices stop here: nothing below
     /// this point knows anything but the patient ID and the study UID.
-    fn start_scoped_reload(
-        &mut self,
-        bi: usize,
-        patient_id: String,
-        study_uid: Option<String>,
-        ctx: &egui::Context,
-    ) {
+    fn start_scoped_reload(&mut self, bi: usize, patient_id: String, study_uid: Option<String>) {
         if let Some(reason) = crate::ui::tree_view::reload_blocked(
             &patient_id,
             self.browser_tabs[bi].loading_patients,
@@ -188,9 +175,7 @@ impl DicomBrowserApp {
             patient_label(&self.browser_tabs[bi], &patient_id)
         );
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        spawn_task("patient-reload", self.worker(), move || {
             let (result, index_only) = match watch.as_deref() {
                 Some(watch) => reload_from_index(watch, &patient_id, &known_studies),
                 None => {
@@ -202,7 +187,7 @@ impl DicomBrowserApp {
                     (backend.query_studies(&query), false)
                 }
             };
-            let _ = tx.send(TaskResult::PatientReloaded {
+            TaskResult::PatientReloaded {
                 browser_id,
                 query_gen,
                 patient_id,
@@ -210,8 +195,7 @@ impl DicomBrowserApp {
                 filtered,
                 index_only,
                 result,
-            });
-            ctx.request_repaint();
+            }
         });
     }
 
@@ -226,7 +210,6 @@ impl DicomBrowserApp {
         filtered: bool,
         index_only: bool,
         result: Result<Vec<Patient>, BackendError>,
-        ctx: &egui::Context,
     ) {
         let Some(bi) = self.browser_idx_by_id(browser_id) else {
             return; // tab closed
@@ -269,19 +252,13 @@ impl DicomBrowserApp {
 
         // Only now is the surviving set known: re-querying the series of a
         // study the reconcile just removed would be wasted work (§4.3, step 5).
-        self.start_deep_reload(bi, patient_id, study_uid, ctx);
+        self.start_deep_reload(bi, patient_id, study_uid);
     }
 
     /// The deep half: for each surviving study that is `Loaded`, its series,
     /// and the instances of the series that had them. Comes back through the
     /// existing `StudyReloaded` path.
-    fn start_deep_reload(
-        &mut self,
-        bi: usize,
-        patient_id: &str,
-        study_uid: Option<&str>,
-        ctx: &egui::Context,
-    ) {
+    fn start_deep_reload(&mut self, bi: usize, patient_id: &str, study_uid: Option<&str>) {
         let tab = &self.browser_tabs[bi];
         let Some(backend) = tab.backend.clone() else {
             return;
@@ -321,7 +298,7 @@ impl DicomBrowserApp {
         if jobs.is_empty() {
             return;
         }
-        self.spawn_study_reread(tab.id, tab.query_generation, backend, jobs, ctx);
+        self.spawn_study_reread(tab.id, tab.query_generation, backend, jobs);
     }
 
     /// The shared deep-half worker: re-read a set of studies' series, and the
@@ -335,11 +312,8 @@ impl DicomBrowserApp {
         query_gen: u64,
         backend: Arc<dyn crate::backend::DicomBackend>,
         jobs: Vec<(StudyKey, Vec<String>)>,
-        ctx: &egui::Context,
     ) {
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        spawn_stream("study-reload", self.worker(), move |w| {
             for (study, loaded_series) in jobs {
                 let series = match backend.query_series(&study.study_uid) {
                     Ok(series) => series,
@@ -365,7 +339,7 @@ impl DicomBrowserApp {
                             .map(|list| (series_uid, list))
                     })
                     .collect();
-                let _ = tx.send(TaskResult::StudyReloaded {
+                w.send(TaskResult::StudyReloaded {
                     browser_id,
                     query_gen,
                     study,
@@ -373,7 +347,6 @@ impl DicomBrowserApp {
                     instances,
                 });
             }
-            ctx.request_repaint();
         });
     }
 }

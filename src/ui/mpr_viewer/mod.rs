@@ -3,12 +3,9 @@ use egui::{Color32, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions
 use std::sync::{Arc, mpsc};
 
 use crate::config::{
-    ContourCapture, ContourDisplay, DoseInterpolation, ImageInterpolation, IsoSurfaceSmoothing,
-    OrientationMarker,
+    ContourCapture, ContourDisplay, DoseInterpolation, ImageInterpolation, OrientationMarker,
 };
-use crate::model::{
-    Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, Structure3D, VolumeGeometry,
-};
+use crate::model::{Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, VolumeGeometry};
 
 mod bev;
 mod body_region;
@@ -25,12 +22,14 @@ pub(crate) mod linac_room;
 mod object_downloads;
 mod orientation_figure;
 mod reference_check;
+mod registration;
 mod rt_images;
 mod slice_extraction;
 mod structure_cache;
 mod structure_masks;
 mod structure_mesh;
 pub mod structure_preview;
+mod structure_set;
 mod three_d;
 mod types;
 mod viewer_bev;
@@ -50,22 +49,14 @@ use info_pane::{ensure_active_info_pane, show_info_content, show_info_sidebar};
 use slice_extraction::{
     BaseOverrideParams, RegMappingParams, RegOverlayParams, extract_slice_image,
 };
-use types::{
-    BevState, HoveredVertex, InfoPaneKind, MaximizedQuadrant, Plane, RegEditGesture,
-    StructureBuildMsg, StructureMaskCache, ViewportState,
-};
-
-/// A registration matrix (row-major 4×4) and its inverse.
-type RegMatrixPair = ([[f32; 4]; 4], [[f32; 4]; 4]);
+use types::{BevState, HoveredVertex, InfoPaneKind, MaximizedQuadrant, Plane, ViewportState};
 
 // ---------------------------------------------------------------------------
 // Public types (defined in types.rs, re-exported here)
 // ---------------------------------------------------------------------------
 
 pub use image_grid_layer::ImageGrid;
-pub use image_sets::{
-    BaseImageSet, BaseSetState, BundleImageSets, BundleImageSetsStatus, LoadedBaseSet,
-};
+pub use image_sets::{BaseImageSet, BaseSetState, BundleImageSetsStatus, LoadedBaseSet};
 pub use orientation_figure::{draw_patient_badge, set_hand_colors as set_figure_hand_colors};
 pub use types::{
     GeometryItem, GeometryTool, LoadedInstanceRef, PatientInfo, PendingVolumeMeta, PointMarker,
@@ -100,10 +91,9 @@ pub const ISODOSE_ALPHA_RANGE: std::ops::RangeInclusive<f32> = 0.05..=1.0;
 /// world moves under it.
 ///
 /// # Extension points
-/// [`overlays`] and [`structures`] are intentionally public `Vec`s.  When
-/// dose-wash overlays or RT contour structures become available they can be
-/// pushed into these collections without changing the viewer's core
-/// architecture.
+/// Dose-wash overlays go into the public [`Self::overlays`]. RT structures are
+/// replaced as a whole through [`Self::set_structures`], which keeps their
+/// per-structure state in step (see `structure_set`).
 pub struct MprViewer {
     // ── Raw frames, kept for W/L re-application and streaming build ─────────
     frames: Vec<RawFrame>,
@@ -182,51 +172,12 @@ pub struct MprViewer {
     // ── Future extension points ──────────────────────────────────────────────
     /// Dose-wash / PET / secondary-volume overlays.
     pub overlays: Vec<OverlayLayer>,
-    /// RT structure contours (not yet rendered).
-    ///
-    /// INVARIANT: `structures[i]` is identity — every side-array below
-    /// (`structure_visibility_touched`, `structure_deferred_large`,
-    /// `structure_volume_mm3`, `structure_auto_activate_pending`,
-    /// `structure_dvh_selected`, plus the DVH and conformity caches and the
-    /// structure mask cache) is keyed by the same index `i` and must be resized/reordered
-    /// in lockstep with `structures`. The lockstep-construction logic lives
-    /// in `viewer_structures.rs::set_structures`; `structure_masks.rs::
-    /// ensure_structure_masks` is a second site that resizes these same
-    /// vecs (after auto-deferral) and must be kept in sync with it. Never
-    /// reorder, renumber, or filter `structures` without updating both.
-    pub structures: Vec<Structure3D>,
-    structure_masks: Option<StructureMaskCache>,
-    structure_masks_dirty: bool,
-    structure_masks_pending: Option<mpsc::Receiver<StructureBuildMsg>>,
-    structure_build_progress: Option<(usize, usize)>,
-    structure_build_generation: u64,
-    structure_visibility_touched: Vec<bool>,
-    structure_deferred_large: Vec<bool>,
-    structure_volume_mm3: Vec<Option<f32>>,
-    structure_auto_activate_pending: Vec<bool>,
-    /// Per-structure "include in DVH" flag, independent of MPR visibility so
-    /// the DVH pane can show a curated subset (e.g. targets + OARs) without
-    /// also forcing them all to be drawn over the slice images.
-    pub structure_dvh_selected: Vec<bool>,
-    /// `false` until the first `ensure_structure_masks` pass populates
-    /// `structure_dvh_selected` by mirroring the post-deferral visibility.
-    /// Subsequent passes leave the user's choices alone.
-    structure_dvh_selection_initialized: bool,
-    /// Cumulative DVH per structure (filled lazily when the DVH pane is shown).
-    dvh_cache: Vec<Option<dvh::Dvh>>,
-    /// Conformity metrics per structure, filled lazily for the DVH-selected
-    /// prescription targets. Outer `None`: not computed yet; inner `None`:
-    /// computed, but the target misses the dose grid. Keyed and cleared like
-    /// `dvh_cache`.
-    conformity_cache: Vec<Option<Option<conformity::Conformity>>>,
-    /// Set when the DVH cache should be discarded (structures or dose changed).
-    dvh_dirty: bool,
-    /// When `true`, the DVH tooltip sorts entries alphabetically by name.
-    /// When `false` (default), sorts by volume fraction at cursor (largest first).
-    dvh_sort_alphabetical: bool,
-    /// When `true`, the DVH plot labels its dose axis in absolute Gy.
-    /// When `false` (default), as a percentage of the maximum dose.
-    dvh_dose_axis_gy: bool,
+    /// RT structures, their per-structure state and mesh cache. Index `i`
+    /// is identity: see [`structure_set`].
+    structures: structure_set::StructureSet,
+    /// DVH and conformity caches, keyed by structure index, and the DVH
+    /// plot's display toggles.
+    dvh: dvh::DvhState,
 
     /// Point markers placed by double-clicking in any viewport.
     pub markers: Vec<PointMarker>,
@@ -281,81 +232,18 @@ pub struct MprViewer {
     pub series_time: String,
 
     // ── Registration overlay (optional) ──────────────────────────────────────
-    /// Secondary series volume to overlay (resampled into primary space).
-    pub reg_secondary: Option<Arc<ImageVolume>>,
-    /// ImageOrientationPatient of the secondary series.
-    pub reg_secondary_iop: Option<[f32; 6]>,
-    /// Secondary→primary 4×4 matrix (forward direction).
-    pub reg_matrix_fwd: Option<[[f32; 4]; 4]>,
-    /// Primary→secondary 4×4 matrix (inverse; used for per-pixel lookup).
-    pub reg_matrix_inv: Option<[[f32; 4]; 4]>,
-    /// 0 = primary only (blue), 1 = secondary only (amber).
-    pub reg_blend: f32,
-    pub reg_show_primary: bool,
-    pub reg_show_secondary: bool,
-    pub reg_secondary_wc: f64,
-    pub reg_secondary_ww: f64,
-    /// Right-drag windowing adjusts the secondary (amber) window instead of the
-    /// primary one. Only honoured while a secondary volume is loaded.
-    pub reg_drag_secondary: bool,
-    /// The secondary→primary matrix and its inverse as loaded from the REG
-    /// object. `reg_matrix_fwd`/`reg_matrix_inv` are these with
-    /// `reg_adjustment` applied; the loaded pair itself is never modified.
-    reg_matrix_loaded: Option<RegMatrixPair>,
-    /// Deformable registration (plan-51): the Registered → Source mapping and
-    /// what the Overlay pane shows about it. Exclusive with the rigid
-    /// matrices above, which stay `None` while this is set.
-    pub reg_deformable: Option<(
-        Arc<crate::model::DeformableMapping>,
-        Arc<crate::model::DeformableInfo>,
-    )>,
-    /// Overlay pane toggle: show the Source with the deformation switched off,
-    /// i.e. through the rigid pre-/post-deformation matrices alone.
-    reg_show_undeformed: bool,
-    /// Overlay pane: the deformation-field arrows and grid.
-    reg_field: field_layer::FieldOverlay,
+    /// Secondary image set, its mapping, blending and the user's edit of it.
+    reg: registration::RegistrationState,
     /// Another image grid to outline over the slices: a phantom preview's
     /// export grid, kept in step with the form by the app.
     image_grid: Option<image_grid_layer::ImageGrid>,
     /// Sidebar toggle for `image_grid`.
     image_grid_visible: bool,
-    /// The user's rigid adjustment of the secondary image set (edit mode).
-    reg_adjustment: crate::model::RigidAdjustment,
-    /// Edit mode (Overlay pane): left-drag in the viewports moves the
-    /// secondary image set while the primary stays fixed.
-    reg_edit_mode: bool,
-    /// Display the registration as loaded while keeping `reg_adjustment`, to
-    /// compare the original against the edited one.
-    reg_show_original: bool,
-    /// Gesture of the edit-mode left-drag in progress, fixed at press time.
-    reg_edit_drag: Option<RegEditGesture>,
-    /// Workspace-restored secondary window, held until the secondary volume
-    /// arrives so its DICOM default does not overwrite it.
-    pending_reg_secondary_wl: Option<(f64, f64)>,
-    /// Workspace-restored registration edit (`reg_adjustment`,
-    /// `reg_show_original`), held until the REG arrives so `apply_reg_overlay`
-    /// does not reset it.
-    pending_reg_adjustment: Option<(crate::model::RigidAdjustment, bool)>,
 
     // ── Alternate background image sets (registration base swap) ──────────────
-    /// Other referenced image sets that can be swapped into the background. The
-    /// native (canvas) volume is `selected_base == 0`; alternates are indexed
-    /// `1..=alt_bases.len()`.
-    pub alt_bases: Vec<BaseImageSet>,
-    /// 0 = native `self.volume`; `k` = `alt_bases[k-1]`.
-    pub selected_base: usize,
-    /// An on-demand set the app should start loading (drained after `show`).
-    pending_base_load: Option<image_sets::BaseSetLoadRequest>,
-    /// Series UID of the set to show as soon as it has loaded.
-    base_select_pending: Option<String>,
-    /// Workspace-restored selection, held until the candidate list holds it.
-    pending_base_selection: Option<String>,
-    /// Set on RT bundle tabs: the Patient Overview that lists their
-    /// registered image sets (plan-52). `None` on every other tab.
-    pub bundle_image_sets: Option<image_sets::BundleImageSets>,
-    /// Native window/level of the MPR views and of the MLC view's image,
-    /// saved when switching to an alternate so they can be restored on return.
-    native_wl: Option<((f64, f64), (f64, f64))>,
+    /// Other image sets that can be swapped in behind the overlays, and which
+    /// one is shown.
+    bases: image_sets::BaseImageState,
 
     /// Texture filter for displayed slice imagery. Controlled via File→Settings.
     pub image_interpolation: ImageInterpolation,
@@ -395,45 +283,9 @@ pub struct MprViewer {
     pub contour_capture: ContourCapture,
     pub contour_capture_mm: f32,
 
-    /// How heavily the 3D-pane iso-surfaces are smoothed: a pre-blur of the
-    /// image volume on the CT/Otsu paths, of the body's distance field on the
-    /// MR path. Controlled via File→Settings; a change forces a fresh
-    /// iso-surface build.
-    pub iso_smoothing: IsoSurfaceSmoothing,
-
-    /// Whether the bone iso-surface is drawn in the 3D pane — the calibrated
-    /// one on CT, or the MR estimate where [`Self::mr_bone_surface`] built one.
-    /// Controlled via File→Settings; the toggle takes effect immediately
-    /// (no rebuild required — the bone mesh stays cached on the GPU and is
-    /// simply skipped during the paint callback while this is `false`).
-    pub show_bone_surface: bool,
-
-    /// Whether the 3D pane attempts the experimental bone estimate on MR
-    /// volumes. Controlled via File→Settings. Unlike `show_bone_surface` this
-    /// is not a display flag: the mesh does not exist until it is on, so a
-    /// change forces a fresh iso-surface build.
-    pub mr_bone_surface: bool,
-
-    /// Whether the skin (outer body) iso-surface is drawn in the 3D pane.
-    /// Like `show_bone_surface`, the toggle takes effect immediately — the
-    /// skin mesh stays cached on the GPU and is simply skipped during the
-    /// paint callback while this is `false`. Defaults to `true`.
-    pub show_skin_surface: bool,
-
-    /// Whether treatment beam overlays are drawn in the 3D pane.
-    pub show_treatment_beams: bool,
-    /// Whether setup beam overlays are drawn in the 3D pane.
-    pub show_setup_beams: bool,
-
-    /// Whether translucent isodose shells are drawn in the 3D pane. One shell
-    /// per dose-wash colour stop, so the 3D levels and the 2D wash always
-    /// agree. The meshes are built only while this is on — see
-    /// `three_d::spawn_isodose_build`.
-    pub show_isodose_surfaces: bool,
-    /// Opacity of those shells in `[0.05, 1.0]`, edited from the checkbox's
-    /// hover tooltip. Applied per frame through the 3D camera uniform, so
-    /// dragging it never rebuilds or re-uploads a mesh.
-    pub isodose_alpha: f32,
+    /// What the 3D pane draws (surfaces, beams, isodose shells) and how its
+    /// iso-surfaces are built.
+    display_3d: three_d::Display3dOptions,
 
     /// Index into `structures` of the contour currently under the cursor in
     /// any of the three MPR viewports. Drives cross-viewport highlight, the
@@ -500,23 +352,8 @@ impl MprViewer {
             placeholder_tex: None,
             zoom: 1.0,
             overlays: Vec::new(),
-            structures: Vec::new(),
-            structure_masks: None,
-            structure_masks_dirty: true,
-            structure_masks_pending: None,
-            structure_build_progress: None,
-            structure_build_generation: 0,
-            structure_visibility_touched: Vec::new(),
-            structure_deferred_large: Vec::new(),
-            structure_volume_mm3: Vec::new(),
-            structure_auto_activate_pending: Vec::new(),
-            structure_dvh_selected: Vec::new(),
-            structure_dvh_selection_initialized: false,
-            dvh_cache: Vec::new(),
-            conformity_cache: Vec::new(),
-            dvh_dirty: true,
-            dvh_sort_alphabetical: false,
-            dvh_dose_axis_gy: false,
+            structures: structure_set::StructureSet::new(),
+            dvh: dvh::DvhState::default(),
             markers: Vec::new(),
             geometry_items: Vec::new(),
             active_geometry_tool: GeometryTool::None,
@@ -542,35 +379,10 @@ impl MprViewer {
             image_patient_position: None,
             bev_state: BevState::new(),
             three_d_state: three_d::ThreeDState::new(),
-            reg_secondary: None,
-            reg_secondary_iop: None,
-            reg_matrix_fwd: None,
-            reg_matrix_inv: None,
-            reg_blend: 0.5,
-            reg_show_primary: true,
-            reg_show_secondary: true,
-            reg_secondary_wc: 128.0,
-            reg_secondary_ww: 256.0,
-            reg_drag_secondary: false,
-            reg_matrix_loaded: None,
-            reg_deformable: None,
-            reg_show_undeformed: false,
-            reg_field: field_layer::FieldOverlay::default(),
+            reg: registration::RegistrationState::default(),
             image_grid: None,
             image_grid_visible: true,
-            reg_adjustment: crate::model::RigidAdjustment::IDENTITY,
-            reg_edit_mode: false,
-            reg_show_original: false,
-            reg_edit_drag: None,
-            pending_reg_secondary_wl: None,
-            pending_reg_adjustment: None,
-            alt_bases: Vec::new(),
-            selected_base: 0,
-            pending_base_load: None,
-            base_select_pending: None,
-            pending_base_selection: None,
-            bundle_image_sets: None,
-            native_wl: None,
+            bases: image_sets::BaseImageState::default(),
             image_interpolation: crate::config::AppSettings::load_or_default().image_interpolation,
             dose_interpolation: crate::config::AppSettings::load_or_default().dose_interpolation,
             orientation_marker: crate::config::AppSettings::load_or_default().orientation_marker,
@@ -581,14 +393,9 @@ impl MprViewer {
                 .show_contour_vertices,
             contour_capture: crate::config::AppSettings::load_or_default().contour_capture,
             contour_capture_mm: crate::config::AppSettings::load_or_default().contour_capture_mm,
-            iso_smoothing: crate::config::AppSettings::load_or_default().iso_smoothing,
-            show_bone_surface: crate::config::AppSettings::load_or_default().show_bone_surface,
-            mr_bone_surface: crate::config::AppSettings::load_or_default().mr_bone_surface,
-            show_skin_surface: true,
-            show_treatment_beams: true,
-            show_setup_beams: false,
-            show_isodose_surfaces: false,
-            isodose_alpha: DEFAULT_ISODOSE_ALPHA,
+            display_3d: three_d::Display3dOptions::from_settings(
+                &crate::config::AppSettings::load_or_default(),
+            ),
             hovered_structure: None,
             hovered_vertex: None,
             maximized_quadrant: None,
@@ -773,24 +580,24 @@ impl MprViewer {
 
             let primary_iop: [f32; 6] = self.iop_or_identity();
             let overlay_snapshot: Option<RegOverlayParams> = {
-                let mapping = match (&self.reg_deformable, self.reg_matrix_inv) {
-                    (Some((d, _)), _) if self.reg_show_undeformed => {
+                let mapping = match (&self.reg.deformable, self.reg.matrix_inv) {
+                    (Some((d, _)), _) if self.reg.show_undeformed => {
                         Some(RegMappingParams::Rigid(d.undeformed_matrix()))
                     }
                     (Some((d, _)), _) => Some(RegMappingParams::Deformable(Arc::clone(d))),
                     (None, Some(m)) => Some(RegMappingParams::Rigid(m)),
                     (None, None) => None,
                 };
-                match (&self.reg_secondary, self.reg_secondary_iop, mapping) {
+                match (&self.reg.secondary, self.reg.secondary_iop, mapping) {
                     (Some(sec), Some(sec_iop), Some(mapping)) => Some(RegOverlayParams {
                         secondary_vol: Arc::clone(sec),
                         secondary_iop: sec_iop,
                         mapping,
-                        secondary_wc: self.reg_secondary_wc,
-                        secondary_ww: self.reg_secondary_ww,
-                        blend: self.reg_blend,
-                        show_primary: self.reg_show_primary,
-                        show_secondary: self.reg_show_secondary,
+                        secondary_wc: self.reg.secondary_wc,
+                        secondary_ww: self.reg.secondary_ww,
+                        blend: self.reg.blend,
+                        show_primary: self.reg.show_primary,
+                        show_secondary: self.reg.show_secondary,
                     }),
                     _ => None,
                 }

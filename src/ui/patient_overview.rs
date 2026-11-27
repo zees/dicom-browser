@@ -91,10 +91,7 @@ pub enum PatientOverviewAction {
     /// browser tab's patients.
     OpenRegistration {
         pi: usize,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        reg: crate::backend::InstanceRef,
     },
     /// The banner's Reload: the server reported a change this tab could not
     /// apply incrementally (a new study, or a truncated feed), so the origin
@@ -293,19 +290,9 @@ pub fn show_patient_overview(
                 study_uid,
                 series_uid,
             },
-            SeriesOverviewAction::OpenRegistration {
-                pi,
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-            } => PatientOverviewAction::OpenRegistration {
-                pi,
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-            },
+            SeriesOverviewAction::OpenRegistration { pi, reg } => {
+                PatientOverviewAction::OpenRegistration { pi, reg }
+            }
             SeriesOverviewAction::Rescan => PatientOverviewAction::RescanSeries,
             SeriesOverviewAction::Stop => PatientOverviewAction::StopSeriesThumbs,
             SeriesOverviewAction::Resume => PatientOverviewAction::ResumeSeriesThumbs,

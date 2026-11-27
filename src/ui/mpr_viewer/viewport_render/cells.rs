@@ -97,8 +97,8 @@ pub(super) fn draw_structure_hover_overlay(
         .map(|spec| move |p: [f32; 3]| super::super::deface::display_masks(spec, p));
     draw_structure_overlays(
         painter,
-        &viewer.structures,
-        viewer.structure_masks.as_ref(),
+        viewer.structures.items(),
+        viewer.structures.masks.as_ref(),
         plane,
         viewer.cursor,
         vol_dims.unwrap_or((0, 0, 0)),
@@ -117,7 +117,7 @@ pub(super) fn draw_structure_hover_overlay(
         viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]),
         viewer.hovered_structure,
         viewer.hovered_vertex,
-        &viewer.structure_volume_mm3,
+        viewer.structures.states(),
         clip.as_ref().map(|f| f as &dyn Fn([f32; 3]) -> bool),
         viewer.reference_check.as_ref(),
         viewer.brto_flag_unreferenced,
@@ -382,10 +382,10 @@ pub(super) fn draw_window_readout(
     }
     ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
 
-    let (ww, wc, prefix, color) = if viewer.reg_drag_secondary && viewer.reg_secondary.is_some() {
+    let (ww, wc, prefix, color) = if viewer.reg.drag_secondary && viewer.reg.secondary.is_some() {
         (
-            viewer.reg_secondary_ww,
-            viewer.reg_secondary_wc,
+            viewer.reg.secondary_ww,
+            viewer.reg.secondary_wc,
             "Secondary  ",
             Color32::from_rgb(255, 180, 60),
         )
@@ -740,14 +740,14 @@ pub(super) fn draw_eye_button(
                 .on_hover_text("Open in Attribute Viewer")
                 .clicked()
             {
-                viewer.pending_open_instance = Some(super::super::types::LoadedInstanceRef {
-                    label: native_ref.modality.clone(),
-                    modality: native_ref.modality.clone(),
-                    study_uid: native_ref.study_uid.clone(),
-                    series_uid: native_ref.series_uid.clone(),
-                    sop_class_uid: native_ref.sop_class_uid.clone(),
-                    sop_uid,
-                });
+                viewer.pending_open_instance =
+                    Some(super::super::types::LoadedInstanceRef::of_modality(
+                        &native_ref.modality,
+                        crate::backend::InstanceRef {
+                            sop_uid,
+                            ..native_ref.instance.clone()
+                        },
+                    ));
             }
         }
     }

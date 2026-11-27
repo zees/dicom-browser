@@ -25,11 +25,6 @@ pub(super) use retrieve::{
 };
 pub(super) use store::encode_stow_json;
 
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
-const TAG_FLOAT_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0008);
-const TAG_DOUBLE_FLOAT_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0009);
-const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
-
 /// Binary values larger than this go out as a bulk part on store; smaller
 /// ones stay inline (`InlineBinary`).
 const STOW_INLINE_LIMIT: usize = 4 * 1024;

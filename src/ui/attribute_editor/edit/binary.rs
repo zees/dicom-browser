@@ -13,15 +13,7 @@ use crate::dicomhelper::dicom_edit::{
     AttrPath, EditOp, dataset_at, dictionary_keyword, element_at,
 };
 use crate::dicomhelper::encapsulated_doc::extension_for_mime;
-
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
-const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
-const TAG_COLUMNS: Tag = Tag(0x0028, 0x0011);
-const TAG_SAMPLES_PER_PIXEL: Tag = Tag(0x0028, 0x0002);
-const TAG_BITS_ALLOCATED: Tag = Tag(0x0028, 0x0100);
-const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
-const TAG_ENCAPSULATED_DOCUMENT: Tag = Tag(0x0042, 0x0011);
-const TAG_MIME_TYPE: Tag = Tag(0x0042, 0x0012);
+use dicom_dictionary_std::tags;
 
 impl AttributeEditorDialog {
     /// Write a value's raw bytes to a file (plan-55 §8.2). A read: available
@@ -32,9 +24,9 @@ impl AttributeEditorDialog {
             return;
         };
         let tag = elem.tag();
-        let ext = if tag == TAG_ENCAPSULATED_DOCUMENT {
+        let ext = if tag == tags::ENCAPSULATED_DOCUMENT {
             let mime = dataset_at(&f.obj, &path.items)
-                .and_then(|ds| ds.get(TAG_MIME_TYPE))
+                .and_then(|ds| ds.get(tags::MIME_TYPE_OF_ENCAPSULATED_DOCUMENT))
                 .and_then(|e| e.value().to_str().ok().map(|s| s.trim().to_owned()))
                 .unwrap_or_default();
             extension_for_mime(&mime)
@@ -181,7 +173,7 @@ impl AttributeEditorDialog {
                 return;
             }
         };
-        if tag == TAG_PIXEL_DATA
+        if tag == tags::PIXEL_DATA
             && path.items.is_empty()
             && let Some(expected) = expected_pixel_bytes(&f.obj)
             && expected != value.calculate_byte_len()
@@ -191,9 +183,9 @@ impl AttributeEditorDialog {
                 value.calculate_byte_len()
             ));
         }
-        if tag == TAG_ENCAPSULATED_DOCUMENT {
+        if tag == tags::ENCAPSULATED_DOCUMENT {
             let mime = dataset_at(&f.obj, &path.items)
-                .and_then(|ds| ds.get(TAG_MIME_TYPE))
+                .and_then(|ds| ds.get(tags::MIME_TYPE_OF_ENCAPSULATED_DOCUMENT))
                 .and_then(|e| e.value().to_str().ok().map(|s| s.trim().to_owned()))
                 .unwrap_or_default();
             let file_ext = src
@@ -238,13 +230,13 @@ fn expected_pixel_bytes(obj: &InMemDicomObject) -> Option<usize> {
             .parse::<usize>()
             .ok()
     };
-    let frames = int(TAG_NUMBER_OF_FRAMES).unwrap_or(1).max(1);
+    let frames = int(tags::NUMBER_OF_FRAMES).unwrap_or(1).max(1);
     Some(
-        int(TAG_ROWS)?
-            * int(TAG_COLUMNS)?
-            * int(TAG_SAMPLES_PER_PIXEL).unwrap_or(1)
+        int(tags::ROWS)?
+            * int(tags::COLUMNS)?
+            * int(tags::SAMPLES_PER_PIXEL).unwrap_or(1)
             * frames
-            * int(TAG_BITS_ALLOCATED)?
+            * int(tags::BITS_ALLOCATED)?
             / 8,
     )
 }

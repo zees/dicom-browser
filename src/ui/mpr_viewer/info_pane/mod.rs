@@ -118,7 +118,7 @@ const INFO_PANES: &[InfoPanePlugin] = &[
         kind: InfoPaneKind::Registration,
         label: "Overlay",
         category: PaneCategory::View,
-        is_visible: |viewer| viewer.reg_secondary.is_some(),
+        is_visible: |viewer| viewer.reg.secondary.is_some(),
         render: render_registration_overlay,
     },
 ];
@@ -175,7 +175,7 @@ pub(super) fn show_info_sidebar(
                 .show(ui, |ui| show_loaded_instances(viewer, ui));
         }
 
-        if !viewer.alt_bases.is_empty() {
+        if !viewer.bases.sets.is_empty() {
             ui.separator();
             ui.label(RichText::new("Base Image").strong().color(TEXT_PRIMARY));
             ui.add_space(4.0);
@@ -469,7 +469,7 @@ fn draw_dvh_sort_button(viewer: &mut MprViewer, ui: &mut Ui, outer_rect: Rect) {
         ),
         Vec2::new(BTN_W, BTN_H),
     );
-    let (label, tooltip) = if viewer.dvh_sort_alphabetical {
+    let (label, tooltip) = if viewer.dvh.sort_alphabetical {
         ("Vol", "Sort by volume at cursor (largest first)")
     } else {
         ("A-Z", "Sort alphabetically by name")
@@ -481,7 +481,7 @@ fn draw_dvh_sort_button(viewer: &mut MprViewer, ui: &mut Ui, outer_rect: Rect) {
             .stroke(Stroke::new(1.0, TAB_STROKE)),
     );
     if response.clicked() {
-        viewer.dvh_sort_alphabetical = !viewer.dvh_sort_alphabetical;
+        viewer.dvh.sort_alphabetical = !viewer.dvh.sort_alphabetical;
     }
     response.on_hover_text(tooltip);
 }

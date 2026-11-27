@@ -398,7 +398,11 @@ impl AttributeEditorDialog {
             let Some(file) = &self.file else {
                 return;
             };
-            self.roi_structures = Some(crate::app::structures_from_rtstruct_standalone(&file.obj));
+            self.roi_structures = Some(
+                crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(
+                    &file.obj,
+                ),
+            );
         }
 
         let needle = name.trim();

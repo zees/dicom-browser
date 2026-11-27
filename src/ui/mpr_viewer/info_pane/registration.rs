@@ -16,7 +16,7 @@ pub(super) fn render_registration_overlay(
     _geom: &crate::model::VolumeGeometry,
     dirty: &mut PaneDirtyFlags,
 ) {
-    if viewer.reg_secondary.is_none() {
+    if viewer.reg.secondary.is_none() {
         ui.label(
             RichText::new("No registration overlay loaded.")
                 .small()
@@ -34,7 +34,8 @@ pub(super) fn render_registration_overlay(
     const BLUE_COL: Color32 = Color32::from_rgb(0, 90, 255);
     const AMBER_COL: Color32 = Color32::from_rgb(255, 191, 0);
     let deformable = viewer
-        .reg_deformable
+        .reg
+        .deformable
         .as_ref()
         .map(|(_, info)| Arc::clone(info));
     let (primary_name, secondary_name, primary_tip, secondary_tip) = if deformable.is_some() {
@@ -64,13 +65,13 @@ pub(super) fn render_registration_overlay(
                 (true, AMBER_COL, secondary_name, secondary_tip),
             ];
             for (secondary, col, name, tip) in rows {
-                ui.radio_value(&mut viewer.reg_drag_secondary, secondary, "")
+                ui.radio_value(&mut viewer.reg.drag_secondary, secondary, "")
                     .on_hover_text(DRAG_TIP);
                 ui.label(RichText::new("■").color(col).small())
                     .on_hover_text(tip);
                 ui.label(RichText::new(name).small()).on_hover_text(tip);
                 let (wc, ww) = if secondary {
-                    (&mut viewer.reg_secondary_wc, &mut viewer.reg_secondary_ww)
+                    (&mut viewer.reg.secondary_wc, &mut viewer.reg.secondary_ww)
                 } else {
                     (&mut viewer.window_center, &mut viewer.window_width)
                 };
@@ -91,7 +92,7 @@ pub(super) fn render_registration_overlay(
 
     ui.horizontal(|ui| {
         if ui
-            .checkbox(&mut viewer.reg_show_primary, "")
+            .checkbox(&mut viewer.reg.show_primary, "")
             .on_hover_text(format!(
                 "Show the {} image set",
                 primary_name.to_lowercase()
@@ -104,7 +105,7 @@ pub(super) fn render_registration_overlay(
             .on_hover_text(primary_tip);
         if ui
             .add(
-                egui::Slider::new(&mut viewer.reg_blend, 0.0..=1.0)
+                egui::Slider::new(&mut viewer.reg.blend, 0.0..=1.0)
                     .show_value(false)
                     .clamping(egui::SliderClamping::Always),
             )
@@ -120,7 +121,7 @@ pub(super) fn render_registration_overlay(
         ui.label(RichText::new("■").color(AMBER_COL).small())
             .on_hover_text(secondary_tip);
         if ui
-            .checkbox(&mut viewer.reg_show_secondary, "")
+            .checkbox(&mut viewer.reg.show_secondary, "")
             .on_hover_text(format!(
                 "Show the {} image set",
                 secondary_name.to_lowercase()
@@ -135,7 +136,7 @@ pub(super) fn render_registration_overlay(
     if deformable.is_some() {
         ui.horizontal(|ui| {
             if ui
-                .toggle_value(&mut viewer.reg_show_undeformed, "⇄ Undeformed")
+                .toggle_value(&mut viewer.reg.show_undeformed, "⇄ Undeformed")
                 .on_hover_text(
                     "Switch between the deformed Source image set and the \
                      undeformed one, mapped through the rigid pre-deformation \
@@ -145,7 +146,7 @@ pub(super) fn render_registration_overlay(
             {
                 changed = true;
             }
-            let (text, col) = if viewer.reg_show_undeformed {
+            let (text, col) = if viewer.reg.show_undeformed {
                 ("undeformed", TEXT_SECONDARY)
             } else {
                 ("deformed", AMBER_COL)
@@ -154,9 +155,9 @@ pub(super) fn render_registration_overlay(
         });
         render_field_controls(viewer, ui);
     }
-    if viewer.reg_matrix_loaded.is_some() {
+    if viewer.reg.matrix_loaded.is_some() {
         ui.horizontal(|ui| {
-            ui.toggle_value(&mut viewer.reg_edit_mode, "✏ Edit")
+            ui.toggle_value(&mut viewer.reg.edit_mode, "✏ Edit")
                 .on_hover_text(
                     "Edit the registration: left-drag in the viewports moves the \
                      secondary image set while the primary stays fixed. A drag \
@@ -205,7 +206,7 @@ pub(super) fn render_registration_overlay(
 
     if let Some(info) = deformable {
         render_deformable_info(ui, &info);
-    } else if let Some(m) = viewer.reg_matrix_fwd.as_ref() {
+    } else if let Some(m) = viewer.reg.matrix_fwd.as_ref() {
         render_rigid_components(ui, &decompose_rigid(m));
         ui.add_space(4.0);
         ui.label(RichText::new("Matrix").small()).on_hover_text(
@@ -252,7 +253,7 @@ fn render_field_controls(viewer: &mut MprViewer, ui: &mut Ui) {
         by its in-plane Δ, i.e. the arrow tips joined up: straight lines where \
         nothing deforms, bent ones where it does. Lines break where there is no \
         vector.";
-    let f = &mut viewer.reg_field;
+    let f = &mut viewer.reg.field;
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new("Field").small().color(TEXT_SECONDARY));

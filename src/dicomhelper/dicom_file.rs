@@ -8,6 +8,7 @@ use dicom_core::header::Header;
 use dicom_core::value::{PrimitiveValue, Value as DicomValue};
 use dicom_core::{Tag, VR};
 use dicom_dictionary_std::StandardDataDictionary;
+use dicom_dictionary_std::tags;
 use dicom_object::mem::InMemElement;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
 
@@ -334,7 +335,7 @@ pub struct DicomFileState {
 }
 
 fn sop_instance_uid(obj: &InMemDicomObject) -> String {
-    obj.get(Tag(0x0008, 0x0018))
+    obj.get(tags::SOP_INSTANCE_UID)
         .and_then(|e| {
             e.value()
                 .to_str()
@@ -556,7 +557,7 @@ mod tests {
 
     #[test]
     fn bulk_pixel_data_is_summarised_not_stringified() {
-        let tag = Tag(0x7FE0, 0x0010);
+        let tag = tags::PIXEL_DATA;
         let n = 100_000usize;
         let mut obj = InMemDicomObject::new_empty();
         obj.put(DataElement::new(
@@ -577,7 +578,7 @@ mod tests {
 
     #[test]
     fn bulk_summaries_differ_when_content_differs() {
-        let tag = Tag(0x7FE0, 0x0010);
+        let tag = tags::PIXEL_DATA;
         let summary = |last: u8| {
             let mut bytes = vec![0u8; 200_000];
             *bytes.last_mut().unwrap() = last;

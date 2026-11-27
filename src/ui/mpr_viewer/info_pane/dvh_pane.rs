@@ -39,23 +39,19 @@ pub(super) fn render_dvh(
     // selection set in the ROI table.
     let entries: Vec<(usize, &dvh::Dvh)> = (0..viewer.structures.len())
         .filter_map(|si| {
-            if !viewer
-                .structure_dvh_selected
-                .get(si)
-                .copied()
-                .unwrap_or(false)
-            {
+            if !viewer.structures.state(si).is_some_and(|s| s.dvh_selected) {
                 return None;
             }
             viewer
-                .dvh_cache
+                .dvh
+                .cache
                 .get(si)
                 .and_then(|c| c.as_ref())
                 .map(|d| (si, d))
         })
         .collect();
 
-    let any_selected = viewer.structure_dvh_selected.iter().any(|s| *s);
+    let any_selected = viewer.structures.states().iter().any(|s| s.dvh_selected);
     if entries.is_empty() {
         let msg = if any_selected {
             "Computing DVH curves…"
@@ -119,7 +115,7 @@ pub(super) fn render_dvh(
     // once the last reader is done with it.
     drop(entries);
     if toggle_dose_axis {
-        viewer.dvh_dose_axis_gy = !viewer.dvh_dose_axis_gy;
+        viewer.dvh.dose_axis_gy = !viewer.dvh.dose_axis_gy;
     }
 }
 
@@ -199,7 +195,7 @@ pub(super) fn draw_dvh_plot(
     // (constant dose) wherever the x axis puts its ticks.
     let grid_stroke = Stroke::new(0.5, Color32::from_rgb(48, 48, 48));
     let axis_stroke = Stroke::new(1.0, Color32::from_rgb(140, 140, 140));
-    let x_ticks = x_axis_ticks(global_max_dose, viewer.dvh_dose_axis_gy);
+    let x_ticks = x_axis_ticks(global_max_dose, viewer.dvh.dose_axis_gy);
     for (frac, _) in &x_ticks {
         let x = plot.left() + frac * plot.width();
         painter.line_segment(
@@ -257,7 +253,7 @@ pub(super) fn draw_dvh_plot(
     // Axis titles. The x title is a click target that switches the dose axis
     // between relative (% of max) and absolute (Gy) units.
     let title_font = FontId::proportional(10.0);
-    let x_title = if viewer.dvh_dose_axis_gy {
+    let x_title = if viewer.dvh.dose_axis_gy {
         "Dose (Gy)"
     } else {
         "Dose (% of max)"
@@ -295,7 +291,7 @@ pub(super) fn draw_dvh_plot(
         title_font,
         x_title_color,
     );
-    x_title_resp.on_hover_text(if viewer.dvh_dose_axis_gy {
+    x_title_resp.on_hover_text(if viewer.dvh.dose_axis_gy {
         "Click to show dose as % of the maximum"
     } else {
         "Click to show dose in Gy"
@@ -392,7 +388,7 @@ pub(super) fn draw_dvh_plot(
             readings.push((*si, frac));
         }
 
-        if viewer.dvh_sort_alphabetical {
+        if viewer.dvh.sort_alphabetical {
             readings.sort_by(|(si_a, _), (si_b, _)| {
                 let a = viewer.structures.get(*si_a).map_or("", |s| s.name.as_str());
                 let b = viewer.structures.get(*si_b).map_or("", |s| s.name.as_str());

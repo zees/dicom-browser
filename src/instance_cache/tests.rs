@@ -7,11 +7,12 @@ use dicom_object::{DefaultDicomObject, FileMetaTableBuilder, InMemDicomObject};
 
 use super::*;
 use crate::sqlite_cache::now_secs;
+use dicom_dictionary_std::tags;
 
 pub(crate) const CT_IMAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
 /// The synthetic objects' "payload": present in a complete object, absent
 /// from one read up to [`PAYLOAD_STOP`].
-pub(crate) const PAYLOAD_TAG: Tag = Tag(0x0028, 0x0010);
+pub(crate) const PAYLOAD_TAG: Tag = tags::ROWS;
 pub(crate) const PAYLOAD_STOP: Tag = Tag(0x0028, 0x0000);
 
 /// A small, complete Part-10 object.
@@ -20,10 +21,10 @@ pub(crate) fn test_object(study: &str, series: &str, sop: &str) -> DefaultDicomO
     let mut put = |tag, vr, value: &str| {
         obj.put(DataElement::new(tag, vr, PrimitiveValue::from(value)));
     };
-    put(Tag(0x0008, 0x0016), VR::UI, CT_IMAGE);
-    put(Tag(0x0008, 0x0018), VR::UI, sop);
-    put(Tag(0x0020, 0x000D), VR::UI, study);
-    put(Tag(0x0020, 0x000E), VR::UI, series);
+    put(tags::SOP_CLASS_UID, VR::UI, CT_IMAGE);
+    put(tags::SOP_INSTANCE_UID, VR::UI, sop);
+    put(tags::STUDY_INSTANCE_UID, VR::UI, study);
+    put(tags::SERIES_INSTANCE_UID, VR::UI, series);
     obj.put(DataElement::new(
         PAYLOAD_TAG,
         VR::US,

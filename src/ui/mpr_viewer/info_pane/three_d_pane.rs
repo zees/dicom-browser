@@ -10,11 +10,23 @@ use super::{TAB_STROKE, TEXT_SECONDARY};
 
 pub(super) fn show_threed_meta_controls(viewer: &mut MprViewer, ui: &mut Ui) {
     if viewer.has_beams() {
-        ui.checkbox(&mut viewer.show_treatment_beams, "Display treatment beams");
-        ui.checkbox(&mut viewer.show_setup_beams, "Display setup beams");
+        ui.checkbox(
+            &mut viewer.display_3d.show_treatment_beams,
+            "Display treatment beams",
+        );
+        ui.checkbox(
+            &mut viewer.display_3d.show_setup_beams,
+            "Display setup beams",
+        );
     }
-    ui.checkbox(&mut viewer.show_bone_surface, "Show bone iso-surface");
-    ui.checkbox(&mut viewer.show_skin_surface, "Show skin iso-surface");
+    ui.checkbox(
+        &mut viewer.display_3d.show_bone_surface,
+        "Show bone iso-surface",
+    );
+    ui.checkbox(
+        &mut viewer.display_3d.show_skin_surface,
+        "Show skin iso-surface",
+    );
 
     // Isodose shells — only offered where there is a dose wash to take the
     // levels from, mirroring how the beam boxes above need an RT plan.
@@ -31,8 +43,8 @@ pub(super) fn show_threed_meta_controls(viewer: &mut MprViewer, ui: &mut Ui) {
 
     // Snapshot + deferred changes: the tooltip closure edits local copies, so
     // it never holds a borrow of `viewer` across the checkbox's own borrow.
-    let mut show = viewer.show_isodose_surfaces;
-    let mut percent = viewer.isodose_alpha * 100.0;
+    let mut show = viewer.display_3d.show_isodose_surfaces;
+    let mut percent = viewer.display_3d.isodose_alpha * 100.0;
     let range = super::super::ISODOSE_ALPHA_RANGE;
     let (lo, hi) = (*range.start() * 100.0, *range.end() * 100.0);
 
@@ -62,8 +74,8 @@ pub(super) fn show_threed_meta_controls(viewer: &mut MprViewer, ui: &mut Ui) {
             );
         });
 
-    viewer.show_isodose_surfaces = show;
-    viewer.isodose_alpha = (percent / 100.0).clamp(*range.start(), *range.end());
+    viewer.display_3d.show_isodose_surfaces = show;
+    viewer.display_3d.isodose_alpha = (percent / 100.0).clamp(*range.start(), *range.end());
 }
 
 /// The visible dose-wash overlay — the single source of both the isodose
@@ -210,11 +222,11 @@ pub(super) fn render_three_d(
         viewer.three_d_state.pending = Some(three_d::spawn_iso_build(
             volume.clone(),
             viewer.three_d_state.generation,
-            viewer.iso_smoothing.blur_passes(),
+            viewer.display_3d.iso_smoothing.blur_passes(),
             // Modality now lives on the volume itself — single source of truth.
             volume.modality.clone(),
             volume.mr,
-            viewer.mr_bone_surface,
+            viewer.display_3d.mr_bone_surface,
         ));
     }
 
@@ -326,9 +338,9 @@ pub(super) fn render_three_d(
     // `isodose_alpha` is deliberately NOT in here — it travels in the camera
     // uniform, so dragging the slider costs no re-upload.
     let upload_signature = structure_signature(&structure_uploads)
-        ^ (viewer.show_bone_surface as u64)
-        ^ ((viewer.show_skin_surface as u64) << 1)
-        ^ ((viewer.show_isodose_surfaces as u64) << 2)
+        ^ (viewer.display_3d.show_bone_surface as u64)
+        ^ ((viewer.display_3d.show_skin_surface as u64) << 1)
+        ^ ((viewer.display_3d.show_isodose_surfaces as u64) << 2)
         ^ structure_signature(&isodose_uploads).rotate_left(17)
         // Which levels these shells stand for. Triangle counts alone could in
         // principle repeat across a re-mesh; the geometry signature cannot.
@@ -342,13 +354,13 @@ pub(super) fn render_three_d(
     }
     let upload = three_d::MeshUpload {
         // Setting toggle — instant skip without invalidating the cached build.
-        skin: if viewer.show_skin_surface {
+        skin: if viewer.display_3d.show_skin_surface {
             viewer.three_d_state.skin.clone()
         } else {
             None
         },
         // Setting toggle — instant skip without invalidating the cached build.
-        bone: if viewer.show_bone_surface {
+        bone: if viewer.display_3d.show_bone_surface {
             viewer.three_d_state.bone.clone()
         } else {
             None
@@ -362,7 +374,7 @@ pub(super) fn render_three_d(
         light_dir,
         generation: viewer.three_d_state.generation,
         viewport_size,
-        isodose_alpha: viewer.isodose_alpha,
+        isodose_alpha: viewer.display_3d.isodose_alpha,
         upload: Some(upload),
     };
 
@@ -399,7 +411,7 @@ pub(super) fn render_three_d(
     }
 
     // ── RT Plan beam geometry overlay ────────────────────────────────────────
-    if (viewer.show_treatment_beams || viewer.show_setup_beams)
+    if (viewer.display_3d.show_treatment_beams || viewer.display_3d.show_setup_beams)
         && let Some(plan) = viewer.rt_plan.as_ref()
     {
         let hover_pos = ui
@@ -411,8 +423,8 @@ pub(super) fn render_three_d(
             view_proj,
             plan,
             hover_pos,
-            viewer.show_treatment_beams,
-            viewer.show_setup_beams,
+            viewer.display_3d.show_treatment_beams,
+            viewer.display_3d.show_setup_beams,
             viewer.patient_position(None),
         ) {
             let galley =
@@ -950,7 +962,7 @@ pub(super) fn collect_structure_uploads(
 ) -> Vec<(std::sync::Arc<three_d::SurfaceMesh>, egui::Color32)> {
     use std::sync::Arc;
 
-    let Some(cache) = viewer.structure_masks.as_ref() else {
+    let Some(cache) = viewer.structures.masks.as_ref() else {
         return Vec::new();
     };
     // RT contour vertices are stored RELATIVE to the CT origin (the rtstruct
@@ -1045,7 +1057,7 @@ fn sync_isodose_build(viewer: &mut MprViewer, ui: &mut Ui) {
         }
     }
 
-    if !viewer.show_isodose_surfaces {
+    if !viewer.display_3d.show_isodose_surfaces {
         return;
     }
     let Some(ov) = dose_wash_overlay(viewer) else {
@@ -1072,7 +1084,7 @@ fn sync_isodose_build(viewer: &mut MprViewer, ui: &mut Ui) {
         dose,
         iop,
         levels,
-        viewer.iso_smoothing.blur_passes(),
+        viewer.display_3d.iso_smoothing.blur_passes(),
         signature,
     ));
     ui.ctx().request_repaint();
@@ -1083,7 +1095,7 @@ fn sync_isodose_build(viewer: &mut MprViewer, ui: &mut Ui) {
 fn collect_isodose_uploads(
     viewer: &MprViewer,
 ) -> Vec<(std::sync::Arc<three_d::SurfaceMesh>, egui::Color32)> {
-    if !viewer.show_isodose_surfaces {
+    if !viewer.display_3d.show_isodose_surfaces {
         return Vec::new();
     }
     let Some(ov) = dose_wash_overlay(viewer) else {

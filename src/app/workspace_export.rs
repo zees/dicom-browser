@@ -28,6 +28,7 @@
 //!
 //! [`RecordingBackend`]: crate::backend::recording_backend::RecordingBackend
 
+use super::spawn::spawn_stream;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,7 +36,7 @@ use std::sync::mpsc::{Receiver, Sender};
 
 use crate::backend::recording_backend::RecordedInstance;
 use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
-use crate::backend::{DicomBackend, RetrieveRef, is_scratch_retrieval};
+use crate::backend::{DicomBackend, InstanceRef, is_scratch_retrieval};
 use crate::workspace::{DiffSideRecipe, Workspace};
 
 use super::DicomBrowserApp;
@@ -255,7 +256,7 @@ impl DicomBrowserApp {
         );
 
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        spawn_stream("workspace-export", self.worker(), move |_| {
             run_export(manifest, entries, dest, tx, &ctx);
             drop(guard);
             ctx.request_repaint();
@@ -390,10 +391,10 @@ fn run_export(
     }
 
     for (backend, group) in by_backend {
-        let items: Vec<RetrieveRef> = group
+        let items: Vec<InstanceRef> = group
             .iter()
             .map(|inst| {
-                RetrieveRef::new(
+                InstanceRef::new(
                     &inst.study_uid,
                     &inst.series_uid,
                     &inst.sop_uid,
