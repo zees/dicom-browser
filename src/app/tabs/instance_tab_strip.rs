@@ -55,6 +55,8 @@ pub(in crate::app) enum TabAction {
         tab_idx: usize,
         action: crate::ui::metaimage_list::MetaImageListAction,
     },
+    /// *Add label map…* on the MetaImage MPR tab at this index (plan-79 §6).
+    AddMetaImageLabelMap(usize),
     StartDelete {
         tab_idx: usize,
         request: crate::ui::delete_tab::ConfirmedDelete,
@@ -710,6 +712,21 @@ fn tab_menu_body(
             }
             ui.separator();
         }
+        if crate::app::metaimage_worker::metaimage_path_of(tab).is_some() {
+            if ui
+                .add_enabled(!tab_is_loading(tab), egui::Button::new("Add label map…"))
+                .on_hover_text(
+                    "Show an integer MetaImage on this image's grid as structures, one \
+                     per label. Replaces the label map shown before.",
+                )
+                .on_disabled_hover_text("The image is still loading.")
+                .clicked()
+            {
+                actions.push(TabAction::AddMetaImageLabelMap(i));
+                ui.close();
+            }
+            ui.separator();
+        }
         if ui.button("Close tab").clicked() {
             *close_idx = Some(i);
             ui.close();
@@ -775,7 +792,11 @@ fn tab_hover_base(tab: &ViewerTab) -> String {
             .map(|n| n.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| sop_uid.clone()),
-        TabContent::Mpr { series_uid, .. } => series_uid.clone(),
+        // A MetaImage tab's key is `metaimage:<path>`: show the path.
+        TabContent::Mpr { series_uid, .. } => series_uid
+            .strip_prefix(crate::app::metaimage_worker::METAIMAGE_TAB_PREFIX)
+            .unwrap_or(series_uid)
+            .to_owned(),
         TabContent::Radial {
             series_uid, viewer, ..
         } => {

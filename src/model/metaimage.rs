@@ -5,9 +5,13 @@
 //! separate file (`.mhd` + `.raw` / `.zraw`). MetaImage physical space is LPS,
 //! the same as DICOM patient space, so no axis flips are needed.
 //!
-//! Pure: no egui, no dicom-rs. The app turns the result into an MPR tab
+//! A label map on the same grid becomes one voxel-mask structure per label
+//! ([`label_structures`]).
+//!
+//! Pure: no dicom-rs, no UI. The app turns the result into an MPR tab
 //! (`app/metaimage_worker.rs`).
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -17,7 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ndarray::{Array3, Axis};
 use rayon::prelude::*;
 
-use super::ImageVolume;
+use super::structures::fallback_color;
+use super::{ImageVolume, SegMask, Structure3D, StructureGeometry, StructureSource};
 
 /// A header larger than this is not a MetaImage header.
 const MAX_HEADER_BYTES: u64 = 1 << 20;
@@ -671,6 +676,241 @@ pub fn to_image_volume(h: &MetaImageHeader, voxels: Vec<f32>, modality: &str) ->
     )
 }
 
+// ---------------------------------------------------------------------------
+// Label maps (plan-79 Phase 2): an integer volume on the image's grid, one
+// structure per non-zero value.
+// ---------------------------------------------------------------------------
+
+/// A label map holds at most this many distinct non-zero labels.
+pub const MAX_LABELS: usize = 255;
+/// Grids closer than this (mm, and direction cosines) are the same grid.
+const GRID_TOL: f64 = 1e-3;
+/// With more labels than this, they start hidden (the meshes build on demand).
+const VISIBLE_LABELS: usize = 32;
+/// Labels are compared as `f32`: integers above this are not exact.
+const MAX_LABEL_VALUE: f32 = 16_777_216.0;
+
+fn fmt_dims([nx, ny, nz]: [usize; 3]) -> String {
+    format!("{nx}×{ny}×{nz}")
+}
+
+/// Whether label map `labels` lies on `image`'s grid (dims, spacing, origin
+/// and direction equal within 1e-3); the reason otherwise. Resampling is not
+/// supported (plan-79 §9 O7).
+pub fn check_same_grid(image: &MetaImageHeader, labels: &MetaImageHeader) -> Result<(), String> {
+    if image.dims != labels.dims {
+        return Err(format!(
+            "the label map is {} voxels, the image {}",
+            fmt_dims(labels.dims),
+            fmt_dims(image.dims)
+        ));
+    }
+    if image
+        .spacing
+        .iter()
+        .zip(&labels.spacing)
+        .any(|(a, b)| (a - b).abs() > GRID_TOL)
+    {
+        let s = |v: [f64; 3]| format!("{:.3}×{:.3}×{:.3} mm", v[0], v[1], v[2]);
+        return Err(format!(
+            "the label map's spacing is {}, the image's {}",
+            s(labels.spacing),
+            s(image.spacing)
+        ));
+    }
+    let shift = (0..3)
+        .map(|i| (image.offset[i] - labels.offset[i]).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    if shift > GRID_TOL {
+        return Err(format!(
+            "the label map's origin is {shift:.3} mm from the image's"
+        ));
+    }
+    let turned = image
+        .direction
+        .iter()
+        .flatten()
+        .zip(labels.direction.iter().flatten())
+        .any(|(a, b)| (a - b).abs() > GRID_TOL);
+    if turned {
+        return Err("the label map's orientation differs from the image's".into());
+    }
+    Ok(())
+}
+
+/// A voxel value as a label: a non-negative integer.
+fn as_label(v: f32) -> Result<u32, String> {
+    if v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v <= MAX_LABEL_VALUE {
+        Ok(v as u32)
+    } else {
+        Err(format!(
+            "not a label map: it holds the value {v} (labels are non-negative integers)"
+        ))
+    }
+}
+
+/// Inclusive voxel bounding box, `[x, y, z]` index axes.
+#[derive(Clone, Copy)]
+struct Bbox {
+    min: [usize; 3],
+    max: [usize; 3],
+}
+
+impl Bbox {
+    fn at(p: [usize; 3]) -> Self {
+        Self { min: p, max: p }
+    }
+    fn add(&mut self, p: [usize; 3]) {
+        for (a, v) in p.into_iter().enumerate() {
+            self.min[a] = self.min[a].min(v);
+            self.max[a] = self.max[a].max(v);
+        }
+    }
+    fn union(&mut self, o: &Self) {
+        self.add(o.min);
+        self.add(o.max);
+    }
+}
+
+/// One structure per non-zero label of `labels` (the voxels of a label map
+/// on grid `h`, as [`read_voxels`] returns them), in label order, named
+/// `Label <n>`. Masks are cropped to each label's bounding box, patient-axis
+/// aligned, with `origin_mm` in MPR-local mm (patient mm − `h.offset`, the
+/// volume origin): the one place a label map changes frame.
+///
+/// An axis-aligned grid may still be flipped or permuted (direction
+/// `diag(-1, -1, 1)` is common): the mask is re-indexed so increasing index
+/// means increasing patient coordinate, as [`SegMask`] requires. Oblique
+/// grids are refused (that needs resampling, plan-79 §9 O7).
+pub fn label_structures(
+    h: &MetaImageHeader,
+    labels: &[f32],
+    source: &StructureSource,
+) -> Result<Vec<Structure3D>, String> {
+    if !h.is_axis_aligned() {
+        return Err("the grid is oblique; label maps are only shown on axis-aligned grids".into());
+    }
+    let [nx, ny, _] = h.dims;
+    if labels.len() != h.voxel_count() {
+        return Err(format!(
+            "{} voxels read, the grid has {}",
+            labels.len(),
+            h.voxel_count()
+        ));
+    }
+    let slice = nx * ny;
+    let too_many = || format!("more than {MAX_LABELS} distinct labels: not a label map");
+
+    // Bounding boxes, slice by slice.
+    let per_slice = labels
+        .par_chunks(slice)
+        .enumerate()
+        .map(|(k, s)| {
+            let mut boxes: HashMap<u32, Bbox> = HashMap::new();
+            for (n, &v) in s.iter().enumerate() {
+                if v == 0.0 {
+                    continue;
+                }
+                let p = [n % nx, n / nx, k];
+                boxes
+                    .entry(as_label(v)?)
+                    .and_modify(|b| b.add(p))
+                    .or_insert_with(|| Bbox::at(p));
+                if boxes.len() > MAX_LABELS {
+                    return Err(too_many());
+                }
+            }
+            Ok(boxes)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut boxes: BTreeMap<u32, Bbox> = BTreeMap::new();
+    for m in per_slice {
+        for (label, b) in m {
+            boxes.entry(label).and_modify(|e| e.union(&b)).or_insert(b);
+        }
+    }
+    if boxes.len() > MAX_LABELS {
+        return Err(too_many());
+    }
+    if boxes.is_empty() {
+        return Err("the label map has no non-zero voxels".into());
+    }
+
+    // Index axis a runs along patient axis `axis[a]`, in direction `pos[a]`.
+    let mut axis = [0usize; 3];
+    let mut pos = [true; 3];
+    for a in 0..3 {
+        let d = h.direction[a];
+        axis[a] = (0..3)
+            .max_by(|&p, &q| d[p].abs().total_cmp(&d[q].abs()))
+            .expect("three components");
+        pos[a] = d[axis[a]] > 0.0;
+    }
+    let visible = boxes.len() <= VISIBLE_LABELS;
+
+    Ok(boxes
+        .into_iter()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .enumerate()
+        .map(|(n, (label, b))| {
+            // Per patient axis p: extent, spacing and MPR-local min corner.
+            let mut dims = [0usize; 3];
+            let mut spacing = [0f32; 3];
+            let mut origin = [0f32; 3];
+            for a in 0..3 {
+                let p = axis[a];
+                let sp = h.spacing[a];
+                dims[p] = b.max[a] - b.min[a] + 1;
+                spacing[p] = sp as f32;
+                origin[p] = if pos[a] {
+                    (b.min[a] as f64 * sp) as f32
+                } else {
+                    (-(b.max[a] as f64) * sp) as f32
+                };
+            }
+            let [px, py, pz] = dims;
+            let mut occupancy = vec![false; px * py * pz];
+            let value = label as f32;
+            for k in b.min[2]..=b.max[2] {
+                for j in b.min[1]..=b.max[1] {
+                    let row = k * slice + j * nx;
+                    for i in b.min[0]..=b.max[0] {
+                        if labels[row + i] != value {
+                            continue;
+                        }
+                        let idx = [i, j, k];
+                        let mut q = [0usize; 3];
+                        for a in 0..3 {
+                            q[axis[a]] = if pos[a] {
+                                idx[a] - b.min[a]
+                            } else {
+                                b.max[a] - idx[a]
+                            };
+                        }
+                        occupancy[q[2] * py * px + q[1] * px + q[0]] = true;
+                    }
+                }
+            }
+            Structure3D {
+                name: format!("Label {label}"),
+                interpreted_type: String::new(),
+                roi_number: None,
+                color: fallback_color(n),
+                visible,
+                geometry: StructureGeometry::VoxelMask(SegMask {
+                    origin_mm: origin,
+                    spacing: (spacing[2], spacing[1], spacing[0]),
+                    dims: (pz, py, px),
+                    occupancy,
+                }),
+                source: source.clone(),
+            }
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1145,5 +1385,186 @@ mod tests {
         for (g, w) in got.iter().zip(&want) {
             assert!((g - w).abs() < 1e-4, "iop {got:?}, expected {want:?}");
         }
+    }
+
+    // ── Label maps ──────────────────────────────────────────────────────
+
+    fn grid(dims: [usize; 3], direction: [[f64; 3]; 3]) -> MetaImageHeader {
+        MetaImageHeader {
+            dims,
+            spacing: [0.5, 0.75, 2.0],
+            offset: [10.0, 20.0, 30.0],
+            direction,
+            element: ElementType::U8,
+            msb: false,
+            compressed: false,
+            compressed_size: None,
+            data: DataLocation::Inline { offset: 0 },
+            z_reversed: false,
+            modality_hint: None,
+            notices: Vec::new(),
+        }
+    }
+
+    const IDENTITY: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+    /// MPR-local positions (µm, sorted) of the voxels of `labels` equal to `value`.
+    fn labelled(h: &MetaImageHeader, labels: &[f32], value: f32) -> Vec<[i64; 3]> {
+        let [nx, ny, _] = h.dims;
+        let mut out: Vec<[i64; 3]> = labels
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v == value)
+            .map(|(n, _)| {
+                let idx = [n % nx, (n / nx) % ny, n / (nx * ny)];
+                let mut p = [0f64; 3];
+                for (a, d) in h.direction.iter().enumerate() {
+                    for (pc, dc) in p.iter_mut().zip(d) {
+                        *pc += idx[a] as f64 * h.spacing[a] * dc;
+                    }
+                }
+                p.map(|v| (v * 1000.0).round() as i64)
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// MPR-local positions (µm, sorted) of a mask's occupied voxels.
+    fn occupied(s: &Structure3D) -> Vec<[i64; 3]> {
+        let m = s.seg_mask().expect("a voxel mask");
+        let (nz, ny, nx) = m.dims;
+        let (dz, dy, dx) = m.spacing;
+        let mut out = Vec::new();
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    if m.occupancy[z * ny * nx + y * nx + x] {
+                        let p = [
+                            m.origin_mm[0] + x as f32 * dx,
+                            m.origin_mm[1] + y as f32 * dy,
+                            m.origin_mm[2] + z as f32 * dz,
+                        ];
+                        out.push(p.map(|v| (v as f64 * 1000.0).round() as i64));
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// A 4×3×2 label map: label 1 at two voxels, label 7 at one.
+    fn sample_labels() -> Vec<f32> {
+        let mut v = vec![0f32; 4 * 3 * 2];
+        let at = |i: usize, j: usize, k: usize| k * 12 + j * 4 + i;
+        v[at(1, 1, 0)] = 1.0;
+        v[at(2, 2, 1)] = 1.0;
+        v[at(3, 0, 1)] = 7.0;
+        v
+    }
+
+    #[test]
+    fn labels_become_cropped_masks() {
+        let h = grid([4, 3, 2], IDENTITY);
+        let v = sample_labels();
+        let s = label_structures(&h, &v, &StructureSource::default()).unwrap();
+        let names: Vec<_> = s.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Label 1", "Label 7"]);
+        let m = s[0].seg_mask().unwrap();
+        assert_eq!(m.dims, (2, 2, 2));
+        assert_eq!(m.spacing, (2.0, 0.75, 0.5));
+        assert_eq!(m.origin_mm, [0.5, 0.75, 0.0]);
+        assert_eq!(m.occupancy.iter().filter(|o| **o).count(), 2);
+        assert_eq!(occupied(&s[0]), labelled(&h, &v, 1.0));
+        assert_eq!(occupied(&s[1]), labelled(&h, &v, 7.0));
+        assert_eq!(s[1].seg_mask().unwrap().dims, (1, 1, 1));
+        assert!(s.iter().all(|s| s.visible));
+    }
+
+    /// A flipped or permuted (but axis-aligned) grid: every mask voxel still
+    /// sits where its label voxel is, and the mask runs along increasing
+    /// patient coordinates.
+    #[test]
+    fn flipped_and_permuted_grids_keep_positions() {
+        let flipped = [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]];
+        let permuted = [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]];
+        for direction in [flipped, permuted] {
+            let h = grid([4, 3, 2], direction);
+            let v = sample_labels();
+            let s = label_structures(&h, &v, &StructureSource::default()).unwrap();
+            assert_eq!(occupied(&s[0]), labelled(&h, &v, 1.0), "{direction:?}");
+            assert_eq!(occupied(&s[1]), labelled(&h, &v, 7.0), "{direction:?}");
+            let m = s[0].seg_mask().unwrap();
+            assert!(m.spacing.0 > 0.0 && m.spacing.1 > 0.0 && m.spacing.2 > 0.0);
+        }
+        // Permuted: index x runs along P, so the mask's x extent is the
+        // label's y extent (2 voxels of 0.75 mm).
+        let h = grid([4, 3, 2], permuted);
+        let s = label_structures(&h, &sample_labels(), &StructureSource::default()).unwrap();
+        let m = s[0].seg_mask().unwrap();
+        assert_eq!(m.dims, (2, 2, 2));
+        assert_eq!(m.spacing, (2.0, 0.5, 0.75));
+    }
+
+    #[test]
+    fn label_map_errors() {
+        let fails = |h: &MetaImageHeader, v: &[f32], needle: &str| match label_structures(
+            h,
+            v,
+            &StructureSource::default(),
+        ) {
+            Ok(_) => panic!("{needle}: accepted"),
+            Err(e) => assert!(e.contains(needle), "{e}"),
+        };
+        let h = grid([2, 2, 1], IDENTITY);
+        fails(&h, &[0.0, 1.5, 0.0, 0.0], "not a label map");
+        fails(&h, &[0.0, -1.0, 0.0, 0.0], "not a label map");
+        fails(&h, &[0.0, f32::NAN, 0.0, 0.0], "not a label map");
+        fails(&h, &[0.0; 4], "no non-zero");
+        fails(&h, &[1.0; 3], "voxels read");
+
+        let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let oblique = grid([2, 2, 1], [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]]);
+        fails(&oblique, &[1.0; 4], "oblique");
+
+        let many = grid([300, 1, 1], IDENTITY);
+        let values: Vec<f32> = (1..=300).map(|v| v as f32).collect();
+        fails(&many, &values, "distinct labels");
+    }
+
+    #[test]
+    fn many_labels_start_hidden() {
+        let h = grid([40, 1, 1], IDENTITY);
+        let values: Vec<f32> = (1..=40).map(|v| v as f32).collect();
+        let s = label_structures(&h, &values, &StructureSource::default()).unwrap();
+        assert_eq!(s.len(), 40);
+        assert!(s.iter().all(|s| !s.visible));
+    }
+
+    #[test]
+    fn same_grid_check() {
+        let image = grid([4, 3, 2], IDENTITY);
+        assert!(check_same_grid(&image, &image.clone()).is_ok());
+        let mut l = image.clone();
+        l.dims = [4, 3, 3];
+        assert!(check_same_grid(&image, &l).unwrap_err().contains("4×3×3"));
+        let mut l = image.clone();
+        l.spacing[2] = 2.5;
+        assert!(check_same_grid(&image, &l).unwrap_err().contains("spacing"));
+        let mut l = image.clone();
+        l.offset[0] += 0.5;
+        assert!(check_same_grid(&image, &l).unwrap_err().contains("origin"));
+        let mut l = image.clone();
+        l.direction = [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]];
+        assert!(
+            check_same_grid(&image, &l)
+                .unwrap_err()
+                .contains("orientation")
+        );
+        // Within tolerance.
+        let mut l = image.clone();
+        l.offset[1] += 1e-4;
+        assert!(check_same_grid(&image, &l).is_ok());
     }
 }

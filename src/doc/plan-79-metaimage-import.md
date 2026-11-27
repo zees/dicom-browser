@@ -173,7 +173,7 @@ Tests (synthetic, written to a `tempfile` dir by the test itself; no fixtures):
   not panics.
 - Opt-in `MHA_TEST_FILE` (the §3.1 orientation check).
 
-## 5. Phase 1 — view — implemented, manual check pending
+## 5. Phase 1 — view — done
 
 As built (`app/metaimage_worker.rs`, `ui/metaimage_list.rs`,
 `TabContent::MetaImageList`, `TabAction::MetaImageList`):
@@ -184,8 +184,7 @@ As built (`app/metaimage_worker.rs`, `ui/metaimage_list.rs`,
   warning banner, and the summary to the tab's hover detail.
 - Recent items: single files only. A MetaImage folder is not recorded, since
   reopening a recent folder would go to the DICOM folder scan.
-- §5.3's review of MPR menu items has not been done. MetaImage tabs behave like
-  phantom tabs, which already have no archive identity.
+- §5.3's review found nothing to disable (see there).
 
 ### 5.1 One file
 
@@ -230,10 +229,42 @@ to DICOM first"*. Find those items by checking every match on
 tabs already make that code tolerate an unknown UID, so this is a review, not
 new plumbing.
 
-## 6. Phase 2 — label maps as structures
+**Review result:** no item needed disabling, so the hover text above was not
+added. The MPR tab's context menu has no instance items
+(`tab_has_instance_menu` excludes `Mpr`). The viewer's backend-bound actions
+(`tab_content_view.rs`: RT dose selection, base image set, RT images, open
+instance by UID) only appear once archive references are found, which a
+MetaImage tab never gets. Defacing is disabled while the frame of reference
+is unknown (`deface_pane.rs`). `bundle_image_sets` and `attr_saved` match
+UIDs that a `metaimage:` key never equals. The one change: the tab hover shows
+the file path instead of the `metaimage:` key.
+
+## 6. Phase 2 — label maps as structures — implemented, manual check pending
 
 Segmentation outputs (nnU-Net, TotalSegmentator, Grand Challenge) are usually
 integer MHAs beside the image.
+
+As built (`metaimage::check_same_grid`, `metaimage::label_structures`,
+`app/metaimage_worker.rs` `pick_metaimage_label_map`):
+
+- Entry point: *Add label map…* in the MetaImage MPR tab's context menu
+  (right-click or ⋮), enabled once the image has loaded. A file dialog
+  starts in the image's folder. The list-tab pairing below is not built:
+  a label map in `labelsTr/` beside `imagesTr/` is reached through the
+  dialog anyway.
+- The grid check runs on the UI thread from the two headers, so a mismatch
+  reports in the status line at once. Voxels are read and split on a worker
+  (cancelled when the tab closes, or by a newer label map). A file that turns
+  out not to be a label map (non-integer or negative values, more than 255
+  labels, no non-zero voxel) leaves the tab as it is, with a banner warning.
+- Float files are accepted when every value is a non-negative integer.
+- Flipped and permuted axis-aligned grids (e.g. direction `diag(-1,-1,1)`)
+  are re-indexed so the mask runs along increasing patient coordinates.
+  Only truly oblique grids are refused.
+- More than 32 labels start hidden, so ~100 meshes aren't built at once.
+- A new label map replaces the previous one (`set_structures`).
+- Names are `Label <n>`. No sidecar is read (§9 O8 still open). Colours come
+  from `model::structures::fallback_color`, moved there from `seg_worker`.
 
 - **Detection:** `ElementType` is an integer type, and the volume has ≤ 255
   distinct values, including 0. Only checked when the file is opened as an
@@ -250,7 +281,7 @@ integer MHAs beside the image.
   the existing structure palette. Sent as `Structures3DReady`.
 - **Oblique grids are not shown** (the `SegMask` contract is patient-axis
   aligned, see CLAUDE.md), with a warning, as `to_structures` already does.
-  Supporting them means resampling, which is §7 O7.
+  Supporting them means resampling, which is §9 O7.
 
 ## 7. Phase 3 — convert to DICOM
 

@@ -1,4 +1,5 @@
-//! MetaImage (`.mha` / `.mhd`) files in the MPR viewer (plan-79 Phase 1).
+//! MetaImage (`.mha` / `.mhd`) files in the MPR viewer (plan-79 Phases 1–2):
+//! images as in-memory volumes, label maps on them as structures.
 //!
 //! An in-memory volume, like the phantom: the worker sends `SeriesViewerWl`
 //! and `MprVolumeReady`, never `SeriesViewerDone` (that would rebuild the
@@ -19,7 +20,8 @@ use super::DicomBrowserApp;
 use super::recent_items::RecentItemMetadata;
 use super::tab_ids::CancelOnDrop;
 use super::tree_actions::patient_info_from_tag;
-use super::types::{PatientTag, TabContent, TabGroup, TabId, TaskResult, ViewerTabInit};
+use super::types::{PatientTag, TabContent, TabGroup, TabId, TaskResult, ViewerTab, ViewerTabInit};
+use crate::model::StructureSource;
 use crate::model::metaimage::{self, MetaImageHeader, ModalityChoice};
 use crate::ui::metaimage_list::{MetaImageEntry, MetaImageListAction, MetaImageListTab};
 use crate::ui::mpr_viewer::MprViewer;
@@ -79,11 +81,8 @@ impl DicomBrowserApp {
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "MetaImage".to_owned()),
-            detail: Some(format!(
-                "MetaImage {}\n{}",
-                path.display(),
-                header.summary()
-            )),
+            // The hover base line below it is the path (`tab_hover_base`).
+            detail: Some(format!("MetaImage, {}", header.summary())),
             content: TabContent::Mpr {
                 series_uid,
                 viewer: Box::new(viewer),
@@ -180,6 +179,55 @@ impl DicomBrowserApp {
         }
     }
 
+    /// *Add label map…* on a MetaImage tab: pick a file and show its labels
+    /// as structures (Phase 2). Replaces any label map shown before.
+    pub(super) fn pick_metaimage_label_map(&mut self, tab_id: TabId) {
+        let Some(image_path) = self.tab_by_id(tab_id).and_then(metaimage_path_of) else {
+            return;
+        };
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Label map for this image")
+            .add_filter("MetaImage", &["mha", "mhd"]);
+        if let Some(dir) = image_path.parent() {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(label_path) = dialog.pick_file() {
+            self.load_metaimage_label_map(tab_id, &image_path, label_path);
+        }
+    }
+
+    /// Check `label_path` against the image's grid here (headers only, so a
+    /// mismatch reports at once), then read and split it on a worker.
+    fn load_metaimage_label_map(&mut self, tab_id: TabId, image_path: &Path, label_path: PathBuf) {
+        let name = file_name(&label_path);
+        let headers = metaimage::read_header(image_path)
+            .map_err(|e| format!("cannot read the image header again: {e}"))
+            .and_then(|image| {
+                let labels = metaimage::read_header(&label_path).map_err(|e| e.to_string())?;
+                metaimage::check_same_grid(&image, &labels)?;
+                Ok(labels)
+            });
+        let header = match headers {
+            Ok(h) => h,
+            Err(e) => {
+                warn!("[MHA] label map {}: {e}", label_path.display());
+                self.status = format!("Cannot use {name} as a label map: {e}");
+                return;
+            }
+        };
+        // Replacing the entry cancels a label map still loading for this tab.
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.tab_pending
+            .workers
+            .insert(tab_id, CancelOnDrop(Arc::clone(&cancel)));
+        let tx = self.task_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.status = format!("Reading label map {name}…");
+        std::thread::spawn(move || {
+            load_labels_into_tab(label_path, header, tab_id, tx, ctx, cancel)
+        });
+    }
+
     /// Read the headers of `folder`'s MetaImage files on a worker.
     fn spawn_metaimage_listing(&self, folder: PathBuf) -> mpsc::Receiver<Vec<MetaImageEntry>> {
         let (tx, rx) = mpsc::channel();
@@ -267,6 +315,66 @@ fn load_into_tab(
     );
 }
 
+/// The label map `path` (on the tab's grid, checked by the caller) as
+/// structures in tab `tab_id`. A file that is no label map leaves the tab as
+/// it is, with a warning in its banner.
+fn load_labels_into_tab(
+    path: PathBuf,
+    header: MetaImageHeader,
+    tab_id: TabId,
+    tx: mpsc::Sender<TaskResult>,
+    ctx: egui::Context,
+    cancel: Arc<AtomicBool>,
+) {
+    let started = Instant::now();
+    let name = file_name(&path);
+    let source = StructureSource {
+        modality: "LABELMAP".to_owned(),
+        label: name.clone(),
+        key: format!("{METAIMAGE_TAB_PREFIX}{}", path.display()),
+    };
+    let result = metaimage::read_voxels(&path, &header, &cancel)
+        .map_err(|e| e.to_string())
+        .and_then(|v| metaimage::label_structures(&header, &v, &source));
+    match result {
+        Ok(structures) => {
+            info!(
+                "[MHA] tab {tab_id}: {} labels from {} in {:.1} s",
+                structures.len(),
+                path.display(),
+                started.elapsed().as_secs_f64()
+            );
+            let _ = tx.send(TaskResult::Structures3DReady {
+                tab_id,
+                structures,
+                label: String::new(),
+            });
+        }
+        Err(_) if cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+            info!("[MHA] tab {tab_id}: label map read cancelled");
+            return;
+        }
+        Err(e) => {
+            warn!("[MHA] label map {}: {e}", path.display());
+            let _ = tx.send(TaskResult::SeriesViewerWarning {
+                tab_id,
+                message: format!("Label map {name} not shown: {e}"),
+            });
+        }
+    }
+    ctx.request_repaint();
+}
+
+/// The file a MetaImage MPR tab shows; `None` for any other tab.
+pub(super) fn metaimage_path_of(tab: &ViewerTab) -> Option<PathBuf> {
+    match &tab.content {
+        TabContent::Mpr { series_uid, .. } => series_uid
+            .strip_prefix(METAIMAGE_TAB_PREFIX)
+            .map(PathBuf::from),
+        _ => None,
+    }
+}
+
 /// The made-up patient of a file: one per folder. MetaImage carries no
 /// identity, so nothing here comes from the data.
 fn placeholder_patient(path: &Path) -> PatientTag {
@@ -349,6 +457,52 @@ mod tests {
         assert_eq!(volume.origin, [-5.0, -6.0, -7.0]);
         assert_eq!(volume.modality.as_deref(), Some("CT"));
         assert_eq!(msgs.len(), 2, "no SeriesViewerDone for an in-memory volume");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn label_worker_sends_structures_or_a_warning() {
+        let dir = std::env::temp_dir().join(format!("dcmb-mha-l-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, values: [u8; 8]| {
+            let path = dir.join(name);
+            let mut f = std::fs::File::create(&path).unwrap();
+            write!(
+                f,
+                "NDims = 3\nDimSize = 2 2 2\nElementSpacing = 1 1 2\nOffset = 0 0 0\n\
+                 ElementType = MET_UCHAR\nElementDataFile = LOCAL\n"
+            )
+            .unwrap();
+            f.write_all(&values).unwrap();
+            path
+        };
+        let run = |path: PathBuf| {
+            let header = metaimage::read_header(&path).unwrap();
+            let (tx, rx) = mpsc::channel();
+            load_labels_into_tab(
+                path,
+                header,
+                TabId::FIRST,
+                tx,
+                egui::Context::default(),
+                Arc::new(AtomicBool::new(false)),
+            );
+            rx.try_iter().collect::<Vec<TaskResult>>()
+        };
+
+        let msgs = run(write("seg.mha", [0, 1, 1, 0, 0, 0, 2, 0]));
+        let [TaskResult::Structures3DReady { structures, .. }] = &msgs[..] else {
+            panic!("expected one Structures3DReady");
+        };
+        assert_eq!(structures.len(), 2);
+        assert_eq!(structures[0].source.modality, "LABELMAP");
+        assert_eq!(structures[0].source.label, "seg.mha");
+
+        let msgs = run(write("empty.mha", [0; 8]));
+        let [TaskResult::SeriesViewerWarning { message, .. }] = &msgs[..] else {
+            panic!("expected one SeriesViewerWarning");
+        };
+        assert!(message.contains("empty.mha"), "{message}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

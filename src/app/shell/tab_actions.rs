@@ -568,6 +568,11 @@ impl DicomBrowserApp {
                         self.handle_metaimage_list_action(tab_id, action);
                     }
                 }
+                TabAction::AddMetaImageLabelMap(tab_idx) => {
+                    if let Some(tab_id) = self.instance_tabs.get(tab_idx).map(|t| t.id) {
+                        self.pick_metaimage_label_map(tab_id);
+                    }
+                }
                 TabAction::StartExtraction { tab_idx, request } => {
                     use crate::app::extract_data_worker::{
                         ScopeRequest, parse_tag_string, run_extraction,
