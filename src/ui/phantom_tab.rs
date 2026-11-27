@@ -2,7 +2,6 @@
 //! sets up a synthetic phantom of one of the kinds, opens it in an MPR tab
 //! and exports it as DICOM.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -35,15 +34,8 @@ pub enum PhantomRequest {
     Export(PhantomExportRequest),
 }
 
-/// Where an export goes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ExportDestination {
-    Folder(PathBuf),
-    Zip(PathBuf),
-    /// The active browser tab's connection: a folder store, C-STORE or
-    /// STOW-RS, whatever it is.
-    ActiveConnection,
-}
+pub use super::export_job::{ExportDestination, ExportEvent};
+use super::export_job::DestinationKind;
 
 /// An export job, handed to the app (which owns the connections).
 pub struct PhantomExportRequest {
@@ -54,27 +46,6 @@ pub struct PhantomExportRequest {
     pub reply: Sender<ExportEvent>,
     /// Set when the tab closes or a new export replaces this one.
     pub cancel: Arc<AtomicBool>,
-}
-
-/// Progress of an export, sent by the worker.
-pub enum ExportEvent {
-    Progress {
-        label: String,
-        fraction: f32,
-    },
-    Done {
-        written: usize,
-        failed: usize,
-        location: String,
-    },
-    Failed(String),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DestinationKind {
-    Folder,
-    Zip,
-    ActiveConnection,
 }
 
 enum ExportState {
@@ -989,18 +960,10 @@ impl PhantomTab {
     }
 
     fn pick_destination(&self) -> Option<ExportDestination> {
-        match self.destination {
-            DestinationKind::Folder => rfd::FileDialog::new()
-                .set_title("Export phantom into folder")
-                .pick_folder()
-                .map(ExportDestination::Folder),
-            DestinationKind::Zip => rfd::FileDialog::new()
-                .set_file_name(format!("{}.zip", self.recipe.file_stem()))
-                .add_filter("Zip archive", &["zip"])
-                .save_file()
-                .map(ExportDestination::Zip),
-            DestinationKind::ActiveConnection => Some(ExportDestination::ActiveConnection),
-        }
+        self.destination.pick(
+            "Export phantom",
+            &format!("{}.zip", self.recipe.file_stem()),
+        )
     }
 
     fn start_export(&mut self, destination: ExportDestination) -> PhantomExportRequest {
@@ -1048,6 +1011,8 @@ impl PhantomTab {
                     self.export_state = ExportState::Failed(format!("Export failed: {e}"));
                     finished = true;
                 }
+                // The phantom export sends none.
+                Ok(ExportEvent::Notice(_)) => {}
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     if matches!(self.export_state, ExportState::Running { .. }) {

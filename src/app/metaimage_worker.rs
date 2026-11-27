@@ -23,7 +23,9 @@ use super::tree_actions::patient_info_from_tag;
 use super::types::{PatientTag, TabContent, TabGroup, TabId, TaskResult, ViewerTab, ViewerTabInit};
 use crate::model::StructureSource;
 use crate::model::metaimage::{self, MetaImageHeader, ModalityChoice};
-use crate::ui::metaimage_list::{MetaImageEntry, MetaImageListAction, MetaImageListTab};
+use crate::ui::metaimage_list::{
+    ConvertRequest, MetaImageEntry, MetaImageListAction, MetaImageListTab,
+};
 use crate::ui::mpr_viewer::MprViewer;
 
 /// Dedup-key prefix of a MetaImage MPR tab: `metaimage:<canonical path>`.
@@ -112,30 +114,75 @@ impl DicomBrowserApp {
     /// *File → Open MetaImage Folder…*: a list tab of the folder's files,
     /// or the one already listing it.
     pub(super) fn open_metaimage_folder(&mut self, folder: PathBuf) {
+        self.focus_metaimage_folder(folder);
+    }
+
+    /// The list tab of `folder`, opened if needed and brought forward.
+    /// Returns its index.
+    fn focus_metaimage_folder(&mut self, folder: PathBuf) -> usize {
         let folder = std::fs::canonicalize(&folder).unwrap_or(folder);
         if let Some(idx) = self.instance_tabs.iter().position(
             |t| matches!(&t.content, TabContent::MetaImageList { viewer } if viewer.folder == folder),
         ) {
             self.active_tab = idx;
             self.show_viewer = true;
-            return;
+            return idx;
         }
         let rx = self.spawn_metaimage_listing(folder.clone());
         let label = folder
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| folder.display().to_string());
+        let patient = folder_patient(&folder);
         let (idx, _) = self.push_tab(ViewerTabInit {
             label: format!("MHA {label}"),
             detail: Some(format!("MetaImage files in {}", folder.display())),
             content: TabContent::MetaImageList {
-                viewer: Box::new(MetaImageListTab::new(folder, rx)),
+                viewer: Box::new(MetaImageListTab::new(
+                    folder,
+                    rx,
+                    (patient.id, patient.name),
+                )),
             },
             origin_address: String::new(),
             group: TabGroup::Misc,
         });
         self.active_tab = idx;
         self.show_viewer = true;
+        idx
+    }
+
+    /// *Convert to DICOM…* on a MetaImage viewer tab: the conversion form of
+    /// its folder's list tab, with this file selected.
+    pub(super) fn convert_metaimage_tab(&mut self, tab_id: TabId) {
+        let Some(path) = self.tab_by_id(tab_id).and_then(metaimage_path_of) else {
+            return;
+        };
+        let Some(folder) = path.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        let idx = self.focus_metaimage_folder(folder);
+        if let Some(TabContent::MetaImageList { viewer }) =
+            self.instance_tabs.get_mut(idx).map(|t| &mut t.content)
+        {
+            viewer.prepare_convert(path);
+        }
+    }
+
+    /// Start a conversion. The active connection is resolved now, so the job
+    /// keeps its target even if the user switches browser tabs.
+    fn start_metaimage_conversion(&mut self, request: ConvertRequest) {
+        let connection = self.browser_tabs.get(self.active_browser).and_then(|t| {
+            t.backend
+                .as_ref()
+                .map(|be| (Arc::clone(be), t.address.clone()))
+        });
+        let ctx = self.egui_ctx.clone();
+        let n = request.files.len();
+        std::thread::spawn(move || {
+            super::metaimage_export::run_conversion(request, connection, ctx)
+        });
+        self.status = format!("Converting {n} MetaImage file(s) to DICOM…");
     }
 
     pub(super) fn handle_metaimage_list_action(
@@ -154,6 +201,7 @@ impl DicomBrowserApp {
                     self.status = format!("Opened {opened} of {n} MetaImage files");
                 }
             }
+            MetaImageListAction::Convert(request) => self.start_metaimage_conversion(request),
             MetaImageListAction::Refresh => {
                 let Some(folder) =
                     self.instance_tabs
@@ -378,7 +426,11 @@ pub(super) fn metaimage_path_of(tab: &ViewerTab) -> Option<PathBuf> {
 /// The made-up patient of a file: one per folder. MetaImage carries no
 /// identity, so nothing here comes from the data.
 fn placeholder_patient(path: &Path) -> PatientTag {
-    let folder = path.parent().unwrap_or(path);
+    folder_patient(path.parent().unwrap_or(path))
+}
+
+/// The made-up patient of the files in `folder`.
+fn folder_patient(folder: &Path) -> PatientTag {
     let hash = Sha256::digest(folder.to_string_lossy().as_bytes());
     let name = folder
         .file_name()

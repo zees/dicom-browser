@@ -57,6 +57,8 @@ pub(in crate::app) enum TabAction {
     },
     /// *Add label map…* on the MetaImage MPR tab at this index (plan-79 §6).
     AddMetaImageLabelMap(usize),
+    /// *Convert to DICOM…* on the MetaImage MPR tab at this index (§7.3).
+    ConvertMetaImage(usize),
     StartDelete {
         tab_idx: usize,
         request: crate::ui::delete_tab::ConfirmedDelete,
@@ -723,6 +725,17 @@ fn tab_menu_body(
                 .clicked()
             {
                 actions.push(TabAction::AddMetaImageLabelMap(i));
+                ui.close();
+            }
+            if ui
+                .button("Convert to DICOM…")
+                .on_hover_text(
+                    "Open this folder's MetaImage list with this file selected and \
+                     the conversion form shown.",
+                )
+                .clicked()
+            {
+                actions.push(TabAction::ConvertMetaImage(i));
                 ui.close();
             }
             ui.separator();

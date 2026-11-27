@@ -8,6 +8,7 @@ pub mod create_zip_tab;
 pub mod delete_tab;
 pub mod diff_viewer;
 pub mod dose_ref_viewer;
+pub mod export_job;
 pub mod extract_data_tab;
 pub mod fhir_notifications_view;
 pub mod fhir_resource_view;

@@ -283,7 +283,47 @@ As built (`metaimage::check_same_grid`, `metaimage::label_structures`,
   aligned, see CLAUDE.md), with a warning, as `to_structures` already does.
   Supporting them means resampling, which is §9 O7.
 
-## 7. Phase 3 — convert to DICOM
+## 7. Phase 3 — convert to DICOM — implemented, manual check pending
+
+As built:
+
+- **3a split** (`app/dicom_export.rs`): the element helpers (`put`, `text`,
+  `ds`, `finish`, …), `derive_uid`, and delivery through an `ObjectSet`
+  trait (`len`, `sop_class(n)`, `item(n)` built on demand) with
+  `write_files` / `stage_dir` + `zip_staged` / `store_set` / `deliver`.
+  Store shards are runs of one SOP class cut to the backend's chunk size,
+  which is what `store_set` did by hand before. `phantom_export` re-exports
+  the helpers, so its RT writers and `rtstruct_to_seg` kept their paths.
+  `ExportDestination` / `ExportEvent` moved to `ui/export_job.rs` (with
+  `DestinationKind` and its file dialogs), and `ExportEvent` gained
+  `Notice`. `CtSeries` / `Header` stay phantom-specific: the MetaImage
+  writer does not share them (they carry scanner parameters a conversion
+  must not claim).
+- **3b writer** (`app/metaimage_export.rs`): `ImageSeries` (an `ObjectSet`
+  per file) and `run_conversion` (files one after another, one volume in
+  memory; a zip stages every file and zips once). Pixels from
+  `metaimage::PixelEncoding`: integers within `i16` / `u16` as they are,
+  anything else quantised to `i16` over the data range, with
+  `LossyImageCompression = 01`, a note in `ImageComments`, and a notice in
+  the form. A file that can't be read is skipped with a notice; the others
+  go on.
+- **UI:** *Convert to DICOM…* in the list tab toggles a form (patient
+  ID/name defaulting to the folder's placeholder, *One study per file*,
+  destination). The per-row *Modality* column (formerly *Open as*) picks CT
+  or MR for each file. The MetaImage tab's context menu has *Convert to
+  DICOM…*, which opens its folder's list with that file selected and the
+  form shown. Progress and notices show in the form, not per row.
+- **Not built:** *Include label maps as SEG* (Phase 2 has no list-tab
+  pairing to take the label map from). `seg::build` is phantom-specific;
+  the plan-75 `write_binary_seg` is the generic SEG writer to use when it
+  is added.
+- Dates: study, series and content date are the conversion's; no
+  acquisition date. `PatientPosition` is empty (type 2C, nothing known).
+- Verified by `converted_series_loads_back` (MHA → DICOM → filesystem index
+  → `load_series_volume`: geometry of an oblique file, values exact for
+  `MET_SHORT` CT and `MET_USHORT` MR, within half a step for `MET_FLOAT`)
+  and `conversion_is_deterministic` (same UIDs twice, one study per folder
+  or per file).
 
 ### 7.1 Split out the generic writer from `phantom_export`
 

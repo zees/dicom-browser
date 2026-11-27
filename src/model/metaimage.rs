@@ -911,6 +911,89 @@ pub fn label_structures(
         .collect())
 }
 
+// ---------------------------------------------------------------------------
+// Pixel encoding for DICOM conversion (plan-79 Phase 3)
+// ---------------------------------------------------------------------------
+
+/// How the voxel values go into 16-bit stored pixels:
+/// `value = stored · slope + intercept`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PixelEncoding {
+    /// Pixel Representation 1 (two's complement) or 0.
+    pub signed: bool,
+    pub slope: f64,
+    pub intercept: f64,
+    /// The values did not fit 16-bit integers: they are quantised, to steps
+    /// of `slope`.
+    pub lossy: bool,
+}
+
+impl PixelEncoding {
+    /// The encoding for `voxels`: as they are when every value is an integer
+    /// within `i16` or `u16`, else quantised to `i16` over the data range.
+    /// Non-finite values count as 0.
+    pub fn for_values(voxels: &[f32]) -> Self {
+        let (min, max, integral) = voxels
+            .par_iter()
+            .fold(
+                || (f64::INFINITY, f64::NEG_INFINITY, true),
+                |(lo, hi, int), &v| {
+                    let v = if v.is_finite() { v as f64 } else { 0.0 };
+                    (lo.min(v), hi.max(v), int && v.fract() == 0.0)
+                },
+            )
+            .reduce(
+                || (f64::INFINITY, f64::NEG_INFINITY, true),
+                |a, b| (a.0.min(b.0), a.1.max(b.1), a.2 && b.2),
+            );
+        let (min, max) = if min <= max { (min, max) } else { (0.0, 0.0) };
+        let exact = |signed| Self {
+            signed,
+            slope: 1.0,
+            intercept: 0.0,
+            lossy: false,
+        };
+        if integral && min >= i16::MIN as f64 && max <= i16::MAX as f64 {
+            exact(true)
+        } else if integral && min >= 0.0 && max <= u16::MAX as f64 {
+            exact(false)
+        } else {
+            let slope = if max > min {
+                (max - min) / u16::MAX as f64
+            } else {
+                1.0
+            };
+            Self {
+                signed: true,
+                slope,
+                intercept: min - i16::MIN as f64 * slope,
+                lossy: true,
+            }
+        }
+    }
+
+    /// The stored 16-bit pattern of `v`.
+    pub fn stored(&self, v: f32) -> u16 {
+        let v = if v.is_finite() { v as f64 } else { 0.0 };
+        let s = ((v - self.intercept) / self.slope).round();
+        if self.signed {
+            s.clamp(i16::MIN as f64, i16::MAX as f64) as i16 as u16
+        } else {
+            s.clamp(0.0, u16::MAX as f64) as u16
+        }
+    }
+
+    /// The value stored pattern `s` stands for.
+    pub fn value(&self, s: u16) -> f64 {
+        let s = if self.signed {
+            s as i16 as f64
+        } else {
+            s as f64
+        };
+        s * self.slope + self.intercept
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1540,6 +1623,36 @@ mod tests {
         let s = label_structures(&h, &values, &StructureSource::default()).unwrap();
         assert_eq!(s.len(), 40);
         assert!(s.iter().all(|s| !s.visible));
+    }
+
+    #[test]
+    fn pixel_encoding_is_exact_when_it_can_be() {
+        let e = PixelEncoding::for_values(&[-1024.0, 0.0, 3071.0]);
+        assert_eq!(
+            (e.signed, e.slope, e.intercept, e.lossy),
+            (true, 1.0, 0.0, false)
+        );
+        assert_eq!(e.value(e.stored(-1024.0)), -1024.0);
+        let e = PixelEncoding::for_values(&[0.0, 40000.0]);
+        assert_eq!((e.signed, e.lossy), (false, false));
+        assert_eq!(e.value(e.stored(40000.0)), 40000.0);
+        // Integers out of both ranges, and fractions: quantised over the range.
+        for values in [vec![-1.0, 70000.0], vec![0.0, 0.25, 1.0]] {
+            let e = PixelEncoding::for_values(&values);
+            assert!(e.lossy && e.signed);
+            let (lo, hi) = (values[0] as f64, *values.last().unwrap() as f64);
+            assert!((e.value(e.stored(lo as f32)) - lo).abs() <= e.slope / 2.0);
+            assert!((e.value(e.stored(hi as f32)) - hi).abs() <= e.slope / 2.0);
+            for v in &values {
+                assert!((e.value(e.stored(*v)) - *v as f64).abs() <= e.slope / 2.0 + 1e-9);
+            }
+        }
+        // A constant float volume, and NaN.
+        let e = PixelEncoding::for_values(&[0.5, 0.5]);
+        assert!((e.value(e.stored(0.5)) - 0.5).abs() < 1e-9);
+        let e = PixelEncoding::for_values(&[f32::NAN, 7.0]);
+        assert!(!e.lossy);
+        assert_eq!(e.value(e.stored(f32::NAN)), 0.0);
     }
 
     #[test]

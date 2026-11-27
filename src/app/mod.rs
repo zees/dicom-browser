@@ -22,6 +22,8 @@ mod instance_title;
 mod kos_refs;
 mod kos_worker;
 mod local_files;
+mod dicom_export;
+mod metaimage_export;
 mod metaimage_worker;
 mod navigation;
 mod object_download;
