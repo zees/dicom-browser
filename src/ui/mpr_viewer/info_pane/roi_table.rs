@@ -135,17 +135,9 @@ fn snapshot_rows(viewer: &MprViewer) -> Vec<RowSnapshot> {
             name: roi.name.clone(),
             interpreted_type: roi.interpreted_type.clone(),
             visible: roi.visible,
-            dvh_sel: viewer
-                .structure_dvh_selected
-                .get(i)
-                .copied()
-                .unwrap_or(false),
-            deferred: viewer
-                .structure_deferred_large
-                .get(i)
-                .copied()
-                .unwrap_or(false),
-            volume_mm3: viewer.structure_volume_mm3.get(i).and_then(|v| *v),
+            dvh_sel: viewer.structures.state(i).is_some_and(|s| s.dvh_selected),
+            deferred: viewer.structures.state(i).is_some_and(|s| s.deferred_large),
+            volume_mm3: viewer.structures.state(i).and_then(|s| s.volume_mm3),
             rank: type_rank(&roi.name, &roi.interpreted_type),
             sort_key: sort_key(&roi.name),
         })
@@ -164,17 +156,17 @@ fn apply_row_changes(
     for (i, change) in vis_changes.into_iter().enumerate() {
         if let Some(v) = change {
             viewer.structures[i].visible = v;
-            if let Some(t) = viewer.structure_visibility_touched.get_mut(i) {
-                *t = true;
+            if let Some(state) = viewer.structures.state_mut(i) {
+                state.visibility_touched = true;
             }
             any_vis = true;
         }
     }
     for (i, change) in dvh_changes.into_iter().enumerate() {
         if let Some(v) = change
-            && let Some(sel) = viewer.structure_dvh_selected.get_mut(i)
+            && let Some(state) = viewer.structures.state_mut(i)
         {
-            *sel = v;
+            state.dvh_selected = v;
         }
     }
     if any_vis {
@@ -341,14 +333,8 @@ pub(super) fn render_roi_table_compact(
         return;
     }
 
-    if viewer.structure_dvh_selected.len() != viewer.structures.len() {
-        viewer
-            .structure_dvh_selected
-            .resize(viewer.structures.len(), false);
-    }
-
     let snapshots = snapshot_rows(viewer);
-    let mut groups = group_by_source(&viewer.structures);
+    let mut groups = group_by_source(viewer.structures.items());
     for group in &mut groups {
         sort_for_display(&mut group.indices, &snapshots);
     }
@@ -592,14 +578,8 @@ pub(super) fn render_roi_table(
         return;
     }
 
-    if viewer.structure_dvh_selected.len() != viewer.structures.len() {
-        viewer
-            .structure_dvh_selected
-            .resize(viewer.structures.len(), false);
-    }
-
     let snapshots = snapshot_rows(viewer);
-    let mut groups = group_by_source(&viewer.structures);
+    let mut groups = group_by_source(viewer.structures.items());
     for group in &mut groups {
         sort_for_display(&mut group.indices, &snapshots);
     }
@@ -652,7 +632,7 @@ pub(super) fn render_roi_table(
     show_reference_check(viewer, ui, dirty);
 
     ui.add_space(8.0);
-    if let Some((done, total)) = viewer.structure_build_progress {
+    if let Some((done, total)) = viewer.structures.build_progress {
         if total > 0 {
             let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
             ui.add(

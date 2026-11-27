@@ -5,9 +5,7 @@ use std::sync::{Arc, mpsc};
 use crate::config::{
     ContourCapture, ContourDisplay, DoseInterpolation, ImageInterpolation, OrientationMarker,
 };
-use crate::model::{
-    Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, Structure3D, VolumeGeometry,
-};
+use crate::model::{Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, VolumeGeometry};
 
 mod bev;
 mod body_region;
@@ -31,6 +29,7 @@ mod structure_cache;
 mod structure_masks;
 mod structure_mesh;
 pub mod structure_preview;
+mod structure_set;
 mod three_d;
 mod types;
 mod viewer_bev;
@@ -50,10 +49,7 @@ use info_pane::{ensure_active_info_pane, show_info_content, show_info_sidebar};
 use slice_extraction::{
     BaseOverrideParams, RegMappingParams, RegOverlayParams, extract_slice_image,
 };
-use types::{
-    BevState, HoveredVertex, InfoPaneKind, MaximizedQuadrant, Plane, StructureBuildMsg,
-    StructureMaskCache, ViewportState,
-};
+use types::{BevState, HoveredVertex, InfoPaneKind, MaximizedQuadrant, Plane, ViewportState};
 
 // ---------------------------------------------------------------------------
 // Public types (defined in types.rs, re-exported here)
@@ -95,10 +91,9 @@ pub const ISODOSE_ALPHA_RANGE: std::ops::RangeInclusive<f32> = 0.05..=1.0;
 /// world moves under it.
 ///
 /// # Extension points
-/// [`overlays`] and [`structures`] are intentionally public `Vec`s.  When
-/// dose-wash overlays or RT contour structures become available they can be
-/// pushed into these collections without changing the viewer's core
-/// architecture.
+/// Dose-wash overlays go into the public [`Self::overlays`]. RT structures are
+/// replaced as a whole through [`Self::set_structures`], which keeps their
+/// per-structure state in step (see `structure_set`).
 pub struct MprViewer {
     // ── Raw frames, kept for W/L re-application and streaming build ─────────
     frames: Vec<RawFrame>,
@@ -177,36 +172,9 @@ pub struct MprViewer {
     // ── Future extension points ──────────────────────────────────────────────
     /// Dose-wash / PET / secondary-volume overlays.
     pub overlays: Vec<OverlayLayer>,
-    /// RT structure contours (not yet rendered).
-    ///
-    /// INVARIANT: `structures[i]` is identity — every side-array below
-    /// (`structure_visibility_touched`, `structure_deferred_large`,
-    /// `structure_volume_mm3`, `structure_auto_activate_pending`,
-    /// `structure_dvh_selected`, plus the DVH and conformity caches and the
-    /// structure mask cache) is keyed by the same index `i` and must be resized/reordered
-    /// in lockstep with `structures`. The lockstep-construction logic lives
-    /// in `viewer_structures.rs::set_structures`; `structure_masks.rs::
-    /// ensure_structure_masks` is a second site that resizes these same
-    /// vecs (after auto-deferral) and must be kept in sync with it. Never
-    /// reorder, renumber, or filter `structures` without updating both.
-    pub structures: Vec<Structure3D>,
-    structure_masks: Option<StructureMaskCache>,
-    structure_masks_dirty: bool,
-    structure_masks_pending: Option<mpsc::Receiver<StructureBuildMsg>>,
-    structure_build_progress: Option<(usize, usize)>,
-    structure_build_generation: u64,
-    structure_visibility_touched: Vec<bool>,
-    structure_deferred_large: Vec<bool>,
-    structure_volume_mm3: Vec<Option<f32>>,
-    structure_auto_activate_pending: Vec<bool>,
-    /// Per-structure "include in DVH" flag, independent of MPR visibility so
-    /// the DVH pane can show a curated subset (e.g. targets + OARs) without
-    /// also forcing them all to be drawn over the slice images.
-    pub structure_dvh_selected: Vec<bool>,
-    /// `false` until the first `ensure_structure_masks` pass populates
-    /// `structure_dvh_selected` by mirroring the post-deferral visibility.
-    /// Subsequent passes leave the user's choices alone.
-    structure_dvh_selection_initialized: bool,
+    /// RT structures, their per-structure state and mesh cache. Index `i`
+    /// is identity: see [`structure_set`].
+    structures: structure_set::StructureSet,
     /// DVH and conformity caches, keyed by structure index, and the DVH
     /// plot's display toggles.
     dvh: dvh::DvhState,
@@ -384,18 +352,7 @@ impl MprViewer {
             placeholder_tex: None,
             zoom: 1.0,
             overlays: Vec::new(),
-            structures: Vec::new(),
-            structure_masks: None,
-            structure_masks_dirty: true,
-            structure_masks_pending: None,
-            structure_build_progress: None,
-            structure_build_generation: 0,
-            structure_visibility_touched: Vec::new(),
-            structure_deferred_large: Vec::new(),
-            structure_volume_mm3: Vec::new(),
-            structure_auto_activate_pending: Vec::new(),
-            structure_dvh_selected: Vec::new(),
-            structure_dvh_selection_initialized: false,
+            structures: structure_set::StructureSet::new(),
             dvh: dvh::DvhState::default(),
             markers: Vec::new(),
             geometry_items: Vec::new(),

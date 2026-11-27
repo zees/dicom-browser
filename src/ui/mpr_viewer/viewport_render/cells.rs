@@ -97,8 +97,8 @@ pub(super) fn draw_structure_hover_overlay(
         .map(|spec| move |p: [f32; 3]| super::super::deface::display_masks(spec, p));
     draw_structure_overlays(
         painter,
-        &viewer.structures,
-        viewer.structure_masks.as_ref(),
+        viewer.structures.items(),
+        viewer.structures.masks.as_ref(),
         plane,
         viewer.cursor,
         vol_dims.unwrap_or((0, 0, 0)),
@@ -117,7 +117,7 @@ pub(super) fn draw_structure_hover_overlay(
         viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]),
         viewer.hovered_structure,
         viewer.hovered_vertex,
-        &viewer.structure_volume_mm3,
+        viewer.structures.states(),
         clip.as_ref().map(|f| f as &dyn Fn([f32; 3]) -> bool),
         viewer.reference_check.as_ref(),
         viewer.brto_flag_unreferenced,

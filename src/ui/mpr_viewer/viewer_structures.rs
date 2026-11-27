@@ -10,15 +10,10 @@ use super::{
 };
 
 impl MprViewer {
-    /// INVARIANT: builds the `structures[i]`-is-identity side-arrays
-    /// (`structure_visibility_touched`, `structure_deferred_large`,
-    /// `structure_volume_mm3`, `structure_auto_activate_pending`,
-    /// `structure_dvh_selected`) in lockstep with `structures` itself — see
-    /// the field-level comment on `MprViewer::structures` in `mod.rs`.
-    /// `structure_masks.rs::ensure_structure_masks` is a second site that
-    /// resizes these same vecs (after auto-deferral) and must stay in sync.
+    /// Replace the structures. Per-structure state starts fresh (see
+    /// `structure_set`), and the mesh and DVH caches are invalidated.
     pub fn set_structures(&mut self, structures: Vec<Structure3D>) {
-        self.structures = structures;
+        self.structures.replace(structures);
         for (i, s) in self.structures.iter().enumerate() {
             let (z_min, z_max) = structure_z_range_mm(s).unwrap_or((0.0, 0.0));
             match &s.geometry {
@@ -39,15 +34,9 @@ impl MprViewer {
                 ),
             }
         }
-        self.structure_visibility_touched = vec![false; self.structures.len()];
-        self.structure_deferred_large = vec![false; self.structures.len()];
-        self.structure_volume_mm3 = vec![None; self.structures.len()];
-        self.structure_auto_activate_pending = vec![false; self.structures.len()];
-        // DVH selection: start empty, will be filled from the post-deferral
-        // visibility on the first `ensure_structure_masks` call (which needs
-        // the CT spacing to decide which structures are auto-deferred).
-        self.structure_dvh_selected = vec![false; self.structures.len()];
-        self.structure_dvh_selection_initialized = false;
+        // The DVH selection starts empty; the first `ensure_structure_masks`
+        // call fills it from the post-deferral visibility (it needs the CT
+        // spacing to decide which structures are auto-deferred).
         self.invalidate_structure_cache();
     }
 
@@ -205,7 +194,7 @@ impl MprViewer {
         let Some(overlay) = self.overlays.get(dose_idx) else {
             return false;
         };
-        let Some(cache) = self.structure_masks.as_ref() else {
+        let Some(cache) = self.structures.masks.as_ref() else {
             return false;
         };
         let dose_volume = Arc::clone(&overlay.volume);
@@ -217,12 +206,7 @@ impl MprViewer {
 
         let mut computed_one = false;
         for si in 0..n {
-            if !self
-                .structure_dvh_selected
-                .get(si)
-                .copied()
-                .unwrap_or(false)
-            {
+            if !self.structures.state(si).is_some_and(|s| s.dvh_selected) {
                 continue;
             }
             if self.dvh.cache[si].is_some() {
@@ -314,7 +298,7 @@ impl MprViewer {
             self.dvh.conformity.resize_with(n, || None);
         }
         let (Some(overlay), Some(cache)) =
-            (self.overlays.get(dose_idx), self.structure_masks.as_ref())
+            (self.overlays.get(dose_idx), self.structures.masks.as_ref())
         else {
             return false;
         };
@@ -322,10 +306,7 @@ impl MprViewer {
 
         let targets = self.prescription_targets();
         let pending = targets.iter().find(|(si, _)| {
-            self.structure_dvh_selected
-                .get(*si)
-                .copied()
-                .unwrap_or(false)
+            self.structures.state(*si).is_some_and(|s| s.dvh_selected)
                 && self.dvh.conformity[*si].is_none()
                 && mesh(*si).is_some()
         });
@@ -391,7 +372,7 @@ impl MprViewer {
         };
         let key = ReferenceCheckKey {
             volume: std::sync::Arc::as_ptr(volume) as usize,
-            structure_generation: self.structure_build_generation,
+            structure_generation: self.structures.build_generation,
             structures: self.structures.len(),
             sop_uids: self.slice_sop_uids.len(),
         };
@@ -403,7 +384,7 @@ impl MprViewer {
         let offsets = volume.slot_ipp_offsets_mm.as_deref();
         let geom = &volume.geometry;
         let per_roi = check_structures(
-            &self.structures,
+            self.structures.items(),
             &self.slice_sop_uids,
             |z| {
                 offsets

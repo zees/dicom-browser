@@ -1,8 +1,7 @@
 # Plan 77 — Maintainability: dispatchers, instance references, DICOM reading, viewer state
 
-Status: **phases 0–5 done**; phase 6 in progress (`Display3dOptions`,
-`RegistrationState`, `BaseImageState`, `DvhState` landed; `StructureSet`
-open); 7 open.
+Status: **phases 0–5 done**; phase 6 implemented (all five sub-states landed;
+manual check pending, field target not reached — see §7); 7 open.
 
 ## Goal
 
@@ -207,9 +206,9 @@ the same frame.
 
 ### Phase 6 — `MprViewer` sub-states (L) — F7
 
-**In progress**: round-trip test, `Display3dOptions` (manual check passed),
-`RegistrationState`, `BaseImageState` and `DvhState` landed; `StructureSet`
-open. Consumer read-through and open point 3 in §7.
+**Implemented**: round-trip test and all five sub-states landed;
+`Display3dOptions` manually checked, the rest pending (§5). Consumer
+read-through, open point 3 and the field count in §7.
 
 The highest-value and highest-risk phase. One sub-state per PR, in this order
 (least entangled first):
@@ -356,7 +355,7 @@ Updated as phases land.
 | `fn prim_str` definitions | 17 (18 by phase 4) | 1 — reached in phase 4 |
 | Local `TAG_*` constants | 820 (904 by phase 4) | < 60 — 14 after phase 4 |
 | `ui → app` references | 13 | 0 — 8 after phase 4, all allow-listed (`TabId`, `TempDirGuard`, `deface_coverage`) |
-| `MprViewer` fields | 112 | < 50 — 105 after `Display3dOptions`, 86 after `RegistrationState`, 80 after `BaseImageState`, 76 after `DvhState` |
+| `MprViewer` fields | 112 | < 50 — 105 after `Display3dOptions`, 86 after `RegistrationState`, 80 after `BaseImageState`, 76 after `DvhState`, 65 after `StructureSet` |
 | Raw `thread::spawn` in `src/app` | ~110 | < 25 |
 
 ### Phase notes
@@ -585,6 +584,42 @@ Updated as phases land.
   `cache`, `conformity`, `dirty`, `sort_alphabetical`, `dose_axis_gy`.
   Consumers: `viewer_structures.rs`, `structure_masks.rs`, `dvh_pane.rs`,
   `info_pane/mod.rs`, `workspace_state.rs`.
+- **Phase 6, `StructureSet`.** In the new `mpr_viewer/structure_set.rs`, as
+  the private `MprViewer::structures` (it was `pub`; nothing outside read
+  it). Holds the structures, a parallel `Vec<StructureState>` (the five side
+  arrays as fields), `dvh_selection_initialized`, and the mask cache with its
+  build bookkeeping (`masks`, `masks_dirty`, `masks_pending`,
+  `build_progress`, `build_generation`), per open point 3.
+  - API: `replace` is the only length change — no `push` / `extend` /
+    `clear` as the plan sketched, because nothing needs them (every load
+    replaces). Reads: `items()` (`&[Structure3D]`, for the painters and
+    `check_structures`), `states()`, `len`, `iter`, `get`, `state`, `Index`.
+    Writes: `get_mut`, `state_mut`, `IndexMut`, `entries_mut` (structure and
+    state zipped). No `&mut` slice, so `sort` / `swap` are unreachable.
+  - The defensive resizes are gone (the type makes them unreachable):
+    the five length resets in `ensure_structure_masks`, the two
+    `_dvh_selected` resizes in `roi_table.rs`, and the `RoiReady` grow of
+    `_volume_mm3`. Every other read keeps its default (`state(i)` →
+    `is_some_and`), so an out-of-range index still reads as before.
+  - `poll_structure_cache_build` takes the receiver out of the set while
+    draining (the handlers need the set mutably) and puts it back unless the
+    build completed — where it used to be dropped anyway. The `RoiReady`
+    handling moved into `on_structure_mesh_ready`, otherwise unchanged.
+  - `overlay_draw.rs` takes `&[StructureState]` instead of the
+    `&[Option<f32>]` volume slice.
+  - CLAUDE.md § Invariants now names `StructureSet` and says what keeps the
+    invariant: no `push` / `retain` / `sort`, new per-structure values go
+    into `StructureState`.
+- **Phase 6, field count.** 112 → 65, short of the < 50 target. What is left
+  is mostly cohesive already-small groups that no phase listed: volume build
+  (`frames`, `frame_order`, `frame_sop_uids`, `pending`, `build_progress`,
+  `building`, `has_gray_frames`, `placeholder_tex`), contour display
+  settings (`contour_display`, `show_contour_vertices`, `contour_capture`,
+  `contour_capture_mm`), geometry tools (`geometry_items`,
+  `active_geometry_tool`, `geometry_drag`), loaded-instance references,
+  the RT dose selection and caches, hover state. Grouping those reaches the
+  target, but none of them has an invariant or a known bug; whether it is
+  worth the churn is a decision, not part of this phase as planned.
 
 ## 8. Not planned: workspace crates
 

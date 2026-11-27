@@ -962,7 +962,7 @@ pub(super) fn collect_structure_uploads(
 ) -> Vec<(std::sync::Arc<three_d::SurfaceMesh>, egui::Color32)> {
     use std::sync::Arc;
 
-    let Some(cache) = viewer.structure_masks.as_ref() else {
+    let Some(cache) = viewer.structures.masks.as_ref() else {
         return Vec::new();
     };
     // RT contour vertices are stored RELATIVE to the CT origin (the rtstruct

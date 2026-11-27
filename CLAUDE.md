@@ -46,12 +46,15 @@ the UI thread on network/disk.
 
 ## Invariants (bugs live here)
 
-- **Structure index `i` is identity.** `MprViewer.structures[i]` is keyed by position
-  into parallel side-arrays (`structure_dvh_selected`, `structure_volume_mm3`,
-  `structure_deferred_large`, `structure_visibility_touched`, DVH cache, structure
-  mask cache). Never reorder, renumber, or filter `structures` without updating every
-  consumer; UI-level grouping/sorting must be display-only and keep addressing by the
-  stored index.
+- **Structure index `i` is identity.** `MprViewer.structures` is a `StructureSet`
+  (`ui/mpr_viewer/structure_set.rs`): structure `i`, its `StructureState`
+  (DVH selection, volume, deferral, visibility-touched) and its mask-cache mesh
+  share the index, as do the DVH/conformity caches (`DvhState`, grown lazily,
+  cleared on every replace). The type keeps them in step: `replace` is the only way
+  to change the list, and no `&mut` slice is handed out, so nothing can sort or
+  filter it. Keep it that way — no `push`/`retain`/`sort` on `StructureSet`, and a
+  new per-structure value goes into `StructureState`, not a side `Vec`. UI-level
+  grouping/sorting must be display-only and keep addressing by the stored index.
 - **MLC layer index `l` is identity.** `beam.mlc.layers[l]` is keyed by position
   to `cp.mlc_leaf_positions_mm[l]`, to `MlcStrip::pair[l]` and to every per-layer
   side-array (visibility toggles, `moving_leaves_per_layer`, the fluence layout).

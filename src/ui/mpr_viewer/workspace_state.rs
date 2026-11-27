@@ -78,12 +78,11 @@ impl MprViewer {
                 name: s.name.clone(),
                 visible: s.visible,
                 color: s.color.to_array(),
-                dvh_selected: self.structure_dvh_selected.get(i).copied().unwrap_or(false),
+                dvh_selected: self.structures.state(i).is_some_and(|s| s.dvh_selected),
                 visibility_touched: self
-                    .structure_visibility_touched
-                    .get(i)
-                    .copied()
-                    .unwrap_or(false),
+                    .structures
+                    .state(i)
+                    .is_some_and(|s| s.visibility_touched),
             })
             .collect();
 
@@ -309,7 +308,7 @@ impl MprViewer {
 
         // Per-structure settings, matched by stable identity.
         if !st.structures.is_empty() && !self.structures.is_empty() {
-            for (i, s) in self.structures.iter_mut().enumerate() {
+            for (s, state) in self.structures.entries_mut() {
                 if let Some(setting) = st
                     .structures
                     .iter()
@@ -318,18 +317,14 @@ impl MprViewer {
                     s.visible = setting.visible;
                     let [r, g, b, a] = setting.color;
                     s.color = Color32::from_rgba_premultiplied(r, g, b, a);
-                    if let Some(slot) = self.structure_dvh_selected.get_mut(i) {
-                        *slot = setting.dvh_selected;
-                    }
-                    if let Some(slot) = self.structure_visibility_touched.get_mut(i) {
-                        *slot = setting.visibility_touched;
-                    }
+                    state.dvh_selected = setting.dvh_selected;
+                    state.visibility_touched = setting.visibility_touched;
                 }
             }
             // Honor the restored DVH selection instead of re-mirroring visibility,
             // and rebuild masks/DVH so the restored visibility/colors show.
-            self.structure_dvh_selection_initialized = true;
-            self.structure_masks_dirty = true;
+            self.structures.dvh_selection_initialized = true;
+            self.structures.masks_dirty = true;
             self.dvh.dirty = true;
         }
 
@@ -542,8 +537,11 @@ mod tests {
 
         v.structures[0].visible = true;
         v.structures[1].color = Color32::from_rgb(200, 100, 50);
-        v.structure_dvh_selected = vec![false, true];
-        v.structure_visibility_touched = vec![true, false];
+        for (i, (dvh, touched)) in [(false, true), (true, false)].into_iter().enumerate() {
+            let state = v.structures.state_mut(i).expect("two structures");
+            state.dvh_selected = dvh;
+            state.visibility_touched = touched;
+        }
 
         v.markers.push(super::super::types::PointMarker {
             x_mm: 1.0,

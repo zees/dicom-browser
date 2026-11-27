@@ -39,12 +39,7 @@ pub(super) fn render_dvh(
     // selection set in the ROI table.
     let entries: Vec<(usize, &dvh::Dvh)> = (0..viewer.structures.len())
         .filter_map(|si| {
-            if !viewer
-                .structure_dvh_selected
-                .get(si)
-                .copied()
-                .unwrap_or(false)
-            {
+            if !viewer.structures.state(si).is_some_and(|s| s.dvh_selected) {
                 return None;
             }
             viewer
@@ -56,7 +51,7 @@ pub(super) fn render_dvh(
         })
         .collect();
 
-    let any_selected = viewer.structure_dvh_selected.iter().any(|s| *s);
+    let any_selected = viewer.structures.states().iter().any(|s| s.dvh_selected);
     if entries.is_empty() {
         let msg = if any_selected {
             "Computing DVH curves…"

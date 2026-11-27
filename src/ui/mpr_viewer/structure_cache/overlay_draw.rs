@@ -6,6 +6,7 @@ use crate::model::{Cursor3D, Structure3D, VolumeGeometry};
 use super::super::geometry::{dot3, scale3};
 use super::super::reference_check::{ContourPlacement, ReferenceCheck};
 use super::super::structure_mesh::intersect_mesh_with_oblique_plane;
+use super::super::structure_set::StructureState;
 use super::super::types::{ContourViewSettings, HoveredVertex, Plane, StructureMaskCache};
 use super::basis::{PlaneBasis, map_plane_mm_to_screen, project_uv};
 use super::depth_shade::{depth_scale_mm, ghost_stroke, ghost_subdivisions, view_depth_sign};
@@ -85,7 +86,7 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
     ct_origin: [f32; 3],
     prev_hovered: Option<usize>,
     prev_hovered_vertex: Option<HoveredVertex>,
-    structure_volume_mm3: &[Option<f32>],
+    structure_states: &[StructureState],
     // Display-mm predicate of the defacing preview (plan-57 §5.3): segments
     // whose midpoint it removes are not drawn. Display only.
     deface_clip: Option<&dyn Fn([f32; 3]) -> bool>,
@@ -354,7 +355,7 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
                 v_flip,
                 phys_h,
                 ct_origin,
-                structure_volume_mm3,
+                structure_states,
                 prev_hovered_vertex,
                 settings.capture,
                 settings.capture_mm,
@@ -370,7 +371,7 @@ pub(in crate::ui::mpr_viewer) fn draw_structure_overlays(
         && let (Some(idx), Some(hp)) = (detected, hover_pos)
         && let Some(structure) = structures.get(idx)
     {
-        let volume_mm3 = structure_volume_mm3.get(idx).copied().flatten();
+        let volume_mm3 = structure_states.get(idx).and_then(|s| s.volume_mm3);
         draw_roi_hover_tooltip(painter, hp, &structure.name, structure.color, volume_mm3);
     }
 
@@ -575,7 +576,7 @@ fn draw_raw_vertex_dots_and_tooltip(
     v_flip: bool,
     phys_h: f32,
     ct_origin: [f32; 3],
-    structure_volume_mm3: &[Option<f32>],
+    structure_states: &[StructureState],
     prev_hovered_vertex: Option<HoveredVertex>,
     capture: ContourCapture,
     capture_mm: f32,
@@ -704,7 +705,7 @@ fn draw_raw_vertex_dots_and_tooltip(
         vertex[1] + ct_origin[1],
         vertex[2] + ct_origin[2],
     ];
-    let volume_mm3 = structure_volume_mm3.get(si).copied().flatten();
+    let volume_mm3 = structure_states.get(si).and_then(|s| s.volume_mm3);
     draw_vertex_with_roi_tooltip(
         painter,
         hp,
