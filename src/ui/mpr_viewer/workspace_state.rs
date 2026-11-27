@@ -143,14 +143,14 @@ impl MprViewer {
             show_contour_vertices: self.show_contour_vertices,
             contour_capture: self.contour_capture,
             contour_capture_mm: self.contour_capture_mm,
-            iso_smoothing: self.iso_smoothing,
-            show_bone_surface: self.show_bone_surface,
-            mr_bone_surface: self.mr_bone_surface,
-            show_skin_surface: self.show_skin_surface,
-            show_treatment_beams: self.show_treatment_beams,
-            show_setup_beams: self.show_setup_beams,
-            show_isodose_surfaces: self.show_isodose_surfaces,
-            isodose_alpha: self.isodose_alpha,
+            iso_smoothing: self.display_3d.iso_smoothing,
+            show_bone_surface: self.display_3d.show_bone_surface,
+            mr_bone_surface: self.display_3d.mr_bone_surface,
+            show_skin_surface: self.display_3d.show_skin_surface,
+            show_treatment_beams: self.display_3d.show_treatment_beams,
+            show_setup_beams: self.display_3d.show_setup_beams,
+            show_isodose_surfaces: self.display_3d.show_isodose_surfaces,
+            isodose_alpha: self.display_3d.isodose_alpha,
             dvh_sort_alphabetical: self.dvh_sort_alphabetical,
             dvh_dose_axis_gy: self.dvh_dose_axis_gy,
             selected_base_label,
@@ -211,16 +211,16 @@ impl MprViewer {
         self.show_contour_vertices = st.show_contour_vertices;
         self.contour_capture = st.contour_capture;
         self.contour_capture_mm = st.contour_capture_mm;
-        self.iso_smoothing = st.iso_smoothing;
-        self.show_bone_surface = st.show_bone_surface;
-        self.mr_bone_surface = st.mr_bone_surface;
-        self.show_skin_surface = st.show_skin_surface;
-        self.show_treatment_beams = st.show_treatment_beams;
-        self.show_setup_beams = st.show_setup_beams;
-        self.show_isodose_surfaces = st.show_isodose_surfaces;
+        self.display_3d.iso_smoothing = st.iso_smoothing;
+        self.display_3d.show_bone_surface = st.show_bone_surface;
+        self.display_3d.mr_bone_surface = st.mr_bone_surface;
+        self.display_3d.show_skin_surface = st.show_skin_surface;
+        self.display_3d.show_treatment_beams = st.show_treatment_beams;
+        self.display_3d.show_setup_beams = st.show_setup_beams;
+        self.display_3d.show_isodose_surfaces = st.show_isodose_surfaces;
         // Clamp rather than trust the file: a hand-edited 0 would restore
         // shells that are switched on but invisible.
-        self.isodose_alpha = st.isodose_alpha.clamp(
+        self.display_3d.isodose_alpha = st.isodose_alpha.clamp(
             *super::ISODOSE_ALPHA_RANGE.start(),
             *super::ISODOSE_ALPHA_RANGE.end(),
         );
@@ -398,12 +398,11 @@ impl MprViewer {
 mod tests {
     use super::*;
     use crate::config::{
-        ContourCapture, ContourDisplay, DoseInterpolation, ImageInterpolation,
-        IsoSurfaceSmoothing, OrientationMarker,
+        ContourCapture, ContourDisplay, DoseInterpolation, ImageInterpolation, IsoSurfaceSmoothing,
+        OrientationMarker,
     };
     use crate::model::{
-        ContourGeometry, ImageVolume, RegMapping, Structure3D, StructureGeometry,
-        StructureSource,
+        ContourGeometry, ImageVolume, RegMapping, Structure3D, StructureGeometry, StructureSource,
     };
     use crate::ui::mpr_viewer::types::PatientInfo;
     use ndarray::Array3;
@@ -473,9 +472,7 @@ mod tests {
         v.show_contour_vertices = s.show_contour_vertices;
         v.contour_capture = s.contour_capture;
         v.contour_capture_mm = s.contour_capture_mm;
-        v.iso_smoothing = s.iso_smoothing;
-        v.show_bone_surface = s.show_bone_surface;
-        v.mr_bone_surface = s.mr_bone_surface;
+        v.display_3d = super::super::three_d::Display3dOptions::from_settings(&s);
         v
     }
 
@@ -502,14 +499,14 @@ mod tests {
         v.show_contour_vertices = true;
         v.contour_capture = ContourCapture::Custom;
         v.contour_capture_mm = 1.75;
-        v.iso_smoothing = IsoSurfaceSmoothing::Smooth;
-        v.show_bone_surface = false;
-        v.mr_bone_surface = true;
-        v.show_skin_surface = false;
-        v.show_treatment_beams = false;
-        v.show_setup_beams = true;
-        v.show_isodose_surfaces = true;
-        v.isodose_alpha = 0.6;
+        v.display_3d.iso_smoothing = IsoSurfaceSmoothing::Smooth;
+        v.display_3d.show_bone_surface = false;
+        v.display_3d.mr_bone_surface = true;
+        v.display_3d.show_skin_surface = false;
+        v.display_3d.show_treatment_beams = false;
+        v.display_3d.show_setup_beams = true;
+        v.display_3d.show_isodose_surfaces = true;
+        v.display_3d.isodose_alpha = 0.6;
         v.dvh_sort_alphabetical = true;
         v.dvh_dose_axis_gy = true;
 

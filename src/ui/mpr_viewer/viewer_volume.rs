@@ -51,10 +51,10 @@ impl MprViewer {
     /// Update the 3D pane's iso-surface smoothing strength. Forces a fresh
     /// skin/bone build on next paint.
     pub fn set_iso_smoothing(&mut self, mode: IsoSurfaceSmoothing) {
-        if self.iso_smoothing == mode {
+        if self.display_3d.iso_smoothing == mode {
             return;
         }
-        self.iso_smoothing = mode;
+        self.display_3d.iso_smoothing = mode;
         self.three_d_state.invalidate();
     }
 
@@ -64,7 +64,7 @@ impl MprViewer {
     /// upload payload), which bumps the GPU cache generation so the next
     /// paint reflects the new visibility.
     pub fn set_show_bone_surface(&mut self, on: bool) {
-        self.show_bone_surface = on;
+        self.display_3d.show_bone_surface = on;
     }
 
     /// Toggle the experimental MR bone estimate. Unlike
@@ -72,10 +72,10 @@ impl MprViewer {
     /// the iso build: the skull mesh is not extracted at all while the setting
     /// is off, so there is nothing cached to reveal.
     pub fn set_mr_bone_surface(&mut self, on: bool) {
-        if self.mr_bone_surface == on {
+        if self.display_3d.mr_bone_surface == on {
             return;
         }
-        self.mr_bone_surface = on;
+        self.display_3d.mr_bone_surface = on;
         self.three_d_state.invalidate();
     }
 

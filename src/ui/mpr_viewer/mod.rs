@@ -3,8 +3,7 @@ use egui::{Color32, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions
 use std::sync::{Arc, mpsc};
 
 use crate::config::{
-    ContourCapture, ContourDisplay, DoseInterpolation, ImageInterpolation, IsoSurfaceSmoothing,
-    OrientationMarker,
+    ContourCapture, ContourDisplay, DoseInterpolation, ImageInterpolation, OrientationMarker,
 };
 use crate::model::{
     Cursor3D, ImageVolume, OverlayLayer, RawFrame, RtPlan, Structure3D, VolumeGeometry,
@@ -395,45 +394,9 @@ pub struct MprViewer {
     pub contour_capture: ContourCapture,
     pub contour_capture_mm: f32,
 
-    /// How heavily the 3D-pane iso-surfaces are smoothed: a pre-blur of the
-    /// image volume on the CT/Otsu paths, of the body's distance field on the
-    /// MR path. Controlled via File→Settings; a change forces a fresh
-    /// iso-surface build.
-    pub iso_smoothing: IsoSurfaceSmoothing,
-
-    /// Whether the bone iso-surface is drawn in the 3D pane — the calibrated
-    /// one on CT, or the MR estimate where [`Self::mr_bone_surface`] built one.
-    /// Controlled via File→Settings; the toggle takes effect immediately
-    /// (no rebuild required — the bone mesh stays cached on the GPU and is
-    /// simply skipped during the paint callback while this is `false`).
-    pub show_bone_surface: bool,
-
-    /// Whether the 3D pane attempts the experimental bone estimate on MR
-    /// volumes. Controlled via File→Settings. Unlike `show_bone_surface` this
-    /// is not a display flag: the mesh does not exist until it is on, so a
-    /// change forces a fresh iso-surface build.
-    pub mr_bone_surface: bool,
-
-    /// Whether the skin (outer body) iso-surface is drawn in the 3D pane.
-    /// Like `show_bone_surface`, the toggle takes effect immediately — the
-    /// skin mesh stays cached on the GPU and is simply skipped during the
-    /// paint callback while this is `false`. Defaults to `true`.
-    pub show_skin_surface: bool,
-
-    /// Whether treatment beam overlays are drawn in the 3D pane.
-    pub show_treatment_beams: bool,
-    /// Whether setup beam overlays are drawn in the 3D pane.
-    pub show_setup_beams: bool,
-
-    /// Whether translucent isodose shells are drawn in the 3D pane. One shell
-    /// per dose-wash colour stop, so the 3D levels and the 2D wash always
-    /// agree. The meshes are built only while this is on — see
-    /// `three_d::spawn_isodose_build`.
-    pub show_isodose_surfaces: bool,
-    /// Opacity of those shells in `[0.05, 1.0]`, edited from the checkbox's
-    /// hover tooltip. Applied per frame through the 3D camera uniform, so
-    /// dragging it never rebuilds or re-uploads a mesh.
-    pub isodose_alpha: f32,
+    /// What the 3D pane draws (surfaces, beams, isodose shells) and how its
+    /// iso-surfaces are built.
+    display_3d: three_d::Display3dOptions,
 
     /// Index into `structures` of the contour currently under the cursor in
     /// any of the three MPR viewports. Drives cross-viewport highlight, the
@@ -581,14 +544,9 @@ impl MprViewer {
                 .show_contour_vertices,
             contour_capture: crate::config::AppSettings::load_or_default().contour_capture,
             contour_capture_mm: crate::config::AppSettings::load_or_default().contour_capture_mm,
-            iso_smoothing: crate::config::AppSettings::load_or_default().iso_smoothing,
-            show_bone_surface: crate::config::AppSettings::load_or_default().show_bone_surface,
-            mr_bone_surface: crate::config::AppSettings::load_or_default().mr_bone_surface,
-            show_skin_surface: true,
-            show_treatment_beams: true,
-            show_setup_beams: false,
-            show_isodose_surfaces: false,
-            isodose_alpha: DEFAULT_ISODOSE_ALPHA,
+            display_3d: three_d::Display3dOptions::from_settings(
+                &crate::config::AppSettings::load_or_default(),
+            ),
             hovered_structure: None,
             hovered_vertex: None,
             maximized_quadrant: None,

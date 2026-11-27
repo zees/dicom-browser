@@ -1,6 +1,7 @@
 # Plan 77 — Maintainability: dispatchers, instance references, DICOM reading, viewer state
 
-Status: **phases 0–4 done**, phase 5 implemented (manual check pending); 6–7 open.
+Status: **phases 0–4 done**, phase 5 implemented (manual check pending); phase 6
+in progress (`Display3dOptions` landed); 7 open.
 
 ## Goal
 
@@ -205,6 +206,8 @@ the same frame.
 
 ### Phase 6 — `MprViewer` sub-states (L) — F7
 
+**In progress**: round-trip test and `Display3dOptions` landed. Notes in §7.
+
 The highest-value and highest-risk phase. One sub-state per PR, in this order
 (least entangled first):
 
@@ -346,7 +349,7 @@ Updated as phases land.
 | `fn prim_str` definitions | 17 (18 by phase 4) | 1 — reached in phase 4 |
 | Local `TAG_*` constants | 820 (904 by phase 4) | < 60 — 14 after phase 4 |
 | `ui → app` references | 13 | 0 — 8 after phase 4, all allow-listed (`TabId`, `TempDirGuard`, `deface_coverage`) |
-| `MprViewer` fields | 112 | < 50 |
+| `MprViewer` fields | 112 | < 50 — 105 after `Display3dOptions` |
 | Raw `thread::spawn` in `src/app` | ~110 | < 25 |
 
 ### Phase notes
@@ -508,6 +511,22 @@ Updated as phases land.
   one, and plan-78's *Select with references* had added one. The
   `loading_patients` guard on starting a search was kept; its reason is now that the scope's subtree may still be incomplete,
   not that the scope is positional.
+
+- **Phase 6, round trip.** `workspace_state.rs` tests capture → JSON →
+  restore for every `MprState` field except the alternate-base selection and
+  the dose subset (they need loaded base sets / a multi-dose bundle), in both
+  orders: restore after the REG has loaded, and before it lands (the
+  `pending_reg_*` path). A third test checks that the edited viewer differs
+  from a fresh one in every covered field, so the round trip is not vacuous;
+  the fresh viewers are seeded from `AppSettings::default()`, not the
+  machine's settings file. Checked by deleting one restore line: both round
+  trips fail and name the field.
+- **Phase 6, `Display3dOptions`.** In `three_d/mod.rs`, held as the private
+  `MprViewer::display_3d`; `from_settings` seeds it (one settings read in
+  place of three). The eight fields were `pub` but nothing outside
+  `mpr_viewer` read them: the app goes through the `set_*` methods, which
+  stay. Consumers: `three_d_pane.rs`, `viewer_volume.rs` (setters),
+  `workspace_state.rs`.
 
 ## 8. Not planned: workspace crates
 
