@@ -448,7 +448,6 @@ fn arc_parts(dashes: &[(f32, f32)], sad: f32) -> Vec<BodyPart> {
 // ---------------------------------------------------------------------------
 
 /// The whole room at one control point.
-#[allow(clippy::too_many_arguments)]
 fn build_scene(
     gantry_deg: f32,
     table_deg: f32,

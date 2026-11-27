@@ -1,4 +1,4 @@
-use crate::app::spawn::spawn_task;
+use crate::app::spawn::{spawn_stream, spawn_task};
 use std::sync::Arc;
 
 use crate::backend;
@@ -258,13 +258,12 @@ impl DicomBrowserApp {
         si: usize,
         ri: usize,
         ii: usize,
-        ctx: &egui::Context,
     ) {
         let Some(reg) = self.tree_instance_ref(pi, si, ri, ii) else {
             self.tree_node_gone();
             return;
         };
-        self.open_registration_view_by_uid(pi, reg, ctx);
+        self.open_registration_view_by_uid(pi, reg);
     }
 
     /// Open a Spatial Registration addressed by UIDs rather than tree indices —
@@ -275,7 +274,6 @@ impl DicomBrowserApp {
         &mut self,
         pi: usize,
         reg: backend::InstanceRef,
-        ctx: &egui::Context,
     ) {
         let Some(_backend) = self.browser().backend.as_ref() else {
             self.status = "No active backend".to_owned();
@@ -320,12 +318,10 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
         let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
         let patients = self.browser().patients.clone();
-        std::thread::spawn(move || {
-            load_registration(backend, reg, patients, tab_id, tx, ctx);
+        spawn_stream("load_registration", self.worker(), move |w| {
+            load_registration(backend, reg, patients, tab_id, w);
         });
     }
 }

@@ -2,20 +2,19 @@
 //! as it arrives (`MprViewer::object_downloads`).
 
 use crate::app::types::TabId;
-use std::sync::mpsc;
 
 use dicom_object::DefaultDicomObject;
 
 use crate::backend::{BackendError, DicomBackend, InstanceRef, TransferMeter};
 use crate::model::ObjectDownload;
 
+use super::spawn::WorkerCtx;
 use super::types::TaskResult;
 
 /// Where a download's progress goes: the tab it is for.
 pub(super) struct DownloadReport<'a> {
     pub tab_id: TabId,
-    pub tx: &'a mpsc::Sender<TaskResult>,
-    pub ctx: &'a egui::Context,
+    pub wctx: &'a WorkerCtx,
 }
 
 /// Retrieve `item` in full, shown on the report's tab as `label` from the
@@ -31,7 +30,7 @@ pub(super) fn retrieve_reporting(
     report: &DownloadReport,
 ) -> Result<DefaultDicomObject, BackendError> {
     let sender = {
-        let (tx, ctx) = (report.tx.clone(), report.ctx.clone());
+        let wctx = report.wctx.clone();
         let (tab_id, sop_uid) = (report.tab_id, item.sop_uid.clone());
         move |download: Option<ObjectDownload>| {
             let msg = TaskResult::ObjectDownload {
@@ -39,9 +38,7 @@ pub(super) fn retrieve_reporting(
                 sop_uid: sop_uid.clone(),
                 download,
             };
-            if tx.send(msg).is_ok() {
-                ctx.request_repaint();
-            }
+            wctx.send(msg);
         }
     };
     let start = ObjectDownload {

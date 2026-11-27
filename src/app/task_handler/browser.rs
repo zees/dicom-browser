@@ -933,7 +933,7 @@ impl DicomBrowserApp {
                 self.browser_tabs[bi].browse_hint = BrowseHint::None;
                 self.reread_studies_read_during_scan(bi);
                 self.try_progress_pending_navigation(bi, ui.ctx());
-                self.try_finish_bundle_restore(browser_id, ui.ctx());
+                self.try_finish_bundle_restore(browser_id);
                 self.try_finish_overview_reload(bi, ui.ctx());
             }
             Ok(mut patients) => {
@@ -960,7 +960,7 @@ impl DicomBrowserApp {
                 self.try_progress_pending_navigation(bi, ui.ctx());
                 // A `.dwz` restore waits here: its viewer tabs can only be
                 // opened once the extracted archive has been indexed.
-                self.try_finish_bundle_restore(browser_id, ui.ctx());
+                self.try_finish_bundle_restore(browser_id);
                 // A Patient Overview asked to be rebuilt: its scope is derived
                 // from this tree, so now is the first moment it can be correct.
                 self.try_finish_overview_reload(bi, ui.ctx());

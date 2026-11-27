@@ -181,7 +181,7 @@ impl DicomBrowserApp {
     }
 
     /// Apply the staged workspace with the chosen mode and record it as recent.
-    pub(super) fn finish_load_workspace(&mut self, mode: RestoreMode, ctx: &egui::Context) {
+    pub(super) fn finish_load_workspace(&mut self, mode: RestoreMode) {
         let Some((path, ws)) = self.workspace_load_pending.take() else {
             return;
         };
@@ -190,7 +190,7 @@ impl DicomBrowserApp {
             None => RestoreSource::Recipe,
         };
         self.record_recent_workspace(&path, &ws);
-        let report = self.restore_workspace(ws, mode, source, ctx);
+        let report = self.restore_workspace(ws, mode, source);
         self.status = report.summary();
     }
 

@@ -1,7 +1,7 @@
 # Plan 77 — Maintainability: dispatchers, instance references, DICOM reading, viewer state
 
 Status: **phases 0–6 done** (phase 6 short of its field target, see §7); phase 7
-in progress (`spawn_task` / `spawn_stream` landed, one-shot sites migrated).
+in progress (steps 1, 2 and 4 landed for the MPR / RT workers; step 3 open).
 
 ## Goal
 
@@ -261,7 +261,8 @@ goes in before the first sub-state moves.
 
 ### Phase 7 — Worker spawning and errors (M, incremental) — F8, F9
 
-**In progress**: step 1 and the first part of step 2 landed. Notes in §7.
+**In progress**: step 1; step 2 and step 4 for the one-shot sites and the
+MPR / RT workers. Open: the remaining streaming sites, step 3. Notes in §7.
 
 1. `app::spawn_task(ctx, tx, name, f)` where `f: FnOnce() -> TaskResult`:
    names the thread, runs `f` under `catch_unwind`, sends the result, calls
@@ -350,14 +351,14 @@ Updated as phases land.
 | `fmt --check` diffs | 26 | 0 |
 | Longest function (lines) | 1,245 | < 450 — dispatchers ≤ 185 after phase 2 |
 | Functions > 300 lines | 19 | < 10 |
-| `allow(clippy::too_many_arguments)` | 74 (72 at phase-0 commit) | < 45 after phase 7 — 54 after phase 1 |
+| `allow(clippy::too_many_arguments)` | 74 (72 at phase-0 commit) | < 45 after phase 7 — 54 after phase 1, 44 after phase 7 step 4 (reached) |
 | `get_instance_object` callers in `src/app` | — | 0 — reached in phase 1 |
 | `browser_tabs[self.active_browser]` | 186 | < 10 — 4 after phase 3 |
 | `fn prim_str` definitions | 17 (18 by phase 4) | 1 — reached in phase 4 |
 | Local `TAG_*` constants | 820 (904 by phase 4) | < 60 — 14 after phase 4 |
 | `ui → app` references | 13 | 0 — 8 after phase 4, all allow-listed (`TabId`, `TempDirGuard`, `deface_coverage`) |
 | `MprViewer` fields | 112 | < 50 — 105 after `Display3dOptions`, 86 after `RegistrationState`, 80 after `BaseImageState`, 76 after `DvhState`, 65 after `StructureSet` |
-| Raw `thread::spawn` in `src/app` | ~110 | < 25 — 105 at phase 7 start, 75 after the one-shot sites |
+| Raw `thread::spawn` in `src/app` | ~110 | < 25 — 105 at phase 7 start, 75 after the one-shot sites, 48 after the MPR / RT workers |
 
 ### Phase notes
 
@@ -653,6 +654,43 @@ Updated as phases land.
     on (removed with rustc's own E0061 suggestions until no unused `ctx`
     was left), plus one `ui: &mut egui::Ui` chain in `delete_actions.rs`
     that existed for `ui.ctx()`.
+
+- **Phase 7, `WorkerCtx` in the workers (step 4).** The worker functions
+  that took `tx: Sender<TaskResult>, ctx: egui::Context` (or the `&`
+  pair) take `wctx: &WorkerCtx`: series, RTSTRUCT, SEG, KOS (all three
+  entry points), REG, RT plan (five), dose (three), phantom, MetaImage.
+  Their callers wrap the call in `spawn_stream("<worker fn>", self.worker(),
+  move |w| …)`. Three workers that start their own thread
+  (`load_base_image_set`, `load_rt_images`, `spawn_reference_closure`)
+  take an owned `WorkerCtx` and use `spawn_task` / `spawn_stream` inside.
+  `DownloadReport` and the `tx`-only helpers (`send_dose_as_primary`,
+  `bump_retrieve_progress`) carry a `WorkerCtx` too; the latter two never
+  repainted and now do. `push_mpr_shell` returns just the `TabId`.
+  - `tab_id` stays a parameter, against the letter of step 4: not every
+    worker has a tab, and moving it into `WorkerCtx` would have every
+    `TaskResult` constructor read it from there for nothing. Two arguments
+    fewer was enough for the clippy limit.
+  - Done by script plus compiler, then audited, because a textual
+    `tx.send` → `wctx.send` is wrong wherever a local channel is also
+    called `tx`. Two such slips were caught and reverted (the MetaImage
+    folder listing, the REG decode pool), and `anonymize_worker` /
+    `delete_worker` were reverted whole: they send on their own channels,
+    and the pass had removed their repaints. Afterwards every removed
+    `request_repaint()` (44) was checked to sit in a function that now
+    sends through a `WorkerCtx`, and every original local `tx` binding was
+    checked by hand.
+  - Not converted, deliberately: `rt_bundle_worker` (its `PreviewPass`
+    carries the pair through a struct of borrowed fields — a pass of its
+    own), `series_overview`, `trans_move`, `anonymize`, `delete`,
+    `trace_worker`, `change_poll`, `folder_watch`.
+  - `ctx` / `ui` parameters that existed only to feed the workers went the
+    same way as in the previous step (rustc's E0061 suggestions until
+    nothing unused was left).
+  - `too_many_arguments`: all 53 allowances were removed and the 44 clippy
+    still asks for were put back. Of the 9 dropped, 5 were already stale
+    before this phase (`change_poll`, `instance_tab_strip`, `mlc_dynamics`
+    ×2, `linac_room`); 4 were freed by `WorkerCtx` (`kos_worker` ×2,
+    `reg_worker`, `rtstruct_worker`). The < 45 target is reached.
 
 ## 8. Not planned: workspace crates
 

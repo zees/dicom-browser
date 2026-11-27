@@ -153,7 +153,6 @@ pub(in crate::app) enum TabAction {
 /// in a `TabAction`, in `active_tab` — stays a global index into `tabs`, valid
 /// for this frame only. Tabs closed here are removed from `tabs` directly; the
 /// caller then drops their per-tab app state (`forget_closed_tabs`).
-#[allow(clippy::too_many_arguments)]
 pub(in crate::app) fn show_instance_tabs(
     tabs: &mut Vec<ViewerTab>,
     active_tab: &mut usize,

@@ -7,6 +7,7 @@ pub(in crate::app) use parametric_map::{
     pm_volume_origin, rwvm,
 };
 
+use crate::app::spawn::WorkerCtx;
 use crate::app::types::TabId;
 use crate::dicomhelper::rt::dose::{
     cross3, decode_dose_object, dose_grid_from_pixels, frame_lattice, normalize3,
@@ -46,18 +47,13 @@ pub(super) fn load_dose_overlay(
     dose: InstanceRef,
     placement: Option<&DosePlacement>,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: &WorkerCtx,
 ) {
     let decoded = decode_dose(
         &backend,
         &dose,
         &mut FirstImageGate::open(),
-        &DownloadReport {
-            tab_id,
-            tx: &tx,
-            ctx: &ctx,
-        },
+        &DownloadReport { tab_id, wctx },
     )
     .map_err(DoseLoadError::Failed)
     .and_then(|d| {
@@ -72,14 +68,14 @@ pub(super) fn load_dose_overlay(
                 dose_comment.clone()
             };
             let overlay = Box::new(dose_overlay_layer(&decoded, label));
-            let _ = tx.send(TaskResult::DoseOverlayReady {
+            wctx.send(TaskResult::DoseOverlayReady {
                 tab_id,
                 overlay,
                 dose_comment,
             });
         }
         Err(DoseLoadError::Unregistered(for_uid)) => {
-            let _ = tx.send(TaskResult::SeriesViewerWarning {
+            wctx.send(TaskResult::SeriesViewerWarning {
                 tab_id,
                 message: format!(
                     "A dose is not shown: its frame of reference is not registered to the \
@@ -89,13 +85,12 @@ pub(super) fn load_dose_overlay(
             });
         }
         Err(DoseLoadError::Failed(e)) => {
-            let _ = tx.send(TaskResult::SeriesViewerError {
+            wctx.send(TaskResult::SeriesViewerError {
                 tab_id,
                 error: format!("RT Dose load failed: {e}"),
             });
         }
     }
-    ctx.request_repaint();
 }
 
 /// Why a dose could not be shown.
@@ -140,59 +135,53 @@ pub(super) fn load_dose_as_primary(
     backend: Arc<dyn DicomBackend>,
     dose: InstanceRef,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: &WorkerCtx,
 ) {
     match decode_dose(
         &backend,
         &dose,
         &mut FirstImageGate::open(),
-        &DownloadReport {
-            tab_id,
-            tx: &tx,
-            ctx: &ctx,
-        },
+        &DownloadReport { tab_id, wctx },
     ) {
         Ok(DecodedObject {
             dose: decoded,
             comment: dose_comment,
             ..
         }) => {
-            send_dose_as_primary(&tx, tab_id, &decoded);
+            send_dose_as_primary(wctx, tab_id, &decoded);
             if !dose_comment.is_empty() {
-                let _ = tx.send(TaskResult::RtTabLabel {
+                wctx.send(TaskResult::RtTabLabel {
                     tab_id,
                     label: dose_comment,
                 });
             }
         }
         Err(e) => {
-            let _ = tx.send(TaskResult::SeriesViewerError {
+            wctx.send(TaskResult::SeriesViewerError {
                 tab_id,
                 error: format!("RT Dose load failed: {e}"),
             });
         }
     }
-    ctx.request_repaint();
 }
 
 /// Deliver a decoded dose grid as the primary MPR volume via the standard
 /// message sequence. Per the worker invariant, `SeriesViewerDone` must NOT be
 /// sent for in-memory volumes.
-fn send_dose_as_primary(tx: &mpsc::Sender<TaskResult>, tab_id: TabId, decoded: &DecodedDose) {
+fn send_dose_as_primary(wctx: &WorkerCtx, tab_id: TabId, decoded: &DecodedDose) {
     // No `SeriesViewerSpacing`: that is header input to a series build, and
     // the dose arrives as a finished volume carrying its own geometry.
-    let _ = tx.send(TaskResult::SeriesViewerIop {
+    wctx.send(TaskResult::SeriesViewerIop {
         tab_id,
         iop: decoded.iop,
     });
     let wc = (decoded.max_gy / 2.0) as f64;
     let ww = decoded.max_gy.max(1.0) as f64;
-    let _ = tx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
+    wctx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
     // `ImageVolume` is deliberately not `Clone`; rebuild it from parts (the
     // voxel array clone is the unavoidable cost of handing over ownership).
     let v = decoded.volume.as_ref();
-    let _ = tx.send(TaskResult::MprVolumeReady {
+    wctx.send(TaskResult::MprVolumeReady {
         tab_id,
         volume: v.with_data(v.data.clone()),
     });
@@ -238,8 +227,7 @@ pub(super) fn load_dose_selection(
     placement: Option<Arc<DosePlacement>>,
     mut gate: FirstImageGate,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: &WorkerCtx,
 ) {
     let mut shown_indices: Vec<usize> = Vec::new();
     let mut grids: Vec<DecodedDose> = Vec::new();
@@ -253,13 +241,12 @@ pub(super) fn load_dose_selection(
             match fo_ref {
                 None => fo_ref = Some(&info.frame_of_reference_uid),
                 Some(f) if f != info.frame_of_reference_uid => {
-                    let _ = tx.send(TaskResult::SeriesViewerError {
+                    wctx.send(TaskResult::SeriesViewerError {
                         tab_id,
                         error:
                             "Selected doses use different frames of reference and cannot be summed."
                                 .to_owned(),
                     });
-                    ctx.request_repaint();
                     return;
                 }
                 _ => {}
@@ -272,11 +259,7 @@ pub(super) fn load_dose_selection(
                 &backend,
                 &InstanceRef::from(info),
                 &mut gate,
-                &DownloadReport {
-                    tab_id,
-                    tx: &tx,
-                    ctx: &ctx,
-                },
+                &DownloadReport { tab_id, wctx },
             )
             .map_err(DoseLoadError::Failed)
             .and_then(|d| place_dose(d.dose, &d.frame_of_reference_uid, placement.as_deref()))
@@ -300,11 +283,10 @@ pub(super) fn load_dose_selection(
     }
 
     if grids.is_empty() {
-        let _ = tx.send(TaskResult::SeriesViewerError {
+        wctx.send(TaskResult::SeriesViewerError {
             tab_id,
             error: "None of the selected RT Doses could be loaded.".to_owned(),
         });
-        ctx.request_repaint();
         return;
     }
 
@@ -313,11 +295,10 @@ pub(super) fn load_dose_selection(
         match combine_doses(&grids) {
             Ok(c) => c,
             Err(e) => {
-                let _ = tx.send(TaskResult::SeriesViewerError {
+                wctx.send(TaskResult::SeriesViewerError {
                     tab_id,
                     error: format!("RT Dose sum failed: {e}"),
                 });
-                ctx.request_repaint();
                 return;
             }
         }
@@ -334,7 +315,7 @@ pub(super) fn load_dose_selection(
     };
 
     let overlay = if as_primary {
-        send_dose_as_primary(&tx, tab_id, &combined);
+        send_dose_as_primary(wctx, tab_id, &combined);
         None
     } else {
         let overlay_label = if label.is_empty() {
@@ -345,14 +326,13 @@ pub(super) fn load_dose_selection(
         Some(Box::new(dose_overlay_layer(&combined, overlay_label)))
     };
 
-    let _ = tx.send(TaskResult::DoseSelectionReady {
+    wctx.send(TaskResult::DoseSelectionReady {
         tab_id,
         overlay,
         decoded: newly_decoded,
         shown_indices,
         label,
     });
-    ctx.request_repaint();
 }
 
 // ── Dose grid combination ─────────────────────────────────────────────────────

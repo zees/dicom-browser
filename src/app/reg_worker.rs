@@ -1,3 +1,4 @@
+use super::spawn::WorkerCtx;
 use crate::app::types::TabId;
 use log::error;
 use std::collections::HashMap;
@@ -34,12 +35,10 @@ pub(super) fn load_registration(
     reg: InstanceRef,
     patients: Vec<Patient>,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: &WorkerCtx,
 ) {
-    if let Err(e) = do_load(backend, &reg, &patients, tab_id, &tx, &ctx) {
-        let _ = tx.send(TaskResult::RegViewerError { tab_id, error: e });
-        ctx.request_repaint();
+    if let Err(e) = do_load(backend, &reg, &patients, tab_id, wctx) {
+        wctx.send(TaskResult::RegViewerError { tab_id, error: e });
     }
 }
 
@@ -72,8 +71,7 @@ fn do_load(
     reg: &InstanceRef,
     patients: &[Patient],
     tab_id: TabId,
-    tx: &mpsc::Sender<TaskResult>,
-    ctx: &egui::Context,
+    wctx: &WorkerCtx,
 ) -> Result<(), String> {
     let study_uid = reg.study_uid.as_str();
     // 1 – Fetch the REG DICOM object.
@@ -86,7 +84,7 @@ fn do_load(
         None => reg.sop_class_uid.clone(),
     };
     if class == SOP_REG_DEFORMABLE {
-        return do_load_deformable(backend, reg_obj, study_uid, patients, tab_id, tx, ctx);
+        return do_load_deformable(backend, reg_obj, study_uid, patients, tab_id, wctx);
     }
 
     // 2 – Parse the Registration Sequence.
@@ -121,23 +119,20 @@ fn do_load(
             inv: reg_matrix_inv,
         },
         tab_id,
-        tx,
-        ctx,
+        wctx,
     )
 }
 
 /// Deformable Spatial Registration (…66.3, plan-51): the *Registered* image
 /// set is the primary, the *Source* set the secondary, mapped through the
 /// deformation field instead of a matrix.
-#[allow(clippy::too_many_arguments)]
 fn do_load_deformable(
     backend: Arc<dyn DicomBackend>,
     reg_obj: DefaultDicomObject,
     study_uid: &str,
     patients: &[Patient],
     tab_id: TabId,
-    tx: &mpsc::Sender<TaskResult>,
-    ctx: &egui::Context,
+    wctx: &WorkerCtx,
 ) -> Result<(), String> {
     let parsed = parse_deformable(&reg_obj)?;
     let (sop_to_series, series_to_study) = build_reference_maps(&reg_obj, study_uid);
@@ -201,8 +196,7 @@ fn do_load_deformable(
         &source_study,
         RegMapping::Deformable(Arc::new(parsed.mapping), Arc::new(info)),
         tab_id,
-        tx,
-        ctx,
+        wctx,
     )
 }
 
@@ -218,24 +212,21 @@ fn load_both_sides(
     secondary_study_uid: &str,
     mapping: RegMapping,
     tab_id: TabId,
-    tx: &mpsc::Sender<TaskResult>,
-    ctx: &egui::Context,
+    wctx: &WorkerCtx,
 ) -> Result<(), String> {
     // Report that parsing is done; primary series loading is now possible.
-    let _ = tx.send(TaskResult::RegParsed {
+    wctx.send(TaskResult::RegParsed {
         tab_id,
         backend: Arc::clone(&backend),
         primary_series_uid,
         primary_study_uid,
     });
-    ctx.request_repaint();
 
     // Load the secondary series (while the primary loads in parallel via the MPR pipeline).
-    let _ = tx.send(TaskResult::RegViewerStatus {
+    wctx.send(TaskResult::RegViewerStatus {
         tab_id,
         message: format!("Loading {} series…", secondary_label.to_lowercase()),
     });
-    ctx.request_repaint();
 
     let secondary_instances = decode_reg_series(
         Arc::clone(&backend),
@@ -249,7 +240,7 @@ fn load_both_sides(
 
     let (wc, ww) = auto_window_from_volume(&secondary_volume);
 
-    let _ = tx.send(TaskResult::RegSecondaryVolumeReady {
+    wctx.send(TaskResult::RegSecondaryVolumeReady {
         tab_id,
         volume: secondary_volume,
         iop: secondary_iop,
@@ -257,7 +248,6 @@ fn load_both_sides(
         wc,
         ww,
     });
-    ctx.request_repaint();
 
     Ok(())
 }

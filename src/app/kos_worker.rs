@@ -27,10 +27,11 @@
 // concrete image / SEG / RT leaves.
 // ---------------------------------------------------------------------------
 
+use super::spawn::{WorkerCtx, spawn_stream};
 use crate::app::types::TabId;
 use log::{debug, warn};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
 use dicom_core::Tag;
 use dicom_object::DefaultDicomObject;
@@ -130,8 +131,7 @@ pub(super) fn load_kos_into_mpr(
     reference_backend: Option<Arc<dyn ReferenceQueryable>>,
     kos: InstanceRef,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: &WorkerCtx,
 ) {
     load(
         &backend,
@@ -139,10 +139,8 @@ pub(super) fn load_kos_into_mpr(
         &kos,
         Mode::Viewer,
         tab_id,
-        &tx,
-        &ctx,
+        wctx,
     );
-    ctx.request_repaint();
 }
 
 /// Open a dose-baseline RT bundle (plan-73 §7): the KOS's image set in the
@@ -150,7 +148,6 @@ pub(super) fn load_kos_into_mpr(
 /// there is none), its SEGs are placed on it through its REGs, and the
 /// primary dose loads through the bundle's dose selection. Tells the tab how
 /// to place the bundle's other doses (`DosePlacementReady`).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn load_baseline_into_mpr(
     backend: Arc<dyn DicomBackend>,
     reference_backend: Option<Arc<dyn ReferenceQueryable>>,
@@ -158,11 +155,10 @@ pub(super) fn load_baseline_into_mpr(
     doses: Vec<RtDoseInfo>,
     initial: usize,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: &WorkerCtx,
 ) {
     if doses.is_empty() {
-        fail(&tx, &ctx, tab_id, "The baseline has no dose.".to_owned());
+        fail(wctx, tab_id, "The baseline has no dose.".to_owned());
         return;
     }
     load(
@@ -171,10 +167,8 @@ pub(super) fn load_baseline_into_mpr(
         &kos,
         Mode::Baseline { doses, initial },
         tab_id,
-        &tx,
-        &ctx,
+        wctx,
     );
-    ctx.request_repaint();
 }
 
 fn load(
@@ -183,8 +177,7 @@ fn load(
     kos: &InstanceRef,
     mode: Mode,
     tab_id: TabId,
-    tx: &mpsc::Sender<TaskResult>,
-    ctx: &egui::Context,
+    wctx: &WorkerCtx,
 ) {
     let study_uid = kos.study_uid.as_str();
     let baseline = matches!(mode, Mode::Baseline { .. });
@@ -193,7 +186,7 @@ fn load(
     let kos_obj = match backend.get_object(kos) {
         Ok(o) => o,
         Err(e) => {
-            fail(tx, ctx, tab_id, format!("Could not retrieve KOS: {e}"));
+            fail(wctx, tab_id, format!("Could not retrieve KOS: {e}"));
             return;
         }
     };
@@ -209,8 +202,7 @@ fn load(
     );
     if refs.is_empty() {
         fail(
-            tx,
-            ctx,
+            wctx,
             tab_id,
             "KOS contains no resolvable references.".to_owned(),
         );
@@ -326,8 +318,7 @@ fn load(
             &seg_parsed,
             &dose_refs,
             tab_id,
-            tx,
-            ctx,
+            wctx,
         ),
         Mode::Baseline { doses, .. } => build_baseline_background(
             backend,
@@ -336,8 +327,7 @@ fn load(
             &reference_images,
             &doses[0],
             tab_id,
-            tx,
-            ctx,
+            wctx,
         ),
     };
     let Some(bg) = background else {
@@ -368,7 +358,7 @@ fn load(
         } else {
             (*initial).min(doses.len() - 1)
         };
-        let _ = tx.send(TaskResult::DosePlacementReady {
+        wctx.send(TaskResult::DosePlacementReady {
             tab_id,
             placement: placement.clone(),
             as_primary,
@@ -376,10 +366,9 @@ fn load(
         let placement = Some(Arc::new(placement.clone()));
         let backend = Arc::clone(backend);
         let selection = vec![(initial, doses[initial].clone())];
-        let (tx, ctx) = (tx.clone(), ctx.clone());
         // In parallel with the structures and images below; when the dose is
         // the canvas it is the image, and nothing else comes first.
-        std::thread::spawn(move || {
+        spawn_stream("kos-dose", wctx.clone(), move |w| {
             load_dose_selection(
                 backend,
                 selection,
@@ -388,8 +377,7 @@ fn load(
                 placement,
                 FirstImageGate::open(),
                 tab_id,
-                tx,
-                ctx,
+                w,
             );
         });
     }
@@ -462,14 +450,14 @@ fn load(
     }
     if !structures.is_empty() {
         // Empty label: keep the tab label set when the tab was opened.
-        let _ = tx.send(TaskResult::Structures3DReady {
+        wctx.send(TaskResult::Structures3DReady {
             tab_id,
             structures,
             label: String::new(),
         });
     }
     if !not_shown.is_empty() {
-        let _ = tx.send(TaskResult::SeriesViewerWarning {
+        wctx.send(TaskResult::SeriesViewerWarning {
             tab_id,
             message: format!(
                 "Some structures are not shown: their frame of reference is not registered \
@@ -481,11 +469,11 @@ fn load(
 
     // ── 9. Finalize the streamed volume (if any) ───────────────────────────
     if bg.streamed {
-        let _ = tx.send(TaskResult::SeriesViewerTotal {
+        wctx.send(TaskResult::SeriesViewerTotal {
             tab_id,
             total: bg.total_frames,
         });
-        let _ = tx.send(TaskResult::SeriesViewerDone { tab_id });
+        wctx.send(TaskResult::SeriesViewerDone { tab_id });
     }
 
     // ── 10. Dose overlays (the viewer only) ────────────────────────────────
@@ -495,14 +483,7 @@ fn load(
             continue;
         }
         let ru = ref_uids(&d.r, study_uid);
-        load_dose_overlay(
-            Arc::clone(backend),
-            ru,
-            Some(&placement),
-            tab_id,
-            tx.clone(),
-            ctx.clone(),
-        );
+        load_dose_overlay(Arc::clone(backend), ru, Some(&placement), tab_id, wctx);
     }
 
     // ── 11. Alternate background image sets (registration swap) ────────────
@@ -520,7 +501,7 @@ fn load(
             &graph,
         );
         if !alt.is_empty() {
-            let _ = tx.send(TaskResult::BaseImageSetsReady { tab_id, sets: alt });
+            wctx.send(TaskResult::BaseImageSetsReady { tab_id, sets: alt });
         }
     }
 }
@@ -618,8 +599,7 @@ fn build_background(
     seg_parsed: &[crate::dicomhelper::rt::seg::ParsedSegInstance],
     dose_refs: &[DoseRef],
     tab_id: TabId,
-    tx: &mpsc::Sender<TaskResult>,
-    ctx: &egui::Context,
+    wctx: &WorkerCtx,
 ) -> Option<Background> {
     let empty_geom = std::collections::HashMap::new();
     let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_owned());
@@ -627,7 +607,7 @@ fn build_background(
     // (a) KOS references images directly — the common case.
     if !images.is_empty() {
         let decoded =
-            decode_reference_images(backend, images, kos_study_uid, kos_origin, tab_id, tx, ctx)?;
+            decode_reference_images(backend, images, kos_study_uid, kos_origin, tab_id, wctx)?;
         return Some(Background {
             origin_mm: decoded.origin_mm,
             ref_image_geometry: decoded.ref_image_geometry,
@@ -652,8 +632,7 @@ fn build_background(
             kos_study_uid,
             &origin,
             tab_id,
-            tx,
-            ctx,
+            wctx,
         )?;
         return Some(Background {
             origin_mm: decoded.origin_mm,
@@ -676,8 +655,8 @@ fn build_background(
                 load_source_volume(backend, kos_study_uid, &parsed.source_series_uids)
             {
                 let (wc, ww) = window.unwrap_or((40.0, 400.0));
-                let _ = tx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
-                let _ = tx.send(TaskResult::MprVolumeReady { tab_id, volume });
+                wctx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
+                wctx.send(TaskResult::MprVolumeReady { tab_id, volume });
                 return Some(Background {
                     origin_mm: origin,
                     ref_image_geometry: empty_geom,
@@ -699,7 +678,7 @@ fn build_background(
         if !all_segments.is_empty() {
             let volume = synthesize_empty_volume(&all_segments);
             let origin = volume.origin;
-            let _ = tx.send(TaskResult::MprVolumeReady { tab_id, volume });
+            wctx.send(TaskResult::MprVolumeReady { tab_id, volume });
             return Some(Background {
                 origin_mm: origin,
                 ref_image_geometry: empty_geom,
@@ -714,7 +693,7 @@ fn build_background(
     // (d) Dose-only KOS: load the first dose as the primary volume.
     if let Some(first) = dose_refs.first() {
         let ru = ref_uids(&first.r, kos_study_uid);
-        load_dose_as_primary(Arc::clone(backend), ru, tab_id, tx.clone(), ctx.clone());
+        load_dose_as_primary(Arc::clone(backend), ru, tab_id, wctx);
         return Some(Background {
             origin_mm: first
                 .header
@@ -730,8 +709,7 @@ fn build_background(
     }
 
     fail(
-        tx,
-        ctx,
+        wctx,
         tab_id,
         "KOS references no viewable image, segmentation, structure set, or dose.".to_owned(),
     );
@@ -742,7 +720,6 @@ fn build_background(
 /// reference when the KOS has one, else the dose itself — whose volume the
 /// dose selection delivers; only its origin is needed here, read from its
 /// header.
-#[allow(clippy::too_many_arguments)]
 fn build_baseline_background(
     backend: &Arc<dyn DicomBackend>,
     kos_study_uid: &str,
@@ -750,14 +727,13 @@ fn build_baseline_background(
     images: &[ReferencedImage],
     primary: &RtDoseInfo,
     tab_id: TabId,
-    tx: &mpsc::Sender<TaskResult>,
-    ctx: &egui::Context,
+    wctx: &WorkerCtx,
 ) -> Option<Background> {
     let dose_for = (!primary.frame_of_reference_uid.is_empty())
         .then(|| primary.frame_of_reference_uid.clone());
     if !images.is_empty() {
         let decoded =
-            decode_reference_images(backend, images, kos_study_uid, kos_origin, tab_id, tx, ctx)?;
+            decode_reference_images(backend, images, kos_study_uid, kos_origin, tab_id, wctx)?;
         return Some(Background {
             origin_mm: decoded.origin_mm,
             ref_image_geometry: decoded.ref_image_geometry,
@@ -779,8 +755,7 @@ fn build_baseline_background(
         .ok();
     let Some(origin_mm) = header.as_ref().and_then(|h| pm_volume_origin(h)) else {
         fail(
-            tx,
-            ctx,
+            wctx,
             tab_id,
             "The baseline's dose has no usable geometry and no image set shares its frame \
              of reference."
@@ -1011,9 +986,8 @@ fn fetch_slots(
     slots
 }
 
-fn fail(tx: &mpsc::Sender<TaskResult>, ctx: &egui::Context, tab_id: TabId, error: String) {
-    let _ = tx.send(TaskResult::SeriesViewerError { tab_id, error });
-    ctx.request_repaint();
+fn fail(wctx: &WorkerCtx, tab_id: TabId, error: String) {
+    wctx.send(TaskResult::SeriesViewerError { tab_id, error });
 }
 
 // ── Reference extraction ────────────────────────────────────────────────────────

@@ -110,7 +110,6 @@ impl DicomBrowserApp {
     pub(super) fn handle_select_with_references(
         &mut self,
         at: Option<(usize, usize, usize, usize)>,
-        ctx: &egui::Context,
     ) {
         let tab = &self.browser_tabs[self.active_browser];
         let Some(backend) = tab.backend.as_ref() else {
@@ -191,19 +190,12 @@ impl DicomBrowserApp {
         });
         self.active_tab = idx;
         self.show_viewer = true;
-        spawn_reference_closure(
-            references,
-            seeds,
-            complete,
-            tab_id,
-            self.task_tx.clone(),
-            ctx.clone(),
-        );
+        spawn_reference_closure(references, seeds, complete, tab_id, self.worker());
     }
 
     /// *Complete image series* was toggled in selection tab `tab_idx`:
     /// collect its closure again with the new setting.
-    fn recollect_references(&mut self, tab_idx: usize, ctx: &egui::Context) {
+    fn recollect_references(&mut self, tab_idx: usize) {
         let Some(tab) = self.instance_tabs.get_mut(tab_idx) else {
             return;
         };
@@ -220,14 +212,7 @@ impl DicomBrowserApp {
             refs.complete_image_series,
         );
         viewer.mark_references_loading();
-        spawn_reference_closure(
-            references,
-            seeds,
-            complete,
-            tab_id,
-            self.task_tx.clone(),
-            ctx.clone(),
-        );
+        spawn_reference_closure(references, seeds, complete, tab_id, self.worker());
     }
 
     /// *Show results*: open a selection tab on the hits of the finished
@@ -284,7 +269,7 @@ impl DicomBrowserApp {
         ui: &mut egui::Ui,
     ) {
         if request == SelectionRequest::RecollectReferences {
-            self.recollect_references(tab_idx, ui.ctx());
+            self.recollect_references(tab_idx);
             return;
         }
         let Some(tab) = self.instance_tabs.get(tab_idx) else {

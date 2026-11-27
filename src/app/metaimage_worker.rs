@@ -6,6 +6,7 @@
 //! patient is a placeholder named after the file's folder, so the files of one
 //! folder group together.
 
+use super::spawn::{WorkerCtx, spawn_stream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -103,10 +104,10 @@ impl DicomBrowserApp {
         self.tab_pending
             .workers
             .insert(tab_id, CancelOnDrop(Arc::clone(&cancel)));
-        let tx = self.task_tx.clone();
-        let ctx = self.egui_ctx.clone();
         self.status = format!("Reading {}…", file_name(&path));
-        std::thread::spawn(move || load_into_tab(path, header, modality, tab_id, tx, ctx, cancel));
+        spawn_stream("metaimage-load", self.worker(), move |w| {
+            load_into_tab(path, header, modality, tab_id, w, cancel)
+        });
         true
     }
 
@@ -232,8 +233,7 @@ fn load_into_tab(
     header: MetaImageHeader,
     modality: ModalityChoice,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: &WorkerCtx,
     cancel: Arc<AtomicBool>,
 ) {
     let started = Instant::now();
@@ -245,20 +245,18 @@ fn load_into_tab(
         }
         Err(e) => {
             warn!("[MHA] {}: {e}", path.display());
-            let _ = tx.send(TaskResult::SeriesViewerError {
+            wctx.send(TaskResult::SeriesViewerError {
                 tab_id,
                 error: format!("Cannot read {}: {e}", file_name(&path)),
             });
-            ctx.request_repaint();
             return;
         }
     };
     let modality = modality.resolve(&header, &voxels);
     let (wc, ww) = metaimage::initial_window(modality, &voxels);
     let volume = metaimage::to_image_volume(&header, voxels, modality);
-    let _ = tx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
-    let _ = tx.send(TaskResult::MprVolumeReady { tab_id, volume });
-    ctx.request_repaint();
+    wctx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
+    wctx.send(TaskResult::MprVolumeReady { tab_id, volume });
     info!(
         "[MHA] tab {tab_id}: {} as {modality} ({}) in {:.1} s",
         path.display(),
@@ -329,8 +327,7 @@ mod tests {
             header,
             ModalityChoice::Auto,
             id,
-            tx,
-            egui::Context::default(),
+            &WorkerCtx::new(tx, egui::Context::default()),
             Arc::new(AtomicBool::new(false)),
         );
         let msgs: Vec<TaskResult> = rx.try_iter().collect();

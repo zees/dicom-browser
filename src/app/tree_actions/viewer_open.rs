@@ -1,3 +1,4 @@
+use crate::app::spawn::spawn_stream;
 use std::sync::Arc;
 
 use crate::backend;
@@ -33,7 +34,6 @@ impl DicomBrowserApp {
     /// and return the tab's id so callers can attach additional overlays.
     pub(super) fn open_rtstruct_viewer(
         &mut self,
-        ui: &mut egui::Ui,
         pi: usize,
         rtstruct: backend::InstanceRef,
     ) -> Option<TabId> {
@@ -72,14 +72,12 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ui.ctx().clone();
         let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
         // A structure set the patient's RT Bundles have scanned lists its
         // images, so they can start arriving before the structure set does.
         let cached = self.rtstruct_info_for_patient(pi, &rtstruct.sop_uid);
-        std::thread::spawn(move || {
-            load_rtstruct_into_mpr(backend, rtstruct, cached, tab_id, tx, ctx);
+        spawn_stream("load_rtstruct_into_mpr", self.worker(), move |w| {
+            load_rtstruct_into_mpr(backend, rtstruct, cached, tab_id, w);
         });
 
         Some(tab_id)
@@ -90,7 +88,6 @@ impl DicomBrowserApp {
     /// every SEG instance in the series as 3D objects.
     pub(super) fn open_seg_viewer(
         &mut self,
-        ui: &mut egui::Ui,
         pi: usize,
         study_uid: String,
         series_uid: String,
@@ -130,11 +127,9 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ui.ctx().clone();
         let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
-        std::thread::spawn(move || {
-            load_seg_into_mpr(backend, study_uid, series_uid, tab_id, tx, ctx);
+        spawn_stream("load_seg_into_mpr", self.worker(), move |w| {
+            load_seg_into_mpr(backend, study_uid, series_uid, tab_id, w);
         });
 
         Some(tab_id)
@@ -145,7 +140,6 @@ impl DicomBrowserApp {
     /// SEG segments, RTSTRUCT contours, and RTDOSE overlays into a single tab.
     pub(super) fn open_kos_viewer(
         &mut self,
-        ui: &mut egui::Ui,
         pi: usize,
         kos: backend::InstanceRef,
     ) -> Option<TabId> {
@@ -184,12 +178,10 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ui.ctx().clone();
         let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
         let reference_backend = self.browser().reference_backend.as_ref().map(Arc::clone);
-        std::thread::spawn(move || {
-            load_kos_into_mpr(backend, reference_backend, kos, tab_id, tx, ctx);
+        spawn_stream("load_kos_into_mpr", self.worker(), move |w| {
+            load_kos_into_mpr(backend, reference_backend, kos, tab_id, w);
         });
 
         Some(tab_id)
@@ -200,7 +192,6 @@ impl DicomBrowserApp {
     /// indexes the dose shown first.
     pub(super) fn open_baseline_viewer(
         &mut self,
-        ui: &mut egui::Ui,
         pi: usize,
         label: &str,
         kos: backend::InstanceRef,
@@ -245,21 +236,10 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ui.ctx().clone();
         let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
         let reference_backend = self.browser().reference_backend.as_ref().map(Arc::clone);
-        std::thread::spawn(move || {
-            load_baseline_into_mpr(
-                backend,
-                reference_backend,
-                kos,
-                doses,
-                initial,
-                tab_id,
-                tx,
-                ctx,
-            );
+        spawn_stream("load_baseline_into_mpr", self.worker(), move |w| {
+            load_baseline_into_mpr(backend, reference_backend, kos, doses, initial, tab_id, w);
         });
 
         Some((tab_id, true))
@@ -320,7 +300,6 @@ impl DicomBrowserApp {
     /// opened on, which need not be the one in front now.
     pub(in crate::app) fn open_mlc_viewer(
         &mut self,
-        ctx: &egui::Context,
         backend: Arc<dyn crate::backend::DicomBackend>,
         plan: backend::InstanceRef,
         // Patient of the plan this was opened from: the tree node's patient, or
@@ -362,10 +341,8 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            super::super::rtplan_worker::load_rtplan_for_mlc_tab(backend, plan, tab_id, tx, ctx);
+        spawn_stream("load_rtplan_for_mlc_tab", self.worker(), move |w| {
+            super::super::rtplan_worker::load_rtplan_for_mlc_tab(backend, plan, tab_id, w);
         });
 
         tab_id
@@ -375,7 +352,6 @@ impl DicomBrowserApp {
     /// spawn the background parse. Returns the tab's id.
     pub(in crate::app) fn open_dose_ref_viewer(
         &mut self,
-        ctx: &egui::Context,
         plan: backend::InstanceRef,
         // Patient of the plan this was opened from (see `open_mlc_viewer`).
         group: TabGroup,
@@ -403,29 +379,20 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
         let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
-        std::thread::spawn(move || {
-            super::super::rtplan_worker::load_dose_ref_overview(backend, plan, tab_id, tx, ctx);
+        spawn_stream("load_dose_ref_overview", self.worker(), move |w| {
+            super::super::rtplan_worker::load_dose_ref_overview(backend, plan, tab_id, w);
         });
 
         tab_id
     }
 
-    pub(super) fn spawn_rtplan_load(
-        &self,
-        ui: &egui::Ui,
-        plan: backend::InstanceRef,
-        tab_id: TabId,
-    ) {
+    pub(super) fn spawn_rtplan_load(&self, plan: backend::InstanceRef, tab_id: TabId) {
         let Some(backend) = self.browser().backend.as_ref().map(Arc::clone) else {
             return;
         };
-        let tx = self.task_tx.clone();
-        let ctx = ui.ctx().clone();
-        std::thread::spawn(move || {
-            super::super::rtplan_worker::load_rtplan_into_mpr(backend, plan, tab_id, tx, ctx);
+        spawn_stream("load_rtplan_into_mpr", self.worker(), move |w| {
+            super::super::rtplan_worker::load_rtplan_into_mpr(backend, plan, tab_id, w);
         });
     }
 
@@ -573,7 +540,7 @@ impl DicomBrowserApp {
                 // SEG viewer reconstructs the segments and opens the
                 // underlying image set.
                 let study_uid = study_uid.unwrap_or_default();
-                self.open_seg_viewer(ui, pi, study_uid, series_uid);
+                self.open_seg_viewer(pi, study_uid, series_uid);
                 return;
             }
             Some(viewer) => {
@@ -605,17 +572,10 @@ impl DicomBrowserApp {
                 return;
             }
         }
-        self.open_series_mpr(pi, si, ri, ui.ctx());
+        self.open_series_mpr(pi, si, ri);
     }
 
-    pub(super) fn view_mlc_leaves(
-        &mut self,
-        pi: usize,
-        si: usize,
-        ri: usize,
-        ii: usize,
-        ctx: &egui::Context,
-    ) {
+    pub(super) fn view_mlc_leaves(&mut self, pi: usize, si: usize, ri: usize, ii: usize) {
         if self.browser().backend.is_none() {
             self.status = "No active backend".to_owned();
             return;
@@ -625,18 +585,11 @@ impl DicomBrowserApp {
             return;
         };
         let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
-        self.open_mlc_viewer(ctx, backend, plan, self.patient_group(pi), None);
+        self.open_mlc_viewer(backend, plan, self.patient_group(pi), None);
         self.status = "Loading MLC leaves…".to_owned();
     }
 
-    pub(super) fn view_dose_references(
-        &mut self,
-        pi: usize,
-        si: usize,
-        ri: usize,
-        ii: usize,
-        ctx: &egui::Context,
-    ) {
+    pub(super) fn view_dose_references(&mut self, pi: usize, si: usize, ri: usize, ii: usize) {
         if self.browser().backend.is_none() {
             self.status = "No active backend".to_owned();
             return;
@@ -645,18 +598,11 @@ impl DicomBrowserApp {
             self.tree_node_gone();
             return;
         };
-        self.open_dose_ref_viewer(ctx, plan, self.patient_group(pi));
+        self.open_dose_ref_viewer(plan, self.patient_group(pi));
         self.status = "Loading dose references…".to_owned();
     }
 
-    pub(super) fn view_rt_structure_set(
-        &mut self,
-        pi: usize,
-        si: usize,
-        ri: usize,
-        ii: usize,
-        ui: &mut egui::Ui,
-    ) {
+    pub(super) fn view_rt_structure_set(&mut self, pi: usize, si: usize, ri: usize, ii: usize) {
         if self.browser().backend.is_none() {
             self.status = "No active backend".to_owned();
             return;
@@ -665,10 +611,10 @@ impl DicomBrowserApp {
             self.tree_node_gone();
             return;
         };
-        self.open_rtstruct_viewer(ui, pi, rtstruct);
+        self.open_rtstruct_viewer(pi, rtstruct);
     }
 
-    pub(super) fn view_segmentation(&mut self, pi: usize, si: usize, ri: usize, ui: &mut egui::Ui) {
+    pub(super) fn view_segmentation(&mut self, pi: usize, si: usize, ri: usize) {
         if self.browser().backend.is_none() {
             self.status = "No active backend".to_owned();
             return;
@@ -684,17 +630,10 @@ impl DicomBrowserApp {
             study.study_instance_uid.clone(),
             series.series_instance_uid.clone(),
         );
-        self.open_seg_viewer(ui, pi, study_uid, series_uid);
+        self.open_seg_viewer(pi, study_uid, series_uid);
     }
 
-    pub(super) fn view_dose(
-        &mut self,
-        pi: usize,
-        si: usize,
-        ri: usize,
-        ii: usize,
-        ctx: &egui::Context,
-    ) {
+    pub(super) fn view_dose(&mut self, pi: usize, si: usize, ri: usize, ii: usize) {
         if self.browser().backend.is_none() {
             self.status = "No active backend".to_owned();
             return;
@@ -730,10 +669,8 @@ impl DicomBrowserApp {
         };
         self.set_loaded_instances(tab_id, vec![loaded_instance]);
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
         let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
-        std::thread::spawn(move || {
+        spawn_stream("load_dose_selection", self.worker(), move |w| {
             load_dose_selection(
                 backend,
                 vec![(0, dose)],
@@ -743,21 +680,13 @@ impl DicomBrowserApp {
                 // The dose is the image; nothing to wait for.
                 FirstImageGate::open(),
                 tab_id,
-                tx,
-                ctx,
+                w,
             );
         });
         self.status = "Loading RT dose…".to_owned();
     }
 
-    pub(super) fn view_key_object_selection(
-        &mut self,
-        pi: usize,
-        si: usize,
-        ri: usize,
-        ii: usize,
-        ui: &mut egui::Ui,
-    ) {
+    pub(super) fn view_key_object_selection(&mut self, pi: usize, si: usize, ri: usize, ii: usize) {
         if self.browser().backend.is_none() {
             self.status = "No active backend".to_owned();
             return;
@@ -766,6 +695,6 @@ impl DicomBrowserApp {
             self.tree_node_gone();
             return;
         };
-        self.open_kos_viewer(ui, pi, kos);
+        self.open_kos_viewer(pi, kos);
     }
 }

@@ -186,7 +186,7 @@ impl DicomBrowserApp {
                     return;
                 };
                 self.activate_browser_tab(bi);
-                self.open_registration_view_by_uid(pi, reg, ui.ctx());
+                self.open_registration_view_by_uid(pi, reg);
             }
         }
     }

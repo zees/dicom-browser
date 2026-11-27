@@ -135,7 +135,7 @@ impl DicomBrowserApp {
                 });
             }
             TabRequest::DefineInViewer(request) => {
-                self.open_deface_viewer(tab_idx, request, &ctx);
+                self.open_deface_viewer(tab_idx, request);
             }
             TabRequest::ShowViewer(id) => self.show_tab_by_id(id),
             TabRequest::ViewReport(view) => self.open_local_pdf_object(&view.path, &view.obj),

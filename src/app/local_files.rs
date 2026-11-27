@@ -1,3 +1,4 @@
+use super::spawn::spawn_stream;
 use log::warn;
 
 use crate::dicomhelper::open::open_lenient;
@@ -193,7 +194,6 @@ impl DicomBrowserApp {
     /// re-fetching it through a backend (which a local file lacks).
     pub(super) fn open_local_mlc_viewer(
         &mut self,
-        ctx: &egui::Context,
         sop_uid: String,
         path: std::path::PathBuf,
         // Patient of the plan tab this was opened from.
@@ -234,11 +234,13 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            super::rtplan_worker::load_rtplan_for_mlc_tab_from_path(path, tab_id, tx, ctx);
-        });
+        spawn_stream(
+            "load_rtplan_for_mlc_tab_from_path",
+            self.worker(),
+            move |w| {
+                super::rtplan_worker::load_rtplan_for_mlc_tab_from_path(path, tab_id, w);
+            },
+        );
 
         tab_id
     }
@@ -248,7 +250,6 @@ impl DicomBrowserApp {
     /// instead of re-fetching it through a backend (which a local file lacks).
     pub(super) fn open_local_dose_ref_viewer(
         &mut self,
-        ctx: &egui::Context,
         sop_uid: String,
         path: std::path::PathBuf,
         // Patient of the plan tab this was opened from.
@@ -277,11 +278,13 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            super::rtplan_worker::load_dose_ref_overview_from_path(path, tab_id, tx, ctx);
-        });
+        spawn_stream(
+            "load_dose_ref_overview_from_path",
+            self.worker(),
+            move |w| {
+                super::rtplan_worker::load_dose_ref_overview_from_path(path, tab_id, w);
+            },
+        );
 
         tab_id
     }

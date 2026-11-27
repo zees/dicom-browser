@@ -7,8 +7,9 @@
 //! reported per image and stays an overlay note — it never becomes the
 //! viewer's error, so the bundle remains usable.
 
+use super::spawn::{WorkerCtx, spawn_stream};
 use crate::app::types::TabId;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
 use dicom_core::Tag;
 use dicom_object::DefaultDicomObject;
@@ -26,12 +27,7 @@ impl super::DicomBrowserApp {
     /// Start loading the RT Images the MLC pane of `tab_id` asked for, from
     /// the archive its bundle came from (the active browser's when that
     /// Patient Overview is gone).
-    pub(super) fn start_rt_image_loads(
-        &mut self,
-        tab_id: TabId,
-        images: Vec<BundleRtImage>,
-        ctx: &egui::Context,
-    ) {
+    pub(super) fn start_rt_image_loads(&mut self, tab_id: TabId, images: Vec<BundleRtImage>) {
         let backend = self
             .bundle_backend(tab_id)
             .or_else(|| self.browser().backend.as_ref().map(Arc::clone));
@@ -42,7 +38,7 @@ impl super::DicomBrowserApp {
             }
             return;
         };
-        load_rt_images(backend, images, tab_id, self.task_tx.clone(), ctx.clone());
+        load_rt_images(backend, images, tab_id, self.worker());
     }
 
     pub(super) fn on_rt_image_loaded(
@@ -65,10 +61,9 @@ pub(super) fn load_rt_images(
     backend: Arc<dyn DicomBackend>,
     images: Vec<BundleRtImage>,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: WorkerCtx,
 ) {
-    std::thread::spawn(move || {
+    spawn_stream("rt-images", wctx, move |wctx| {
         for img in images {
             let result = backend
                 .get_object(&(&img).into())
@@ -95,10 +90,9 @@ pub(super) fn load_rt_images(
                     }
                 }
             };
-            if tx.send(msg).is_err() {
+            if !wctx.send(msg) {
                 return;
             }
-            ctx.request_repaint();
         }
     });
 }

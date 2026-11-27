@@ -1,6 +1,7 @@
 //! Running the RT Bundles half of the combined Patient Overview tab (plan-39):
 //! the "Patient Overview" trigger's RT sweep, and the panel's own Rescan.
 
+use crate::app::spawn::spawn_stream;
 use std::sync::Arc;
 
 use log::info;
@@ -152,7 +153,6 @@ impl DicomBrowserApp {
         &mut self,
         pi: usize,
         rtstruct: crate::backend::InstanceRef,
-        ui: &mut egui::Ui,
     ) {
         if self.browser().backend.is_none() {
             self.status = "No active backend".to_owned();
@@ -160,7 +160,7 @@ impl DicomBrowserApp {
         }
         let inst = LoadedInstanceRef::of_modality("RTSTRUCT", rtstruct.clone());
         let ss_sop = rtstruct.sop_uid.clone();
-        let Some(tab_id) = self.open_rtstruct_viewer(ui, pi, rtstruct) else {
+        let Some(tab_id) = self.open_rtstruct_viewer(pi, rtstruct) else {
             return;
         };
         self.set_loaded_instances(tab_id, vec![inst]);
@@ -173,7 +173,6 @@ impl DicomBrowserApp {
         plan: crate::backend::InstanceRef,
         rtstruct: Option<crate::backend::InstanceRef>,
         rt_image_locations: Arc<crate::model::RtImageLocations>,
-        ui: &mut egui::Ui,
     ) {
         if self.browser().backend.is_none() {
             self.status = "No active backend".to_owned();
@@ -190,20 +189,16 @@ impl DicomBrowserApp {
             LoadedInstanceRef::of_modality("RTPLAN", plan.clone()),
         ];
         let plan_sop = plan.sop_uid.clone();
-        let Some(tab_id) = self.open_rtstruct_viewer(ui, pi, rtstruct) else {
+        let Some(tab_id) = self.open_rtstruct_viewer(pi, rtstruct) else {
             return;
         };
-        self.spawn_rtplan_load(ui, plan, tab_id);
+        self.spawn_rtplan_load(plan, tab_id);
         self.set_loaded_instances(tab_id, instances);
         self.set_rt_bundle_display_info(tab_id, Some(&plan_sop), None, None);
         self.set_rt_image_locations(tab_id, rt_image_locations);
     }
 
-    pub(super) fn view_rt_dose(
-        &mut self,
-        request: crate::ui::tree_view::RtDoseView,
-        ui: &mut egui::Ui,
-    ) {
+    pub(super) fn view_rt_dose(&mut self, request: crate::ui::tree_view::RtDoseView) {
         let crate::ui::tree_view::RtDoseView {
             pi,
             dose,
@@ -283,7 +278,7 @@ impl DicomBrowserApp {
 
         let opened = match rtstruct {
             // open_rtstruct_viewer spawns thread 1: RTSTRUCT + CT.
-            Some(ss) => self.open_rtstruct_viewer(ui, pi, ss),
+            Some(ss) => self.open_rtstruct_viewer(pi, ss),
             // Dose-only bundle: the dose becomes the primary volume.
             None => self.open_dose_viewer(pi, dose.sop_uid.clone(), !initial_selection.is_empty()),
         };
@@ -295,8 +290,6 @@ impl DicomBrowserApp {
         // RTSTRUCT/CT thread. Nothing to spawn when the topology is
         // ambiguous; the selection dialog opens instead.
         if !initial_selection.is_empty() {
-            let tx = self.task_tx.clone();
-            let ctx = ui.ctx().clone();
             let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
             let selection = initial_selection;
             // With a structure set its CT loads alongside: hold the
@@ -309,7 +302,7 @@ impl DicomBrowserApp {
                 }
                 _ => FirstImageGate::open(),
             };
-            std::thread::spawn(move || {
+            spawn_stream("load_dose_selection", self.worker(), move |w| {
                 load_dose_selection(
                     backend,
                     selection,
@@ -318,14 +311,13 @@ impl DicomBrowserApp {
                     None,
                     gate,
                     tab_id,
-                    tx,
-                    ctx,
+                    w,
                 );
             });
         }
 
         if let Some(plan) = plan {
-            self.spawn_rtplan_load(ui, plan, tab_id);
+            self.spawn_rtplan_load(plan, tab_id);
         }
         self.set_loaded_instances(tab_id, instances);
         self.set_rt_bundle_display_info(
@@ -350,7 +342,6 @@ impl DicomBrowserApp {
         kos: crate::backend::InstanceRef,
         primary_dose_sop_uid: String,
         initial_dose_sop_uid: String,
-        ui: &mut egui::Ui,
     ) {
         if self.browser().backend.is_none() {
             self.status = "No active backend".to_owned();
@@ -393,7 +384,7 @@ impl DicomBrowserApp {
         );
 
         let Some((tab_id, opened)) =
-            self.open_baseline_viewer(ui, pi, &bundle.label, kos, doses.clone(), initial)
+            self.open_baseline_viewer(pi, &bundle.label, kos, doses.clone(), initial)
         else {
             return;
         };

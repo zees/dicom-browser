@@ -12,9 +12,10 @@
 //! A set's volume loads only when it is selected, on its own thread, from the
 //! overview's backend.
 
+use super::spawn::{WorkerCtx, spawn_task};
 use crate::app::types::TabId;
 use std::collections::HashMap;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
 use log::{debug, warn};
 
@@ -39,10 +40,9 @@ pub(super) fn load_base_image_set(
     study_uid: String,
     series_uid: String,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: WorkerCtx,
 ) {
-    std::thread::spawn(move || {
+    spawn_task("base-image-set", wctx, move || {
         let result =
             super::reg_worker::build_series_volume(backend, &study_uid, &series_uid).map(|sv| {
                 LoadedBaseSet {
@@ -55,15 +55,10 @@ pub(super) fn load_base_image_set(
         if let Err(e) = &result {
             warn!("[images] image set {series_uid}: {e}");
         }
-        if tx
-            .send(TaskResult::BaseImageSetLoaded {
-                tab_id,
-                series_uid,
-                result,
-            })
-            .is_ok()
-        {
-            ctx.request_repaint();
+        TaskResult::BaseImageSetLoaded {
+            tab_id,
+            series_uid,
+            result,
         }
     });
 }
@@ -219,7 +214,6 @@ impl DicomBrowserApp {
         tab_id: TabId,
         study_uid: String,
         series_uid: String,
-        ctx: &egui::Context,
     ) {
         let Some(backend) = self.bundle_backend(tab_id) else {
             let why = "the Patient Overview whose archive holds this image set is closed";
@@ -227,14 +221,7 @@ impl DicomBrowserApp {
             return;
         };
         self.status = "Loading image set…".to_owned();
-        load_base_image_set(
-            backend,
-            study_uid,
-            series_uid,
-            tab_id,
-            self.task_tx.clone(),
-            ctx.clone(),
-        );
+        load_base_image_set(backend, study_uid, series_uid, tab_id, self.worker());
     }
 
     /// The backend of the Patient Overview the RT bundle tab `tab_id` was

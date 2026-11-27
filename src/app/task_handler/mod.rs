@@ -357,7 +357,7 @@ impl DicomBrowserApp {
                     backend,
                     primary_series_uid,
                     primary_study_uid,
-                } => self.on_reg_parsed(tab_id, backend, primary_series_uid, primary_study_uid, ui),
+                } => self.on_reg_parsed(tab_id, backend, primary_series_uid, primary_study_uid),
                 TaskResult::RegSecondaryVolumeReady {
                     tab_id,
                     volume,

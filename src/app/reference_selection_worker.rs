@@ -1,8 +1,8 @@
 //! *Select with references…* (plan-78 §4.2): collect the outgoing-reference
 //! closure of a selection tab's seeds from the local index, off the UI thread.
 
+use super::spawn::{WorkerCtx, spawn_task};
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
 
 use crate::backend::reference_closure::ClosureOptions;
 use crate::backend::references::ReferenceQueryable;
@@ -17,10 +17,9 @@ pub(super) fn spawn_reference_closure(
     seeds: Vec<String>,
     complete_image_series: bool,
     tab: TabId,
-    tx: Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: WorkerCtx,
 ) {
-    std::thread::spawn(move || {
+    spawn_task("reference-closure", wctx, move || {
         let opts = ClosureOptions {
             complete_image_series,
         };
@@ -37,11 +36,10 @@ pub(super) fn spawn_reference_closure(
                 c.other_patient.len()
             );
         }
-        let _ = tx.send(TaskResult::ReferenceClosureReady {
+        TaskResult::ReferenceClosureReady {
             tab,
             complete_image_series,
             result,
-        });
-        ctx.request_repaint();
+        }
     });
 }

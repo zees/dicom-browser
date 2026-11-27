@@ -4,10 +4,10 @@
 //! `Structures3DReady`, and never `SeriesViewerDone` (that would rebuild the
 //! volume from the empty streamed-frame inbox).
 
+use super::spawn::{WorkerCtx, spawn_stream};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
 use std::time::Instant;
 
 use log::{info, warn};
@@ -84,7 +84,7 @@ impl DicomBrowserApp {
 
     /// Open an MPR tab for `recipe` and start rendering into it. The same
     /// recipe again focuses the tab it already has.
-    pub(super) fn open_phantom_preview(&mut self, recipe: PhantomRecipe, ctx: &egui::Context) {
+    pub(super) fn open_phantom_preview(&mut self, recipe: PhantomRecipe) {
         let series_uid = format!("{PHANTOM_TAB_PREFIX}{}", recipe.fingerprint());
         let label = recipe.tab_label();
         if let Some(idx) = self.instance_tabs.iter().position(
@@ -129,10 +129,10 @@ impl DicomBrowserApp {
         self.tab_pending
             .workers
             .insert(tab_id, CancelOnDrop(Arc::clone(&cancel)));
-        let tx = self.task_tx.clone();
         self.status = format!("Rendering {}…", recipe.title());
-        let ctx = ctx.clone();
-        std::thread::spawn(move || render_into_tab(recipe, tab_id, tx, ctx, cancel));
+        spawn_stream("phantom-render", self.worker(), move |w| {
+            render_into_tab(recipe, tab_id, w, cancel)
+        });
     }
 }
 
@@ -211,8 +211,7 @@ fn image_grid(grid: &phantom::Grid, label: String) -> ImageGrid {
 pub(super) fn render_into_tab(
     recipe: PhantomRecipe,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: &WorkerCtx,
     cancel: Arc<AtomicBool>,
 ) {
     let started = Instant::now();
@@ -237,12 +236,11 @@ pub(super) fn render_into_tab(
         let step = (fraction * PROGRESS_STEPS as f32) as usize;
         // Called from many threads: only ever move the bar forward.
         if shown.fetch_max(step, Ordering::Relaxed) < step {
-            let _ = tx.send(TaskResult::MprBuildProgress {
+            wctx.send(TaskResult::MprBuildProgress {
                 tab_id,
                 done: step,
                 total: PROGRESS_STEPS,
             });
-            ctx.request_repaint();
         }
         ControlFlow::Continue(())
     };
@@ -255,23 +253,21 @@ pub(super) fn render_into_tab(
         }
         Err(e) => {
             warn!("[PHANTOM] render failed: {e}");
-            let _ = tx.send(TaskResult::SeriesViewerError {
+            wctx.send(TaskResult::SeriesViewerError {
                 tab_id,
                 error: format!("Phantom render failed: {e}"),
             });
-            ctx.request_repaint();
             return;
         }
     };
     let rendered = started.elapsed();
 
     let (wc, ww) = recipe.window();
-    let _ = tx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
-    let _ = tx.send(TaskResult::MprVolumeReady {
+    wctx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
+    wctx.send(TaskResult::MprVolumeReady {
         tab_id,
         volume: to_image_volume(&out.hu),
     });
-    ctx.request_repaint();
 
     let label = recipe.tab_label();
     let source = StructureSource {
@@ -283,12 +279,11 @@ pub(super) fn render_into_tab(
     let structures = to_structures(masks, &out.structures, &grid, &source, |k| {
         recipe.initially_visible(k)
     });
-    let _ = tx.send(TaskResult::Structures3DReady {
+    wctx.send(TaskResult::Structures3DReady {
         tab_id,
         structures,
         label,
     });
-    ctx.request_repaint();
     info!(
         "[PHANTOM] tab {tab_id}: rendered in {:.1} s, ready in {:.1} s",
         rendered.as_secs_f64(),

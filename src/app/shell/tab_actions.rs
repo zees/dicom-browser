@@ -1,4 +1,4 @@
-use crate::app::spawn::spawn_task;
+use crate::app::spawn::{spawn_stream, spawn_task};
 use log::{debug, warn};
 
 use super::super::DicomBrowserApp;
@@ -81,7 +81,7 @@ impl DicomBrowserApp {
         for action in actions {
             match action {
                 TabAction::ViewRegistration(tab_idx) => {
-                    self.open_tab_registration(tab_idx, ui.ctx());
+                    self.open_tab_registration(tab_idx);
                 }
                 TabAction::ViewStructuredReport(tab_idx) => {
                     self.open_tab_structured_report(tab_idx);
@@ -128,13 +128,13 @@ impl DicomBrowserApp {
                     tab_idx,
                     beam_number,
                 } => {
-                    self.open_tab_mlc_leaves(tab_idx, beam_number, ui.ctx());
+                    self.open_tab_mlc_leaves(tab_idx, beam_number);
                 }
                 TabAction::ViewDoseReferences(tab_idx) => {
-                    self.open_tab_dose_references(tab_idx, ui.ctx());
+                    self.open_tab_dose_references(tab_idx);
                 }
                 TabAction::ApplyRtDoseSelection { tab_idx, indices } => {
-                    self.apply_rt_dose_selection(tab_idx, indices, ui.ctx());
+                    self.apply_rt_dose_selection(tab_idx, indices);
                 }
                 TabAction::LoadBaseImageSet {
                     tab_idx,
@@ -142,16 +142,16 @@ impl DicomBrowserApp {
                     series_uid,
                 } => {
                     if let Some(tab_id) = self.instance_tabs.get(tab_idx).map(|t| t.id) {
-                        self.start_base_set_load(tab_id, study_uid, series_uid, ui.ctx());
+                        self.start_base_set_load(tab_id, study_uid, series_uid);
                     }
                 }
                 TabAction::LoadRtImages { tab_idx, images } => {
                     if let Some(tab_id) = self.instance_tabs.get(tab_idx).map(|t| t.id) {
-                        self.start_rt_image_loads(tab_id, images, ui.ctx());
+                        self.start_rt_image_loads(tab_id, images);
                     }
                 }
                 TabAction::PhantomPreview(recipe) => {
-                    self.open_phantom_preview(*recipe, ui.ctx());
+                    self.open_phantom_preview(*recipe);
                 }
                 TabAction::PhantomExport(request) => {
                     self.start_phantom_export(*request, ui.ctx());
@@ -217,7 +217,7 @@ impl DicomBrowserApp {
 impl DicomBrowserApp {
     // ── Attribute tab: specialised views ──
 
-    fn open_tab_registration(&mut self, tab_idx: usize, ctx: &egui::Context) {
+    fn open_tab_registration(&mut self, tab_idx: usize) {
         let Some(tab) = self.instance_tabs.get(tab_idx) else {
             return;
         };
@@ -230,7 +230,7 @@ impl DicomBrowserApp {
             DiffSource::Remote { selection, .. } => {
                 if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_selection(&selection)
                 {
-                    self.open_remote_registration_view(pi, si, ri, ii, ctx);
+                    self.open_remote_registration_view(pi, si, ri, ii);
                 } else {
                     self.status =
                         "Could not resolve the selected registration instance.".to_owned();
@@ -238,7 +238,7 @@ impl DicomBrowserApp {
             }
             DiffSource::Local { sop_uid, .. } => {
                 if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_sop_uid(&sop_uid) {
-                    self.open_remote_registration_view(pi, si, ri, ii, ctx);
+                    self.open_remote_registration_view(pi, si, ri, ii);
                 } else {
                     self.status = "View Registration needs the referenced image series loaded from a backend; it can't be shown from a standalone file.".to_owned();
                 }
@@ -311,12 +311,7 @@ impl DicomBrowserApp {
         }
     }
 
-    fn open_tab_mlc_leaves(
-        &mut self,
-        tab_idx: usize,
-        beam_number: Option<i32>,
-        ctx: &egui::Context,
-    ) {
+    fn open_tab_mlc_leaves(&mut self, tab_idx: usize, beam_number: Option<i32>) {
         let Some(tab) = self.instance_tabs.get(tab_idx) else {
             return;
         };
@@ -330,7 +325,7 @@ impl DicomBrowserApp {
                 backend,
                 group,
             } => {
-                self.open_mlc_viewer(ctx, backend, sel.instance, group, beam_number);
+                self.open_mlc_viewer(backend, sel.instance, group, beam_number);
             }
             // Plans loaded from disk aren't in any backend — open the
             // file directly by path instead.
@@ -340,13 +335,13 @@ impl DicomBrowserApp {
                 group,
                 ..
             } => {
-                self.open_local_mlc_viewer(ctx, sop_uid, path, group, beam_number);
+                self.open_local_mlc_viewer(sop_uid, path, group, beam_number);
             }
         }
         self.status = "Loading MLC leaves…".to_owned();
     }
 
-    fn open_tab_dose_references(&mut self, tab_idx: usize, ctx: &egui::Context) {
+    fn open_tab_dose_references(&mut self, tab_idx: usize) {
         let Some(tab) = self.instance_tabs.get(tab_idx) else {
             return;
         };
@@ -364,7 +359,7 @@ impl DicomBrowserApp {
                     self.status = "No active backend".to_owned();
                     return;
                 }
-                self.open_dose_ref_viewer(ctx, sel.instance, group);
+                self.open_dose_ref_viewer(sel.instance, group);
             }
             // Plans loaded from disk aren't in any backend — open the
             // file directly by path instead.
@@ -374,7 +369,7 @@ impl DicomBrowserApp {
                 group,
                 ..
             } => {
-                self.open_local_dose_ref_viewer(ctx, sop_uid, path, group);
+                self.open_local_dose_ref_viewer(sop_uid, path, group);
             }
         }
         self.status = "Loading dose references…".to_owned();
@@ -562,12 +557,7 @@ impl DicomBrowserApp {
         });
     }
 
-    fn apply_rt_dose_selection(
-        &mut self,
-        tab_idx: usize,
-        indices: Vec<usize>,
-        ctx: &egui::Context,
-    ) {
+    fn apply_rt_dose_selection(&mut self, tab_idx: usize, indices: Vec<usize>) {
         let Some(backend) = self.browser().backend.as_ref().map(std::sync::Arc::clone) else {
             self.status = "No active backend".to_owned();
             return;
@@ -602,9 +592,7 @@ impl DicomBrowserApp {
             .collect();
         let as_primary = sel.as_primary;
         let placement = viewer.dose_placement.clone();
-        let tx = self.task_tx.clone();
-        let ctx2 = ctx.clone();
-        std::thread::spawn(move || {
+        spawn_stream("load_dose_selection", self.worker(), move |w| {
             super::super::dose_worker::load_dose_selection(
                 backend,
                 selection,
@@ -614,8 +602,7 @@ impl DicomBrowserApp {
                 // The tab's image is already up.
                 super::super::dose_worker::FirstImageGate::open(),
                 tab_id,
-                tx,
-                ctx2,
+                w,
             );
         });
         self.status = "Loading dose selection…".to_owned();

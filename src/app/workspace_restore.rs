@@ -19,7 +19,7 @@
 //! instance resolves, so a bundle restore is two-phase — the tabs are re-opened
 //! from `try_finish_bundle_restore` once the scan reports back.
 
-use super::spawn::spawn_task;
+use super::spawn::{spawn_stream, spawn_task};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -174,11 +174,10 @@ impl DicomBrowserApp {
         ws: Workspace,
         mode: RestoreMode,
         source: RestoreSource,
-        ctx: &egui::Context,
     ) -> RestoreReport {
         self.clear_for_restore(mode);
         match source {
-            RestoreSource::Recipe => self.restore_from_recipe(ws, mode, ctx),
+            RestoreSource::Recipe => self.restore_from_recipe(ws, mode),
             RestoreSource::Bundle(guard) => self.begin_bundle_restore(ws, guard),
         }
     }
@@ -201,12 +200,7 @@ impl DicomBrowserApp {
 
     /// Restore a plain `.json` recipe: reattach its archives, then re-open the
     /// tabs against them.
-    fn restore_from_recipe(
-        &mut self,
-        ws: Workspace,
-        mode: RestoreMode,
-        ctx: &egui::Context,
-    ) -> RestoreReport {
+    fn restore_from_recipe(&mut self, ws: Workspace, mode: RestoreMode) -> RestoreReport {
         // Make the workspace connections resolvable and persisted, then attach a
         // browser tab per connection (reusing an existing tab in Merge mode).
         // Tabs created here, to be queried/probed below. A reused tab (Merge) is
@@ -255,7 +249,7 @@ impl DicomBrowserApp {
             }
         }
 
-        let report = self.restore_tabs(&ws, None, ctx);
+        let report = self.restore_tabs(&ws, None);
         self.persist_address_history();
         report
     }
@@ -267,16 +261,11 @@ impl DicomBrowserApp {
     /// `open_recipe` resolves the archive(s) itself (a diff can reference two
     /// connections, or none if both sides are local files), so it — not this
     /// loop — decides restorability.
-    fn restore_tabs(
-        &mut self,
-        ws: &Workspace,
-        bundle: Option<&BundleCtx>,
-        ctx: &egui::Context,
-    ) -> RestoreReport {
+    fn restore_tabs(&mut self, ws: &Workspace, bundle: Option<&BundleCtx>) -> RestoreReport {
         let mut skipped = Vec::new();
         let mut restored = 0usize;
         for recipe in &ws.tabs {
-            let tab_id = match self.open_recipe(recipe, bundle, ctx) {
+            let tab_id = match self.open_recipe(recipe, bundle) {
                 Some(id) => id,
                 None => {
                     skipped.push(match (bundle.is_some(), recipe.kind) {
@@ -376,7 +365,7 @@ impl DicomBrowserApp {
     /// Phase two of a `.dwz` restore, called from the task handler when a
     /// browser tab finishes its scan. Re-opens the bundle's viewer tabs against
     /// the now-indexed extraction directory.
-    pub(super) fn try_finish_bundle_restore(&mut self, browser_id: u64, ctx: &egui::Context) {
+    pub(super) fn try_finish_bundle_restore(&mut self, browser_id: u64) {
         let Some(pending) = self
             .pending_bundle_restore
             .take_if(|p| p.browser_id == browser_id)
@@ -395,7 +384,7 @@ impl DicomBrowserApp {
             backend,
             dir: pending.dir,
         };
-        let report = self.restore_tabs(&pending.workspace, Some(&bundle), ctx);
+        let report = self.restore_tabs(&pending.workspace, Some(&bundle));
         self.status = report.summary();
     }
 
@@ -458,9 +447,8 @@ impl DicomBrowserApp {
         &mut self,
         recipe: &crate::workspace::TabRecipe,
         bundle: Option<&BundleCtx>,
-        ctx: &egui::Context,
     ) -> Option<TabId> {
-        let tab_id = self.open_recipe_kind(recipe, bundle, ctx)?;
+        let tab_id = self.open_recipe_kind(recipe, bundle)?;
         // Workspaces written before demographics were saved (and tabs that had
         // none) leave the tab `Unresolved`; it is re-homed when its object
         // arrives.
@@ -487,7 +475,6 @@ impl DicomBrowserApp {
         &mut self,
         recipe: &crate::workspace::TabRecipe,
         bundle: Option<&BundleCtx>,
-        ctx: &egui::Context,
     ) -> Option<TabId> {
         // Diff tabs carry two independent sources (each remote or a local file),
         // possibly from different connections, so they resolve their own sources.
@@ -532,11 +519,9 @@ impl DicomBrowserApp {
         let study = recipe.study_uid.clone().unwrap_or_default();
         let series = recipe.series_uid.clone()?;
         match recipe.kind {
-            TabKind::Series => {
-                Some(self.ws_open_series(backend, study, series, &recipe.label, ctx))
-            }
-            TabKind::Seg => Some(self.ws_open_seg(backend, study, series, &recipe.label, ctx)),
-            _ => self.ws_open_instance_kind(recipe, backend, study, series, ctx),
+            TabKind::Series => Some(self.ws_open_series(backend, study, series, &recipe.label)),
+            TabKind::Seg => Some(self.ws_open_seg(backend, study, series, &recipe.label)),
+            _ => self.ws_open_instance_kind(recipe, backend, study, series),
         }
     }
 
@@ -548,7 +533,6 @@ impl DicomBrowserApp {
         backend: Arc<dyn DicomBackend>,
         study: String,
         series: String,
-        ctx: &egui::Context,
     ) -> Option<TabId> {
         let instance = InstanceRef::new(
             study,
@@ -557,10 +541,10 @@ impl DicomBrowserApp {
             recipe.sop_class_uid.clone().unwrap_or_default(),
         );
         match recipe.kind {
-            TabKind::Rtstruct => Some(self.ws_open_rtstruct(backend, instance, &recipe.label, ctx)),
-            TabKind::Reg => Some(self.ws_open_reg(backend, instance, &recipe.label, ctx)),
-            TabKind::RtDose => Some(self.ws_open_dose(backend, instance, &recipe.label, ctx)),
-            TabKind::Kos => Some(self.ws_open_kos(backend, instance, &recipe.label, ctx)),
+            TabKind::Rtstruct => Some(self.ws_open_rtstruct(backend, instance, &recipe.label)),
+            TabKind::Reg => Some(self.ws_open_reg(backend, instance, &recipe.label)),
+            TabKind::RtDose => Some(self.ws_open_dose(backend, instance, &recipe.label)),
+            TabKind::Kos => Some(self.ws_open_kos(backend, instance, &recipe.label)),
             TabKind::Attribute if recipe.pdf_preview => {
                 let source = DiffSource::Remote {
                     selection: DiffSelection {
@@ -580,17 +564,8 @@ impl DicomBrowserApp {
         }
     }
 
-    /// Push a fresh MPR tab shell and return `(tab_id, tx, ctx)` for the worker.
-    fn push_mpr_shell(
-        &mut self,
-        dedup_series_uid: String,
-        label: &str,
-        ctx: &egui::Context,
-    ) -> (
-        TabId,
-        std::sync::mpsc::Sender<super::types::TaskResult>,
-        egui::Context,
-    ) {
+    /// Push a fresh MPR tab shell for a worker to fill.
+    fn push_mpr_shell(&mut self, dedup_series_uid: String, label: &str) -> TabId {
         let viewer = MprViewer::new(PatientInfo::default());
         let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
@@ -609,7 +584,7 @@ impl DicomBrowserApp {
         });
         self.active_tab = tab_idx;
         self.show_viewer = true;
-        (tab_id, self.task_tx.clone(), ctx.clone())
+        tab_id
     }
 
     fn ws_open_series(
@@ -618,13 +593,10 @@ impl DicomBrowserApp {
         study_uid: String,
         series_uid: String,
         label: &str,
-        ctx: &egui::Context,
     ) -> TabId {
-        let (tab_id, tx, ctx) = self.push_mpr_shell(series_uid.clone(), label, ctx);
-        std::thread::spawn(move || {
-            super::series_worker::decode_series_frames(
-                backend, study_uid, series_uid, tab_id, tx, ctx,
-            );
+        let tab_id = self.push_mpr_shell(series_uid.clone(), label);
+        spawn_stream("decode_series_frames", self.worker(), move |w| {
+            super::series_worker::decode_series_frames(backend, study_uid, series_uid, tab_id, w);
         });
         tab_id
     }
@@ -634,14 +606,11 @@ impl DicomBrowserApp {
         backend: Arc<dyn DicomBackend>,
         rtstruct: InstanceRef,
         label: &str,
-        ctx: &egui::Context,
     ) -> TabId {
         let key = format!("RTSTRUCT:{}", rtstruct.sop_uid);
-        let (tab_id, tx, ctx) = self.push_mpr_shell(key, label, ctx);
-        std::thread::spawn(move || {
-            super::rtstruct_worker::load_rtstruct_into_mpr(
-                backend, rtstruct, None, tab_id, tx, ctx,
-            );
+        let tab_id = self.push_mpr_shell(key, label);
+        spawn_stream("load_rtstruct_into_mpr", self.worker(), move |w| {
+            super::rtstruct_worker::load_rtstruct_into_mpr(backend, rtstruct, None, tab_id, w);
         });
         tab_id
     }
@@ -652,11 +621,10 @@ impl DicomBrowserApp {
         study_uid: String,
         series_uid: String,
         label: &str,
-        ctx: &egui::Context,
     ) -> TabId {
-        let (tab_id, tx, ctx) = self.push_mpr_shell(format!("SEG:{series_uid}"), label, ctx);
-        std::thread::spawn(move || {
-            super::seg_worker::load_seg_into_mpr(backend, study_uid, series_uid, tab_id, tx, ctx);
+        let tab_id = self.push_mpr_shell(format!("SEG:{series_uid}"), label);
+        spawn_stream("load_seg_into_mpr", self.worker(), move |w| {
+            super::seg_worker::load_seg_into_mpr(backend, study_uid, series_uid, tab_id, w);
         });
         tab_id
     }
@@ -666,13 +634,12 @@ impl DicomBrowserApp {
         backend: Arc<dyn DicomBackend>,
         kos: InstanceRef,
         label: &str,
-        ctx: &egui::Context,
     ) -> TabId {
         let reference_backend = self.browser().reference_backend.clone();
         let key = format!("KOS:{}", kos.sop_uid);
-        let (tab_id, tx, ctx) = self.push_mpr_shell(key, label, ctx);
-        std::thread::spawn(move || {
-            super::kos_worker::load_kos_into_mpr(backend, reference_backend, kos, tab_id, tx, ctx);
+        let tab_id = self.push_mpr_shell(key, label);
+        spawn_stream("load_kos_into_mpr", self.worker(), move |w| {
+            super::kos_worker::load_kos_into_mpr(backend, reference_backend, kos, tab_id, w);
         });
         tab_id
     }
@@ -740,10 +707,9 @@ impl DicomBrowserApp {
         backend: Arc<dyn DicomBackend>,
         dose: InstanceRef,
         label: &str,
-        ctx: &egui::Context,
     ) -> TabId {
         let key = format!("RTDOSE:{}", dose.sop_uid);
-        let (tab_id, tx, ctx) = self.push_mpr_shell(key, label, ctx);
+        let tab_id = self.push_mpr_shell(key, label);
         if let Some(tab) = self.tab_by_id_mut(tab_id)
             && let TabContent::Mpr { viewer, .. } = &mut tab.content
         {
@@ -751,8 +717,8 @@ impl DicomBrowserApp {
                 .loaded_instances
                 .push(LoadedInstanceRef::of_modality("RTDOSE", dose.clone()));
         }
-        std::thread::spawn(move || {
-            super::dose_worker::load_dose_as_primary(backend, dose, tab_id, tx, ctx);
+        spawn_stream("load_dose_as_primary", self.worker(), move |w| {
+            super::dose_worker::load_dose_as_primary(backend, dose, tab_id, w);
         });
         tab_id
     }
@@ -766,7 +732,6 @@ impl DicomBrowserApp {
         backend: Arc<dyn DicomBackend>,
         reg: InstanceRef,
         label: &str,
-        ctx: &egui::Context,
     ) -> TabId {
         let mut viewer = MprViewer::new(PatientInfo::default());
         // Mirror the interactive open: record the REG identity so a later save
@@ -793,10 +758,8 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            super::reg_worker::load_registration(backend, reg, Vec::new(), tab_id, tx, ctx);
+        spawn_stream("load_registration", self.worker(), move |w| {
+            super::reg_worker::load_registration(backend, reg, Vec::new(), tab_id, w);
         });
         tab_id
     }

@@ -140,28 +140,28 @@ impl DicomBrowserApp {
                     self.load_references(pi, si, ri, ii);
                 }
                 TreeAction::ViewRegistration(pi, si, ri, ii) => {
-                    self.open_remote_registration_view(pi, si, ri, ii, ui.ctx());
+                    self.open_remote_registration_view(pi, si, ri, ii);
                 }
                 TreeAction::ViewMlcLeaves { pi, si, ri, ii } => {
-                    self.view_mlc_leaves(pi, si, ri, ii, ui.ctx());
+                    self.view_mlc_leaves(pi, si, ri, ii);
                 }
                 TreeAction::ViewDoseReferences { pi, si, ri, ii } => {
-                    self.view_dose_references(pi, si, ri, ii, ui.ctx());
+                    self.view_dose_references(pi, si, ri, ii);
                 }
                 TreeAction::ViewRtStructureSet(pi, si, ri, ii) => {
-                    self.view_rt_structure_set(pi, si, ri, ii, ui);
+                    self.view_rt_structure_set(pi, si, ri, ii);
                 }
                 TreeAction::ViewSegmentation(pi, si, ri, _ii) => {
-                    self.view_segmentation(pi, si, ri, ui);
+                    self.view_segmentation(pi, si, ri);
                 }
                 TreeAction::ViewDose { pi, si, ri, ii } => {
-                    self.view_dose(pi, si, ri, ii, ui.ctx());
+                    self.view_dose(pi, si, ri, ii);
                 }
                 TreeAction::ViewKeyObjectSelection { pi, si, ri, ii } => {
-                    self.view_key_object_selection(pi, si, ri, ii, ui);
+                    self.view_key_object_selection(pi, si, ri, ii);
                 }
                 TreeAction::ViewRtStructureSetFromBundle { pi, rtstruct } => {
-                    self.view_rt_structure_set_from_bundle(pi, rtstruct, ui);
+                    self.view_rt_structure_set_from_bundle(pi, rtstruct);
                 }
                 TreeAction::ViewRtPlan {
                     pi,
@@ -169,10 +169,10 @@ impl DicomBrowserApp {
                     rtstruct,
                     rt_image_locations,
                 } => {
-                    self.view_rt_plan(pi, plan, rtstruct, rt_image_locations, ui);
+                    self.view_rt_plan(pi, plan, rtstruct, rt_image_locations);
                 }
                 TreeAction::ViewRtDose(request) => {
-                    self.view_rt_dose(request, ui);
+                    self.view_rt_dose(request);
                 }
                 TreeAction::ViewBaselineBundle {
                     pi,
@@ -180,13 +180,7 @@ impl DicomBrowserApp {
                     primary_dose_sop_uid,
                     initial_dose_sop_uid,
                 } => {
-                    self.view_baseline_bundle(
-                        pi,
-                        kos,
-                        primary_dose_sop_uid,
-                        initial_dose_sop_uid,
-                        ui,
-                    );
+                    self.view_baseline_bundle(pi, kos, primary_dose_sop_uid, initial_dose_sop_uid);
                 }
                 TreeAction::ViewInstanceAttributes(pi, si, ri, ii) => {
                     self.view_instance_attributes(pi, si, ri, ii);
@@ -230,10 +224,10 @@ impl DicomBrowserApp {
                     self.handle_open_multi_selection();
                 }
                 TreeAction::SelectWithReferences { pi, si, ri, ii } => {
-                    self.handle_select_with_references(Some((pi, si, ri, ii)), ui.ctx());
+                    self.handle_select_with_references(Some((pi, si, ri, ii)));
                 }
                 TreeAction::SelectPickedWithReferences => {
-                    self.handle_select_with_references(None, ui.ctx());
+                    self.handle_select_with_references(None);
                 }
                 TreeAction::CreateZip { pi, si, ri, ii } => {
                     self.handle_create_zip(pi, si, ri, ii, ui);

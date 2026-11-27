@@ -13,9 +13,10 @@
 // approximately (see the `is_axial` guard).
 // ---------------------------------------------------------------------------
 
+use super::spawn::WorkerCtx;
 use crate::app::types::TabId;
 use log::{debug, warn};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
 use dicom_object::DefaultDicomObject;
 
@@ -41,8 +42,7 @@ pub(super) fn load_seg_into_mpr(
     study_uid: String,
     series_uid: String,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: &WorkerCtx,
 ) {
     // ── 1. Retrieve every SEG instance in the series ───────────────────────
     let mut seg_objects: Vec<DefaultDicomObject> = Vec::new();
@@ -50,21 +50,11 @@ pub(super) fn load_seg_into_mpr(
         seg_objects.push(obj);
     });
     if let Err(e) = res {
-        fail(
-            &tx,
-            &ctx,
-            tab_id,
-            format!("Could not retrieve SEG series: {e}"),
-        );
+        fail(wctx, tab_id, format!("Could not retrieve SEG series: {e}"));
         return;
     }
     if seg_objects.is_empty() {
-        fail(
-            &tx,
-            &ctx,
-            tab_id,
-            "SEG series contains no instances.".to_owned(),
-        );
+        fail(wctx, tab_id, "SEG series contains no instances.".to_owned());
         return;
     }
 
@@ -93,8 +83,7 @@ pub(super) fn load_seg_into_mpr(
 
     if parsed_segments.is_empty() {
         fail(
-            &tx,
-            &ctx,
+            wctx,
             tab_id,
             "SEG series produced no reconstructable segments.".to_owned(),
         );
@@ -118,8 +107,8 @@ pub(super) fn load_seg_into_mpr(
         };
 
     let (wc, ww) = window.unwrap_or((40.0, 400.0));
-    let _ = tx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
-    let _ = tx.send(TaskResult::MprVolumeReady { tab_id, volume });
+    wctx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
+    wctx.send(TaskResult::MprVolumeReady { tab_id, volume });
 
     // ── 4. Materialize source-agnostic structures ──────────────────────────
     let source = StructureSource {
@@ -134,7 +123,7 @@ pub(super) fn load_seg_into_mpr(
     } else {
         series_description
     };
-    let _ = tx.send(TaskResult::Structures3DReady {
+    wctx.send(TaskResult::Structures3DReady {
         tab_id,
         structures,
         label,
@@ -143,12 +132,10 @@ pub(super) fn load_seg_into_mpr(
     // finalization path, which would rebuild the volume from the (empty) frame
     // inbox and leave the tab spinner stuck. `MprVolumeReady` already cleared
     // the loading flag.
-    ctx.request_repaint();
 }
 
-fn fail(tx: &mpsc::Sender<TaskResult>, ctx: &egui::Context, tab_id: TabId, error: String) {
-    let _ = tx.send(TaskResult::SeriesViewerError { tab_id, error });
-    ctx.request_repaint();
+fn fail(wctx: &WorkerCtx, tab_id: TabId, error: String) {
+    wctx.send(TaskResult::SeriesViewerError { tab_id, error });
 }
 
 // ── Parsed intermediate types ───────────────────────────────────────────────────
