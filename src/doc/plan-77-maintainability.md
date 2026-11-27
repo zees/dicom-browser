@@ -1,7 +1,7 @@
 # Plan 77 — Maintainability: dispatchers, instance references, DICOM reading, viewer state
 
-Status: **phases 0–6 done** (phase 6 short of its field target, see §7); phase 7
-in progress (steps 1, 2 and 4 done; step 3 open).
+Status: **phases 0–7 implemented**; phase 7 step 3 manual check pending. Phase 6
+is short of its field target (see §7).
 
 ## Goal
 
@@ -261,8 +261,8 @@ goes in before the first sub-state moves.
 
 ### Phase 7 — Worker spawning and errors (M, incremental) — F8, F9
 
-**In progress**: steps 1, 2 and 4 done (manual checks passed up to the MPR /
-RT workers; the last migration pending). Open: step 3. Notes in §7.
+**Implemented.** Steps 1, 2 and 4 done, manual checks passed; step 3 landed,
+its manual check pending. Notes in §7.
 
 1. `app::spawn_task(ctx, tx, name, f)` where `f: FnOnce() -> TaskResult`:
    names the thread, runs `f` under `catch_unwind`, sends the result, calls
@@ -733,6 +733,50 @@ Updated as phases land.
     channel), and a dose-worker test.
   - One test more (`spawn_detached` names its thread and survives a
     panic).
+
+- **Phase 7, errors (step 3).** Manual check of the remaining workers
+  passed. A search for code that branches on the *text* of an error found
+  two kinds:
+  - Our own wording, matched by our own code: the anonymize failures. The
+    engine refused with a sentence; the worker prefixed it (`not written: `,
+    `defacing: `, or an I/O message starting `open `); `RunReport`
+    classified it by prefix (`failure_reason`) and by substring
+    (`failures_mentioning`, the regulatory counts); the worker tested the
+    prefix again to count defacing refusals; and the tab picked its fix hint
+    by substrings once more (`fix_hint`). Rewording one sentence would have
+    silently moved a count or a hint. Converted (below).
+  - Foreign wording: the TLS diagnostics, the DIMSE association checks
+    (`"rejected"`, `"too large"`) and `is_retryable_transfer_error` classify
+    messages from dicom-rs, rustls and the OS. Those strings are not ours to
+    type; that would need typed errors upstream. Left as they are.
+
+  The conversion, test first: commit `6178f9b` pinned the full Strict report
+  of a run with one failure of every kind (snapshot
+  `deident/testdata/failures_report.md`, written by the test under
+  `UPDATE_REPORT_SNAPSHOT=1`) and the tab's hint for each. Then
+  `report::NotWritten { Refused(Refusal), Defacing(DefaceFailure),
+  Unreadable, Unwritable }`, with `Refusal { kind: RefusalKind, text }`
+  (burned-in, pseudonym conflict, encapsulated document, no defacing job,
+  face not defaced, face unconfirmed, too deep) and `DefaceFailure { kind:
+  NotCovered | Other, text }`. `DeidReport::refuse` takes the kind,
+  `DefaceOutcome::Failed` and `RunReport::failures` carry the types, the
+  worker returns `NotWritten` from `anonymize_one` (its write half split
+  into `write_out`, whose every error is `Unwritable`), and
+  `AnonMsg::InstanceError` carries it to the tab. `Display` gives the old
+  text exactly (tested for every fixture entry), so logs, the tab's
+  instance list and the report appendix read as before; the report
+  snapshot and the hint table passed unchanged. The engine tests now assert
+  the kind of each refusal as well as its words. The prefixes are private
+  formatting constants; nothing parses them back.
+  - Exactness: the old prefix test treated any error not starting with
+    `open ` as a write failure; every write-side message was checked not to
+    start with it. The unconfirmed-face refusal also contains "not
+    defaced", so the old regulatory count included it — kept, by counting
+    both face kinds. One hint is narrower by design: a defacing failure of
+    kind `Other` whose detail happened to contain "could not be" used to get
+    the see-the-log hint; none of today's texts does.
+  - Not done: `thiserror`. A hand-written `Display` was enough for one
+    enum; the dependency can come with a second.
 
 ## 8. Not planned: workspace crates
 

@@ -23,8 +23,8 @@ use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
 use crate::config::StoreLayout;
 use crate::dicomhelper::deident::report_dicom::{self, ReportInstance};
 use crate::dicomhelper::deident::{
-    DatePolicy, DefaceOutcome, DefaceSummary, DeidReport, Deidentifier, JobMode, RetainUids,
-    RunAudit, RunReport, UidMapper, UidMode, UidSource,
+    DatePolicy, DefaceOutcome, DefaceSummary, DeidReport, Deidentifier, JobMode, NotWritten,
+    RetainUids, RunAudit, RunReport, UidMapper, UidMode, UidSource,
 };
 use crate::dicomhelper::store_layout::{PathParts, relative_dirs, sanitize, sanitize_or};
 use crate::dicomhelper::write::write_atomic;
@@ -162,7 +162,7 @@ pub(super) fn run_anonymize_worker(
             }
             Err(e) => {
                 log::warn!("anonymize {}: {e}", item.sop_uid);
-                if e.starts_with(DEFACE_FAILURE)
+                if matches!(e, NotWritten::Defacing(_))
                     && let Some(deface) = run.deface.as_mut()
                 {
                     deface.failed += 1;
@@ -527,10 +527,6 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     Ok(candidate)
 }
 
-/// Prefix of the error an instance fails with when the defacing stage refused
-/// it; the run report counts those apart.
-const DEFACE_FAILURE: &str = crate::dicomhelper::deident::report::DEFACE_PREFIX;
-
 /// One engine for a job. `ShiftToAnchor` needs the scope's earliest study date
 /// and `ShiftRandom` the patient id; neither is knowable from one object, so
 /// the date policy is resolved once here and every instance shares it.
@@ -679,24 +675,33 @@ fn anonymize_one(
     item: &AnonymizeItem,
     out_root: Option<&Path>,
     originals: Option<&std::collections::HashMap<String, PathBuf>>,
-) -> Result<Outcome, String> {
+) -> Result<Outcome, NotWritten> {
     let mut obj = crate::dicomhelper::open::open_lenient(&item.path)
-        .map_err(|e| format!("open {}: {e}", item.path.display()))?;
+        .map_err(|e| NotWritten::Unreadable(format!("open {}: {e}", item.path.display())))?;
     let report = engine.apply(&mut obj);
     // An object the defacing stage refused is not written — neither as it was
     // nor half-done (plan-57 §3.2).
     if let DefaceOutcome::Failed(why) = &report.deface {
-        return Err(format!("{DEFACE_FAILURE}{why}"));
+        return Err(NotWritten::Defacing(why.clone()));
     }
     // Nor one the engine could not finish cleanly, or a check of the Strict
     // preset refused.
     if let Some(why) = &report.refused {
-        return Err(format!(
-            "{}{why}",
-            crate::dicomhelper::deident::report::REFUSED_PREFIX
-        ));
+        return Err(NotWritten::Refused(why.clone()));
     }
+    write_out(engine, item, obj, report, out_root, originals).map_err(NotWritten::Unwritable)
+}
 
+/// Write a de-identified object to its destination: replaced in place, or
+/// under `out_root`. Every error here is a write failure.
+fn write_out(
+    engine: &Deidentifier,
+    item: &AnonymizeItem,
+    obj: dicom_object::DefaultDicomObject,
+    report: crate::dicomhelper::deident::DeidReport,
+    out_root: Option<&Path>,
+    originals: Option<&std::collections::HashMap<String, PathBuf>>,
+) -> Result<Outcome, String> {
     match (out_root, originals) {
         // Replace. With new UIDs the file is renamed (a file named after a UID
         // it no longer contains is wrong); with Retain UIDs the name is

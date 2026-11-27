@@ -398,7 +398,13 @@ fn enhanced_fails() {
     ));
     let report = engine.apply(&mut obj);
     match &report.deface {
-        DefaceOutcome::Failed(reason) => assert!(reason.contains("enhanced"), "{reason}"),
+        DefaceOutcome::Failed(reason) => {
+            assert!(reason.text.contains("enhanced"), "{reason}");
+            assert_eq!(
+                reason.kind,
+                crate::dicomhelper::deident::DefaceFailureKind::Other
+            );
+        }
         other => panic!("expected a failure, got {other:?}"),
     }
     assert!(before.iter().all(|&w| w == 1064));
@@ -665,7 +671,11 @@ fn strict_requires_defacing_of_head_images() {
     let why = report
         .refused
         .expect("a head image written unmasked is refused");
-    assert!(why.contains("may show the face"), "{why}");
+    assert!(why.text.contains("may show the face"), "{why}");
+    assert_eq!(
+        why.kind,
+        crate::dicomhelper::deident::RefusalKind::FaceNotDefaced
+    );
 
     let mut pelvis_inner = image("CT", SOP_CT, CT_UNSIGNED, [-4.0, -4.0, 0.0], AXIAL, 1064);
     pelvis_inner.put(el(tags::BODY_PART_EXAMINED, VR::CS, "PELVIS"));
@@ -683,7 +693,8 @@ fn strict_refuses_ultrasound_without_burned_in_annotation() {
     let mut job = DefaceJob::default();
     job.coverage.insert(FOR.into(), ForCoverage::WriteUnmasked);
     let why = strict_engine(job).apply(&mut obj).refused.expect("refused");
-    assert!(why.contains("burned-in"), "{why}");
+    assert!(why.text.contains("burned-in"), "{why}");
+    assert_eq!(why.kind, crate::dicomhelper::deident::RefusalKind::BurnedIn);
 }
 
 /// Strict: an image without Body Part Examined is written unmasked only when
@@ -709,7 +720,11 @@ fn strict_unknown_body_part_needs_a_confirmation() {
             .apply(&mut plan_ct())
             .refused
             .unwrap_or_else(|| panic!("{refused:?} must not be enough"));
-        assert!(why.contains("Body Part Examined"), "{why}");
+        assert!(why.text.contains("Body Part Examined"), "{why}");
+        assert_eq!(
+            why.kind,
+            crate::dicomhelper::deident::RefusalKind::FaceUnconfirmed
+        );
     }
 
     let report =

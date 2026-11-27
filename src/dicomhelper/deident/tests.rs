@@ -2128,7 +2128,11 @@ fn strict_refuses_a_pseudonym_containing_the_original() {
     let mut obj = phi_object();
     let report = strict_engine(&format!("trial-{}", PHI_ID.to_lowercase())).apply(&mut obj);
     let why = report.refused.expect("refused");
-    assert!(why.contains("contains the original"), "{why}");
+    assert!(why.text.contains("contains the original"), "{why}");
+    assert_eq!(
+        why.kind,
+        crate::dicomhelper::deident::RefusalKind::PseudonymConflict
+    );
 }
 
 /// Names and free text the table does not list are gone under Strict, at any
@@ -2189,8 +2193,11 @@ fn strict_refuses_burned_in_annotation() {
     ));
     let report = strict_engine("SUBJ-001").apply(&mut obj);
     assert_eq!(
-        report.refused.as_deref(),
-        Some("Burned In Annotation is YES")
+        report.refused.as_ref().map(|r| (r.kind, r.text.as_str())),
+        Some((
+            crate::dicomhelper::deident::RefusalKind::BurnedIn,
+            "Burned In Annotation is YES"
+        ))
     );
 }
 
@@ -2202,7 +2209,11 @@ fn strict_without_a_defacing_job_refuses_images() {
     let mut obj = phi_object();
     let report = engine(config).apply(&mut obj);
     let why = report.refused.expect("refused");
-    assert!(why.contains("defacing job"), "{why}");
+    assert!(why.text.contains("defacing job"), "{why}");
+    assert_eq!(
+        why.kind,
+        crate::dicomhelper::deident::RefusalKind::NoDefacingJob
+    );
 }
 
 /// Past the nesting limit, an object is refused in every mode: what lies
@@ -2221,7 +2232,8 @@ fn nesting_past_the_limit_is_refused() {
     obj.put(seq_el(tags::REFERENCED_SERIES_SEQUENCE, vec![item]));
     let report = engine(DeidConfig::preset(Preset::Full)).apply(&mut obj);
     let why = report.refused.expect("refused");
-    assert!(why.contains("nested deeper"), "{why}");
+    assert!(why.text.contains("nested deeper"), "{why}");
+    assert_eq!(why.kind, crate::dicomhelper::deident::RefusalKind::TooDeep);
 
     // An ordinary object is not.
     let mut plain = phi_object();
@@ -2267,7 +2279,11 @@ fn strict_refuses_encapsulated_documents() {
         .apply(&mut obj)
         .refused
         .expect("refused");
-    assert!(why.contains("encapsulated document"), "{why}");
+    assert!(why.text.contains("encapsulated document"), "{why}");
+    assert_eq!(
+        why.kind,
+        crate::dicomhelper::deident::RefusalKind::EncapsulatedDocument
+    );
 
     // An ordinary image is not caught by it.
     let mut ct = phi_object();

@@ -74,7 +74,8 @@ pub use dates::DatePolicy;
 pub use private::SafePrivateList;
 pub use profile::{Action, ProfileOptions, ProfileTable};
 pub use report::{
-    AttributeSummary, DefaceOutcome, DefaceSummary, DeidChange, DeidReport, RunAudit, RunReport,
+    AttributeSummary, DefaceFailure, DefaceFailureKind, DefaceOutcome, DefaceSummary, DeidChange,
+    DeidReport, NotWritten, Refusal, RefusalKind, RunAudit, RunReport,
 };
 pub use rules::{Rule, RuleError};
 pub use uids::UidMapper;
@@ -406,7 +407,7 @@ impl Deidentifier {
     /// a vendor, and an unattributable private element can never be judged safe.
     fn remove_private(&self, ds: &mut InMemDicomObject, depth: u8, report: &mut DeidReport) {
         if depth > MAX_SEQUENCE_DEPTH {
-            report.refuse(TOO_DEEP);
+            report.refuse(RefusalKind::TooDeep, TOO_DEEP);
             return;
         }
         let mode = self.config.private;
@@ -460,7 +461,7 @@ impl Deidentifier {
     fn apply_profile(&self, ds: &mut InMemDicomObject, depth: u8, report: &mut DeidReport) {
         if depth > MAX_SEQUENCE_DEPTH {
             log::warn!("de-identification stopped at nesting depth {depth}");
-            report.refuse(TOO_DEEP);
+            report.refuse(RefusalKind::TooDeep, TOO_DEEP);
             return;
         }
         // Snapshot the tags: the dataset is mutated inside the loop.
@@ -644,7 +645,7 @@ impl Deidentifier {
         report: &mut DeidReport,
     ) {
         if depth > MAX_SEQUENCE_DEPTH {
-            report.refuse(TOO_DEEP);
+            report.refuse(RefusalKind::TooDeep, TOO_DEEP);
             return;
         }
         let tags: Vec<Tag> = ds.iter().map(|e| e.header().tag).collect();
@@ -691,7 +692,7 @@ impl Deidentifier {
     /// step 3 already mapped is harmless — the map is idempotent.
     fn sweep_uids(&self, ds: &mut InMemDicomObject, depth: u8, report: &mut DeidReport) {
         if depth > MAX_SEQUENCE_DEPTH {
-            report.refuse(TOO_DEEP);
+            report.refuse(RefusalKind::TooDeep, TOO_DEEP);
             return;
         }
         let tags: Vec<Tag> = ds.iter().map(|e| e.header().tag).collect();
@@ -747,7 +748,7 @@ impl Deidentifier {
         report: &mut DeidReport,
     ) {
         if depth > MAX_SEQUENCE_DEPTH {
-            report.refuse(TOO_DEEP);
+            report.refuse(RefusalKind::TooDeep, TOO_DEEP);
             return;
         }
         let tags: Vec<Tag> = ds.iter().map(|e| e.header().tag).collect();
@@ -974,7 +975,7 @@ impl Deidentifier {
             return;
         };
         if depth > MAX_SEQUENCE_DEPTH {
-            report.refuse(TOO_DEEP);
+            report.refuse(RefusalKind::TooDeep, TOO_DEEP);
             return;
         }
         // Only these can create something: `?=` replaces what is there and a
@@ -1160,18 +1161,27 @@ impl Deidentifier {
         if let ReplaceMode::Fixed(id) = &self.config.patient_id
             && strict::pseudonym_conflict(id, &snapshot.patient_id)
         {
-            report.refuse("the replacement Patient ID contains the original Patient ID");
+            report.refuse(
+                RefusalKind::PseudonymConflict,
+                "the replacement Patient ID contains the original Patient ID",
+            );
         }
         if let Some(why) = &snapshot.burned_in_risk {
-            report.refuse(why.clone());
+            report.refuse(RefusalKind::BurnedIn, why.clone());
         }
         if snapshot.encapsulated_document {
-            report.refuse("an encapsulated document's content cannot be de-identified");
+            report.refuse(
+                RefusalKind::EncapsulatedDocument,
+                "an encapsulated document's content cannot be de-identified",
+            );
         }
         // The tab always hands Strict a defacing job; an engine built without
         // one cannot tell a frame without a face from one nobody looked at.
         if snapshot.defaceable && self.deface.is_none() {
-            report.refuse("Strict requires a defacing job, and this run has none");
+            report.refuse(
+                RefusalKind::NoDefacingJob,
+                "Strict requires a defacing job, and this run has none",
+            );
         }
         let masked = matches!(report.deface, DefaceOutcome::Masked { .. });
         let confirmed = self
@@ -1180,12 +1190,16 @@ impl Deidentifier {
             .is_some_and(|job| job.confirmed_no_face(&snapshot.for_uid));
         match snapshot.face_risk {
             strict::FaceRisk::Yes if !masked => {
-                report.refuse("the image may show the face and was not defaced");
+                report.refuse(
+                    RefusalKind::FaceNotDefaced,
+                    "the image may show the face and was not defaced",
+                );
             }
             // No BodyPartExamined: written unmasked only on the operator's
             // word, given in a viewer, that there is no face.
             strict::FaceRisk::Unknown if !masked && !confirmed => {
                 report.refuse(
+                    RefusalKind::FaceUnconfirmed,
                     "the image has no Body Part Examined, was not defaced, and was not \
                      confirmed to show no face",
                 );

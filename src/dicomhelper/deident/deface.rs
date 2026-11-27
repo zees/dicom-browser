@@ -21,7 +21,7 @@ use crate::model::deface::{
     DefaceJob, DefaceSpec, FillPolicy, ForCoverage, ImagePlane, RowMasker, normalize, shapes_label,
 };
 
-use super::report::DefaceOutcome;
+use super::report::{DefaceFailure, DefaceFailureKind, DefaceOutcome};
 use dicom_dictionary_std::tags;
 
 pub const SOP_RTSTRUCT: &str = "1.2.840.10008.5.1.4.1.1.481.3";
@@ -141,7 +141,7 @@ pub fn classify(obj: &InMemDicomObject) -> ObjectKind {
 #[derive(Debug, Clone)]
 pub(super) enum Prepared {
     NotApplicable,
-    Fail(String),
+    Fail(DefaceFailure),
     Unmasked(String),
     Image {
         spec: DefaceSpec,
@@ -180,12 +180,15 @@ impl Claim {
 
 /// Decide, from the original object, what the job does with it.
 pub(super) fn prepare(job: &DefaceJob, obj: &DefaultDicomObject) -> Prepared {
-    let coverage = |for_uid: &str| -> Result<Option<(DefaceSpec, bool)>, String> {
+    let coverage = |for_uid: &str| -> Result<Option<(DefaceSpec, bool)>, DefaceFailure> {
         match job.get(for_uid) {
-            None => Err(format!(
-                "frame of reference …{} is not covered by the defacing job",
-                tail(for_uid)
-            )),
+            None => Err(DefaceFailure {
+                kind: DefaceFailureKind::NotCovered,
+                text: format!(
+                    "frame of reference …{} is not covered by the defacing job",
+                    tail(for_uid)
+                ),
+            }),
             Some(ForCoverage::WriteUnmasked | ForCoverage::NoFace { .. }) => Ok(None),
             Some(c) => Ok(c.spec().map(|s| (s.clone(), c.is_registered()))),
         }
@@ -204,17 +207,17 @@ pub(super) fn prepare(job: &DefaceJob, obj: &DefaultDicomObject) -> Prepared {
     };
     match classify(obj) {
         ObjectKind::NotApplicable => Prepared::NotApplicable,
-        ObjectKind::Enhanced => {
-            Prepared::Fail("enhanced multi-frame is not supported for defacing".to_owned())
-        }
+        ObjectKind::Enhanced => Prepared::Fail(DefaceFailure::other(
+            "enhanced multi-frame is not supported for defacing",
+        )),
         ObjectKind::Unmaskable { reason } => {
             let series = text(obj, tags::SERIES_INSTANCE_UID);
             if job.unmasked_series.contains(&series) {
                 Prepared::Unmasked(reason)
             } else {
-                Prepared::Fail(format!(
+                Prepared::Fail(DefaceFailure::other(format!(
                     "cannot be masked ({reason}); leave it out or write it unmasked"
-                ))
+                )))
             }
         }
         ObjectKind::Image { for_uid } => match coverage(&for_uid) {
@@ -234,7 +237,12 @@ pub(super) fn prepare(job: &DefaceJob, obj: &DefaultDicomObject) -> Prepared {
                     continue;
                 };
                 match coverage(&text(item, tags::REFERENCED_FRAME_OF_REFERENCE_UID)) {
-                    Err(e) => return Prepared::Fail(format!("ROI {number}: {e}")),
+                    Err(e) => {
+                        return Prepared::Fail(DefaceFailure {
+                            kind: e.kind,
+                            text: format!("ROI {number}: {}", e.text),
+                        });
+                    }
                     Ok(entry) => {
                         rois.insert(number, entry);
                     }
@@ -264,7 +272,7 @@ pub(super) fn execute(
                     image_module: true,
                 }),
             ),
-            Err(e) => (DefaceOutcome::Failed(e), None),
+            Err(e) => (DefaceOutcome::Failed(DefaceFailure::other(e)), None),
         },
         Prepared::Seg { spec, registered } => match super::deface_rt::clip_seg(obj, spec) {
             Ok((frames, voxels)) => (
@@ -275,7 +283,7 @@ pub(super) fn execute(
                     image_module: true,
                 }),
             ),
-            Err(e) => (DefaceOutcome::Failed(e), None),
+            Err(e) => (DefaceOutcome::Failed(DefaceFailure::other(e)), None),
         },
         Prepared::Rtstruct { rois } => match super::deface_rt::clip_rtstruct(obj, rois) {
             Ok((cut, removed)) => {
@@ -297,7 +305,7 @@ pub(super) fn execute(
                 });
                 (outcome, claim)
             }
-            Err(e) => (DefaceOutcome::Failed(e), None),
+            Err(e) => (DefaceOutcome::Failed(DefaceFailure::other(e)), None),
         },
     }
 }
