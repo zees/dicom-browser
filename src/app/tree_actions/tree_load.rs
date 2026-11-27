@@ -1,6 +1,7 @@
 //! Lazy tree loading: a study's series, a series' instances, an instance's
 //! references — each fetched the first time its node opens.
 
+use crate::app::spawn::spawn_task;
 use std::sync::Arc;
 
 use crate::backend::LoadState;
@@ -58,7 +59,7 @@ impl DicomBrowserApp {
         });
     }
 
-    pub(super) fn load_instances(&mut self, pi: usize, si: usize, ri: usize, ctx: &egui::Context) {
+    pub(super) fn load_instances(&mut self, pi: usize, si: usize, ri: usize) {
         let (Some(study), Some(series)) = (
             self.browser().study(pi, si),
             self.browser().series(pi, si, ri),
@@ -81,35 +82,25 @@ impl DicomBrowserApp {
         }
         let browser_id = self.browser().id;
         let query_gen = self.browser().query_generation;
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
         let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
         // Validated at the top of this call.
         let Some(study) = StudyKey::of(&self.browser().patients, pi, si) else {
             return;
         };
-        std::thread::spawn(move || {
+        spawn_task("instances-query", self.worker(), move || {
             let result = backend.query_instances(&study_uid, &series_uid, &modality);
-            let _ = tx.send(TaskResult::InstancesLoaded {
+            TaskResult::InstancesLoaded {
                 browser_id,
                 query_gen,
                 study,
                 series_uid,
                 search_gen: None,
                 result,
-            });
-            ctx.request_repaint();
+            }
         });
     }
 
-    pub(super) fn load_references(
-        &mut self,
-        pi: usize,
-        si: usize,
-        ri: usize,
-        ii: usize,
-        ctx: &egui::Context,
-    ) {
+    pub(super) fn load_references(&mut self, pi: usize, si: usize, ri: usize, ii: usize) {
         let Some(backend) = self.browser().reference_backend.clone() else {
             return;
         };
@@ -131,18 +122,15 @@ impl DicomBrowserApp {
             .or_default()
             .load_state = RefsLoadState::Loading;
         let browser_id = self.browser().id;
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        spawn_task("references-load", self.worker(), move || {
             let result = backend
                 .references_from(&sop_uid)
                 .and_then(|from| backend.references_to(&sop_uid).map(|to| (from, to)));
-            let _ = tx.send(TaskResult::ReferencesLoaded {
+            TaskResult::ReferencesLoaded {
                 browser_id,
                 sop_uid,
                 result,
-            });
-            ctx.request_repaint();
+            }
         });
     }
 }

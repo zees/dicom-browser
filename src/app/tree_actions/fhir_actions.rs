@@ -1,5 +1,6 @@
 use super::super::DicomBrowserApp;
 use super::super::types::{TabContent, TabGroup, TabId, TaskResult, ViewerTabInit};
+use crate::app::spawn::spawn_task;
 
 impl DicomBrowserApp {
     /// The `FhirConfig` of the active browser tab, if it is a FHIR connection.
@@ -99,7 +100,6 @@ impl DicomBrowserApp {
     /// per-study query if it isn't cached.
     pub(in crate::app) fn open_fhir_imaging_study(
         &mut self,
-        ctx: &egui::Context,
         study_uid: String,
         group: TabGroup,
     ) -> Option<TabId> {
@@ -163,14 +163,11 @@ impl DicomBrowserApp {
 
         let base = cfg.address.trim_end_matches('/').to_owned();
         let auth = crate::backend::dicomweb::http::HttpAuth::from(&cfg);
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        spawn_task("fhir-imaging-study", self.worker(), move || {
             let url = format!("{base}/ImagingStudy?identifier=urn:dicom:uid|{study_uid}");
             let result = crate::backend::fhir::updates::get_fhir_json(&url, &auth)
                 .and_then(|bundle| extract_imaging_study(&bundle, &study_uid));
-            let _ = tx.send(TaskResult::FhirResourceReady { tab_id, result });
-            ctx.request_repaint();
+            TaskResult::FhirResourceReady { tab_id, result }
         });
         Some(tab_id)
     }
@@ -206,7 +203,7 @@ fn extract_imaging_study(
 }
 
 impl DicomBrowserApp {
-    pub(super) fn view_imaging_study(&mut self, pi: usize, si: usize, ctx: &egui::Context) {
+    pub(super) fn view_imaging_study(&mut self, pi: usize, si: usize) {
         if let Some(uid) = self
             .browser()
             .patients
@@ -215,7 +212,7 @@ impl DicomBrowserApp {
             .map(|s| s.study_instance_uid.clone())
             .filter(|u| !u.is_empty())
         {
-            self.open_fhir_imaging_study(ctx, uid, self.patient_group(pi));
+            self.open_fhir_imaging_study(uid, self.patient_group(pi));
         } else {
             self.status = "Study has no Study Instance UID.".to_owned();
         }

@@ -1,7 +1,7 @@
 # Plan 77 — Maintainability: dispatchers, instance references, DICOM reading, viewer state
 
-Status: **phases 0–5 done**; phase 6 implemented (all five sub-states landed;
-manual check pending, field target not reached — see §7); 7 open.
+Status: **phases 0–6 done** (phase 6 short of its field target, see §7); phase 7
+in progress (`spawn_task` / `spawn_stream` landed, one-shot sites migrated).
 
 ## Goal
 
@@ -206,9 +206,8 @@ the same frame.
 
 ### Phase 6 — `MprViewer` sub-states (L) — F7
 
-**Implemented**: round-trip test and all five sub-states landed;
-`Display3dOptions` manually checked, the rest pending (§5). Consumer
-read-through, open point 3 and the field count in §7.
+**Done.** Round-trip test and all five sub-states landed; manual check (§5)
+passed. Consumer read-through, open point 3 and the field count in §7.
 
 The highest-value and highest-risk phase. One sub-state per PR, in this order
 (least entangled first):
@@ -261,6 +260,8 @@ fields. The JSON format must not change; a round-trip test of a saved workspace
 goes in before the first sub-state moves.
 
 ### Phase 7 — Worker spawning and errors (M, incremental) — F8, F9
+
+**In progress**: step 1 and the first part of step 2 landed. Notes in §7.
 
 1. `app::spawn_task(ctx, tx, name, f)` where `f: FnOnce() -> TaskResult`:
    names the thread, runs `f` under `catch_unwind`, sends the result, calls
@@ -356,7 +357,7 @@ Updated as phases land.
 | Local `TAG_*` constants | 820 (904 by phase 4) | < 60 — 14 after phase 4 |
 | `ui → app` references | 13 | 0 — 8 after phase 4, all allow-listed (`TabId`, `TempDirGuard`, `deface_coverage`) |
 | `MprViewer` fields | 112 | < 50 — 105 after `Display3dOptions`, 86 after `RegistrationState`, 80 after `BaseImageState`, 76 after `DvhState`, 65 after `StructureSet` |
-| Raw `thread::spawn` in `src/app` | ~110 | < 25 |
+| Raw `thread::spawn` in `src/app` | ~110 | < 25 — 105 at phase 7 start, 75 after the one-shot sites |
 
 ### Phase notes
 
@@ -620,6 +621,38 @@ Updated as phases land.
   the RT dose selection and caches, hover state. Grouping those reaches the
   target, but none of them has an invariant or a known bug; whether it is
   worth the churn is a decision, not part of this phase as planned.
+
+- **Phase 7, spawning.** `app/spawn.rs`: `WorkerCtx` (the app channel plus
+  the context to wake; `send` always repaints and returns whether the app
+  is still there), `spawn_task(name, wctx, || -> TaskResult)`,
+  `spawn_stream(name, wctx, |w| …)` for zero or more sends, and
+  `DicomBrowserApp::worker()`, built from `task_tx` and `egui_ctx`. Both
+  name the thread (the panic hook logs it) and run under `catch_unwind`; a
+  panic logs a short line and sends the new `TaskResult::WorkerPanicked
+  { name, message }`, which sets the status line. Six unit tests: result
+  delivered, thread named, stream order, panic message, partial results
+  kept before a panic, `send` on a closed app. The panic report is the one
+  intended behaviour change; it could not land on its own because unused
+  wrappers fail `-D warnings`, so it came with the first migrations.
+- **Phase 7, one-shot sites.** The 105 sites were classified by script
+  (`thread::spawn` bodies by send count and use of `tx`): 37 looked
+  one-shot, of which 26 send one app `TaskResult` from a `DicomBrowserApp`
+  method — migrated (22 `spawn_task`, 4 `spawn_stream` for an early return
+  without a result or a send per loop step). The other 11 stay: own
+  channels (FHIR discovery and patient fetch, the MetaImage listing), the
+  IPC loop, the decode pools inside `series_worker` / `reg_worker` (helper
+  threads of a worker, not reporting to the app), a test, and three free
+  worker functions taking `tx` / `ctx` (`reference_selection_worker`,
+  `rtimage_worker`), which are step 4.
+  - Side effects, all in the intended direction: every send now repaints.
+    Three sites never did (`archive-echo`, `tree-cache-load`,
+    `workspace-bundle`; they relied on another repaint), and `study-reload`
+    repainted once after its loop rather than per study.
+  - 35 `ctx: &egui::Context` parameters went with them: the methods only
+    took `ctx` to clone it for the worker, and their callers only to pass it
+    on (removed with rustc's own E0061 suggestions until no unused `ctx`
+    was left), plus one `ui: &mut egui::Ui` chain in `delete_actions.rs`
+    that existed for `ui.ctx()`.
 
 ## 8. Not planned: workspace crates
 

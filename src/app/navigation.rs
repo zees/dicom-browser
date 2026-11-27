@@ -1,3 +1,4 @@
+use super::spawn::{spawn_stream, spawn_task};
 use std::sync::Arc;
 
 use log::info;
@@ -469,14 +470,13 @@ impl DicomBrowserApp {
         tab.loading_patients = true;
         self.status = "Checking archive availability…".to_owned();
 
-        let tx = self.task_tx.clone();
-        std::thread::spawn(move || {
+        spawn_task("archive-echo", self.worker(), move || {
             let result = crate::backend::echo_connection(&connection);
-            let _ = tx.send(TaskResult::AvailabilityChecked {
+            TaskResult::AvailabilityChecked {
                 browser_id,
                 query_gen,
                 result,
-            });
+            }
         });
     }
 
@@ -757,13 +757,12 @@ impl DicomBrowserApp {
         };
         let browser_id = tab.id;
         let query_gen = tab.query_generation;
-        let tx = self.task_tx.clone();
         self.status = "Showing the last known view…".to_owned();
-        std::thread::spawn(move || {
+        spawn_stream("tree-cache-load", self.worker(), move |w| {
             let Some(cached) = ArchiveTreeCache::open_default().load(&key) else {
                 return;
             };
-            let _ = tx.send(TaskResult::CachedTreeLoaded {
+            w.send(TaskResult::CachedTreeLoaded {
                 browser_id,
                 query_gen,
                 patients: cached.patients,
@@ -1166,26 +1165,23 @@ impl DicomBrowserApp {
             series.load_state = LoadState::Loading;
             let browser_id = self.browser_tabs[tab_idx].id;
             let query_gen = self.browser_tabs[tab_idx].query_generation;
-            let tx = self.task_tx.clone();
             let backend = Arc::clone(
                 self.browser_tabs[tab_idx]
                     .backend
                     .as_ref()
                     .expect("backend should exist"),
             );
-            let ctx = ctx.clone();
             let study = study_key;
-            std::thread::spawn(move || {
+            spawn_task("instances-query", self.worker(), move || {
                 let result = backend.query_instances(&study_uid, &series_uid, &modality);
-                let _ = tx.send(TaskResult::InstancesLoaded {
+                TaskResult::InstancesLoaded {
                     browser_id,
                     query_gen,
                     study,
                     series_uid,
                     search_gen: None,
                     result,
-                });
-                ctx.request_repaint();
+                }
             });
             return;
         }
@@ -1280,7 +1276,6 @@ impl DicomBrowserApp {
             self.active_tab = new_tab_idx;
             self.show_viewer = true;
 
-            let tx = self.task_tx.clone();
             let backend = Arc::clone(
                 self.browser_tabs[tab_idx]
                     .backend
@@ -1288,19 +1283,17 @@ impl DicomBrowserApp {
                     .expect("backend should exist"),
             );
             let edit_store = self.browser_tabs[tab_idx].edit_backend.clone();
-            let ctx = ctx.clone();
-            std::thread::spawn(move || {
+            spawn_task("instance-view", self.worker(), move || {
                 let (result, raw) = super::tree_actions::retrieve_for_view(&*backend, &target);
                 let edit_path = super::attr_edit::locate_for_edit(edit_store.as_ref(), &target);
-                let _ = tx.send(TaskResult::InstanceFileReady {
+                TaskResult::InstanceFileReady {
                     series_desc,
                     inst_num,
                     tab_id: new_tab_id,
                     result,
                     edit_path,
                     raw,
-                });
-                ctx.request_repaint();
+                }
             });
         }
 

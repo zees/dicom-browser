@@ -1,3 +1,4 @@
+use crate::app::spawn::spawn_task;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -26,7 +27,6 @@ impl DicomBrowserApp {
         si: Option<usize>,
         ri: Option<usize>,
         ii: Option<usize>,
-        ui: &mut egui::Ui,
     ) {
         use crate::backend::delete::DeleteScope;
 
@@ -105,20 +105,12 @@ impl DicomBrowserApp {
             context_label,
             tab_label,
             self.patient_group(pi),
-            ui,
         );
     }
 
     /// Open a Delete-tree confirmation tab for the reference closure of an
     /// instance and enumerate that closure in the background.
-    pub(super) fn handle_delete_tree(
-        &mut self,
-        pi: usize,
-        si: usize,
-        ri: usize,
-        ii: usize,
-        ui: &mut egui::Ui,
-    ) {
+    pub(super) fn handle_delete_tree(&mut self, pi: usize, si: usize, ri: usize, ii: usize) {
         let (Some(series), Some(inst)) = (
             self.browser().series(pi, si, ri),
             self.browser().instance(pi, si, ri, ii),
@@ -137,7 +129,6 @@ impl DicomBrowserApp {
             context_label,
             tab_label,
             self.patient_group(pi),
-            ui,
         );
     }
 
@@ -152,7 +143,6 @@ impl DicomBrowserApp {
         // Patient whose objects are being deleted; also files the tab under
         // that patient in the Viewer.
         group: TabGroup,
-        ui: &mut egui::Ui,
     ) {
         use crate::backend::delete::CoverLevel;
 
@@ -194,9 +184,7 @@ impl DicomBrowserApp {
         self.active_tab = self.instance_tabs.len() - 1;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ui.ctx().clone();
-        std::thread::spawn(move || {
+        spawn_task("delete-collect", self.worker(), move || {
             let result = match request {
                 DeleteRequest::Scope(scope) => delete_backend.collect_scope(&scope),
                 DeleteRequest::ReferenceTree(sop_uid) => {
@@ -210,8 +198,7 @@ impl DicomBrowserApp {
                 log::warn!("[APP] delete enumeration failed: {e}");
                 e.0
             });
-            let _ = tx.send(TaskResult::DeleteSetReady { delete_id, result });
-            ctx.request_repaint();
+            TaskResult::DeleteSetReady { delete_id, result }
         });
     }
 }

@@ -81,13 +81,13 @@ impl DicomBrowserApp {
         for action in actions {
             match action {
                 TreeAction::InstanceActivated(pi, si, ri, ii) => {
-                    self.open_remote_instance_view(pi, si, ri, ii, ui.ctx());
+                    self.open_remote_instance_view(pi, si, ri, ii);
                 }
                 TreeAction::PreviewPdf(pi, si, ri, ii) => {
-                    self.open_remote_pdf_view(pi, si, ri, ii, ui.ctx());
+                    self.open_remote_pdf_view(pi, si, ri, ii);
                 }
                 TreeAction::OpenPdfExternally(pi, si, ri, ii) => {
-                    self.open_remote_pdf_externally(pi, si, ri, ii, ui.ctx());
+                    self.open_remote_pdf_externally(pi, si, ri, ii);
                 }
                 TreeAction::SelectDiffBase(pi, si, ri, ii) => {
                     let Some(base) = self.make_diff_source(pi, si, ri, ii) else {
@@ -106,7 +106,7 @@ impl DicomBrowserApp {
                         self.tree_node_gone();
                         continue;
                     };
-                    self.open_diff_between(base, right, ui.ctx());
+                    self.open_diff_between(base, right);
                 }
                 TreeAction::CompareWithOpenFile(pi, si, ri, ii, open_sop_uid) => {
                     let Some(right) = self.make_diff_source(pi, si, ri, ii) else {
@@ -115,7 +115,7 @@ impl DicomBrowserApp {
                     };
 
                     if let Some(left) = self.find_open_diff_source_by_sop_uid(&open_sop_uid) {
-                        self.open_diff_between(left, right, ui.ctx());
+                        self.open_diff_between(left, right);
                         continue;
                     }
 
@@ -128,7 +128,7 @@ impl DicomBrowserApp {
                     self.load_series(pi, si, ui.ctx());
                 }
                 TreeAction::LoadInstances(pi, si, ri) => {
-                    self.load_instances(pi, si, ri, ui.ctx());
+                    self.load_instances(pi, si, ri);
                 }
                 TreeAction::OpenSearch { pi, si, ri, ii } => {
                     self.open_search_panel(pi, si, ri, ii);
@@ -137,7 +137,7 @@ impl DicomBrowserApp {
                     self.open_trans_move(pi, si, ri, ii);
                 }
                 TreeAction::LoadReferences(pi, si, ri, ii) => {
-                    self.load_references(pi, si, ri, ii, ui.ctx());
+                    self.load_references(pi, si, ri, ii);
                 }
                 TreeAction::ViewRegistration(pi, si, ri, ii) => {
                     self.open_remote_registration_view(pi, si, ri, ii, ui.ctx());
@@ -189,14 +189,14 @@ impl DicomBrowserApp {
                     );
                 }
                 TreeAction::ViewInstanceAttributes(pi, si, ri, ii) => {
-                    self.view_instance_attributes(pi, si, ri, ii, ui.ctx());
+                    self.view_instance_attributes(pi, si, ri, ii);
                 }
                 TreeAction::OpenInstanceAttributesByUid {
                     pi,
                     instance: target,
                     modality,
                 } => {
-                    self.open_instance_attributes_by_uid(pi, target, modality, ui.ctx());
+                    self.open_instance_attributes_by_uid(pi, target, modality);
                 }
                 TreeAction::ViewPatientOverview { pi } => {
                     self.start_patient_overview(pi, ui.ctx());
@@ -245,22 +245,22 @@ impl DicomBrowserApp {
                     self.handle_anonymize(pi, si, ri, ii, ui);
                 }
                 TreeAction::DeleteScope { pi, si, ri, ii } => {
-                    self.handle_delete_scope(pi, si, ri, ii, ui);
+                    self.handle_delete_scope(pi, si, ri, ii);
                 }
                 TreeAction::DeleteTree { pi, si, ri, ii } => {
-                    self.handle_delete_tree(pi, si, ri, ii, ui);
+                    self.handle_delete_tree(pi, si, ri, ii);
                 }
                 TreeAction::CreateNotification { pi, si } => {
                     self.handle_create_notification(pi, si);
                 }
                 TreeAction::ViewImagingStudy { pi, si } => {
-                    self.view_imaging_study(pi, si, ui.ctx());
+                    self.view_imaging_study(pi, si);
                 }
                 TreeAction::ReloadPatient { pi } => {
-                    self.start_patient_reload(self.active_browser, pi, ui.ctx());
+                    self.start_patient_reload(self.active_browser, pi);
                 }
                 TreeAction::ReloadStudy { pi, si } => {
-                    self.start_study_reload(self.active_browser, pi, si, ui.ctx());
+                    self.start_study_reload(self.active_browser, pi, si);
                 }
                 TreeAction::MarkSeen {
                     patient_id,

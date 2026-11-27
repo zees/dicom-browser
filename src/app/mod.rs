@@ -45,6 +45,7 @@ mod seg_worker;
 mod series_overview;
 mod series_worker;
 mod shell;
+mod spawn;
 mod tab_ids;
 mod tabs;
 mod task_handler;

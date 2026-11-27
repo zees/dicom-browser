@@ -46,7 +46,7 @@ impl DicomBrowserApp {
         // Same contract for watched folder connections: keep the watcher set in
         // step with the open tabs, then hand any coalesced change batches to a
         // worker (plan-35).
-        self.pump_folder_watch(ui.ctx());
+        self.pump_folder_watch();
         self.pump_change_poll(ui.ctx());
 
         // Ctrl-Tab / Ctrl-Shift-Tab cycle the active viewer tab. Handled before

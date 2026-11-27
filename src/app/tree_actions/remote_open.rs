@@ -1,3 +1,4 @@
+use crate::app::spawn::spawn_task;
 use std::sync::Arc;
 
 use crate::backend;
@@ -80,14 +81,7 @@ impl DicomBrowserApp {
         None
     }
 
-    pub(super) fn open_remote_instance_view(
-        &mut self,
-        pi: usize,
-        si: usize,
-        ri: usize,
-        ii: usize,
-        ctx: &egui::Context,
-    ) {
+    pub(super) fn open_remote_instance_view(&mut self, pi: usize, si: usize, ri: usize, ii: usize) {
         let Some(_backend) = self.browser().backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return;
@@ -126,7 +120,7 @@ impl DicomBrowserApp {
         // By SOP Class: an Encapsulated PDF's modality is not reliable
         // (plan-63 §2).
         if crate::dicomhelper::encapsulated_doc::is_encapsulated_pdf(&sop_class_uid, None) {
-            self.open_remote_pdf_view(pi, si, ri, ii, ctx);
+            self.open_remote_pdf_view(pi, si, ri, ii);
             return;
         }
 
@@ -172,23 +166,20 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
         let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
         // Only an attribute tab is edited; an SR tab ignores the path.
         let edit_store = self.browser().edit_backend.clone();
-        std::thread::spawn(move || {
+        spawn_task("instance-view", self.worker(), move || {
             let (result, raw) = retrieve_for_view(&*backend, &target);
             let edit_path = crate::app::attr_edit::locate_for_edit(edit_store.as_ref(), &target);
-            let _ = tx.send(TaskResult::InstanceFileReady {
+            TaskResult::InstanceFileReady {
                 series_desc,
                 inst_num,
                 tab_id,
                 result,
                 edit_path,
                 raw,
-            });
-            ctx.request_repaint();
+            }
         });
     }
 
@@ -198,7 +189,6 @@ impl DicomBrowserApp {
         si: usize,
         ri: usize,
         ii: usize,
-        ctx: &egui::Context,
     ) {
         let Some(_backend) = self.browser().backend.as_ref() else {
             self.status = "No active backend".to_owned();
@@ -248,20 +238,17 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
         let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
-        std::thread::spawn(move || {
+        spawn_task("instance-view", self.worker(), move || {
             let result = backend.get_object(&target);
-            let _ = tx.send(TaskResult::InstanceFileReady {
+            TaskResult::InstanceFileReady {
                 series_desc,
                 inst_num,
                 tab_id,
                 result,
                 edit_path: None,
                 raw: None,
-            });
-            ctx.request_repaint();
+            }
         });
     }
 
@@ -344,14 +331,7 @@ impl DicomBrowserApp {
 }
 
 impl DicomBrowserApp {
-    pub(super) fn view_instance_attributes(
-        &mut self,
-        pi: usize,
-        si: usize,
-        ri: usize,
-        ii: usize,
-        ctx: &egui::Context,
-    ) {
+    pub(super) fn view_instance_attributes(&mut self, pi: usize, si: usize, ri: usize, ii: usize) {
         let Some(_backend) = self.browser().backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return;
@@ -412,22 +392,19 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
         let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
         let edit_store = self.browser().edit_backend.clone();
-        std::thread::spawn(move || {
+        spawn_task("instance-view", self.worker(), move || {
             let (result, raw) = retrieve_for_view(&*backend, &target);
             let edit_path = crate::app::attr_edit::locate_for_edit(edit_store.as_ref(), &target);
-            let _ = tx.send(TaskResult::InstanceFileReady {
+            TaskResult::InstanceFileReady {
                 series_desc,
                 inst_num,
                 tab_id,
                 result,
                 edit_path,
                 raw,
-            });
-            ctx.request_repaint();
+            }
         });
     }
 
@@ -436,7 +413,6 @@ impl DicomBrowserApp {
         pi: usize,
         target: crate::backend::InstanceRef,
         modality: String,
-        ctx: &egui::Context,
     ) {
         let sop_uid = target.sop_uid.clone();
         if self.browser().backend.is_none() {
@@ -486,23 +462,20 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
         let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
         let edit_store = self.browser().edit_backend.clone();
         let series_desc = modality.clone();
-        std::thread::spawn(move || {
+        spawn_task("instance-view", self.worker(), move || {
             let (result, raw) = retrieve_for_view(&*backend, &target);
             let edit_path = crate::app::attr_edit::locate_for_edit(edit_store.as_ref(), &target);
-            let _ = tx.send(TaskResult::InstanceFileReady {
+            TaskResult::InstanceFileReady {
                 series_desc,
                 inst_num: String::new(),
                 tab_id,
                 result,
                 edit_path,
                 raw,
-            });
-            ctx.request_repaint();
+            }
         });
     }
 

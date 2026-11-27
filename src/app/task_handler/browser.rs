@@ -1,3 +1,4 @@
+use crate::app::spawn::spawn_stream;
 use dicom_object::DefaultDicomObject;
 
 use crate::archive_tree_cache::SnapshotOrigin;
@@ -185,9 +186,9 @@ impl DicomBrowserApp {
         if !truncated {
             // Runs first: a patient it takes on is re-read whole, so the
             // per-study refresh below must not query the same series again.
-            self.reload_marked_visible_patients(browser_ids, scopes, ctx);
-            self.refresh_loaded_series_for_changes(browser_ids, scopes, ctx);
-            self.discover_new_patients(browser_ids, scopes, ctx);
+            self.reload_marked_visible_patients(browser_ids, scopes);
+            self.refresh_loaded_series_for_changes(browser_ids, scopes);
+            self.discover_new_patients(browser_ids, scopes);
         }
 
         // An open Patient Overview is a second view of the same data and is not
@@ -252,7 +253,6 @@ impl DicomBrowserApp {
         &mut self,
         browser_ids: &[u64],
         scopes: &[crate::backend::watch::ChangedScope],
-        ctx: &egui::Context,
     ) {
         /// How many patients one change report may re-query on its own.
         const MAX_FEED_RELOADS: usize = 8;
@@ -298,7 +298,7 @@ impl DicomBrowserApp {
             // Nothing above mutates the tree, so these positions are still the
             // ones just resolved; `start_patient_reload` converts them to IDs.
             for pi in wanted {
-                self.start_patient_reload(bi, pi, ctx);
+                self.start_patient_reload(bi, pi);
             }
         }
     }
@@ -313,7 +313,6 @@ impl DicomBrowserApp {
         &mut self,
         browser_ids: &[u64],
         scopes: &[crate::backend::watch::ChangedScope],
-        ctx: &egui::Context,
     ) {
         for id in browser_ids {
             let Some(bi) = self.browser_idx_by_id(*id) else {
@@ -352,10 +351,8 @@ impl DicomBrowserApp {
                 continue;
             }
 
-            let tx = self.task_tx.clone();
-            let ctx = ctx.clone();
             let browser_ids = vec![*id];
-            std::thread::spawn(move || {
+            spawn_stream("series-refresh", self.worker(), move |w| {
                 let entries: Vec<(String, String, Vec<crate::backend::Series>)> = wanted
                     .into_iter()
                     .filter_map(|(patient_id, study_uid)| {
@@ -375,11 +372,10 @@ impl DicomBrowserApp {
                 if entries.is_empty() {
                     return;
                 }
-                let _ = tx.send(TaskResult::TreeSeriesRefreshed {
+                w.send(TaskResult::TreeSeriesRefreshed {
                     browser_ids,
                     entries,
                 });
-                ctx.request_repaint();
             });
         }
     }
@@ -428,7 +424,6 @@ impl DicomBrowserApp {
         &mut self,
         browser_ids: &[u64],
         scopes: &[crate::backend::watch::ChangedScope],
-        ctx: &egui::Context,
     ) {
         for id in browser_ids {
             let Some(bi) = self.browser_idx_by_id(*id) else {
@@ -485,10 +480,8 @@ impl DicomBrowserApp {
                 None
             };
 
-            let tx = self.task_tx.clone();
-            let ctx = ctx.clone();
             let browser_ids = vec![*id];
-            std::thread::spawn(move || {
+            spawn_stream("patient-discover", self.worker(), move |w| {
                 let mut fresh: Vec<crate::backend::Patient> = Vec::new();
                 let mut touched_studies: Vec<String> = Vec::new();
                 // Patients the archive did not place in this view: they do not
@@ -534,13 +527,12 @@ impl DicomBrowserApp {
                 if fresh.is_empty() && missing.is_empty() {
                     return;
                 }
-                let _ = tx.send(TaskResult::TreePatientDiscovered {
+                w.send(TaskResult::TreePatientDiscovered {
                     browser_ids,
                     touched_studies,
                     fresh,
                     missing,
                 });
-                ctx.request_repaint();
             });
         }
     }
@@ -791,7 +783,7 @@ impl DicomBrowserApp {
     /// finishing calls this again. Everything else is re-read off the UI thread
     /// and applied by [`on_study_reloaded`](Self::on_study_reloaded), keeping
     /// the user's expansion.
-    fn reread_studies_read_during_scan(&mut self, bi: usize, ctx: &egui::Context) {
+    fn reread_studies_read_during_scan(&mut self, bi: usize) {
         let tab = &mut self.browser_tabs[bi];
         if tab.loading_patients || tab.read_during_scan.is_empty() {
             return;
@@ -845,12 +837,12 @@ impl DicomBrowserApp {
 
         let browser_id = tab.id;
         let query_gen = tab.query_generation;
-        self.spawn_study_reread(browser_id, query_gen, backend, jobs, ctx);
+        self.spawn_study_reread(browser_id, query_gen, backend, jobs);
     }
 
     /// Record that a filesystem study's series or instances were just read,
     /// and — once the scan is over — re-read the ones that were read during it.
-    fn note_study_read(&mut self, bi: usize, study_uid: &str, ctx: &egui::Context) {
+    fn note_study_read(&mut self, bi: usize, study_uid: &str) {
         let tab = &mut self.browser_tabs[bi];
         if !tab.is_filesystem() {
             return;
@@ -859,7 +851,7 @@ impl DicomBrowserApp {
             tab.read_during_scan.insert(study_uid.to_owned());
         } else if tab.read_during_scan.contains(study_uid) {
             // A load that started during the scan and finished after it.
-            self.reread_studies_read_during_scan(bi, ctx);
+            self.reread_studies_read_during_scan(bi);
         }
     }
 
@@ -939,7 +931,7 @@ impl DicomBrowserApp {
                 // longer a view of the past.
                 self.store_archive_snapshot(bi, true, SnapshotOrigin::Sweep);
                 self.browser_tabs[bi].browse_hint = BrowseHint::None;
-                self.reread_studies_read_during_scan(bi, ui.ctx());
+                self.reread_studies_read_during_scan(bi);
                 self.try_progress_pending_navigation(bi, ui.ctx());
                 self.try_finish_bundle_restore(browser_id, ui.ctx());
                 self.try_finish_overview_reload(bi, ui.ctx());
@@ -1112,7 +1104,7 @@ impl DicomBrowserApp {
         // (study was unexpanded when the search started); let it
         // continue with the study's instance queries.
         self.on_search_series_loaded(bi, study, ui.ctx());
-        self.note_study_read(bi, &study.study_uid, ui.ctx());
+        self.note_study_read(bi, &study.study_uid);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1201,7 +1193,7 @@ impl DicomBrowserApp {
                 }
             }
         }
-        self.note_study_read(bi, &study.study_uid, ui.ctx());
+        self.note_study_read(bi, &study.study_uid);
     }
 
     pub(super) fn on_instance_file_ready(

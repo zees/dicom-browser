@@ -596,7 +596,7 @@ impl DicomBrowserApp {
                 // A document series previews its first PDF; the
                 // others stay in the tree (plan-63 §6 item 5).
                 match first_pdf {
-                    Some(ii) => self.open_remote_pdf_view(pi, si, ri, ii, ui.ctx()),
+                    Some(ii) => self.open_remote_pdf_view(pi, si, ri, ii),
                     None => {
                         self.status =
                             format!("{series_modality} series cannot be viewed as an image");

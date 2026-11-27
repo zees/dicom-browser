@@ -74,6 +74,12 @@ pub(super) struct FolderUpdate {
 // enum so the alignment survives.
 #[rustfmt::skip]
 pub(super) enum TaskResult {
+    /// A worker started by `spawn::spawn_task` / `spawn_stream` panicked. The
+    /// panic hook has logged it; this puts it in the status line.
+    WorkerPanicked {
+        name:    &'static str,
+        message: String,
+    },
     /// Decoded traffic for a trace tab (plan-65).
     TraceBatch {
         tab_id: TabId,

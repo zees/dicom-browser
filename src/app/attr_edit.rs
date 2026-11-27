@@ -5,6 +5,7 @@
 //! update happen here, on a worker thread; applying the result to the trees,
 //! caches and other tabs is `task_handler::attr_saved`.
 
+use super::spawn::spawn_task;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -107,12 +108,7 @@ impl DicomBrowserApp {
     }
 
     /// Handle a request from the attribute viewer in tab `tab_idx`.
-    pub(super) fn handle_attribute_edit_request(
-        &mut self,
-        tab_idx: usize,
-        request: EditRequest,
-        ctx: &egui::Context,
-    ) {
+    pub(super) fn handle_attribute_edit_request(&mut self, tab_idx: usize, request: EditRequest) {
         if matches!(request, EditRequest::CloseTab) {
             self.remove_tab(tab_idx);
             if self.active_tab > tab_idx {
@@ -141,9 +137,7 @@ impl DicomBrowserApp {
         // Reload: re-read the file, dropping the edits.
         if matches!(request, EditRequest::Reload) {
             viewer.set_saving(true);
-            let tx = self.task_tx.clone();
-            let ctx = ctx.clone();
-            std::thread::spawn(move || {
+            spawn_task("attr-reload", self.worker(), move || {
                 let result = crate::dicomhelper::open::open_lenient(&original).map(|obj| {
                     Box::new(SavedInstance {
                         stamp: FileStamp::of(&original),
@@ -156,8 +150,7 @@ impl DicomBrowserApp {
                         indexed: false,
                     })
                 });
-                let _ = tx.send(TaskResult::AttributeSaved { tab_id, result });
-                ctx.request_repaint();
+                TaskResult::AttributeSaved { tab_id, result }
             });
             return;
         }
@@ -212,13 +205,10 @@ impl DicomBrowserApp {
         } else {
             targets.first().map(|t| Arc::clone(&t.store))
         };
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        spawn_task("attr-save", self.worker(), move || {
             let result =
                 save_worker(&obj, &dest, save_as, reindex.as_deref(), &targets).map(Box::new);
-            let _ = tx.send(TaskResult::AttributeSaved { tab_id, result });
-            ctx.request_repaint();
+            TaskResult::AttributeSaved { tab_id, result }
         });
     }
 

@@ -1,3 +1,4 @@
+use super::spawn::spawn_task;
 use std::sync::Arc;
 
 use dicom_object::DefaultDicomObject;
@@ -135,7 +136,6 @@ impl DicomBrowserApp {
         &mut self,
         left: DiffSource,
         right: DiffSource,
-        ctx: &egui::Context,
     ) -> Option<TabId> {
         let left_uid = left.sop_uid().to_owned();
         let right_uid = right.sop_uid().to_owned();
@@ -186,20 +186,17 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
         let status_label = format!("Preparing diff: {} vs {}", left.label(), right.label());
-        std::thread::spawn(move || {
+        spawn_task("diff-load", self.worker(), move || {
             let result = (|| {
                 let (left_label, left_obj) = load_diff_source(&left)?;
                 let (right_label, right_obj) = load_diff_source(&right)?;
                 Ok((left_label, left_obj, right_label, right_obj))
             })();
-            let _ = tx.send(TaskResult::DiffViewerReady {
+            TaskResult::DiffViewerReady {
                 tab_id,
                 result: Box::new(result),
-            });
-            ctx.request_repaint();
+            }
         });
 
         self.status = status_label;

@@ -19,6 +19,7 @@
 //! instance resolves, so a bundle restore is two-phase — the tabs are re-opened
 //! from `try_finish_bundle_restore` once the scan reports back.
 
+use super::spawn::spawn_task;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -508,7 +509,7 @@ impl DicomBrowserApp {
                     }
                 }
             }
-            return self.open_diff_between(left, right, ctx);
+            return self.open_diff_between(left, right);
         }
 
         // FHIR resource tabs are keyed only by study UID (no series). They are
@@ -519,7 +520,7 @@ impl DicomBrowserApp {
             }
             let study_uid = recipe.study_uid.clone()?;
             self.activate_connection(&recipe.connection_address)?;
-            return self.open_fhir_imaging_study(ctx, study_uid, TabGroup::Unresolved);
+            return self.open_fhir_imaging_study(study_uid, TabGroup::Unresolved);
         }
 
         // Under a bundle the recipe's `connection_address` is ignored: every
@@ -569,15 +570,11 @@ impl DicomBrowserApp {
                     backend,
                     group: TabGroup::Unresolved,
                 };
-                self.open_pdf_view(source, recipe.label.clone(), ctx)
+                self.open_pdf_view(source, recipe.label.clone())
             }
-            TabKind::Attribute | TabKind::Sr => Some(self.ws_open_remote_instance(
-                recipe.kind,
-                backend,
-                instance,
-                &recipe.label,
-                ctx,
-            )),
+            TabKind::Attribute | TabKind::Sr => {
+                Some(self.ws_open_remote_instance(recipe.kind, backend, instance, &recipe.label))
+            }
             // Not persisted by save (see workspace_ops.rs); unreachable in practice.
             _ => None,
         }
@@ -813,7 +810,6 @@ impl DicomBrowserApp {
         backend: Arc<dyn DicomBackend>,
         instance: InstanceRef,
         label: &str,
-        ctx: &egui::Context,
     ) -> TabId {
         let sop_uid = instance.sop_uid.clone();
         let sop_class_uid = instance.sop_class_uid.clone();
@@ -859,19 +855,16 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        spawn_task("instance-view", self.worker(), move || {
             let (result, raw) = super::tree_actions::retrieve_for_view(&*backend, &instance);
-            let _ = tx.send(TaskResult::InstanceFileReady {
+            TaskResult::InstanceFileReady {
                 series_desc: String::new(),
                 inst_num: String::new(),
                 tab_id,
                 result,
                 edit_path: None,
                 raw,
-            });
-            ctx.request_repaint();
+            }
         });
         tab_id
     }

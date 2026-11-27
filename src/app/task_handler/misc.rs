@@ -190,7 +190,6 @@ impl DicomBrowserApp {
         written: usize,
         failed: usize,
         rewrite: Option<Box<crate::app::types::Rewrite>>,
-        ctx: &egui::Context,
     ) {
         let mut status = if failed == 0 {
             format!("Rewrote {written} instance(s) in place; the originals are in the recycle bin.")
@@ -203,7 +202,7 @@ impl DicomBrowserApp {
         match rewrite {
             Some(rewrite) => {
                 let marked =
-                    self.apply_rewrite(rewrite.updates, &rewrite.touched, &rewrite.sops, None, ctx);
+                    self.apply_rewrite(rewrite.updates, &rewrite.touched, &rewrite.sops, None);
                 if marked > 0 {
                     status.push_str(&format!(
                         " {marked} open tab(s) show data from before the change."

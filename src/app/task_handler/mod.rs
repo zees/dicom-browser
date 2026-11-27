@@ -98,6 +98,9 @@ impl DicomBrowserApp {
                 | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             };
             match result {
+                TaskResult::WorkerPanicked { name, message } => {
+                    self.status = format!("Internal error in {name}: {message} (see the log)");
+                }
                 TaskResult::TraceBatch { tab_id, batch } => self.on_trace_batch(tab_id, *batch),
                 TaskResult::TraceLiveProbed(a) => self.on_trace_live_probed(a),
                 TaskResult::TraceStatus(text) => self.status = text,
@@ -181,7 +184,6 @@ impl DicomBrowserApp {
                     filtered,
                     index_only,
                     result,
-                    ui.ctx(),
                 ),
                 TaskResult::PatientsLoaded {
                     browser_id,
@@ -237,7 +239,7 @@ impl DicomBrowserApp {
                     raw,
                 ),
                 TaskResult::AttributeSaved { tab_id, result } => {
-                    self.on_attribute_saved(tab_id, result, ui.ctx())
+                    self.on_attribute_saved(tab_id, result)
                 }
                 TaskResult::SeriesViewerWl { tab_id, wc, ww } => {
                     self.on_series_viewer_wl(tab_id, wc, ww)
@@ -512,7 +514,7 @@ impl DicomBrowserApp {
                     written,
                     failed,
                     rewrite,
-                } => self.on_anonymize_done(browser_id, written, failed, rewrite, ui.ctx()),
+                } => self.on_anonymize_done(browser_id, written, failed, rewrite),
             }
         }
         // Out of budget with messages possibly still queued: come straight back

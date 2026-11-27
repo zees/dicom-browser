@@ -29,7 +29,6 @@ impl DicomBrowserApp {
         &mut self,
         tab_id: TabId,
         result: Result<Box<SavedInstance>, String>,
-        ctx: &egui::Context,
     ) {
         let saved = match result {
             Ok(saved) => saved,
@@ -124,7 +123,7 @@ impl DicomBrowserApp {
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect();
-        let marked = self.apply_rewrite(updates, &touched, &changed_sops, Some(tab_id), ctx);
+        let marked = self.apply_rewrite(updates, &touched, &changed_sops, Some(tab_id));
         if marked > 0 {
             self.status.push_str(&format!(
                 " {marked} other tab(s) show data from before the change."
@@ -146,7 +145,6 @@ impl DicomBrowserApp {
         touched: &[crate::backend::watch::TouchedSeries],
         changed_sops: &HashSet<String>,
         skip_tab: Option<TabId>,
-        ctx: &egui::Context,
     ) -> usize {
         let touched_studies: Vec<String> = {
             let mut v: Vec<String> = touched
@@ -204,7 +202,7 @@ impl DicomBrowserApp {
                 }
             }
             if !jobs.is_empty() {
-                self.spawn_study_reread(tab.id, tab.query_generation, backend, jobs, ctx);
+                self.spawn_study_reread(tab.id, tab.query_generation, backend, jobs);
             }
 
             // ── Persistent caches of this archive ───────────────────────

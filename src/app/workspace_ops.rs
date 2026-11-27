@@ -4,6 +4,7 @@
 //! Load/restore lives in `workspace_restore.rs`. This half only *reads* the app
 //! state, so it stays a pure snapshot with no side effects.
 
+use super::spawn::spawn_task;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -158,10 +159,9 @@ impl DicomBrowserApp {
     /// holds the whole dataset, so neither belongs on the UI thread.
     fn begin_load_workspace_bundle(&mut self, path: PathBuf) {
         self.status = format!("Extracting {}…", path.display());
-        let tx = self.task_tx.clone();
-        std::thread::spawn(move || {
+        spawn_task("workspace-bundle", self.worker(), move || {
             let result = extract_workspace_bundle(&path);
-            let _ = tx.send(TaskResult::WorkspaceBundleReady { path, result });
+            TaskResult::WorkspaceBundleReady { path, result }
         });
     }
 

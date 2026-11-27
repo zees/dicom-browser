@@ -1,3 +1,4 @@
+use crate::app::spawn::spawn_task;
 use log::{debug, warn};
 
 use super::super::DicomBrowserApp;
@@ -83,10 +84,10 @@ impl DicomBrowserApp {
                     self.open_tab_registration(tab_idx, ui.ctx());
                 }
                 TabAction::ViewStructuredReport(tab_idx) => {
-                    self.open_tab_structured_report(tab_idx, ui.ctx());
+                    self.open_tab_structured_report(tab_idx);
                 }
                 TabAction::ViewPdf(tab_idx) => {
-                    self.open_tab_pdf_view(tab_idx, ui.ctx());
+                    self.open_tab_pdf_view(tab_idx);
                 }
                 TabAction::OpenPdfExternally(tab_idx) => self.open_tab_pdf_externally(tab_idx),
                 TabAction::ViewInstanceAttributes(tab_idx) => {
@@ -101,13 +102,13 @@ impl DicomBrowserApp {
                     self.diff_base = Some(source);
                 }
                 TabAction::CompareWithDiffBase(tab_idx) => {
-                    self.compare_tab_with_diff_base(tab_idx, ui.ctx());
+                    self.compare_tab_with_diff_base(tab_idx);
                 }
                 TabAction::CompareWithOpenTab {
                     current_idx,
                     other_idx,
                 } => {
-                    self.compare_tab_with_open_tab(current_idx, other_idx, ui.ctx());
+                    self.compare_tab_with_open_tab(current_idx, other_idx);
                 }
                 TabAction::OpenTransMove(tab_idx) => {
                     self.open_tab_trans_move(tab_idx, ui.ctx());
@@ -121,7 +122,7 @@ impl DicomBrowserApp {
                     self.download_tab_instance(source, ui.ctx());
                 }
                 TabAction::OpenInstanceByUid { tab_idx, inst } => {
-                    self.open_mpr_loaded_instance(tab_idx, inst, ui.ctx());
+                    self.open_mpr_loaded_instance(tab_idx, inst);
                 }
                 TabAction::ViewMlcLeaves {
                     tab_idx,
@@ -200,7 +201,7 @@ impl DicomBrowserApp {
                     self.deliver_no_face(tab_idx, target, for_uid);
                 }
                 TabAction::AttributeEdit { tab_idx, request } => {
-                    self.handle_attribute_edit_request(tab_idx, request, ui.ctx());
+                    self.handle_attribute_edit_request(tab_idx, request);
                 }
                 TabAction::PatientOverviewTree { tab_idx, actions } => {
                     self.dispatch_patient_overview_tree(tab_idx, actions, ui);
@@ -245,7 +246,7 @@ impl DicomBrowserApp {
         }
     }
 
-    fn open_tab_structured_report(&mut self, tab_idx: usize, ctx: &egui::Context) {
+    fn open_tab_structured_report(&mut self, tab_idx: usize) {
         let Some(tab) = self.instance_tabs.get(tab_idx) else {
             return;
         };
@@ -258,7 +259,7 @@ impl DicomBrowserApp {
             DiffSource::Remote { selection, .. } => {
                 if let Some((pi, si, ri, ii)) = self.find_instance_indices_by_selection(&selection)
                 {
-                    self.open_remote_structured_report_view(pi, si, ri, ii, ctx);
+                    self.open_remote_structured_report_view(pi, si, ri, ii);
                 } else {
                     self.status =
                         "Could not resolve the selected structured report instance.".to_owned();
@@ -270,7 +271,7 @@ impl DicomBrowserApp {
         }
     }
 
-    fn open_tab_pdf_view(&mut self, tab_idx: usize, ctx: &egui::Context) {
+    fn open_tab_pdf_view(&mut self, tab_idx: usize) {
         let Some(tab) = self.instance_tabs.get(tab_idx) else {
             return;
         };
@@ -279,7 +280,7 @@ impl DicomBrowserApp {
             _ => return,
         };
         let label = tab.label.clone();
-        self.open_pdf_view(source, label, ctx);
+        self.open_pdf_view(source, label);
     }
 
     fn open_tab_instance_attributes(&mut self, tab_idx: usize, ui: &mut egui::Ui) {
@@ -381,7 +382,7 @@ impl DicomBrowserApp {
 
     // ── Attribute tab: diff, move, download ──
 
-    fn compare_tab_with_diff_base(&mut self, tab_idx: usize, ctx: &egui::Context) {
+    fn compare_tab_with_diff_base(&mut self, tab_idx: usize) {
         let Some(base) = self.diff_base.clone() else {
             self.status = "No diff file A selected yet.".to_owned();
             return;
@@ -390,15 +391,10 @@ impl DicomBrowserApp {
             self.status = "The selected tab is not ready for diff yet.".to_owned();
             return;
         };
-        self.open_diff_between(base, right, ctx);
+        self.open_diff_between(base, right);
     }
 
-    fn compare_tab_with_open_tab(
-        &mut self,
-        current_idx: usize,
-        other_idx: usize,
-        ctx: &egui::Context,
-    ) {
+    fn compare_tab_with_open_tab(&mut self, current_idx: usize, other_idx: usize) {
         let Some(current) = self.diff_source_for_tab(current_idx) else {
             self.status = "The selected tab is not ready for diff yet.".to_owned();
             return;
@@ -407,7 +403,7 @@ impl DicomBrowserApp {
             self.status = "The selected open file is not ready for diff yet.".to_owned();
             return;
         };
-        self.open_diff_between(other, current, ctx);
+        self.open_diff_between(other, current);
     }
 
     fn open_tab_trans_move(&mut self, tab_idx: usize, ctx: &egui::Context) {
@@ -492,7 +488,6 @@ impl DicomBrowserApp {
         &mut self,
         tab_idx: usize,
         inst: crate::ui::mpr_viewer::LoadedInstanceRef,
-        ctx: &egui::Context,
     ) {
         if self.browser().backend.is_none() {
             self.status = "No active backend".to_owned();
@@ -548,25 +543,22 @@ impl DicomBrowserApp {
         });
         self.active_tab = tab_idx;
         self.show_viewer = true;
-        let tx = self.task_tx.clone();
-        let ctx2 = ctx.clone();
         let backend = std::sync::Arc::clone(self.browser().backend.as_ref().unwrap());
         let edit_store = self.browser().edit_backend.clone();
         let series_desc = inst.modality.clone();
-        std::thread::spawn(move || {
+        spawn_task("instance-view", self.worker(), move || {
             let (result, raw) =
                 crate::app::tree_actions::retrieve_for_view(&*backend, &inst.instance);
             let edit_path =
                 crate::app::attr_edit::locate_for_edit(edit_store.as_ref(), &inst.instance);
-            let _ = tx.send(super::super::types::TaskResult::InstanceFileReady {
+            super::super::types::TaskResult::InstanceFileReady {
                 series_desc,
                 inst_num: String::new(),
                 tab_id,
                 result,
                 edit_path,
                 raw,
-            });
-            ctx2.request_repaint();
+            }
         });
     }
 

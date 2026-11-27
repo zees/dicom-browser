@@ -212,10 +212,10 @@ impl DicomBrowserApp {
                         // that is the smallest scope the archive can be asked
                         // about as a whole.
                         (Some(pi), Some(si)) => {
-                            self.start_study_reload(self.active_browser, pi, si, ui.ctx());
+                            self.start_study_reload(self.active_browser, pi, si);
                         }
                         (Some(pi), None) => {
-                            self.start_patient_reload(self.active_browser, pi, ui.ctx());
+                            self.start_patient_reload(self.active_browser, pi);
                         }
                         _ => {
                             self.status = "Select a patient or study in the tree to reload it, \

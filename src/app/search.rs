@@ -1,3 +1,4 @@
+use super::spawn::spawn_task;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -141,7 +142,7 @@ impl DicomBrowserApp {
         self.browser_tabs[tab_idx].search.total = needs_load.len();
 
         for (si, ri) in needs_load {
-            self.spawn_search_instance_query(tab_idx, pi, si, ri, generation, ctx);
+            self.spawn_search_instance_query(tab_idx, pi, si, ri, generation);
         }
 
         if self.browser_tabs[tab_idx].search.pending == 0
@@ -207,7 +208,6 @@ impl DicomBrowserApp {
         si: usize,
         ri: usize,
         generation: u64,
-        ctx: &egui::Context,
     ) {
         let Some(study) = StudyKey::of(&self.browser_tabs[tab_idx].patients, pi, si) else {
             return;
@@ -224,20 +224,17 @@ impl DicomBrowserApp {
         let modality = series.modality.clone();
         let browser_id = self.browser_tabs[tab_idx].id;
         let query_gen = self.browser_tabs[tab_idx].query_generation;
-        let tx = self.task_tx.clone();
-        let ctx_clone = ctx.clone();
         let backend = Arc::clone(self.browser_tabs[tab_idx].backend.as_ref().unwrap());
-        std::thread::spawn(move || {
+        spawn_task("search-instances", self.worker(), move || {
             let result = backend.query_instances(&study_uid, &series_uid, &modality);
-            let _ = tx.send(TaskResult::InstancesLoaded {
+            TaskResult::InstancesLoaded {
                 browser_id,
                 query_gen,
                 study,
                 series_uid,
                 search_gen: Some(generation),
                 result,
-            });
-            ctx_clone.request_repaint();
+            }
         });
     }
 
@@ -288,7 +285,7 @@ impl DicomBrowserApp {
         self.browser_tabs[tab_idx].search.pending += needs_load.len();
         self.browser_tabs[tab_idx].search.total += needs_load.len();
         for ri in needs_load {
-            self.spawn_search_instance_query(tab_idx, pi, si, ri, generation, ctx);
+            self.spawn_search_instance_query(tab_idx, pi, si, ri, generation);
         }
 
         if self.browser_tabs[tab_idx].search.pending == 0
