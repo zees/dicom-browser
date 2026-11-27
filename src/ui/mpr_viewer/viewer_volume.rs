@@ -210,38 +210,39 @@ impl MprViewer {
         wc: f64,
         ww: f64,
     ) {
-        self.reg_secondary = Some(Arc::new(secondary));
-        self.reg_secondary_iop = Some(iop);
+        self.reg.secondary = Some(Arc::new(secondary));
+        self.reg.secondary_iop = Some(iop);
         // A workspace restore may have run before the REG arrived; its edit is
         // applied here rather than dropped. Deformable registrations cannot be
         // edited (plan-51), so a saved edit does not apply to them.
         let (adjustment, show_original) = self
-            .pending_reg_adjustment
+            .reg
+            .pending_adjustment
             .take()
             .unwrap_or((RigidAdjustment::IDENTITY, false));
         match mapping {
             RegMapping::Rigid { fwd, inv } => {
-                self.reg_deformable = None;
-                self.reg_matrix_loaded = Some((fwd, inv));
-                self.reg_adjustment = adjustment;
-                self.reg_show_original = show_original;
+                self.reg.deformable = None;
+                self.reg.matrix_loaded = Some((fwd, inv));
+                self.reg.adjustment = adjustment;
+                self.reg.show_original = show_original;
                 self.refresh_reg_matrices();
             }
             RegMapping::Deformable(mapping, info) => {
-                self.reg_field = super::field_layer::FieldOverlay::default();
-                self.reg_deformable = Some((mapping, info));
-                self.reg_show_undeformed = false;
-                self.reg_matrix_loaded = None;
-                self.reg_matrix_fwd = None;
-                self.reg_matrix_inv = None;
-                self.reg_adjustment = RigidAdjustment::IDENTITY;
-                self.reg_show_original = false;
-                self.reg_edit_mode = false;
+                self.reg.field = super::field_layer::FieldOverlay::default();
+                self.reg.deformable = Some((mapping, info));
+                self.reg.show_undeformed = false;
+                self.reg.matrix_loaded = None;
+                self.reg.matrix_fwd = None;
+                self.reg.matrix_inv = None;
+                self.reg.adjustment = RigidAdjustment::IDENTITY;
+                self.reg.show_original = false;
+                self.reg.edit_mode = false;
             }
         }
-        let (wc, ww) = self.pending_reg_secondary_wl.take().unwrap_or((wc, ww));
-        self.reg_secondary_wc = wc;
-        self.reg_secondary_ww = ww;
+        let (wc, ww) = self.reg.pending_secondary_wl.take().unwrap_or((wc, ww));
+        self.reg.secondary_wc = wc;
+        self.reg.secondary_ww = ww;
         // A registration tab has nothing for the 3D pane to show, so bring up
         // the Overlay pane in place of the automatic defaults (3D, or the
         // initial MLC view that has no plan here). Any other pane was chosen
@@ -264,25 +265,25 @@ impl MprViewer {
 
     /// Registration edit mode is on and there is a registration to edit.
     pub(super) fn reg_edit_active(&self) -> bool {
-        self.reg_edit_mode && self.reg_secondary.is_some() && self.reg_matrix_loaded.is_some()
+        self.reg.edit_mode && self.reg.secondary.is_some() && self.reg.matrix_loaded.is_some()
     }
 
     /// Whether the registration differs from the one loaded from the REG.
     pub(super) fn reg_adjusted(&self) -> bool {
-        !self.reg_adjustment.is_identity()
+        !self.reg.adjustment.is_identity()
     }
 
     /// Whether the registration as loaded is displayed in place of the
     /// edited one.
     pub(super) fn reg_showing_original(&self) -> bool {
-        self.reg_show_original && self.reg_adjusted()
+        self.reg.show_original && self.reg_adjusted()
     }
 
     /// Switch the display between the registration as loaded and the edited
     /// one; the edits are kept either way. The caller marks the viewports
     /// dirty.
     pub(super) fn set_reg_show_original(&mut self, original: bool) {
-        self.reg_show_original = original;
+        self.reg.show_original = original;
         self.refresh_reg_matrices();
     }
 
@@ -290,29 +291,29 @@ impl MprViewer {
     /// acts on the edited registration, so the display switches back to it.
     /// The caller marks the viewports dirty.
     pub(super) fn adjust_registration(&mut self, step: impl FnOnce(&mut RigidAdjustment)) {
-        self.reg_show_original = false;
-        step(&mut self.reg_adjustment);
+        self.reg.show_original = false;
+        step(&mut self.reg.adjustment);
         self.refresh_reg_matrices();
     }
 
     /// Drop every edit, back to the registration as loaded. The caller marks
     /// the viewports dirty.
     pub(super) fn reset_registration_adjustment(&mut self) {
-        self.reg_adjustment = RigidAdjustment::IDENTITY;
-        self.reg_show_original = false;
+        self.reg.adjustment = RigidAdjustment::IDENTITY;
+        self.reg.show_original = false;
         self.refresh_reg_matrices();
     }
 
     pub(super) fn refresh_reg_matrices(&mut self) {
-        if let Some((fwd, inv)) = &self.reg_matrix_loaded {
-            let adjustment = if self.reg_show_original {
+        if let Some((fwd, inv)) = &self.reg.matrix_loaded {
+            let adjustment = if self.reg.show_original {
                 RigidAdjustment::IDENTITY
             } else {
-                self.reg_adjustment
+                self.reg.adjustment
             };
             let (fwd, inv) = adjustment.apply(fwd, inv);
-            self.reg_matrix_fwd = Some(fwd);
-            self.reg_matrix_inv = Some(inv);
+            self.reg.matrix_fwd = Some(fwd);
+            self.reg.matrix_inv = Some(inv);
         }
     }
 }

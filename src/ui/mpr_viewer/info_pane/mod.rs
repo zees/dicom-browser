@@ -118,7 +118,7 @@ const INFO_PANES: &[InfoPanePlugin] = &[
         kind: InfoPaneKind::Registration,
         label: "Overlay",
         category: PaneCategory::View,
-        is_visible: |viewer| viewer.reg_secondary.is_some(),
+        is_visible: |viewer| viewer.reg.secondary.is_some(),
         render: render_registration_overlay,
     },
 ];

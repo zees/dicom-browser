@@ -1,7 +1,7 @@
 # Plan 77 — Maintainability: dispatchers, instance references, DICOM reading, viewer state
 
-Status: **phases 0–4 done**, phase 5 implemented (manual check pending); phase 6
-in progress (`Display3dOptions` landed); 7 open.
+Status: **phases 0–5 done**; phase 6 in progress (`Display3dOptions`,
+`RegistrationState` landed); 7 open.
 
 ## Goal
 
@@ -186,7 +186,7 @@ layering script rejects new `ui → app` imports.
 
 ### Phase 5 — Tree identity by UID (M) — F4, part 2
 
-**Implemented**; manual check (§5) pending. Audit and notes in §7.
+**Done.** Manual check (§5) passed. Audit and notes in §7.
 
 Apply plan-54's rule to the tree: anything that outlives a frame names a node
 by UID, not by position.
@@ -206,7 +206,8 @@ the same frame.
 
 ### Phase 6 — `MprViewer` sub-states (L) — F7
 
-**In progress**: round-trip test and `Display3dOptions` landed. Notes in §7.
+**In progress**: round-trip test, `Display3dOptions` (manual check passed) and
+`RegistrationState` landed. Notes in §7.
 
 The highest-value and highest-risk phase. One sub-state per PR, in this order
 (least entangled first):
@@ -349,7 +350,7 @@ Updated as phases land.
 | `fn prim_str` definitions | 17 (18 by phase 4) | 1 — reached in phase 4 |
 | Local `TAG_*` constants | 820 (904 by phase 4) | < 60 — 14 after phase 4 |
 | `ui → app` references | 13 | 0 — 8 after phase 4, all allow-listed (`TabId`, `TempDirGuard`, `deface_coverage`) |
-| `MprViewer` fields | 112 | < 50 — 105 after `Display3dOptions` |
+| `MprViewer` fields | 112 | < 50 — 105 after `Display3dOptions`, 86 after `RegistrationState` |
 | Raw `thread::spawn` in `src/app` | ~110 | < 25 |
 
 ### Phase notes
@@ -527,6 +528,15 @@ Updated as phases land.
   `mpr_viewer` read them: the app goes through the `set_*` methods, which
   stay. Consumers: `three_d_pane.rs`, `viewer_volume.rs` (setters),
   `workspace_state.rs`.
+- **Phase 6, `RegistrationState`.** In the new `mpr_viewer/registration.rs`
+  (with `RegMatrixPair`), held as the private `MprViewer::reg`. The 20 fields
+  drop their prefix there (`reg_blend` → `reg.blend`, `pending_reg_adjustment`
+  → `reg.pending_adjustment`); the defaults moved to its `Default`. As with
+  the 3D options, the ten `pub` ones had no reader outside `mpr_viewer`. The
+  `reg_*` methods (`apply_reg_overlay`, `refresh_reg_matrices`,
+  `adjust_registration`, …) stay on `MprViewer`: several also touch the
+  viewports or the info pane, and their call sites are unchanged. `image_grid`,
+  which sat between the registration fields, is not part of it.
 
 ## 8. Not planned: workspace crates
 

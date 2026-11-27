@@ -156,15 +156,15 @@ impl MprViewer {
             selected_base_label,
             selected_base_series_uid,
             dose_shown: self.rt_dose_selection.as_ref().map(|d| d.shown.clone()),
-            reg_blend: Some(self.reg_blend),
-            reg_show_primary: Some(self.reg_show_primary),
-            reg_show_secondary: Some(self.reg_show_secondary),
-            reg_secondary_wc: self.reg_secondary.as_ref().map(|_| self.reg_secondary_wc),
-            reg_secondary_ww: self.reg_secondary.as_ref().map(|_| self.reg_secondary_ww),
-            reg_drag_secondary: Some(self.reg_drag_secondary),
-            reg_edit_mode: Some(self.reg_edit_mode),
-            reg_adjustment: self.reg_adjusted().then(|| self.reg_adjustment.to_matrix()),
-            reg_show_original: Some(self.reg_show_original),
+            reg_blend: Some(self.reg.blend),
+            reg_show_primary: Some(self.reg.show_primary),
+            reg_show_secondary: Some(self.reg.show_secondary),
+            reg_secondary_wc: self.reg.secondary.as_ref().map(|_| self.reg.secondary_wc),
+            reg_secondary_ww: self.reg.secondary.as_ref().map(|_| self.reg.secondary_ww),
+            reg_drag_secondary: Some(self.reg.drag_secondary),
+            reg_edit_mode: Some(self.reg.edit_mode),
+            reg_adjustment: self.reg_adjusted().then(|| self.reg.adjustment.to_matrix()),
+            reg_show_original: Some(self.reg.show_original),
             bev: Some(BevCamera {
                 active_beam: self.bev_state.active_beam,
                 active_control_point: self.bev_state.active_control_point,
@@ -228,19 +228,19 @@ impl MprViewer {
         self.dvh_dose_axis_gy = st.dvh_dose_axis_gy;
 
         if let Some(b) = st.reg_blend {
-            self.reg_blend = b;
+            self.reg.blend = b;
         }
         if let Some(v) = st.reg_show_primary {
-            self.reg_show_primary = v;
+            self.reg.show_primary = v;
         }
         if let Some(v) = st.reg_show_secondary {
-            self.reg_show_secondary = v;
+            self.reg.show_secondary = v;
         }
         if let Some(v) = st.reg_drag_secondary {
-            self.reg_drag_secondary = v;
+            self.reg.drag_secondary = v;
         }
         if let Some(v) = st.reg_edit_mode {
-            self.reg_edit_mode = v;
+            self.reg.edit_mode = v;
         }
         // The registration edit. A non-rigid matrix (hand-edited file) is
         // dropped with a warning rather than allowed to shear the overlay.
@@ -256,9 +256,9 @@ impl MprViewer {
         };
         if let Some(adj) = adjustment {
             let show_original = st.reg_show_original.unwrap_or(false);
-            if self.reg_matrix_loaded.is_some() {
-                self.reg_adjustment = adj;
-                self.reg_show_original = show_original;
+            if self.reg.matrix_loaded.is_some() {
+                self.reg.adjustment = adj;
+                self.reg.show_original = show_original;
                 self.refresh_reg_matrices();
                 for vp in &mut self.viewports {
                     vp.invalidate();
@@ -266,18 +266,18 @@ impl MprViewer {
             } else {
                 // The REG loads in parallel with the primary volume and may
                 // arrive after this call; `apply_reg_overlay` then picks it up.
-                self.pending_reg_adjustment = Some((adj, show_original));
+                self.reg.pending_adjustment = Some((adj, show_original));
             }
         }
 
         if let (Some(wc), Some(ww)) = (st.reg_secondary_wc, st.reg_secondary_ww) {
             // The secondary volume loads in parallel with the primary and may
             // arrive after this call; `apply_reg_overlay` then picks it up.
-            if self.reg_secondary.is_some() {
-                self.reg_secondary_wc = wc;
-                self.reg_secondary_ww = ww.max(1.0);
+            if self.reg.secondary.is_some() {
+                self.reg.secondary_wc = wc;
+                self.reg.secondary_ww = ww.max(1.0);
             } else {
-                self.pending_reg_secondary_wl = Some((wc, ww.max(1.0)));
+                self.reg.pending_secondary_wl = Some((wc, ww.max(1.0)));
             }
         }
 
@@ -510,13 +510,13 @@ mod tests {
         v.dvh_sort_alphabetical = true;
         v.dvh_dose_axis_gy = true;
 
-        v.reg_blend = 0.8;
-        v.reg_show_primary = false;
-        v.reg_show_secondary = false;
-        v.reg_secondary_wc = -50.0;
-        v.reg_secondary_ww = 900.0;
-        v.reg_drag_secondary = true;
-        v.reg_edit_mode = true;
+        v.reg.blend = 0.8;
+        v.reg.show_primary = false;
+        v.reg.show_secondary = false;
+        v.reg.secondary_wc = -50.0;
+        v.reg.secondary_ww = 900.0;
+        v.reg.drag_secondary = true;
+        v.reg.edit_mode = true;
         v.adjust_registration(|adj| {
             *adj = RigidAdjustment::from_matrix([
                 [1.0, 0.0, 0.0, 4.0],
@@ -526,7 +526,7 @@ mod tests {
             ])
             .expect("a translation is rigid");
         });
-        v.reg_show_original = true;
+        v.reg.show_original = true;
 
         v.bev_state.active_beam = 2;
         v.bev_state.active_control_point = 7;

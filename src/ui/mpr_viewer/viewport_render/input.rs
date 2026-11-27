@@ -232,7 +232,7 @@ pub(super) fn handle_reg_edit_drag(
     dirty: &mut PaneDirtyFlags,
 ) -> bool {
     if !viewer.reg_edit_active() {
-        viewer.reg_edit_drag = None;
+        viewer.reg.edit_drag = None;
         return false;
     }
     let center = rect.center();
@@ -245,18 +245,19 @@ pub(super) fn handle_reg_edit_drag(
     };
 
     if response.drag_started_by(egui::PointerButton::Primary) {
-        viewer.reg_edit_drag = ui.input(|i| i.pointer.press_origin()).map(gesture_at);
+        viewer.reg.edit_drag = ui.input(|i| i.pointer.press_origin()).map(gesture_at);
     }
     if !ui.input(|i| i.pointer.primary_down()) {
-        viewer.reg_edit_drag = None;
+        viewer.reg.edit_drag = None;
     }
 
     if response.hovered() || response.dragged_by(egui::PointerButton::Primary) {
         let gesture = viewer
-            .reg_edit_drag
+            .reg
+            .edit_drag
             .or_else(|| response.hover_pos().map(gesture_at));
         ui.ctx().set_cursor_icon(match gesture {
-            Some(RegEditGesture::Rotate) if viewer.reg_edit_drag.is_some() => {
+            Some(RegEditGesture::Rotate) if viewer.reg.edit_drag.is_some() => {
                 egui::CursorIcon::Grabbing
             }
             Some(RegEditGesture::Rotate) => egui::CursorIcon::Grab,
@@ -265,7 +266,7 @@ pub(super) fn handle_reg_edit_drag(
     }
 
     let (Some(gesture), Some(t), Some(pos)) = (
-        viewer.reg_edit_drag,
+        viewer.reg.edit_drag,
         transform,
         response.interact_pointer_pos(),
     ) else {
@@ -327,9 +328,9 @@ pub(super) fn handle_right_drag(
         if delta != egui::Vec2::ZERO || viewer.window_readout.is_some_and(|(i, _)| i == vp_idx) {
             viewer.window_readout = Some((vp_idx, response.ctx.input(|i| i.time)));
         }
-        if viewer.reg_drag_secondary && viewer.reg_secondary.is_some() {
-            viewer.reg_secondary_ww = (viewer.reg_secondary_ww + delta.x as f64 * 2.0).max(1.0);
-            viewer.reg_secondary_wc -= delta.y as f64 * 2.0;
+        if viewer.reg.drag_secondary && viewer.reg.secondary.is_some() {
+            viewer.reg.secondary_ww = (viewer.reg.secondary_ww + delta.x as f64 * 2.0).max(1.0);
+            viewer.reg.secondary_wc -= delta.y as f64 * 2.0;
             dirty.mark_all();
         } else {
             viewer.window_width = (viewer.window_width + delta.x as f64 * 2.0).max(1.0);

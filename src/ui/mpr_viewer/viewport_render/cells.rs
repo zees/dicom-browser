@@ -382,10 +382,10 @@ pub(super) fn draw_window_readout(
     }
     ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
 
-    let (ww, wc, prefix, color) = if viewer.reg_drag_secondary && viewer.reg_secondary.is_some() {
+    let (ww, wc, prefix, color) = if viewer.reg.drag_secondary && viewer.reg.secondary.is_some() {
         (
-            viewer.reg_secondary_ww,
-            viewer.reg_secondary_wc,
+            viewer.reg.secondary_ww,
+            viewer.reg.secondary_wc,
             "Secondary  ",
             Color32::from_rgb(255, 180, 60),
         )
