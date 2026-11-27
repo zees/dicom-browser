@@ -1,4 +1,4 @@
-use super::spawn::WorkerCtx;
+use super::spawn::{WorkerCtx, spawn_detached};
 use crate::app::types::TabId;
 use log::{error, info, warn};
 use std::collections::HashMap;
@@ -290,7 +290,7 @@ fn retrieve_rtstruct(
     // structure set is tens of thousands of small allocations — left a ~30 ms
     // gap in the load timings, and this thread is on the path to the first
     // image, so it happens elsewhere.
-    std::thread::spawn(move || {
+    spawn_detached("rtstruct-free", move || {
         let t_free = std::time::Instant::now();
         drop(rt_obj);
         info!(

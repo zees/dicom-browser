@@ -113,7 +113,7 @@ impl DicomBrowserApp {
                 TabAction::OpenTransMove(tab_idx) => {
                     self.open_tab_trans_move(tab_idx, ui.ctx());
                 }
-                TabAction::FindInTree(tab_idx) => self.find_tab_instance_in_tree(tab_idx, ui.ctx()),
+                TabAction::FindInTree(tab_idx) => self.find_tab_instance_in_tree(tab_idx),
                 TabAction::DownloadInstance(tab_idx) => {
                     let Some(source) = self.diff_source_for_tab(tab_idx) else {
                         self.status = "The selected tab is not ready for download yet.".to_owned();
@@ -173,7 +173,7 @@ impl DicomBrowserApp {
                     self.start_tab_delete(tab_idx, request, ui.ctx());
                 }
                 TabAction::Selection { tab_idx, request } => {
-                    self.handle_selection_request(tab_idx, request, ui);
+                    self.handle_selection_request(tab_idx, request);
                 }
                 TabAction::StartAnonymize { tab_idx, request } => {
                     self.start_tab_anonymize(tab_idx, request, ui.ctx());
@@ -191,7 +191,7 @@ impl DicomBrowserApp {
                     target,
                     spec,
                 } => {
-                    self.deliver_deface_spec(tab_idx, target, *spec, ui);
+                    self.deliver_deface_spec(tab_idx, target, *spec);
                 }
                 TabAction::DefaceNoFace {
                     tab_idx,
@@ -637,7 +637,7 @@ impl DicomBrowserApp {
         let backend = Arc::clone(backend);
         let scope = request.scope;
         let ctx_clone = ctx.clone();
-        std::thread::spawn(move || {
+        spawn_stream("extract-data", self.worker(), move |_| {
             run_extraction(backend, scope, parsed_tags, tx, ctx_clone);
         });
     }
@@ -672,7 +672,7 @@ impl DicomBrowserApp {
             .and_then(|bi| self.tab_instance_cache(bi));
         let task_tx = self.task_tx.clone();
         let ctx_clone = ctx.clone();
-        std::thread::spawn(move || {
+        spawn_stream("delete", self.worker(), move |_| {
             run_delete_worker(
                 delete_backend,
                 instance_cache,
@@ -729,7 +729,7 @@ impl DicomBrowserApp {
                 })
             })
             .unwrap_or_default();
-        std::thread::spawn(move || {
+        spawn_stream("anonymize", self.worker(), move |_| {
             run_anonymize_worker(
                 backend,
                 browser_id,

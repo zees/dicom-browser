@@ -162,7 +162,7 @@ impl DicomBrowserApp {
             self.status = "No active backend".to_owned();
             return;
         };
-        self.run_series_overview_for_tab(tab_id, studies, ctx);
+        self.run_series_overview_for_tab(tab_id, studies);
         self.run_rt_bundles_for_tab(tab_id, study_uids, false, ctx);
         // Each half sets its own `self.status` as it starts, so the last one to
         // run would otherwise leave only half the story on the status bar.
@@ -199,7 +199,6 @@ impl DicomBrowserApp {
                 self.handle_series_overview_action(
                     tab_id,
                     crate::ui::series_overview::SeriesOverviewAction::Rescan,
-                    ui,
                 );
             }
             PatientOverviewAction::ReloadFromServer => {
@@ -233,14 +232,12 @@ impl DicomBrowserApp {
                 self.handle_series_overview_action(
                     tab_id,
                     crate::ui::series_overview::SeriesOverviewAction::Stop,
-                    ui,
                 );
             }
             PatientOverviewAction::ResumeSeriesThumbs => {
                 self.handle_series_overview_action(
                     tab_id,
                     crate::ui::series_overview::SeriesOverviewAction::Resume,
-                    ui,
                 );
             }
             PatientOverviewAction::SelectSeries {
@@ -253,14 +250,12 @@ impl DicomBrowserApp {
                         study_uid,
                         series_uid,
                     },
-                    ui,
                 );
             }
             PatientOverviewAction::OpenRegistration { pi, reg } => {
                 self.handle_series_overview_action(
                     tab_id,
                     crate::ui::series_overview::SeriesOverviewAction::OpenRegistration { pi, reg },
-                    ui,
                 );
             }
         }

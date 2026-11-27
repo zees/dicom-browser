@@ -125,7 +125,7 @@ impl DicomBrowserApp {
                     self.view_series(pi, si, ri, ui);
                 }
                 TreeAction::LoadSeries(pi, si) => {
-                    self.load_series(pi, si, ui.ctx());
+                    self.load_series(pi, si);
                 }
                 TreeAction::LoadInstances(pi, si, ri) => {
                     self.load_instances(pi, si, ri);
@@ -200,7 +200,7 @@ impl DicomBrowserApp {
                     study_uid,
                     series_uid,
                 } => {
-                    self.navigate_to_sop(sop_uid, study_uid, series_uid, ui.ctx());
+                    self.navigate_to_sop(sop_uid, study_uid, series_uid);
                 }
                 TreeAction::CreateDicomLocator { pi, si, ri, ii } => {
                     self.create_dicom_locator(pi, si, ri, ii, ui.ctx());
@@ -218,7 +218,7 @@ impl DicomBrowserApp {
                     self.open_extract_data_series(pi, si, ri);
                 }
                 TreeAction::OpenSelection { pi, si, ri } => {
-                    self.handle_open_selection(pi, si, ri, ui);
+                    self.handle_open_selection(pi, si, ri);
                 }
                 TreeAction::OpenMultiSelection => {
                     self.handle_open_multi_selection();
@@ -230,13 +230,13 @@ impl DicomBrowserApp {
                     self.handle_select_with_references(None);
                 }
                 TreeAction::CreateZip { pi, si, ri, ii } => {
-                    self.handle_create_zip(pi, si, ri, ii, ui);
+                    self.handle_create_zip(pi, si, ri, ii);
                 }
                 TreeAction::Download { pi, si, ri, ii } => {
                     self.handle_download(pi, si, ri, ii, ui.ctx());
                 }
                 TreeAction::Anonymize { pi, si, ri, ii } => {
-                    self.handle_anonymize(pi, si, ri, ii, ui);
+                    self.handle_anonymize(pi, si, ri, ii);
                 }
                 TreeAction::DeleteScope { pi, si, ri, ii } => {
                     self.handle_delete_scope(pi, si, ri, ii);

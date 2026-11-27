@@ -1,7 +1,7 @@
 # Plan 77 — Maintainability: dispatchers, instance references, DICOM reading, viewer state
 
 Status: **phases 0–6 done** (phase 6 short of its field target, see §7); phase 7
-in progress (steps 1, 2 and 4 landed for the MPR / RT workers; step 3 open).
+in progress (steps 1, 2 and 4 done; step 3 open).
 
 ## Goal
 
@@ -261,8 +261,8 @@ goes in before the first sub-state moves.
 
 ### Phase 7 — Worker spawning and errors (M, incremental) — F8, F9
 
-**In progress**: step 1; step 2 and step 4 for the one-shot sites and the
-MPR / RT workers. Open: the remaining streaming sites, step 3. Notes in §7.
+**In progress**: steps 1, 2 and 4 done (manual checks passed up to the MPR /
+RT workers; the last migration pending). Open: step 3. Notes in §7.
 
 1. `app::spawn_task(ctx, tx, name, f)` where `f: FnOnce() -> TaskResult`:
    names the thread, runs `f` under `catch_unwind`, sends the result, calls
@@ -358,7 +358,7 @@ Updated as phases land.
 | Local `TAG_*` constants | 820 (904 by phase 4) | < 60 — 14 after phase 4 |
 | `ui → app` references | 13 | 0 — 8 after phase 4, all allow-listed (`TabId`, `TempDirGuard`, `deface_coverage`) |
 | `MprViewer` fields | 112 | < 50 — 105 after `Display3dOptions`, 86 after `RegistrationState`, 80 after `BaseImageState`, 76 after `DvhState`, 65 after `StructureSet` |
-| Raw `thread::spawn` in `src/app` | ~110 | < 25 — 105 at phase 7 start, 75 after the one-shot sites, 48 after the MPR / RT workers |
+| Raw `thread::spawn` in `src/app` | ~110 | < 25 — 105 at phase 7 start, 75 after the one-shot sites, 48 after the MPR / RT workers, 16 after the rest (reached) |
 
 ### Phase notes
 
@@ -691,6 +691,48 @@ Updated as phases land.
     before this phase (`change_poll`, `instance_tab_strip`, `mlc_dynamics`
     ×2, `linac_room`); 4 were freed by `WorkerCtx` (`kos_worker` ×2,
     `reg_worker`, `rtstruct_worker`). The < 45 target is reached.
+
+- **Phase 7, the remaining sites (step 2).** Manual check of the MPR / RT
+  workers passed. Then:
+  - The series stream (`query_series_stream` → `SeriesStreamItem` /
+    `SeriesStreamDone`) was copied verbatim in `tree_load.rs`, `search.rs`
+    and `navigation.rs`; it is one `spawn_series_stream` method now.
+  - The archive query (`navigation.rs`): `run_cached_connect` and
+    `QueryForwarder` carry a `WorkerCtx` instead of a bare `Sender`. They
+    never repainted — the tree spinner's per-frame repaint drained them —
+    and now do.
+  - The MPR volume build (`task_handler/mpr.rs`) wrapped its `Sender` in a
+    `Mutex` for the parallel progress callback, "because Sender is not
+    Sync" — true before Rust 1.72, not now; the callback holds a
+    `WorkerCtx` clone.
+  - The series overview: `SeriesOverviewRequest`, `ThumbPool` and
+    `RegistrationScanRequest` hold a `WorkerCtx`; its private `send(&tx,
+    &ctx, …)` helper is gone; the three coordinators and the registration
+    scan run on `spawn_stream`. The thumbnail pool uses scoped threads, so
+    a panic there reaches its coordinator and is reported.
+  - Jobs the user waits on that report on a channel of their own
+    (extraction, delete, anonymize and its preview / reference check /
+    header scan, phantom export, workspace export, the scope fetch behind
+    *Open in viewer* and *Select*) run on `spawn_stream` with the
+    `WorkerCtx` unused (`|_|`): it is there for the thread name and so that
+    a panic reaches the status line. `WorkerCtx::egui_ctx` hands the
+    context to the scope fetch, which repaints for its own channel.
+  - The RT bundle scan (`rt_bundle_worker`) the same way, built from the
+    request's `tx` / `ctx`; moving `RtBundleRequest` and `PreviewPass` to a
+    `WorkerCtx` is left — nothing would change but the field type.
+  - New `spawn_detached(name, f)` for housekeeping nobody waits on (cache
+    pruning and forgetting, settings applied off the UI thread, freeing a
+    large RTSTRUCT object): named, a panic logged, nothing sent. 12 sites.
+  - The 16 raw spawns left, all intended: `change_poll` (long-lived), the
+    IPC loop in `app/mod.rs`, `FhirState`'s three (not the app channel;
+    the webhook server is long-lived), `trans_move` (own channel and its
+    own `catch_unwind`, plus its shard pool), the decode / retrieval pools
+    inside `series_worker` / `reg_worker` / `scope_fetch_worker` and the
+    workspace export's zip writer (helper threads joined or drained by a
+    guarded parent), the MetaImage folder listing (its own one-shot
+    channel), and a dose-worker test.
+  - One test more (`spawn_detached` names its thread and survives a
+    panic).
 
 ## 8. Not planned: workspace crates
 

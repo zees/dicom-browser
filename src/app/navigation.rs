@@ -1,4 +1,4 @@
-use super::spawn::{spawn_stream, spawn_task};
+use super::spawn::{WorkerCtx, spawn_detached, spawn_stream, spawn_task};
 use std::sync::Arc;
 
 use log::info;
@@ -26,14 +26,14 @@ use super::types::{
 /// Forwards what a running top-level query learns to the UI thread, where the
 /// tab batches partials into the tree (plan-45 §3.3).
 struct QueryForwarder {
-    tx: std::sync::mpsc::Sender<TaskResult>,
+    wctx: WorkerCtx,
     browser_id: u64,
     query_gen: u64,
 }
 
 impl StudyQueryObserver for QueryForwarder {
     fn progress(&mut self, processed: usize, total: usize, parsed: usize) {
-        let _ = self.tx.send(TaskResult::PatientsLoadProgress {
+        self.wctx.send(TaskResult::PatientsLoadProgress {
             browser_id: self.browser_id,
             query_gen: self.query_gen,
             processed,
@@ -46,7 +46,7 @@ impl StudyQueryObserver for QueryForwarder {
         if patients.is_empty() {
             return;
         }
-        let _ = self.tx.send(TaskResult::PatientsPartial {
+        self.wctx.send(TaskResult::PatientsPartial {
             browser_id: self.browser_id,
             query_gen: self.query_gen,
             patients,
@@ -559,7 +559,7 @@ impl DicomBrowserApp {
         }
         self.status = format!("Cleared cached data for {} archive(s)", keys.len());
         // Off the UI thread: two DELETEs plus a VACUUM.
-        std::thread::spawn(move || {
+        spawn_detached("cache-forget-archives", move || {
             let previews = crate::preview_cache::PreviewCache::open_default();
             let rt = crate::rt_bundle_cache::RtBundleCache::open_default();
             let trees = ArchiveTreeCache::open_default();
@@ -706,14 +706,11 @@ impl DicomBrowserApp {
             "Querying…".to_owned()
         };
 
-        let tx = self.task_tx.clone();
-        // The spinner in the tree area calls request_repaint() every frame, so
-        // the channel will be drained promptly once the query result arrives.
-        std::thread::spawn(move || {
+        spawn_stream("archive-query", self.worker(), move |w| {
             // Reading the snapshot, probing and sweeping all happen here, in
             // that order, and every step is allowed to fall through to the next
             // (plan-46 §4.3 and §4.4).
-            let sweep_reason = run_cached_connect(&cache_job, &backend, &tx, browser_id, query_gen);
+            let sweep_reason = run_cached_connect(&cache_job, &backend, w, browser_id, query_gen);
             let Some(reason) = sweep_reason else {
                 return; // a probe answered; no top-level query runs at all
             };
@@ -725,12 +722,12 @@ impl DicomBrowserApp {
                 ..StudyQuery::default()
             };
             let mut forwarder = QueryForwarder {
-                tx: tx.clone(),
+                wctx: w.clone(),
                 browser_id,
                 query_gen,
             };
             let result = backend.query_studies_cancellable(&query, &cancel, &mut forwarder);
-            let _ = tx.send(TaskResult::PatientsLoaded {
+            w.send(TaskResult::PatientsLoaded {
                 browser_id,
                 query_gen,
                 result,
@@ -793,7 +790,7 @@ impl DicomBrowserApp {
         }
         let patients = tab.patients.clone();
         // Off the UI thread: one transaction over every patient and study.
-        std::thread::spawn(move || {
+        spawn_detached("tree-cache-store", move || {
             // `None`: this thread never held the probe state, and a sweep is no
             // evidence that a stored cursor became invalid.
             ArchiveTreeCache::open_default().store(&key, &patients, complete, None, origin);
@@ -821,7 +818,7 @@ impl DicomBrowserApp {
         if dropped > 0 {
             self.status = format!("Stopped remembering {dropped} archive(s)");
         }
-        std::thread::spawn(move || {
+        spawn_detached("tree-cache-modes", move || {
             let cache = ArchiveTreeCache::open_default();
             for (key, mode) in jobs {
                 match mode {
@@ -862,7 +859,7 @@ impl DicomBrowserApp {
 
         let deletes_old = (was_on && !s.instance_cache) || old_root != root;
         let now = global();
-        std::thread::spawn(move || {
+        spawn_detached("instance-cache-apply", move || {
             crate::backend::activity::run_in_background(|| {
                 if deletes_old {
                     old_store.clear();
@@ -908,7 +905,9 @@ impl DicomBrowserApp {
         let Some((cache, key)) = self.tab_instance_cache(bi) else {
             return;
         };
-        std::thread::spawn(move || cache.forget_studies(&key, &study_uids));
+        spawn_detached("instance-cache-forget", move || {
+            cache.forget_studies(&key, &study_uids)
+        });
     }
 
     /// Apply a changed *Cache retrieved images* switch (plan-50 §5.3).
@@ -932,7 +931,7 @@ impl DicomBrowserApp {
             return;
         }
         self.status = format!("Deleting cached images of {} archive(s)", dropped.len());
-        std::thread::spawn(move || {
+        spawn_detached("instance-cache-drop", move || {
             for key in dropped {
                 cache.forget_archive(&key);
             }
@@ -1011,7 +1010,7 @@ impl DicomBrowserApp {
     /// The browser tab is matched by the backend the instance was fetched
     /// through, falling back to its address (the connection may have been
     /// rebuilt since, e.g. by a reconnect).
-    pub(super) fn find_tab_instance_in_tree(&mut self, tab_idx: usize, ctx: &egui::Context) {
+    pub(super) fn find_tab_instance_in_tree(&mut self, tab_idx: usize) {
         let Some(DiffSource::Remote {
             selection, backend, ..
         }) = self.diff_source_for_tab(tab_idx)
@@ -1036,10 +1035,10 @@ impl DicomBrowserApp {
             series_uid: Some(selection.instance.series_uid),
             sop_uid: Some(selection.instance.sop_uid),
         });
-        self.try_progress_pending_navigation(bi, ctx);
+        self.try_progress_pending_navigation(bi);
     }
 
-    pub(super) fn try_progress_pending_navigation(&mut self, tab_idx: usize, ctx: &egui::Context) {
+    pub(super) fn try_progress_pending_navigation(&mut self, tab_idx: usize) {
         let Some(PendingNavigation::Remote {
             study_uid,
             series_uid,
@@ -1096,35 +1095,13 @@ impl DicomBrowserApp {
             study.load_state = LoadState::Loading;
             let browser_id = self.browser_tabs[tab_idx].id;
             let query_gen = self.browser_tabs[tab_idx].query_generation;
-            let tx = self.task_tx.clone();
             let backend = Arc::clone(
                 self.browser_tabs[tab_idx]
                     .backend
                     .as_ref()
                     .expect("backend should exist"),
             );
-            let ctx = ctx.clone();
-            let study = study_key;
-            std::thread::spawn(move || {
-                let tx_item = tx.clone();
-                let ctx_item = ctx.clone();
-                let result = backend.query_series_stream(&uid, &mut |series| {
-                    let _ = tx_item.send(TaskResult::SeriesStreamItem {
-                        browser_id,
-                        query_gen,
-                        study: study.clone(),
-                        series,
-                    });
-                    ctx_item.request_repaint();
-                });
-                let _ = tx.send(TaskResult::SeriesStreamDone {
-                    browser_id,
-                    query_gen,
-                    study,
-                    result,
-                });
-                ctx.request_repaint();
-            });
+            self.spawn_series_stream(backend, uid, browser_id, query_gen, study_key);
             return;
         }
 
@@ -1465,7 +1442,7 @@ const NOTHING_TO_PROBE: &str = "no stored view";
 fn run_cached_connect(
     job: &QueryCacheJob,
     backend: &Arc<dyn DicomBackend>,
-    tx: &std::sync::mpsc::Sender<TaskResult>,
+    wctx: &WorkerCtx,
     browser_id: u64,
     query_gen: u64,
 ) -> Option<&'static str> {
@@ -1487,7 +1464,7 @@ fn run_cached_connect(
     };
 
     if let Some(cached) = &cached {
-        let _ = tx.send(TaskResult::CachedTreeLoaded {
+        wctx.send(TaskResult::CachedTreeLoaded {
             browser_id,
             query_gen,
             patients: cached.patients.clone(),
@@ -1503,7 +1480,7 @@ fn run_cached_connect(
             if job.policy.probe_state {
                 cache.set_probe_state(key, &probe);
             }
-            let _ = tx.send(TaskResult::ArchiveDeltaApplied {
+            wctx.send(TaskResult::ArchiveDeltaApplied {
                 browser_id,
                 query_gen,
                 summary: DeltaOutcome::UpToDate { probe }.summary(),
@@ -1523,7 +1500,7 @@ fn run_cached_connect(
                     if job.policy.probe_state {
                         cache.set_probe_state(key, &probe);
                     }
-                    let _ = tx.send(TaskResult::ArchiveDeltaApplied {
+                    wctx.send(TaskResult::ArchiveDeltaApplied {
                         browser_id,
                         query_gen,
                         summary,

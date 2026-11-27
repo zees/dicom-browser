@@ -185,7 +185,9 @@ impl DicomBrowserApp {
                 .map(|be| (Arc::clone(be), t.address.clone()))
         });
         let ctx = ctx.clone();
-        std::thread::spawn(move || super::phantom_export::run_export(request, connection, ctx));
+        spawn_stream("phantom-export", self.worker(), move |_| {
+            super::phantom_export::run_export(request, connection, ctx)
+        });
         self.status = "Exporting phantom…".to_owned();
     }
 }

@@ -3,6 +3,7 @@
 
 use super::super::DicomBrowserApp;
 use super::super::types::TabContent;
+use crate::app::spawn::spawn_detached;
 use crate::config::AppSettings;
 
 impl DicomBrowserApp {
@@ -53,7 +54,7 @@ impl DicomBrowserApp {
         // Switching the master switch off must discard what is stored, not
         // merely stop adding to it (plan-46 §6.1).
         if self.settings_dialog.archive_tree_cache_turned_off() {
-            std::thread::spawn(|| {
+            spawn_detached("tree-cache-clear", || {
                 crate::archive_tree_cache::ArchiveTreeCache::open_default().clear();
             });
         }

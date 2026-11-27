@@ -480,7 +480,6 @@ impl DicomBrowserApp {
         sop_uid: String,
         study_uid: String,
         series_uid: String,
-        ctx: &egui::Context,
     ) {
         use crate::app::types::PendingNavigation;
         // Fast path: instance is already in the in-memory tree.
@@ -536,7 +535,7 @@ impl DicomBrowserApp {
                 });
                 // Kick off the first step immediately rather than waiting for
                 // the next background-task completion.
-                self.try_progress_pending_navigation(self.active_browser, ctx);
+                self.try_progress_pending_navigation(self.active_browser);
             }
         }
     }

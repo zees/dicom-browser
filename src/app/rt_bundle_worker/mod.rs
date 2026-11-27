@@ -61,6 +61,7 @@ mod preview;
 mod preview_pass;
 mod query;
 
+use crate::app::spawn::{WorkerCtx, spawn_stream};
 use crate::app::types::TabId;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -407,7 +408,10 @@ fn canonical_rt_modality(modality: &str) -> Option<&'static str> {
 // ---------------------------------------------------------------------------
 
 pub(in crate::app) fn run_rt_bundle_worker(req: RtBundleRequest) {
-    std::thread::spawn(move || run(req));
+    // `PreviewPass` still carries the channel and context separately; the
+    // wrapper's own `WorkerCtx` is there for the thread name and a panic.
+    let wctx = WorkerCtx::new(req.tx.clone(), req.ctx.clone());
+    spawn_stream("rt-bundle-scan", wctx, move |_| run(req));
 }
 
 fn run(req: RtBundleRequest) {

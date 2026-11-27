@@ -1,3 +1,4 @@
+use crate::app::spawn::spawn_stream;
 use std::sync::Arc;
 
 use crate::backend::{AddressKind, DicomBackend, classify_address};
@@ -17,7 +18,6 @@ impl DicomBrowserApp {
         si: Option<usize>,
         ri: Option<usize>,
         ii: Option<usize>,
-        ui: &mut egui::Ui,
     ) {
         let Some(backend) = self.browser().backend.as_ref() else {
             self.status = "No active backend".to_owned();
@@ -32,8 +32,7 @@ impl DicomBrowserApp {
             (Some(_), Some(_), Some(_)) => ScopeLevel::Instance,
         };
 
-        let Some(open) = self.prepare_scope_fetch(pi, si, ri, ii, "Modify", SCOPE_TREE_SALT, ui)
-        else {
+        let Some(open) = self.prepare_scope_fetch(pi, si, ri, ii, "Modify", SCOPE_TREE_SALT) else {
             return;
         };
         let origin_address = self.active_origin_address();
@@ -107,7 +106,7 @@ impl DicomBrowserApp {
         match request {
             TabRequest::Run(_) => {} // routed as `StartAnonymize`
             TabRequest::Preview(request) => {
-                std::thread::spawn(move || {
+                spawn_stream("anonymize-preview", self.worker(), move |_| {
                     crate::app::anonymize_worker::run_preview(request, ctx);
                 });
             }
@@ -124,13 +123,13 @@ impl DicomBrowserApp {
                         return;
                     }
                 };
-                std::thread::spawn(move || {
+                spawn_stream("anonymize-ref-check", self.worker(), move |_| {
                     crate::app::anonymize_worker::run_ref_check(references, request, ctx);
                 });
             }
-            TabRequest::Widen(request) => self.widen_modify_scope(tab_idx, request, ui),
+            TabRequest::Widen(request) => self.widen_modify_scope(tab_idx, request),
             TabRequest::HeaderScan(request) => {
-                std::thread::spawn(move || {
+                spawn_stream("anonymize-header-scan", self.worker(), move |_| {
                     crate::app::anonymize_worker::run_header_scan(request, ctx);
                 });
             }
@@ -149,7 +148,6 @@ impl DicomBrowserApp {
         &mut self,
         tab_idx: usize,
         request: crate::ui::anonymize_tab::WidenRequest,
-        ui: &mut egui::Ui,
     ) {
         let Some(TabContent::Anonymize { browser_id, .. }) =
             self.instance_tabs.get(tab_idx).map(|t| &t.content)
@@ -190,7 +188,7 @@ impl DicomBrowserApp {
         let previous = self.active_browser;
         self.active_browser = bi;
         let before = self.instance_tabs.len();
-        self.handle_anonymize(pi, si, None, None, ui);
+        self.handle_anonymize(pi, si, None, None);
         self.active_browser = previous;
         if self.instance_tabs.len() > before
             && let Some(TabContent::Anonymize { viewer, .. }) =

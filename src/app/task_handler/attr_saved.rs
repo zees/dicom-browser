@@ -2,6 +2,7 @@
 //! (plan-55 §7.3): the edited tab, every browser tree on that folder, the
 //! persistent caches, and the other open tabs.
 
+use crate::app::spawn::spawn_detached;
 use std::collections::HashSet;
 
 use crate::app::instance_title::instance_title;
@@ -220,7 +221,7 @@ impl DicomBrowserApp {
                         ((*pid).to_owned(), studies)
                     })
                     .collect();
-                std::thread::spawn(move || {
+                spawn_detached("cache-forget-studies", move || {
                     crate::rt_bundle_cache::RtBundleCache::open_default()
                         .forget_studies(&archive_key, &studies);
                     let previews = crate::preview_cache::PreviewCache::open_default();

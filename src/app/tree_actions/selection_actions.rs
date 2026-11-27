@@ -26,7 +26,6 @@ impl DicomBrowserApp {
         pi: usize,
         si: Option<usize>,
         ri: Option<usize>,
-        ui: &mut egui::Ui,
     ) {
         let Some(backend) = self.browser().backend.as_ref() else {
             self.status = "No active backend".to_owned();
@@ -42,7 +41,7 @@ impl DicomBrowserApp {
             Arc::clone(&backend),
             seeded.scope,
             FetchMode::QueryOnly,
-            ui.ctx(),
+            self.worker(),
         );
         let tab = SelectionTab::new(seeded.context_label, seeded.tree.query_only(), cancel, rx);
 
@@ -266,7 +265,6 @@ impl DicomBrowserApp {
         &mut self,
         tab_idx: usize,
         request: SelectionRequest,
-        ui: &mut egui::Ui,
     ) {
         if request == SelectionRequest::RecollectReferences {
             self.recollect_references(tab_idx);
@@ -309,16 +307,14 @@ impl DicomBrowserApp {
             SelectionRequest::CreateZip => {
                 let salt = crate::ui::create_zip_tab::SCOPE_TREE_SALT;
                 let seeded = checked_scope(viewer, "Zip", salt);
-                if let Some(open) = self.start_scope_fetch(backend, seeded, salt, ui.ctx()) {
+                if let Some(open) = self.start_scope_fetch(backend, seeded, salt) {
                     self.push_zip_tab(open, origin_address, group);
                 }
             }
             SelectionRequest::Anonymize => {
                 let salt = crate::ui::anonymize_tab::SCOPE_TREE_SALT;
                 let seeded = checked_scope(viewer, "Modify", salt);
-                if let Some(open) =
-                    self.start_scope_fetch(Arc::clone(&backend), seeded, salt, ui.ctx())
-                {
+                if let Some(open) = self.start_scope_fetch(Arc::clone(&backend), seeded, salt) {
                     self.push_anonymize_tab(
                         open,
                         ScopeLevel::Selection,

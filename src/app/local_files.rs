@@ -1,4 +1,4 @@
-use super::spawn::spawn_stream;
+use super::spawn::{spawn_stream, spawn_task};
 use log::warn;
 
 use crate::dicomhelper::open::open_lenient;
@@ -404,25 +404,20 @@ impl DicomBrowserApp {
 
     pub(super) fn start_zip_extraction(&mut self, zip_path: std::path::PathBuf) {
         self.status = format!("Extracting {}…", zip_path.display());
-        let tx = self.task_tx.clone();
         let zip_name = zip_path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        std::thread::spawn(
-            move || match crate::app::zip_extract::extract_zip_to_temp(&zip_path) {
-                Ok(guard) => {
-                    let _ = tx.send(TaskResult::ZipExtracted {
-                        temp_guard: std::sync::Arc::new(guard),
-                        zip_name,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(TaskResult::ZipExtractFailed { error: e });
-                }
-            },
-        );
+        spawn_task("zip-extract", self.worker(), move || {
+            match crate::app::zip_extract::extract_zip_to_temp(&zip_path) {
+                Ok(guard) => TaskResult::ZipExtracted {
+                    temp_guard: std::sync::Arc::new(guard),
+                    zip_name,
+                },
+                Err(e) => TaskResult::ZipExtractFailed { error: e },
+            }
+        });
     }
 
     pub(super) fn request_foreground(&self, ctx: &egui::Context) {

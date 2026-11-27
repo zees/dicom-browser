@@ -43,7 +43,7 @@ pub(super) struct SearchUiState {
 impl DicomBrowserApp {
     /// Launch background C-FIND queries for unloaded series in the search scope,
     /// then finalize immediately if everything is already loaded.
-    pub(super) fn start_search_queries(&mut self, tab_idx: usize, ctx: &egui::Context) {
+    pub(super) fn start_search_queries(&mut self, tab_idx: usize) {
         let Some(_backend) = self.browser_tabs[tab_idx].backend.as_ref() else {
             return;
         };
@@ -134,7 +134,7 @@ impl DicomBrowserApp {
                 }
             }
             for si in series_loads {
-                self.spawn_search_series_load(tab_idx, pi, si, ctx);
+                self.spawn_search_series_load(tab_idx, pi, si);
             }
         }
 
@@ -156,13 +156,7 @@ impl DicomBrowserApp {
 
     /// Query the series list of a study on a background thread, reusing the
     /// tree-expansion streaming messages so the tree fills in as a side effect.
-    fn spawn_search_series_load(
-        &mut self,
-        tab_idx: usize,
-        pi: usize,
-        si: usize,
-        ctx: &egui::Context,
-    ) {
+    fn spawn_search_series_load(&mut self, tab_idx: usize, pi: usize, si: usize) {
         let Some(study) = StudyKey::of(&self.browser_tabs[tab_idx].patients, pi, si) else {
             return;
         };
@@ -176,29 +170,8 @@ impl DicomBrowserApp {
         self.browser_tabs[tab_idx].tree_state.series_open[pi][si].clear();
         let browser_id = self.browser_tabs[tab_idx].id;
         let query_gen = self.browser_tabs[tab_idx].query_generation;
-        let tx = self.task_tx.clone();
-        let ctx_clone = ctx.clone();
         let backend = Arc::clone(self.browser_tabs[tab_idx].backend.as_ref().unwrap());
-        std::thread::spawn(move || {
-            let tx_item = tx.clone();
-            let ctx_item = ctx_clone.clone();
-            let result = backend.query_series_stream(&uid, &mut |series| {
-                let _ = tx_item.send(TaskResult::SeriesStreamItem {
-                    browser_id,
-                    query_gen,
-                    study: study.clone(),
-                    series,
-                });
-                ctx_item.request_repaint();
-            });
-            let _ = tx.send(TaskResult::SeriesStreamDone {
-                browser_id,
-                query_gen,
-                study,
-                result,
-            });
-            ctx_clone.request_repaint();
-        });
+        self.spawn_series_stream(backend, uid, browser_id, query_gen, study);
     }
 
     fn spawn_search_instance_query(
@@ -242,12 +215,7 @@ impl DicomBrowserApp {
     /// finished (`SeriesStreamDone` arrived for a study the search requested):
     /// query the study's instances, and finalize when this was the last
     /// outstanding load.
-    pub(super) fn on_search_series_loaded(
-        &mut self,
-        tab_idx: usize,
-        study: &StudyKey,
-        ctx: &egui::Context,
-    ) {
+    pub(super) fn on_search_series_loaded(&mut self, tab_idx: usize, study: &StudyKey) {
         if !self.browser_tabs[tab_idx].search.running
             || self.browser_tabs[tab_idx].search.pending_series == 0
         {
@@ -295,7 +263,7 @@ impl DicomBrowserApp {
             self.finalize_search(tab_idx);
             if let Some(queued_text) = self.browser_tabs[tab_idx].search.queued.take() {
                 self.browser_tabs[tab_idx].search.text = queued_text;
-                self.start_search_queries(tab_idx, ctx);
+                self.start_search_queries(tab_idx);
             }
         }
     }

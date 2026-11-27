@@ -1,7 +1,7 @@
 //! Lazy tree loading: a study's series, a series' instances, an instance's
 //! references — each fetched the first time its node opens.
 
-use crate::app::spawn::spawn_task;
+use crate::app::spawn::{spawn_stream, spawn_task};
 use std::sync::Arc;
 
 use crate::backend::LoadState;
@@ -12,7 +12,7 @@ use super::super::tree_update::StudyKey;
 use super::super::types::TaskResult;
 
 impl DicomBrowserApp {
-    pub(super) fn load_series(&mut self, pi: usize, si: usize, ctx: &egui::Context) {
+    pub(super) fn load_series(&mut self, pi: usize, si: usize) {
         let Some(study) = self.browser().study(pi, si) else {
             self.tree_node_gone();
             return;
@@ -30,32 +30,40 @@ impl DicomBrowserApp {
         }
         let browser_id = self.browser().id;
         let query_gen = self.browser().query_generation;
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
         let backend = Arc::clone(self.browser().backend.as_ref().unwrap());
         // Validated at the top of this call.
         let Some(study) = StudyKey::of(&self.browser().patients, pi, si) else {
             return;
         };
-        std::thread::spawn(move || {
-            let tx_item = tx.clone();
-            let ctx_item = ctx.clone();
-            let result = backend.query_series_stream(&uid, &mut |series| {
-                let _ = tx_item.send(TaskResult::SeriesStreamItem {
+        self.spawn_series_stream(backend, uid, browser_id, query_gen, study);
+    }
+
+    /// Stream `study_uid`'s series into the tree as `SeriesStreamItem`s, then
+    /// `SeriesStreamDone`. Shared by expanding a study, a search and a
+    /// navigation that opens one.
+    pub(in crate::app) fn spawn_series_stream(
+        &self,
+        backend: Arc<dyn crate::backend::DicomBackend>,
+        study_uid: String,
+        browser_id: u64,
+        query_gen: u64,
+        study: StudyKey,
+    ) {
+        spawn_stream("series-stream", self.worker(), move |w| {
+            let result = backend.query_series_stream(&study_uid, &mut |series| {
+                w.send(TaskResult::SeriesStreamItem {
                     browser_id,
                     query_gen,
                     study: study.clone(),
                     series,
                 });
-                ctx_item.request_repaint();
             });
-            let _ = tx.send(TaskResult::SeriesStreamDone {
+            w.send(TaskResult::SeriesStreamDone {
                 browser_id,
                 query_gen,
                 study,
                 result,
             });
-            ctx.request_repaint();
         });
     }
 

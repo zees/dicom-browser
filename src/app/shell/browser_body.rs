@@ -451,7 +451,7 @@ impl DicomBrowserApp {
                 // "Clear" pressed
                 self.browser_mut().search_marks.clear();
             } else {
-                self.start_search_queries(self.active_browser, ui.ctx());
+                self.start_search_queries(self.active_browser);
             }
         }
     }

@@ -12,9 +12,10 @@
 //!   frame. The app asks for this in a second scan, once the first has shown it
 //!   is needed.
 
+use crate::app::spawn::{WorkerCtx, spawn_stream};
 use crate::app::types::TabId;
 use std::collections::HashMap;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
 use dicom_core::Tag;
 use dicom_object::mem::InMemDicomObject;
@@ -56,15 +57,15 @@ pub(in crate::app) struct RegistrationScanRequest {
     pub frame_series: Vec<SeriesRef>,
     pub cancel: QueryCancel,
     pub cache: PreviewCache,
-    pub tx: mpsc::Sender<TaskResult>,
-    pub ctx: egui::Context,
+    pub wctx: WorkerCtx,
 }
 
 /// Run one scan on its own thread and report a single
 /// `SeriesOverviewRegistrations`. A cancelled scan reports nothing: only a
 /// fresh run cancels, and that run has replaced the state it would land in.
 pub(in crate::app) fn run_registration_scan(req: RegistrationScanRequest) {
-    std::thread::spawn(move || {
+    let wctx = req.wctx.clone();
+    spawn_stream("registration-scan", wctx, move |_| {
         let RegistrationScanRequest {
             backend,
             tab_id,
@@ -75,8 +76,7 @@ pub(in crate::app) fn run_registration_scan(req: RegistrationScanRequest) {
             frame_series,
             cancel,
             cache,
-            tx,
-            ctx,
+            wctx,
         } = req;
         let mut batch = RegistrationBatch::default();
 
@@ -187,16 +187,11 @@ pub(in crate::app) fn run_registration_scan(req: RegistrationScanRequest) {
             batch.frames.len(),
             batch.failures.len()
         );
-        if tx
-            .send(TaskResult::SeriesOverviewRegistrations {
-                tab_id,
-                generation,
-                batch,
-            })
-            .is_ok()
-        {
-            ctx.request_repaint();
-        }
+        wctx.send(TaskResult::SeriesOverviewRegistrations {
+            tab_id,
+            generation,
+            batch,
+        });
     });
 }
 

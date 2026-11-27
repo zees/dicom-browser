@@ -653,7 +653,7 @@ impl DicomBrowserApp {
             if in_scope.is_empty() {
                 continue;
             }
-            self.refresh_series_overview_studies(tab_id, &in_scope, ctx);
+            self.refresh_series_overview_studies(tab_id, &in_scope);
             self.refresh_rt_bundles_for_changes(tab_id, ctx);
         }
     }
@@ -751,7 +751,7 @@ impl DicomBrowserApp {
                 self.tab_status_prefix(bi)
             );
             // A deep link can jump as soon as its study is in the tree.
-            self.try_progress_pending_navigation(bi, ctx);
+            self.try_progress_pending_navigation(bi);
         }
     }
 
@@ -932,7 +932,7 @@ impl DicomBrowserApp {
                 self.store_archive_snapshot(bi, true, SnapshotOrigin::Sweep);
                 self.browser_tabs[bi].browse_hint = BrowseHint::None;
                 self.reread_studies_read_during_scan(bi);
-                self.try_progress_pending_navigation(bi, ui.ctx());
+                self.try_progress_pending_navigation(bi);
                 self.try_finish_bundle_restore(browser_id);
                 self.try_finish_overview_reload(bi, ui.ctx());
             }
@@ -957,7 +957,7 @@ impl DicomBrowserApp {
                 );
                 self.store_archive_snapshot(bi, true, SnapshotOrigin::Sweep);
                 self.browser_tabs[bi].browse_hint = BrowseHint::None;
-                self.try_progress_pending_navigation(bi, ui.ctx());
+                self.try_progress_pending_navigation(bi);
                 // A `.dwz` restore waits here: its viewer tabs can only be
                 // opened once the extracted archive has been indexed.
                 self.try_finish_bundle_restore(browser_id);
@@ -1060,7 +1060,6 @@ impl DicomBrowserApp {
         query_gen: u64,
         study: &StudyKey,
         result: Result<(), BackendError>,
-        ui: &mut egui::Ui,
     ) {
         let Some(bi) = self.browser_idx_by_id(browser_id) else {
             return; // tab closed
@@ -1086,7 +1085,7 @@ impl DicomBrowserApp {
                 study.load_state = crate::backend::LoadState::Loaded;
                 let n = study.series.len();
                 self.status = format!("{}{}", self.tab_status_prefix(bi), series_load_report(n));
-                self.try_progress_pending_navigation(bi, ui.ctx());
+                self.try_progress_pending_navigation(bi);
             }
             Err(e) => {
                 if let Some(study) = self.browser_tabs[bi].study_mut(pi, si) {
@@ -1103,7 +1102,7 @@ impl DicomBrowserApp {
         // A running search may have requested this series list
         // (study was unexpanded when the search started); let it
         // continue with the study's instance queries.
-        self.on_search_series_loaded(bi, study, ui.ctx());
+        self.on_search_series_loaded(bi, study);
         self.note_study_read(bi, &study.study_uid);
     }
 
@@ -1116,7 +1115,6 @@ impl DicomBrowserApp {
         series_uid: &str,
         search_gen: Option<u64>,
         result: Result<Vec<Instance>, BackendError>,
-        ui: &mut egui::Ui,
     ) {
         let Some(bi) = self.browser_idx_by_id(browser_id) else {
             return; // tab closed
@@ -1143,7 +1141,7 @@ impl DicomBrowserApp {
                 series.load_state = crate::backend::LoadState::Loaded;
                 if search_gen.is_none() {
                     self.status = format!("{}Loaded {n} instances", self.tab_status_prefix(bi));
-                    self.try_progress_pending_navigation(bi, ui.ctx());
+                    self.try_progress_pending_navigation(bi);
                 }
                 if let Some(generation) = search_gen
                     && generation == self.browser_tabs[bi].search.generation
@@ -1156,7 +1154,7 @@ impl DicomBrowserApp {
                         self.finalize_search(bi);
                         if let Some(queued_text) = self.browser_tabs[bi].search.queued.take() {
                             self.browser_tabs[bi].search.text = queued_text;
-                            self.start_search_queries(bi, ui.ctx());
+                            self.start_search_queries(bi);
                         }
                     }
                 }
@@ -1174,7 +1172,7 @@ impl DicomBrowserApp {
                             self.finalize_search(bi);
                             if let Some(queued_text) = self.browser_tabs[bi].search.queued.take() {
                                 self.browser_tabs[bi].search.text = queued_text;
-                                self.start_search_queries(bi, ui.ctx());
+                                self.start_search_queries(bi);
                             }
                         }
                     }

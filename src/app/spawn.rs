@@ -30,6 +30,12 @@ impl WorkerCtx {
         Self { tx, ctx }
     }
 
+    /// The context to wake, for a job that also reports on a channel of its
+    /// own.
+    pub(super) fn egui_ctx(&self) -> &egui::Context {
+        &self.ctx
+    }
+
     /// Send `result` and wake the UI. `false` when the app has gone (the
     /// receiver was dropped), so a streaming worker can stop early.
     pub(super) fn send(&self, result: TaskResult) -> bool {
@@ -67,6 +73,30 @@ where
     std::thread::Builder::new()
         .name(name.to_owned())
         .spawn(move || run_guarded(name, &wctx, f))
+        .expect("spawn worker thread");
+}
+
+/// Run `f` on a thread named `name`, reporting nothing: housekeeping (cache
+/// pruning, settings applied off the UI thread) whose failure the user cannot
+/// act on. A panic is logged, by the panic hook and here.
+///
+/// A job that reports on a channel of its own but that the user is waiting on
+/// uses [`spawn_stream`] instead and ignores the `WorkerCtx`, so that a panic
+/// still reaches the status line.
+pub(super) fn spawn_detached<F>(name: &'static str, f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
+                error!(
+                    "[worker] '{name}' panicked: {}",
+                    panic_message(payload.as_ref())
+                );
+            }
+        })
         .expect("spawn worker thread");
 }
 
@@ -161,6 +191,20 @@ mod tests {
             recv(&rx),
             TaskResult::WorkerPanicked { message, .. } if message == "static message"
         ));
+    }
+
+    #[test]
+    fn a_detached_job_runs_on_a_named_thread_and_survives_a_panic() {
+        let (tx, rx) = mpsc::channel();
+        spawn_detached("test-detached", move || {
+            let _ = tx.send(std::thread::current().name().map(str::to_owned));
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).expect("ran"),
+            Some("test-detached".to_owned())
+        );
+        // A panic stays on its thread: caught, logged, nothing else happens.
+        spawn_detached("test-detached-panic", || panic!("ignored"));
     }
 
     #[test]

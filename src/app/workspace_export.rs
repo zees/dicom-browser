@@ -28,6 +28,7 @@
 //!
 //! [`RecordingBackend`]: crate::backend::recording_backend::RecordingBackend
 
+use super::spawn::spawn_stream;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -255,7 +256,7 @@ impl DicomBrowserApp {
         );
 
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        spawn_stream("workspace-export", self.worker(), move |_| {
             run_export(manifest, entries, dest, tx, &ctx);
             drop(guard);
             ctx.request_repaint();

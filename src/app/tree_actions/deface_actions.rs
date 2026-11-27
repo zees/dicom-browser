@@ -201,7 +201,6 @@ impl DicomBrowserApp {
         viewer_idx: usize,
         target: Option<TabId>,
         spec: DefaceSpec,
-        ui: &mut egui::Ui,
     ) {
         let Some(viewer_id) = self.instance_tabs.get(viewer_idx).map(|t| t.id) else {
             return;
@@ -241,7 +240,7 @@ impl DicomBrowserApp {
         let previous = self.active_browser;
         self.active_browser = bi;
         let before = self.instance_tabs.len();
-        self.handle_anonymize(pi, Some(si), None, None, ui);
+        self.handle_anonymize(pi, Some(si), None, None);
         self.active_browser = previous;
         if self.instance_tabs.len() <= before {
             return;

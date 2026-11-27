@@ -68,7 +68,7 @@ impl DicomBrowserApp {
         self.drain_task_results(ui);
         self.apply_partial_patients(ui.ctx());
         self.release_pending_frames();
-        self.finalize_completed_mpr_builds(ui);
+        self.finalize_completed_mpr_builds();
 
         if !self.tab_pending.frame_inbox.is_empty() || !self.tab_pending.done.is_empty() {
             ui.ctx().request_repaint();
@@ -206,7 +206,7 @@ impl DicomBrowserApp {
                     query_gen,
                     study,
                     result,
-                } => self.on_series_stream_done(browser_id, query_gen, &study, result, ui),
+                } => self.on_series_stream_done(browser_id, query_gen, &study, result),
                 TaskResult::InstancesLoaded {
                     browser_id,
                     query_gen,
@@ -221,7 +221,6 @@ impl DicomBrowserApp {
                     &series_uid,
                     search_gen,
                     result,
-                    ui,
                 ),
                 TaskResult::InstanceFileReady {
                     tab_id,
@@ -456,26 +455,18 @@ impl DicomBrowserApp {
                     tab_id,
                     generation,
                     study_uids,
-                } => {
-                    self.on_series_overview_refresh_done(tab_id, generation, &study_uids, ui.ctx())
-                }
+                } => self.on_series_overview_refresh_done(tab_id, generation, &study_uids),
                 TaskResult::SeriesOverviewQueryDone {
                     tab_id,
                     generation,
                     live_uids,
                     error,
-                } => self.on_series_overview_query_done(
-                    tab_id,
-                    generation,
-                    live_uids,
-                    error,
-                    ui.ctx(),
-                ),
+                } => self.on_series_overview_query_done(tab_id, generation, live_uids, error),
                 TaskResult::SeriesOverviewRegistrations {
                     tab_id,
                     generation,
                     batch,
-                } => self.on_series_overview_registrations(tab_id, generation, batch, ui.ctx()),
+                } => self.on_series_overview_registrations(tab_id, generation, batch),
                 TaskResult::SeriesOverviewThumb {
                     tab_id,
                     generation,

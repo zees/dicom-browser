@@ -1,4 +1,5 @@
 use log::warn;
+use spawn::spawn_detached;
 use std::sync::mpsc::{self, Receiver};
 
 use eframe::CreationContext;
@@ -310,7 +311,7 @@ impl DicomBrowserApp {
             let tree_cap = app_settings
                 .archive_tree_cache_mb
                 .saturating_mul(1024 * 1024);
-            std::thread::spawn(move || {
+            spawn_detached("cache-prune", move || {
                 crate::preview_cache::PreviewCache::open_default().prune(cap);
                 crate::rt_bundle_cache::RtBundleCache::open_default().prune(
                     crate::rt_bundle_cache::DEFAULT_MAX_ROWS,
@@ -334,7 +335,7 @@ impl DicomBrowserApp {
             ),
         );
         if let Some(cache) = crate::instance_cache::global() {
-            std::thread::spawn(move || {
+            spawn_detached("instance-cache-reconcile", move || {
                 crate::backend::activity::run_in_background(|| {
                     cache.reconcile();
                     cache.enforce_limits();
