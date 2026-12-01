@@ -13,6 +13,7 @@ use egui::{Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 
 use super::export_job::{DestinationKind, ExportDestination, ExportEvent};
+use crate::dicomhelper::metaimage_manifest::{MANIFEST_FILE, Manifest};
 use crate::model::metaimage::{MetaImageHeader, ModalityChoice};
 
 /// A conversion job, handed to the app (which owns the connections).
@@ -21,9 +22,12 @@ pub struct ConvertRequest {
     pub files: Vec<(PathBuf, ModalityChoice)>,
     /// The listed folder: one study spans it unless `study_per_file`.
     pub folder: PathBuf,
+    /// The patient of files the manifest does not list (all, without one).
     pub patient_id: String,
     pub patient_name: String,
     pub study_per_file: bool,
+    /// The folder's manifest (valid; an invalid one blocks the conversion).
+    pub manifest: Option<Arc<Manifest>>,
     pub destination: ExportDestination,
     /// Progress back to this tab.
     pub reply: mpsc::Sender<ExportEvent>,
@@ -59,6 +63,20 @@ pub struct MetaImageEntry {
     pub header: Result<MetaImageHeader, String>,
 }
 
+/// A folder as read: its files and its manifest (`None`: it has none; an
+/// error list: it has one that is not valid).
+pub struct MetaImageListing {
+    pub entries: Vec<MetaImageEntry>,
+    pub manifest: Option<Result<Manifest, Vec<String>>>,
+}
+
+/// The listed folder's manifest.
+enum ManifestState {
+    None,
+    Valid(Arc<Manifest>),
+    Invalid(Vec<String>),
+}
+
 /// What the user asked the tab for.
 pub enum MetaImageListAction {
     /// Open these files, each as the modality given.
@@ -77,7 +95,8 @@ pub struct MetaImageListTab {
     selected: BTreeSet<usize>,
     filter: String,
     /// The listing in flight, if any.
-    listing: Option<mpsc::Receiver<Vec<MetaImageEntry>>>,
+    listing: Option<mpsc::Receiver<MetaImageListing>>,
+    manifest: ManifestState,
     /// A file to select once the listing is in (*Convert to DICOM…* from a
     /// MetaImage viewer tab).
     select_when_listed: Option<PathBuf>,
@@ -96,7 +115,7 @@ impl MetaImageListTab {
     /// the conversion's default identity.
     pub fn new(
         folder: PathBuf,
-        listing: mpsc::Receiver<Vec<MetaImageEntry>>,
+        listing: mpsc::Receiver<MetaImageListing>,
         patient: (String, String),
     ) -> Self {
         Self {
@@ -106,6 +125,7 @@ impl MetaImageListTab {
             selected: BTreeSet::new(),
             filter: String::new(),
             listing: Some(listing),
+            manifest: ManifestState::None,
             select_when_listed: None,
             convert: ConvertForm {
                 open: false,
@@ -122,7 +142,7 @@ impl MetaImageListTab {
     }
 
     /// A new listing replaces the shown one (*Refresh*).
-    pub fn set_listing(&mut self, listing: mpsc::Receiver<Vec<MetaImageEntry>>) {
+    pub fn set_listing(&mut self, listing: mpsc::Receiver<MetaImageListing>) {
         self.listing = Some(listing);
     }
 
@@ -157,8 +177,14 @@ impl MetaImageListTab {
             return;
         };
         match rx.try_recv() {
-            Ok(entries) => {
-                // Keep the choices made for files that are still there.
+            Ok(MetaImageListing { entries, manifest }) => {
+                self.manifest = match manifest {
+                    None => ManifestState::None,
+                    Some(Ok(m)) => ManifestState::Valid(Arc::new(m)),
+                    Some(Err(errors)) => ManifestState::Invalid(errors),
+                };
+                // Keep the choices made for files that are still there; a
+                // modality the manifest gives wins.
                 let old: Vec<(PathBuf, ModalityChoice)> = self
                     .entries
                     .iter()
@@ -168,9 +194,11 @@ impl MetaImageListTab {
                 self.modality = entries
                     .iter()
                     .map(|e| {
-                        old.iter()
-                            .find(|(p, _)| *p == e.path)
-                            .map_or(ModalityChoice::Auto, |(_, m)| *m)
+                        self.manifest_modality(&e.name).unwrap_or_else(|| {
+                            old.iter()
+                                .find(|(p, _)| *p == e.path)
+                                .map_or(ModalityChoice::Auto, |(_, m)| *m)
+                        })
                     })
                     .collect();
                 self.entries = entries;
@@ -184,6 +212,103 @@ impl MetaImageListTab {
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => self.listing = None,
+        }
+    }
+
+    /// The valid manifest, if the folder has one.
+    fn valid_manifest(&self) -> Option<&Arc<Manifest>> {
+        match &self.manifest {
+            ManifestState::Valid(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn manifest_modality(&self, file_name: &str) -> Option<ModalityChoice> {
+        self.valid_manifest()?.entry(file_name)?.series.modality
+    }
+
+    /// One line about the folder's manifest, and its errors if it has any.
+    fn show_manifest(&self, ui: &mut egui::Ui) {
+        let path = self.folder.join(MANIFEST_FILE);
+        match &self.manifest {
+            ManifestState::None => {}
+            ManifestState::Valid(m) => {
+                let listed = self
+                    .entries
+                    .iter()
+                    .filter(|e| m.entry(&e.name).is_some())
+                    .count();
+                let r = ui.label(
+                    RichText::new(format!(
+                        "Manifest: {} patient(s), {} of the {} file(s) here",
+                        m.patients.len(),
+                        listed,
+                        self.entries.len()
+                    ))
+                    .color(ui.visuals().hyperlink_color),
+                );
+                r.on_hover_text(match &m.source {
+                    Some(source) => format!("{}\n\n{source}", path.display()),
+                    None => path.display().to_string(),
+                });
+                if !m.warnings.is_empty() {
+                    // Listed files not here (a cohort in parts) and label maps
+                    // that don't exist: shown, but they don't stop it.
+                    const SHOWN: usize = 25;
+                    let mut tip: Vec<&str> =
+                        m.warnings.iter().take(SHOWN).map(String::as_str).collect();
+                    let more = format!("… and {} more", m.warnings.len().saturating_sub(SHOWN));
+                    if m.warnings.len() > SHOWN {
+                        tip.push(&more);
+                    }
+                    let text = if m.missing.is_empty() {
+                        format!(
+                            "⚠ {} label map(s) of the manifest don't exist",
+                            m.warnings.len()
+                        )
+                    } else {
+                        format!(
+                            "⚠ {} file(s) the manifest lists are not in this folder",
+                            m.missing.len()
+                        )
+                    };
+                    ui.label(RichText::new(text).color(ui.visuals().warn_fg_color))
+                        .on_hover_text(tip.join("\n"));
+                }
+            }
+            ManifestState::Invalid(errors) => {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "⚠ {MANIFEST_FILE} has {} error(s); it is not used, and \
+                             conversion is off until it is fixed or removed.",
+                            errors.len()
+                        ))
+                        .color(ui.visuals().error_fg_color),
+                    )
+                    .on_hover_text(path.display().to_string());
+                    if ui
+                        .small_button("Copy errors")
+                        .on_hover_text("To hand them to whoever (or whatever) wrote the manifest")
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(errors.join("\n"));
+                    }
+                });
+                egui::CollapsingHeader::new("Errors")
+                    .id_salt("metaimage_manifest_errors")
+                    .default_open(errors.len() <= 5)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("metaimage_manifest_errors_scroll")
+                            .max_height(160.0)
+                            .show(ui, |ui| {
+                                for e in errors {
+                                    ui.label(RichText::new(e).monospace().small());
+                                }
+                            });
+                    });
+            }
         }
     }
 
@@ -246,6 +371,7 @@ impl MetaImageListTab {
             ui.label("Filter:");
             ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(160.0));
         });
+        self.show_manifest(ui);
         if self.convert.open
             && let Some(request) = self.show_convert(ui)
         {
@@ -265,17 +391,23 @@ impl MetaImageListTab {
         let rows: Vec<usize> = self.visible().collect();
         let mut open_one = None;
         let mut toggle = None;
+        // The manifest's patient per row, when the folder has a valid one.
+        let manifest = self.valid_manifest().cloned();
         egui::ScrollArea::both()
             .id_salt("metaimage_list_scroll")
             .show(ui, |ui| {
-                TableBuilder::new(ui)
-                    .id_salt("metaimage_list_table")
+                let mut table = TableBuilder::new(ui)
+                    .id_salt(("metaimage_list_table", manifest.is_some()))
                     .striped(true)
                     .resizable(true)
                     .vscroll(false)
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                     .column(Column::exact(24.0))
-                    .column(Column::initial(240.0).at_least(100.0))
+                    .column(Column::initial(240.0).at_least(100.0));
+                if manifest.is_some() {
+                    table = table.column(Column::initial(150.0).at_least(60.0));
+                }
+                table
                     .column(Column::initial(110.0).at_least(60.0))
                     .column(Column::initial(150.0).at_least(60.0))
                     .column(Column::initial(110.0).at_least(60.0))
@@ -284,9 +416,8 @@ impl MetaImageListTab {
                     .column(Column::initial(70.0).at_least(60.0))
                     .column(Column::remainder().at_least(60.0))
                     .header(22.0, |mut h| {
-                        for title in [
-                            "",
-                            "File",
+                        let patient = manifest.is_some().then_some("Patient");
+                        for title in ["", "File"].into_iter().chain(patient).chain([
                             "Dimensions",
                             "Spacing (mm)",
                             "Type",
@@ -294,7 +425,7 @@ impl MetaImageListTab {
                             "Size",
                             "Modality",
                             "",
-                        ] {
+                        ]) {
                             h.col(|ui| {
                                 ui.strong(title);
                             });
@@ -326,6 +457,9 @@ impl MetaImageListTab {
                                             open_one = Some(i);
                                         }
                                     });
+                                    if let Some(m) = &manifest {
+                                        row.col(|ui| patient_cell(ui, m, &e.name));
+                                    }
                                     row.col(|ui| {
                                         let [x, y, z] = h.dims;
                                         ui.label(format!("{x} × {y} × {z}"));
@@ -354,6 +488,16 @@ impl MetaImageListTab {
                                     });
                                     row.col(|ui| {
                                         let current = self.modality[i];
+                                        let fixed = manifest
+                                            .as_ref()
+                                            .and_then(|m| m.entry(&e.name))
+                                            .and_then(|en| en.series.modality)
+                                            .is_some();
+                                        if fixed {
+                                            ui.label(current.label())
+                                                .on_hover_text("Set by the manifest");
+                                            return;
+                                        }
                                         egui::ComboBox::from_id_salt(("metaimage_modality", i))
                                             .selected_text(current.label())
                                             .width(60.0)
@@ -393,7 +537,7 @@ impl MetaImageListTab {
                                         )
                                         .on_hover_text(msg);
                                     });
-                                    for _ in 0..6 {
+                                    for _ in 0..6 + usize::from(manifest.is_some()) {
                                         row.col(|_| {});
                                     }
                                 }
@@ -424,30 +568,62 @@ impl MetaImageListTab {
             .map(|&i| (self.entries[i].path.clone(), self.modality[i]))
             .collect();
         let running = self.converting();
+        let manifest = self.valid_manifest().cloned();
+        let invalid_manifest = matches!(self.manifest, ManifestState::Invalid(_));
+        // Selected files the manifest lists: their patient and study come
+        // from it, not from the form.
+        let listed = manifest.as_ref().map_or(0, |m| {
+            files
+                .iter()
+                .filter(|(p, _)| {
+                    p.file_name()
+                        .is_some_and(|n| m.entry(&n.to_string_lossy()).is_some())
+                })
+                .count()
+        });
+        let form_needed = listed < files.len() || files.is_empty();
         let mut request = None;
         let f = &mut self.convert;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.strong(format!("Convert {} selected file(s) to DICOM", files.len()));
+            if manifest.is_some() {
+                ui.label(if listed == files.len() {
+                    "Patients, studies and attributes come from the manifest.".to_owned()
+                } else {
+                    format!(
+                        "{listed} of them are in the manifest; the other {} get the patient \
+                         below.",
+                        files.len() - listed
+                    )
+                });
+            }
             ui.add_enabled_ui(!running, |ui| {
                 egui::Grid::new("metaimage_convert_form")
                     .num_columns(2)
                     .show(ui, |ui| {
                         ui.label("Patient ID");
-                        ui.add(egui::TextEdit::singleline(&mut f.patient_id).desired_width(220.0));
+                        ui.add_enabled(
+                            form_needed,
+                            egui::TextEdit::singleline(&mut f.patient_id).desired_width(220.0),
+                        );
                         ui.end_row();
                         ui.label("Patient name");
-                        ui.add(
+                        ui.add_enabled(
+                            form_needed,
                             egui::TextEdit::singleline(&mut f.patient_name).desired_width(220.0),
                         )
                         .on_hover_text("DICOM person name: Family^Given");
                         ui.end_row();
                         ui.label("Study");
-                        ui.checkbox(&mut f.study_per_file, "One study per file")
-                            .on_hover_text(
-                                "Off: every file of this folder goes into one study with \
+                        ui.add_enabled(
+                            form_needed,
+                            egui::Checkbox::new(&mut f.study_per_file, "One study per file"),
+                        )
+                        .on_hover_text(
+                            "Off: every file of this folder goes into one study with \
                                  one frame of reference (one session). On: each file is \
                                  its own study, for a folder holding one case per file.",
-                            );
+                        );
                         ui.end_row();
                         ui.label("Destination");
                         ui.horizontal(|ui| {
@@ -469,14 +645,20 @@ impl MetaImageListTab {
                 .weak(),
             );
             ui.horizontal(|ui| {
-                let ready = !files.is_empty() && !f.patient_id.trim().is_empty();
+                let ready = !files.is_empty()
+                    && !invalid_manifest
+                    && (!form_needed || !f.patient_id.trim().is_empty());
                 if running {
                     if ui.button("Cancel").clicked() {
                         f.cancel.store(true, Ordering::Relaxed);
                     }
                 } else if ui
                     .add_enabled(ready, egui::Button::new("Convert…"))
-                    .on_disabled_hover_text("Select files and give a patient ID.")
+                    .on_disabled_hover_text(if invalid_manifest {
+                        "The folder's manifest has errors: fix or remove it first."
+                    } else {
+                        "Select files and give a patient ID."
+                    })
                     .clicked()
                 {
                     let zip_name = format!(
@@ -502,6 +684,7 @@ impl MetaImageListTab {
                             patient_id: f.patient_id.clone(),
                             patient_name: f.patient_name.clone(),
                             study_per_file: f.study_per_file,
+                            manifest: manifest.clone(),
                             destination,
                             reply: tx,
                             cancel: Arc::clone(&f.cancel),
@@ -596,6 +779,24 @@ impl MetaImageListTab {
                 .map(|i| (self.entries[i].path.clone(), self.modality[i]))
                 .collect(),
         )
+    }
+}
+
+/// The manifest's patient of `file_name`, with every attribute on hover.
+fn patient_cell(ui: &mut egui::Ui, m: &Manifest, file_name: &str) {
+    match m.entry(file_name) {
+        Some(e) => {
+            let text = if e.patient.name.is_empty() {
+                e.patient.id.clone()
+            } else {
+                format!("{} · {}", e.patient.id, e.patient.name)
+            };
+            ui.label(text).on_hover_text(e.describe());
+        }
+        None => {
+            ui.label(RichText::new("—").weak())
+                .on_hover_text("Not in the manifest: converted with the form's patient");
+        }
     }
 }
 

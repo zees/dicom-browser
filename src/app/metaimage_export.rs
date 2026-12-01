@@ -2,8 +2,11 @@
 //! Image Storage series, slice by slice, delivered through `dicom_export`.
 //!
 //! MetaImage carries no identity, so the patient is the one the user typed
-//! (by default the folder's placeholder, as the viewer shows it), the objects
-//! say `PatientIdentityRemoved = YES`, and nothing claims an acquisition:
+//! (by default the folder's placeholder, as the viewer shows it) or the one a
+//! folder's import manifest gives (Phase 3c, `dicomhelper::metaimage_manifest`,
+//! which also groups files into studies and sets descriptive attributes).
+//! The objects say `PatientIdentityRemoved = YES`, and nothing claims an
+//! acquisition:
 //! `DERIVED\SECONDARY`, no acquisition date, no patient position, no scanner
 //! parameters. UIDs are derived from the voxels and the geometry, so
 //! converting the same file again gives the same UIDs.
@@ -19,12 +22,13 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use super::dicom_export::{
-    ExportItem, ObjectSet, derive_uid, ds, finish, put, stage_dir, store_set, strs, text,
-    write_files, zip_staged,
+    ExportItem, ObjectSet, code, derive_uid, ds, finish, put, put_seq, stage_dir, store_set, strs,
+    text, write_files, zip_staged,
 };
 use super::phantom_export::MANUFACTURER;
 use crate::backend::DicomBackend;
 use crate::config::StoreLayout;
+use crate::dicomhelper::metaimage_manifest::{Attr, ManifestEntry};
 use crate::dicomhelper::store_layout::{PathParts, relative_dirs};
 use crate::model::metaimage::{self, MetaImageHeader, PixelEncoding};
 use crate::ui::export_job::{ExportDestination, ExportEvent};
@@ -42,6 +46,42 @@ const LO_CHARS: usize = 64;
 pub(super) struct Identity {
     pub patient_id: String,
     pub patient_name: String,
+}
+
+/// Who a converted series belongs to, which study it joins, and what the
+/// manifest adds.
+#[derive(Clone, Debug)]
+pub(super) struct SeriesMeta {
+    pub identity: Identity,
+    pub scope: StudyScope,
+    pub series_number: u32,
+    /// From the manifest: written after (and over) the converter's defaults.
+    pub attributes: Vec<Attr>,
+    /// The identity came from a manifest, not from the form.
+    pub from_manifest: bool,
+}
+
+impl SeriesMeta {
+    /// The series of `entry`, a file of the manifest of `folder`.
+    pub fn from_manifest(entry: &ManifestEntry<'_>, folder: &Path) -> Self {
+        Self {
+            identity: Identity {
+                patient_id: entry.patient.id.clone(),
+                patient_name: entry.patient.name.clone(),
+            },
+            scope: StudyScope::Manifest {
+                folder: folder.to_path_buf(),
+                study_index: entry.study_index,
+            },
+            series_number: entry.series_index as u32 + 1,
+            attributes: entry.attributes().cloned().collect(),
+            from_manifest: true,
+        }
+    }
+
+    fn attr(&self, keyword: &str) -> Option<String> {
+        crate::dicomhelper::metaimage_manifest::text_of(&self.attributes, keyword)
+    }
 }
 
 /// The UIDs of one converted file.
@@ -139,7 +179,7 @@ pub(super) struct ImageSeries<'a> {
     sop_class: &'static str,
     enc: PixelEncoding,
     window: (f64, f64),
-    identity: &'a Identity,
+    meta: &'a SeriesMeta,
     pub uids: SeriesUids,
     series_number: u32,
     study_description: String,
@@ -151,15 +191,12 @@ pub(super) struct ImageSeries<'a> {
 
 impl<'a> ImageSeries<'a> {
     /// `modality` is `"CT"` or `"MR"`. Fails for a grid DICOM can't hold.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         path: &Path,
         h: &'a MetaImageHeader,
         voxels: &'a [f32],
         modality: &'static str,
-        identity: &'a Identity,
-        study: StudyScope<'_>,
-        series_number: u32,
+        meta: &'a SeriesMeta,
         now: chrono::NaiveDateTime,
     ) -> Result<Self, String> {
         let [nx, ny, nz] = h.dims;
@@ -190,31 +227,49 @@ impl<'a> ImageSeries<'a> {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| stem.clone());
-        let (scope, study_description): (Vec<u8>, String) = match study {
-            StudyScope::Folder(folder) => {
-                let name = folder
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| folder.display().to_string());
-                (
-                    folder.to_string_lossy().as_bytes().to_vec(),
-                    format!("MetaImage {name}"),
-                )
-            }
-            StudyScope::File => (content.to_vec(), format!("MetaImage {stem}")),
+        let folder_name = |folder: &Path| {
+            folder
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| folder.display().to_string())
         };
+        let (scope, default_study): (Vec<u8>, String) = match &meta.scope {
+            StudyScope::Folder(folder) => (
+                folder.to_string_lossy().as_bytes().to_vec(),
+                format!("MetaImage {}", folder_name(folder)),
+            ),
+            StudyScope::File => (content.to_vec(), format!("MetaImage {stem}")),
+            StudyScope::Manifest {
+                folder,
+                study_index,
+            } => {
+                let mut key = b"manifest\0".to_vec();
+                key.extend_from_slice(folder.to_string_lossy().as_bytes());
+                key.push(0);
+                key.extend_from_slice(&(*study_index as u64).to_be_bytes());
+                (key, format!("MetaImage {}", folder_name(folder)))
+            }
+        };
+        let study_description = meta.attr("StudyDescription").unwrap_or(default_study);
+        let series_description = meta
+            .attr("SeriesDescription")
+            .unwrap_or_else(|| stem.clone());
+        let series_number = meta
+            .attr("SeriesNumber")
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap_or(meta.series_number);
         Ok(Self {
             h,
             voxels,
             modality,
             sop_class,
             window: metaimage::initial_window(modality, voxels),
-            uids: SeriesUids::new(&content, modality, &enc, &identity.patient_id, &scope),
+            uids: SeriesUids::new(&content, modality, &enc, &meta.identity.patient_id, &scope),
             enc,
-            identity,
+            meta,
             series_number,
             study_description: cut(&study_description, LO_CHARS),
-            series_description: cut(&stem, LO_CHARS),
+            series_description: cut(&series_description, LO_CHARS),
             source_name,
             date: now.format("%Y%m%d").to_string(),
             time: now.format("%H%M%S").to_string(),
@@ -229,8 +284,8 @@ impl<'a> ImageSeries<'a> {
         relative_dirs(
             OUTPUT_LAYOUT,
             &PathParts {
-                patient_id: &self.identity.patient_id,
-                patient_name: &self.identity.patient_name,
+                patient_id: &self.meta.identity.patient_id,
+                patient_name: &self.meta.identity.patient_name,
                 study_date: &self.date,
                 study_description: &self.study_description,
                 study_uid: &self.uids.study,
@@ -292,9 +347,14 @@ impl<'a> ImageSeries<'a> {
             o,
             tags::PATIENT_NAME,
             VR::PN,
-            text(&self.identity.patient_name),
+            text(&self.meta.identity.patient_name),
         );
-        put(o, tags::PATIENT_ID, VR::LO, text(&self.identity.patient_id));
+        put(
+            o,
+            tags::PATIENT_ID,
+            VR::LO,
+            text(&self.meta.identity.patient_id),
+        );
         put(o, tags::PATIENT_BIRTH_DATE, VR::DA, text(""));
         put(o, tags::PATIENT_SEX, VR::CS, text(""));
         put(o, tags::PATIENT_IDENTITY_REMOVED, VR::CS, text("YES"));
@@ -302,8 +362,24 @@ impl<'a> ImageSeries<'a> {
             o,
             tags::DEIDENTIFICATION_METHOD,
             VR::LO,
-            text("Synthetic identity: converted from MetaImage, no source identity"),
+            text(if self.meta.from_manifest {
+                "Converted from MetaImage; identity from an import manifest"
+            } else {
+                "Synthetic identity: converted from MetaImage, no source identity"
+            }),
         );
+        if self.meta.attributes.iter().any(|a| a.characteristic) {
+            // Age, sex, size, weight or ethnic groups are kept (PS3.15 E.3.6).
+            put_seq(
+                o,
+                tags::DEIDENTIFICATION_METHOD_CODE_SEQUENCE,
+                vec![code(
+                    "113108",
+                    "DCM",
+                    "Retain Patient Characteristics Option",
+                )],
+            );
+        }
         put(o, tags::STUDY_INSTANCE_UID, VR::UI, text(&self.uids.study));
         put(
             o,
@@ -428,6 +504,11 @@ impl<'a> ImageSeries<'a> {
             VR::OW,
             PrimitiveValue::U16(pixels.into()),
         );
+        // The manifest's attributes last, over the defaults above (the
+        // allowlist keeps them off UIDs, geometry and pixels).
+        for a in &self.meta.attributes {
+            put(o, a.tag, a.vr, a.value.clone());
+        }
         finish(obj, self.sop_class, &sop_uid)
     }
 }
@@ -451,12 +532,14 @@ impl ObjectSet for ImageSeries<'_> {
 }
 
 /// What one study spans.
-#[derive(Clone, Copy)]
-pub(super) enum StudyScope<'a> {
+#[derive(Clone, Debug)]
+pub(super) enum StudyScope {
     /// Every file of the folder: one study, one frame of reference.
-    Folder(&'a Path),
+    Folder(PathBuf),
     /// Each file on its own.
     File,
+    /// A study of the folder's manifest, by its position under its patient.
+    Manifest { folder: PathBuf, study_index: usize },
 }
 
 /// Convert the request's files one after another (one volume in memory at a
@@ -478,14 +561,19 @@ pub(super) fn run_conversion(
         ));
         return;
     }
-    let identity = Identity {
-        patient_id: req.patient_id.trim().to_owned(),
-        patient_name: req.patient_name.trim().to_owned(),
-    };
-    let scope = if req.study_per_file {
-        StudyScope::File
-    } else {
-        StudyScope::Folder(&req.folder)
+    let form = |i: usize| SeriesMeta {
+        identity: Identity {
+            patient_id: req.patient_id.trim().to_owned(),
+            patient_name: req.patient_name.trim().to_owned(),
+        },
+        scope: if req.study_per_file {
+            StudyScope::File
+        } else {
+            StudyScope::Folder(req.folder.clone())
+        },
+        series_number: i as u32 + 1,
+        attributes: Vec::new(),
+        from_manifest: false,
     };
     let now = chrono::Local::now().naive_local();
     let n = req.files.len().max(1) as f32;
@@ -521,17 +609,20 @@ pub(super) fn run_conversion(
                 continue;
             }
         };
+        let entry = req.manifest.as_deref().and_then(|m| m.entry(&name));
+        let meta = match &entry {
+            Some(e) => SeriesMeta::from_manifest(e, &req.folder),
+            None => {
+                if req.manifest.is_some() {
+                    report(ExportEvent::Notice(format!(
+                        "{name}: not in the manifest, converted with the form's patient"
+                    )));
+                }
+                form(i)
+            }
+        };
         let modality = choice.resolve(&header, &voxels);
-        let series = match ImageSeries::new(
-            path,
-            &header,
-            &voxels,
-            modality,
-            &identity,
-            scope,
-            i as u32 + 1,
-            now,
-        ) {
+        let series = match ImageSeries::new(path, &header, &voxels, modality, &meta, now) {
             Ok(s) => s,
             Err(e) => {
                 report(ExportEvent::Notice(format!("{name}: skipped, {e}")));
@@ -742,15 +833,19 @@ mod tests {
             let path = write_mha(&dir.0, name, element, enc, value);
             let h = metaimage::read_header(&path).unwrap();
             let voxels = metaimage::read_voxels(&path, &h, &AtomicBool::new(false)).unwrap();
-            let id = identity();
+            let meta = SeriesMeta {
+                identity: identity(),
+                scope: StudyScope::Folder(dir.0.clone()),
+                series_number: 1,
+                attributes: Vec::new(),
+                from_manifest: false,
+            };
             let series = ImageSeries::new(
                 &path,
                 &h,
                 &voxels,
                 modality,
-                &id,
-                StudyScope::Folder(&dir.0),
-                1,
+                &meta,
                 chrono::NaiveDate::from_ymd_opt(2026, 1, 2)
                     .unwrap()
                     .and_hms_opt(3, 4, 5)
@@ -823,6 +918,7 @@ mod tests {
                     patient_id: "MHA-TEST".into(),
                     patient_name: "MHA^test".into(),
                     study_per_file,
+                    manifest: None,
                     destination: ExportDestination::Folder(out.to_path_buf()),
                     reply: tx,
                     cancel: Arc::new(AtomicBool::new(false)),
@@ -892,6 +988,7 @@ mod tests {
                 patient_id: "P".into(),
                 patient_name: "P".into(),
                 study_per_file: false,
+                manifest: None,
                 destination: ExportDestination::Folder(dir.0.join("out")),
                 reply: tx,
                 cancel: Arc::new(AtomicBool::new(false)),
@@ -909,6 +1006,138 @@ mod tests {
             events.last(),
             Some(ExportEvent::Done { written: 5, .. })
         ));
+    }
+
+    /// With a manifest: its patients, studies and attributes; a file it does
+    /// not list gets the form's patient and a notice.
+    #[test]
+    fn manifest_sets_patients_studies_and_attributes() {
+        use crate::dicomhelper::metaimage_manifest::{self, FORMAT};
+        let dir = Dir::new();
+        let short = |v: f64| (v as i16).to_le_bytes().to_vec();
+        for (name, k) in [("a.mha", 1.0), ("b.mha", 2.0), ("c.mha", 3.0)] {
+            write_mha(&dir.0, name, "MET_SHORT", short, move |i, _, _| {
+                i as f64 * k
+            });
+        }
+        let text = format!(
+            r#"{{"format": "{FORMAT}", "version": 1, "patients": [
+              {{ "attributes": {{ "PatientID": "P1", "PatientName": "One^Test", "PatientSex": "M",
+                                  "EthnicGroups": ["Group A", "Group B"] }},
+                 "studies": [{{ "attributes": {{ "PatientAge": "036M", "StudyDescription": "Head" }},
+                   "series": [{{ "file": "a.mha", "modality": "CT",
+                     "attributes": {{ "SeriesDescription": "Alpha", "SeriesNumber": 7 }} }}] }}] }},
+              {{ "attributes": {{ "PatientID": "P2" }},
+                 "studies": [{{ "series": [{{ "file": "b.mha" }}] }}] }}
+            ]}}"#
+        );
+        let manifest = Arc::new(metaimage_manifest::parse(&text, &dir.0).expect("valid"));
+        let out = dir.0.join("out");
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_conversion(
+            ConvertRequest {
+                files: ["a.mha", "b.mha", "c.mha"]
+                    .map(|n| (dir.0.join(n), ModalityChoice::Ct))
+                    .to_vec(),
+                folder: dir.0.clone(),
+                patient_id: "FORM".into(),
+                patient_name: "Form^Patient".into(),
+                study_per_file: false,
+                manifest: Some(manifest),
+                destination: ExportDestination::Folder(out.clone()),
+                reply: tx,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+            None,
+            egui::Context::default(),
+        );
+        let events: Vec<ExportEvent> = rx.try_iter().collect();
+        assert!(events.iter().any(
+            |e| matches!(e, ExportEvent::Notice(m) if m.starts_with("c.mha: not in the manifest"))
+        ));
+        assert!(matches!(
+            events.last(),
+            Some(ExportEvent::Done { written: 15, .. })
+        ));
+
+        // The first slice of each series, by patient ID.
+        let mut by_patient = std::collections::BTreeMap::new();
+        for p in walk(&out) {
+            let o = dicom_object::open_file(&p).unwrap();
+            let s = |t| {
+                o.element(t)
+                    .ok()
+                    .map(|e| e.to_str().unwrap().trim().to_owned())
+            };
+            if s(tags::INSTANCE_NUMBER).as_deref() == Some("1") {
+                by_patient.insert(s(tags::PATIENT_ID).unwrap(), o);
+            }
+        }
+        assert_eq!(
+            by_patient.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["FORM", "P1", "P2"]
+        );
+        let get = |id: &str, t| {
+            by_patient[id]
+                .element(t)
+                .ok()
+                .map(|e| e.to_str().unwrap().trim().to_owned())
+        };
+        assert_eq!(get("P1", tags::PATIENT_NAME).as_deref(), Some("One^Test"));
+        assert_eq!(get("P1", tags::PATIENT_SEX).as_deref(), Some("M"));
+        assert_eq!(
+            get("P1", tags::ETHNIC_GROUPS).as_deref(),
+            Some("Group A\\Group B")
+        );
+        assert_eq!(get("P1", tags::PATIENT_AGE).as_deref(), Some("036M"));
+        assert_eq!(get("P1", tags::STUDY_DESCRIPTION).as_deref(), Some("Head"));
+        assert_eq!(
+            get("P1", tags::SERIES_DESCRIPTION).as_deref(),
+            Some("Alpha")
+        );
+        assert_eq!(get("P1", tags::SERIES_NUMBER).as_deref(), Some("7"));
+        assert_eq!(
+            get("P1", tags::PATIENT_IDENTITY_REMOVED).as_deref(),
+            Some("YES")
+        );
+        let codes = by_patient["P1"]
+            .element(tags::DEIDENTIFICATION_METHOD_CODE_SEQUENCE)
+            .expect("characteristics kept: 113108")
+            .items()
+            .unwrap()
+            .to_vec();
+        assert_eq!(
+            codes[0]
+                .element(tags::CODE_VALUE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .trim(),
+            "113108"
+        );
+        // P2 sets no characteristic; the form's patient has none either.
+        for id in ["P2", "FORM"] {
+            assert!(
+                by_patient[id]
+                    .element(tags::DEIDENTIFICATION_METHOD_CODE_SEQUENCE)
+                    .is_err(),
+                "{id}"
+            );
+        }
+        assert_eq!(get("P2", tags::SERIES_DESCRIPTION).as_deref(), Some("b"));
+        assert_eq!(
+            get("FORM", tags::PATIENT_NAME).as_deref(),
+            Some("Form^Patient")
+        );
+        let studies: std::collections::BTreeSet<_> = ["P1", "P2", "FORM"]
+            .iter()
+            .map(|id| get(id, tags::STUDY_INSTANCE_UID).unwrap())
+            .collect();
+        assert_eq!(
+            studies.len(),
+            3,
+            "a study per manifest study, and the form's"
+        );
     }
 
     fn walk(dir: &Path) -> Vec<PathBuf> {

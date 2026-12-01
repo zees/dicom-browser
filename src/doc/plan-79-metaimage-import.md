@@ -377,6 +377,72 @@ Progress and errors in the list tab row. Conversion runs on a worker. The
 destination connection is captured when the user starts it (as
 `start_phantom_export` does).
 
+### 7.4 Phase 3c — the import manifest — implemented, manual check pending
+
+Datasets keep identity and demographics in their own tables (the first real
+one: a per-subject TSV with age in days, sex, race and ethnicity, keyed by a
+number that is the file name's). Reading each such table would mean a reader
+per dataset. Instead the app defines one format, the **manifest**, and the
+dataset's tables are converted into it outside the app, by a script or an AI
+working from the user doc.
+
+- **Format** (`doc/metaimage_manifest.md`, `doc/metaimage_manifest.schema.json`):
+  `dicom-browser-manifest.json` in the folder, JSON, `format` +
+  `version: 1`, patients → studies → series (one file each), attributes by
+  DICOM keyword at their level, optional `modality` and `label_maps`.
+- **Parser** (`dicomhelper/metaimage_manifest.rs`): serde with
+  `deny_unknown_fields`, then a validator that collects every error with its
+  JSON path. The allowlist `SPECS` (keyword, tag, VR, level, multi-valued,
+  enumerated values, patient characteristic) is the only source of what a
+  manifest may set; values are checked by `dicom_edit::value_warnings` plus
+  empty / `\` / control-character checks. A keyword at the wrong level, a
+  known keyword not in the allowlist, and an unknown keyword each get their
+  own message (they are what generated manifests get wrong).
+  `PatientBirthDate` is not allowed (`PatientIdentityRemoved` stays `YES`).
+  `schema_matches_the_allowlist` keeps the published schema and `SPECS` in
+  step.
+- **Strict:** a manifest with any error is not used; the list tab shows the
+  errors (*Copy errors*) and the conversion is off until it is fixed or
+  removed. Files the manifest doesn't list are fine (they use the form's
+  patient, with a notice). Listed files that are not in the folder, and
+  label maps that don't exist, are **warnings** (`Manifest::missing`,
+  `warnings`), shown as a count with details on hover: a cohort's manifest
+  is made once for all its subjects, and the files often arrive in parts.
+- **Cache:** viewer tabs look the patient up through `load_cached` (per
+  folder, re-read when the file's size or modification time changes), so an
+  open after the first costs one `stat`. The list tab reads afresh, so
+  *Refresh* checks the files again.
+- **List tab:** the listing worker reads the manifest with the headers
+  (`MetaImageListing`). A *Patient* column (hover: every attribute) when it
+  is valid; a modality it sets fixes the row's *Modality*. The form's
+  patient fields and *One study per file* are off when every selected file
+  is in the manifest.
+- **Viewer tabs** take the manifest's patient (`file_patient`), so a
+  patient's files group together; read on the UI thread like the header
+  (small file).
+- **Writer:** `SeriesMeta` (identity, `StudyScope`, series number,
+  attributes) replaces the identity/scope arguments. A manifest study is
+  `StudyScope::Manifest { folder, study_index }` in the UID key (reordering
+  a patient's studies changes their UIDs). Attributes are written last, over
+  the defaults; `StudyDescription` / `SeriesDescription` / `SeriesNumber`
+  also feed the output folder names. A patient characteristic adds DCM
+  113108 to `DeidentificationMethodCodeSequence`; `DeidentificationMethod`
+  says the identity came from a manifest.
+- **Label maps** are parsed and validated, not used (Phase 3d).
+- Tests: `metaimage_manifest` (valid manifest, one test per error kind,
+  files and IDs, schema ↔ allowlist; opt-in `METAIMAGE_MANIFEST_DIR`
+  validates a real folder's manifest) and
+  `manifest_sets_patients_studies_and_attributes` (three files, two in the
+  manifest: patients, attributes, 113108, three studies, the notice).
+
+### 7.5 Phase 3d — label maps from the manifest (planned)
+
+- Opening a file pairs its manifest label maps automatically (Phase 2's
+  `load_labels_into_tab`), with segment labels as structure names and the
+  codes kept.
+- Conversion writes a SEG per label map on the converted series (plan-75's
+  `write_binary_seg`), segment labels and codes from the manifest.
+
 ## 8. Phasing and verification
 
 | Phase | Delivers | Automated | Manual (user) |
@@ -386,6 +452,8 @@ destination connection is captured when the user starts it (as
 | 2 | label maps as structures | label extraction test (bounding boxes, MPR-local origin) | overlay a segmentation, DVH/volume of a known label, grid mismatch rejected |
 | 3a | `volume_export` split | existing phantom export tests unchanged | export one phantom, same output as before |
 | 3b | MetaImage → DICOM | loads-back-identically test (MHA → DICOM → `ImageVolume::build` equal geometry, values within the quantisation step); same UIDs on re-conversion | convert a folder to the filesystem backend, open the series, contour on it, send to a DIMSE archive |
+| 3c | import manifest | parser/validator tests, schema ↔ allowlist, conversion with a manifest | a generated manifest for a real dataset: errors shown, then valid; convert; patients and attributes in the output |
+| 3d | manifest label maps | — | — |
 
 ## 9. Open questions
 

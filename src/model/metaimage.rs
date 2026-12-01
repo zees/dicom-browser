@@ -688,7 +688,7 @@ const GRID_TOL: f64 = 1e-3;
 /// With more labels than this, they start hidden (the meshes build on demand).
 const VISIBLE_LABELS: usize = 32;
 /// Labels are compared as `f32`: integers above this are not exact.
-const MAX_LABEL_VALUE: f32 = 16_777_216.0;
+pub const MAX_LABEL_VALUE: f32 = 16_777_216.0;
 
 fn fmt_dims([nx, ny, nz]: [usize; 3]) -> String {
     format!("{nx}×{ny}×{nz}")

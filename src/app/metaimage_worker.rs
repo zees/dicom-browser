@@ -22,10 +22,11 @@ use super::recent_items::RecentItemMetadata;
 use super::tab_ids::CancelOnDrop;
 use super::tree_actions::patient_info_from_tag;
 use super::types::{PatientTag, TabContent, TabGroup, TabId, TaskResult, ViewerTab, ViewerTabInit};
+use crate::dicomhelper::metaimage_manifest::{self, text_of};
 use crate::model::StructureSource;
 use crate::model::metaimage::{self, MetaImageHeader, ModalityChoice};
 use crate::ui::metaimage_list::{
-    ConvertRequest, MetaImageEntry, MetaImageListAction, MetaImageListTab,
+    ConvertRequest, MetaImageEntry, MetaImageListAction, MetaImageListTab, MetaImageListing,
 };
 use crate::ui::mpr_viewer::MprViewer;
 
@@ -71,7 +72,7 @@ impl DicomBrowserApp {
             }
         };
 
-        let patient = placeholder_patient(&path);
+        let patient = file_patient(&path);
         let mut viewer = MprViewer::new(patient_info_from_tag(&patient));
         viewer.warnings.extend(
             header
@@ -276,7 +277,7 @@ impl DicomBrowserApp {
     }
 
     /// Read the headers of `folder`'s MetaImage files on a worker.
-    fn spawn_metaimage_listing(&self, folder: PathBuf) -> mpsc::Receiver<Vec<MetaImageEntry>> {
+    fn spawn_metaimage_listing(&self, folder: PathBuf) -> mpsc::Receiver<MetaImageListing> {
         let (tx, rx) = mpsc::channel();
         let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
@@ -287,9 +288,26 @@ impl DicomBrowserApp {
     }
 }
 
-/// The MetaImage files directly in `folder` (not in subfolders), by name.
-fn list_folder(folder: &Path) -> Vec<MetaImageEntry> {
+/// The MetaImage files directly in `folder` (not in subfolders), by name,
+/// and the folder's manifest.
+fn list_folder(folder: &Path) -> MetaImageListing {
     let started = Instant::now();
+    let manifest = metaimage_manifest::load(folder);
+    match &manifest {
+        Some(Ok(m)) => info!(
+            "[MHA] manifest {}: {} patients, {} files",
+            m.path.display(),
+            m.patients.len(),
+            m.series_count()
+        ),
+        Some(Err(errors)) => warn!(
+            "[MHA] manifest in {} not used, {} errors, first: {}",
+            folder.display(),
+            errors.len(),
+            errors.first().map_or("", String::as_str)
+        ),
+        None => {}
+    }
     let mut paths: Vec<PathBuf> = match std::fs::read_dir(folder) {
         Ok(rd) => rd
             .filter_map(|e| e.ok())
@@ -298,7 +316,10 @@ fn list_folder(folder: &Path) -> Vec<MetaImageEntry> {
             .collect(),
         Err(e) => {
             warn!("[MHA] cannot list {}: {e}", folder.display());
-            return Vec::new();
+            return MetaImageListing {
+                entries: Vec::new(),
+                manifest,
+            };
         }
     };
     paths.sort_by_key(|p| file_name(p).to_lowercase());
@@ -317,7 +338,7 @@ fn list_folder(folder: &Path) -> Vec<MetaImageEntry> {
         folder.display(),
         started.elapsed().as_secs_f64() * 1000.0
     );
-    entries
+    MetaImageListing { entries, manifest }
 }
 
 /// The voxels of `path` into tab `tab_id`. Stops early once `cancel` is set
@@ -414,6 +435,27 @@ pub(super) fn metaimage_path_of(tab: &ViewerTab) -> Option<PathBuf> {
             .map(PathBuf::from),
         _ => None,
     }
+}
+
+/// The patient of a file: the one its folder's manifest gives, else the
+/// folder's placeholder. A manifest with errors is not used (the list tab
+/// shows them). Read here, like the header, through the per-folder cache:
+/// after the first file, an open costs one `stat` of the manifest.
+fn file_patient(path: &Path) -> PatientTag {
+    let folder = path.parent().unwrap_or(path);
+    let name = file_name(path);
+    if let Some(loaded) = metaimage_manifest::load_cached(folder)
+        && let Ok(m) = loaded.as_ref()
+        && let Some(e) = m.entry(&name)
+    {
+        return PatientTag {
+            id: e.patient.id.clone(),
+            name: e.patient.name.clone(),
+            birth_date: String::new(),
+            sex: text_of(&e.patient.attributes, "PatientSex").unwrap_or_default(),
+        };
+    }
+    placeholder_patient(path)
 }
 
 /// The made-up patient of a file: one per folder. MetaImage carries no

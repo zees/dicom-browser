@@ -17,6 +17,7 @@ DICOM Browser is a desktop application for navigating, inspecting, and visualisi
 | [DICOM Trace](dicom_trace.md) | Decoding DIMSE and DICOMweb traffic from capture files or live capture; setup on Linux, Windows and macOS |
 | [Viewers](viewers.md) | Structured Report, Dose Reference, and MLC viewers |
 | [MPR Viewer](mpr_viewer.md) | Multi-planar reconstruction viewer in full detail |
+| [MetaImage Manifest](metaimage_manifest.md) | The JSON file that gives `.mha` / `.mhd` files their patients, studies and DICOM attributes |
 
 ---
 

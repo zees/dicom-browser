@@ -137,7 +137,7 @@ the UI thread on network/disk.
 - Verify with `cargo build`, `cargo clippy --workspace --all-targets`,
   `cargo test --workspace` (plain `cargo test` skips the `crates/*` members). The suite is
   machine-independent; tests that need real clinical files are opt-in via env var
-  (`KO_TEST_FILE`, `SEG_TEST_FILE`, `TRACE_TEST_PCAP`) and no-op when unset. Keep it that way — never
+  (`KO_TEST_FILE`, `SEG_TEST_FILE`, `TRACE_TEST_PCAP`, `METAIMAGE_MANIFEST_DIR`) and no-op when unset. Keep it that way — never
   hardcode a fixture path. Two DIMSE tests are `#[ignore]`d without dcmtk `storescp`.
 - GUI changes are verified **manually by the user** — give a test checklist, don't
   automate the GUI. See `.claude/skills/`: `verify` (protocol), `run` (launching),

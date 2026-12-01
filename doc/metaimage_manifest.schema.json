@@ -1,0 +1,150 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dicom-browser/metaimage-manifest/v1",
+  "title": "DICOM Browser MetaImage manifest, version 1",
+  "description": "Says which patient and study each .mha/.mhd file of a folder belongs to, and which DICOM attributes its converted series gets. Saved as dicom-browser-manifest.json in that folder. See metaimage_manifest.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "version", "patients"],
+  "properties": {
+    "format": { "const": "dicom-browser/metaimage-manifest" },
+    "version": { "const": 1 },
+    "source": {
+      "type": "string",
+      "description": "Free text: where the data came from and which rules the conversion into this manifest used."
+    },
+    "patients": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/patient" }
+    }
+  },
+  "$defs": {
+    "patient": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attributes", "studies"],
+      "properties": {
+        "attributes": { "$ref": "#/$defs/patientAttributes" },
+        "studies": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/study" } }
+      }
+    },
+    "study": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["series"],
+      "properties": {
+        "attributes": { "$ref": "#/$defs/studyAttributes" },
+        "series": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/series" } }
+      }
+    },
+    "series": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file"],
+      "properties": {
+        "file": {
+          "type": "string",
+          "pattern": "^[^/\\\\]+\\.(mha|mhd|MHA|MHD)$",
+          "description": "File name in the manifest's folder."
+        },
+        "modality": { "enum": ["CT", "MR"] },
+        "attributes": { "$ref": "#/$defs/seriesAttributes" },
+        "label_maps": { "type": "array", "items": { "$ref": "#/$defs/labelMap" } }
+      }
+    },
+    "labelMap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file"],
+      "properties": {
+        "file": {
+          "type": "string",
+          "description": "Path relative to the manifest's folder, no '..'. Same grid as the series' image."
+        },
+        "segments": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[1-9][0-9]*$" },
+          "additionalProperties": { "$ref": "#/$defs/segment" }
+        }
+      }
+    },
+    "segment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label"],
+      "properties": {
+        "label": { "$ref": "#/$defs/LO" },
+        "code": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scheme", "value", "meaning"],
+          "properties": {
+            "scheme": { "$ref": "#/$defs/SH" },
+            "value": { "$ref": "#/$defs/SH" },
+            "meaning": { "$ref": "#/$defs/LO" }
+          }
+        }
+      }
+    },
+    "patientAttributes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["PatientID"],
+      "properties": {
+        "PatientID": { "$ref": "#/$defs/LO" },
+        "IssuerOfPatientID": { "$ref": "#/$defs/LO" },
+        "PatientName": { "$ref": "#/$defs/PN" },
+        "PatientSex": { "enum": ["M", "F", "O"] },
+        "EthnicGroups": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/UC" } },
+        "PatientComments": { "$ref": "#/$defs/LT" }
+      }
+    },
+    "studyAttributes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "PatientAge": { "$ref": "#/$defs/AS" },
+        "PatientSize": { "$ref": "#/$defs/DS", "description": "Metres." },
+        "PatientWeight": { "$ref": "#/$defs/DS", "description": "Kilograms." },
+        "StudyDescription": { "$ref": "#/$defs/LO" },
+        "StudyID": { "$ref": "#/$defs/SH" },
+        "AccessionNumber": { "$ref": "#/$defs/SH" },
+        "StudyDate": { "$ref": "#/$defs/DA" },
+        "StudyTime": { "$ref": "#/$defs/TM" }
+      }
+    },
+    "seriesAttributes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "SeriesDescription": { "$ref": "#/$defs/LO" },
+        "SeriesNumber": { "$ref": "#/$defs/IS" },
+        "BodyPartExamined": { "$ref": "#/$defs/CS" },
+        "ProtocolName": { "$ref": "#/$defs/LO" },
+        "ContrastBolusAgent": { "$ref": "#/$defs/LO" }
+      }
+    },
+    "LO": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[^\\\\\\u0000-\\u001f]+$" },
+    "SH": { "type": "string", "minLength": 1, "maxLength": 16, "pattern": "^[^\\\\\\u0000-\\u001f]+$" },
+    "UC": { "type": "string", "minLength": 1, "pattern": "^[^\\\\\\u0000-\\u001f]+$" },
+    "LT": { "type": "string", "minLength": 1, "maxLength": 10240, "pattern": "^[^\\\\]+$" },
+    "PN": { "type": "string", "minLength": 1, "pattern": "^[^\\\\\\u0000-\\u001f]+$", "description": "Family^Given^Middle^Prefix^Suffix" },
+    "CS": { "type": "string", "pattern": "^[A-Z0-9 _]{1,16}$" },
+    "AS": { "type": "string", "pattern": "^[0-9]{3}[DWMY]$" },
+    "DA": { "type": "string", "pattern": "^[0-9]{8}$", "description": "YYYYMMDD" },
+    "TM": { "type": "string", "pattern": "^[0-9]{2}([0-9]{2}([0-9]{2}(\\.[0-9]{1,6})?)?)?$", "description": "HH[MM[SS[.FFFFFF]]]" },
+    "DS": {
+      "oneOf": [
+        { "type": "number" },
+        { "type": "string", "pattern": "^ *[-+]?([0-9]+\\.?[0-9]*|\\.[0-9]+)([eE][-+]?[0-9]+)? *$", "maxLength": 16 }
+      ]
+    },
+    "IS": {
+      "oneOf": [
+        { "type": "integer" },
+        { "type": "string", "pattern": "^ *[-+]?[0-9]{1,11} *$" }
+      ]
+    }
+  }
+}

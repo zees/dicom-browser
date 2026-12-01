@@ -6,6 +6,7 @@ pub mod dicom_file;
 pub mod diff;
 pub mod embedded_decode;
 pub mod encapsulated_doc;
+pub mod metaimage_manifest;
 pub mod open;
 pub mod private_attributes;
 pub mod raw_bytes;
