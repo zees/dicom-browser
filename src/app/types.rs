@@ -74,6 +74,12 @@ pub(super) struct FolderUpdate {
 // enum so the alignment survives.
 #[rustfmt::skip]
 pub(super) enum TaskResult {
+    /// A worker started by `spawn::spawn_task` / `spawn_stream` panicked. The
+    /// panic hook has logged it; this puts it in the status line.
+    WorkerPanicked {
+        name:    &'static str,
+        message: String,
+    },
     /// Decoded traffic for a trace tab (plan-65).
     TraceBatch {
         tab_id: TabId,
@@ -301,8 +307,10 @@ pub(super) enum TaskResult {
     SeriesViewerDone {
         tab_id: TabId,
     },
-    /// Physical voxel spacing extracted from the first decoded instance.
-    /// Tuple: (slice_distance_mm, row_spacing_mm, col_spacing_mm).
+    /// *Header* spacing of the first decoded instance — SpacingBetweenSlices /
+    /// SliceThickness and PixelSpacing: `(slice_mm, row_mm, col_mm)`. Input to
+    /// `ImageVolume::build` only, which measures the slice axis from the
+    /// positions and reports a disagreement (plan-76); never a position.
     SeriesViewerSpacing {
         tab_id: TabId,
         spacing_mm: (f32, f32, f32),
@@ -343,10 +351,7 @@ pub(super) enum TaskResult {
     /// user can jump straight to the DICOM attributes of the current series.
     SeriesViewerNativeRef {
         tab_id: TabId,
-        study_uid:    String,
-        series_uid:   String,
-        sop_uid:      String,
-        sop_class_uid: String,
+        instance:     crate::backend::InstanceRef,
         modality:     String,
         /// The series' FrameOfReferenceUID, read from the same first
         /// instance; empty when it has none (plan-57 §5.1).
@@ -671,6 +676,15 @@ pub(super) enum TaskResult {
         /// The enumerated set, or the error to show in place of the tree.
         result: Result<Vec<DeleteTarget>, String>,
     },
+    /// *Select with references…* (plan-78): the outgoing-reference closure
+    /// for a selection tab has been collected from the index.
+    ReferenceClosureReady {
+        tab: TabId,
+        /// The setting it was collected with; a result for a setting the
+        /// user has since toggled away from is dropped.
+        complete_image_series: bool,
+        result: Result<crate::backend::reference_closure::ResolvedClosure, String>,
+    },
     /// A delete operation finished; the originating browser tab should be
     /// refreshed.
     DeleteDone {
@@ -852,7 +866,7 @@ pub(super) enum DiffSource {
 impl DiffSource {
     pub fn sop_uid(&self) -> &str {
         match self {
-            DiffSource::Remote { selection, .. } => &selection.sop_uid,
+            DiffSource::Remote { selection, .. } => &selection.instance.sop_uid,
             DiffSource::Local { sop_uid, .. } => sop_uid,
         }
     }
@@ -979,10 +993,19 @@ pub(super) enum TabContent {
     },
     ExtractData {
         viewer: Box<ExtractDataTab>,
+        /// Backend the scope was picked on, captured at open time like
+        /// `Delete`/`Anonymize`: *Extract* must read the archive the study
+        /// came from, whichever browser tab is active by then.
+        backend: std::sync::Arc<dyn crate::backend::DicomBackend>,
     },
     /// *Tools → Generate Phantom…*: the synthetic-phantom form (plan-58).
     Phantom {
         viewer: Box<crate::ui::phantom_tab::PhantomTab>,
+    },
+    /// *File → Open MetaImage Folder…*: the folder's `.mha` / `.mhd` files
+    /// (plan-79). Opening one makes an in-memory MPR tab.
+    MetaImageList {
+        viewer: Box<crate::ui::metaimage_list::MetaImageListTab>,
     },
     /// A decoded capture file (plan-65). `spill` holds the captured C-STORE
     /// instances; it is deleted once the tab and its pipeline are both gone.
@@ -1288,9 +1311,6 @@ pub(super) struct ViewerTab {
 
 #[derive(Clone)]
 pub(super) struct DiffSelection {
-    pub study_uid: String,
-    pub series_uid: String,
-    pub sop_uid: String,
-    pub sop_class_uid: String,
+    pub instance: crate::backend::InstanceRef,
     pub label: String,
 }

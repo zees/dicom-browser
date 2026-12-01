@@ -2,7 +2,7 @@
 
 use rusqlite::params;
 
-use crate::backend::RetrieveRef;
+use crate::backend::InstanceRef;
 use crate::model::{KosInfo, RtDoseInfo, RtImageRef, RtObjectDetail, RtPlanInfo, RtStructInfo};
 
 use super::schema::{
@@ -219,7 +219,7 @@ impl RtBundleCache {
     /// Cached so a broken or unreachable object does not re-cost a full
     /// transfer on every open. The row counts as a hit in the diff; the user
     /// forces a retry with Rescan.
-    pub fn put_failure(&self, archive_key: &str, kind: RtKind, item: &RetrieveRef, message: &str) {
+    pub fn put_failure(&self, archive_key: &str, kind: RtKind, item: &InstanceRef, message: &str) {
         let table = kind.table();
         let sql = format!(
             "INSERT OR REPLACE INTO {table} (

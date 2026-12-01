@@ -10,15 +10,10 @@ use super::{
 };
 
 impl MprViewer {
-    /// INVARIANT: builds the `structures[i]`-is-identity side-arrays
-    /// (`structure_visibility_touched`, `structure_deferred_large`,
-    /// `structure_volume_mm3`, `structure_auto_activate_pending`,
-    /// `structure_dvh_selected`) in lockstep with `structures` itself — see
-    /// the field-level comment on `MprViewer::structures` in `mod.rs`.
-    /// `structure_masks.rs::ensure_structure_masks` is a second site that
-    /// resizes these same vecs (after auto-deferral) and must stay in sync.
+    /// Replace the structures. Per-structure state starts fresh (see
+    /// `structure_set`), and the mesh and DVH caches are invalidated.
     pub fn set_structures(&mut self, structures: Vec<Structure3D>) {
-        self.structures = structures;
+        self.structures.replace(structures);
         for (i, s) in self.structures.iter().enumerate() {
             let (z_min, z_max) = structure_z_range_mm(s).unwrap_or((0.0, 0.0));
             match &s.geometry {
@@ -39,15 +34,9 @@ impl MprViewer {
                 ),
             }
         }
-        self.structure_visibility_touched = vec![false; self.structures.len()];
-        self.structure_deferred_large = vec![false; self.structures.len()];
-        self.structure_volume_mm3 = vec![None; self.structures.len()];
-        self.structure_auto_activate_pending = vec![false; self.structures.len()];
-        // DVH selection: start empty, will be filled from the post-deferral
-        // visibility on the first `ensure_structure_masks` call (which needs
-        // the CT spacing to decide which structures are auto-deferred).
-        self.structure_dvh_selected = vec![false; self.structures.len()];
-        self.structure_dvh_selection_initialized = false;
+        // The DVH selection starts empty; the first `ensure_structure_masks`
+        // call fills it from the post-deferral visibility (it needs the CT
+        // spacing to decide which structures are auto-deferred).
         self.invalidate_structure_cache();
     }
 
@@ -88,23 +77,24 @@ impl MprViewer {
         let col_dir = [iop[0], iop[1], iop[2]];
         let row_dir = [iop[3], iop[4], iop[5]];
         let normal = geometry::cross3(col_dir, row_dir);
-        let (dz, dy, dx) = vol.spacing;
+        let geom = &vol.geometry;
 
         let off = [
             p[0] - vol.origin[0],
             p[1] - vol.origin[1],
             p[2] - vol.origin[2],
         ];
-        let xi = (geometry::dot3(off, col_dir) / dx).round() as isize;
-        let yi = (geometry::dot3(off, row_dir) / dy).round() as isize;
-        let zi = (geometry::dot3(off, normal) / dz).round() as isize;
+        let xi = (geometry::dot3(off, col_dir) / geom.col_mm()).round() as isize;
+        let yi = (geometry::dot3(off, row_dir) / geom.row_mm()).round() as isize;
+        // The acquired slice whose band holds the point.
+        let zi = geom.slot_containing(geometry::dot3(off, normal));
         let nx = vol.cols() as isize;
         let ny = vol.rows() as isize;
-        let nz = vol.n_slices() as isize;
-        let hu = if xi >= 0 && xi < nx && yi >= 0 && yi < ny && zi >= 0 && zi < nz {
-            vol.data[[zi as usize, yi as usize, xi as usize]]
-        } else {
-            0.0
+        let hu = match zi {
+            Some(z) if xi >= 0 && xi < nx && yi >= 0 && yi < ny => {
+                vol.data[[z, yi as usize, xi as usize]]
+            }
+            _ => 0.0,
         };
 
         (hu, self.dose_at_patient(p))
@@ -174,12 +164,12 @@ impl MprViewer {
     }
 
     pub(super) fn invalidate_dvh_cache(&mut self) {
-        self.dvh_cache.clear();
-        self.conformity_cache.clear();
-        self.dvh_dirty = true;
+        self.dvh.cache.clear();
+        self.dvh.conformity.clear();
+        self.dvh.dirty = true;
     }
 
-    /// Lazily fill `dvh_cache` for the structures selected for the DVH, using
+    /// Lazily fill `dvh.cache` for the structures selected for the DVH, using
     /// the dose overlay at `dose_idx`. Idempotent and cheap when nothing has
     /// changed.
     ///
@@ -189,22 +179,22 @@ impl MprViewer {
     /// must request a repaint while this returns `true`.
     pub(super) fn ensure_dvh_cache(&mut self, dose_idx: usize) -> bool {
         let n = self.structures.len();
-        if self.dvh_dirty {
-            self.dvh_cache.clear();
-            self.dvh_cache.resize_with(n, || None);
-            self.conformity_cache.clear();
-            self.dvh_dirty = false;
-        } else if self.dvh_cache.len() != n {
-            self.dvh_cache.resize_with(n, || None);
+        if self.dvh.dirty {
+            self.dvh.cache.clear();
+            self.dvh.cache.resize_with(n, || None);
+            self.dvh.conformity.clear();
+            self.dvh.dirty = false;
+        } else if self.dvh.cache.len() != n {
+            self.dvh.cache.resize_with(n, || None);
         }
-        if self.conformity_cache.len() != n {
-            self.conformity_cache.resize_with(n, || None);
+        if self.dvh.conformity.len() != n {
+            self.dvh.conformity.resize_with(n, || None);
         }
 
         let Some(overlay) = self.overlays.get(dose_idx) else {
             return false;
         };
-        let Some(cache) = self.structure_masks.as_ref() else {
+        let Some(cache) = self.structures.masks.as_ref() else {
             return false;
         };
         let dose_volume = Arc::clone(&overlay.volume);
@@ -216,15 +206,10 @@ impl MprViewer {
 
         let mut computed_one = false;
         for si in 0..n {
-            if !self
-                .structure_dvh_selected
-                .get(si)
-                .copied()
-                .unwrap_or(false)
-            {
+            if !self.structures.state(si).is_some_and(|s| s.dvh_selected) {
                 continue;
             }
-            if self.dvh_cache[si].is_some() {
+            if self.dvh.cache[si].is_some() {
                 continue;
             }
             let Some(mesh) = cache.per_structure.get(si).and_then(|m| m.as_ref()) else {
@@ -242,7 +227,7 @@ impl MprViewer {
                 mesh_frame_origin,
                 self.dose_interpolation,
             );
-            self.dvh_cache[si] = Some(d);
+            self.dvh.cache[si] = Some(d);
             computed_one = true;
         }
         false
@@ -295,24 +280,25 @@ impl MprViewer {
     /// Conformity metrics of structure `si`: `None` while not computed yet,
     /// `Some(None)` when the target misses the dose grid.
     pub(super) fn conformity(&self, si: usize) -> Option<Option<&conformity::Conformity>> {
-        self.conformity_cache
+        self.dvh
+            .conformity
             .get(si)
             .and_then(|c| c.as_ref())
             .map(|c| c.as_ref())
     }
 
-    /// Lazily fill `conformity_cache` for the DVH-selected prescription
+    /// Lazily fill `dvh.conformity` for the DVH-selected prescription
     /// targets, from the dose overlay at `dose_idx`. Like
     /// [`Self::ensure_dvh_cache`], computes at most one target per call and
     /// returns whether more work remains. Call it after `ensure_dvh_cache`
     /// has cleared its dirty flag, which also discards this cache.
     pub(super) fn ensure_conformity_cache(&mut self, dose_idx: usize) -> bool {
         let n = self.structures.len();
-        if self.conformity_cache.len() != n {
-            self.conformity_cache.resize_with(n, || None);
+        if self.dvh.conformity.len() != n {
+            self.dvh.conformity.resize_with(n, || None);
         }
         let (Some(overlay), Some(cache)) =
-            (self.overlays.get(dose_idx), self.structure_masks.as_ref())
+            (self.overlays.get(dose_idx), self.structures.masks.as_ref())
         else {
             return false;
         };
@@ -320,11 +306,8 @@ impl MprViewer {
 
         let targets = self.prescription_targets();
         let pending = targets.iter().find(|(si, _)| {
-            self.structure_dvh_selected
-                .get(*si)
-                .copied()
-                .unwrap_or(false)
-                && self.conformity_cache[*si].is_none()
+            self.structures.state(*si).is_some_and(|s| s.dvh_selected)
+                && self.dvh.conformity[*si].is_none()
                 && mesh(*si).is_some()
         });
         let Some(&(si, target)) = pending else {
@@ -361,7 +344,7 @@ impl MprViewer {
                 self.structures[si].name
             );
         }
-        self.conformity_cache[si] = Some(result);
+        self.dvh.conformity[si] = Some(result);
         true
     }
 
@@ -376,5 +359,51 @@ impl MprViewer {
         let mut plan_markers = self.compute_plan_markers();
         plan_markers.extend(user_markers);
         self.markers = plan_markers;
+    }
+
+    /// Recompute the BRTO reference check (plan-76 §3.4) when anything it is
+    /// computed from changed: the volume, the structures, or the slot UIDs
+    /// (which arrive after the volume).
+    pub(super) fn ensure_reference_check(&mut self) {
+        use super::reference_check::{ReferenceCheck, ReferenceCheckKey, check_structures};
+        let Some(volume) = self.volume.as_ref() else {
+            self.reference_check = None;
+            return;
+        };
+        let key = ReferenceCheckKey {
+            volume: std::sync::Arc::as_ptr(volume) as usize,
+            structure_generation: self.structures.build_generation,
+            structures: self.structures.len(),
+            sop_uids: self.slice_sop_uids.len(),
+        };
+        if self.reference_check.as_ref().is_some_and(|c| c.key == key) {
+            return;
+        }
+        // The plane each slot's instance was acquired in: its measured IPP
+        // offset when known, else where the geometry draws the slot.
+        let offsets = volume.slot_ipp_offsets_mm.as_deref();
+        let geom = &volume.geometry;
+        let per_roi = check_structures(
+            self.structures.items(),
+            &self.slice_sop_uids,
+            |z| {
+                offsets
+                    .and_then(|o| o.get(z).copied().flatten())
+                    .unwrap_or_else(|| geom.slot_to_mm(z as f32))
+            },
+            volume.slice_normal(),
+        );
+        let flagged: usize = per_roi
+            .iter()
+            .flatten()
+            .map(|p| p.iter().filter(|c| c.is_flagged(false)).count())
+            .sum();
+        if flagged > 0 {
+            log::warn!(
+                "BRTO reference check: {flagged} contour(s) do not lie on their referenced image \
+                 (or reference an image not in this series)"
+            );
+        }
+        self.reference_check = Some(ReferenceCheck { key, per_roi });
     }
 }

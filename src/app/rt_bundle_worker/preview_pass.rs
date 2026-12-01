@@ -41,7 +41,7 @@ use log::{debug, info, warn};
 
 use crate::app::types::TaskResult;
 use crate::backend::activity::{ArchiveActivity, run_in_background};
-use crate::backend::{BackendError, DicomBackend, QueryCancel, RetrieveRef, TransferMeter};
+use crate::backend::{BackendError, DicomBackend, InstanceRef, QueryCancel, TransferMeter};
 use crate::model::{
     RtDoseInfo, RtObjectDetail, RtPlanInfo, RtPreviewPass, RtStructInfo, ThumbImage,
 };
@@ -85,16 +85,16 @@ enum Job {
 }
 
 impl Job {
-    fn item(&self) -> RetrieveRef {
+    fn item(&self) -> InstanceRef {
         match self {
             Job::Plan(p) => {
-                RetrieveRef::new(&p.study_uid, &p.series_uid, &p.sop_uid, &p.sop_class_uid)
+                InstanceRef::new(&p.study_uid, &p.series_uid, &p.sop_uid, &p.sop_class_uid)
             }
             Job::Struct(s) => {
-                RetrieveRef::new(&s.study_uid, &s.series_uid, &s.sop_uid, &s.sop_class_uid)
+                InstanceRef::new(&s.study_uid, &s.series_uid, &s.sop_uid, &s.sop_class_uid)
             }
             Job::Dose(d) => {
-                RetrieveRef::new(&d.study_uid, &d.series_uid, &d.sop_uid, &d.sop_class_uid)
+                InstanceRef::new(&d.study_uid, &d.series_uid, &d.sop_uid, &d.sop_class_uid)
             }
         }
     }
@@ -160,7 +160,7 @@ pub(super) fn run(mut p: PreviewPass) {
             Fetch::Done(obj) => {
                 match &job {
                     Job::Plan(plan) => {
-                        let detail = crate::app::rtplan_worker::plan_detail(&obj);
+                        let detail = crate::dicomhelper::rt::plan::plan_detail(&obj);
                         details = collect_detail(
                             &mut p,
                             &plan.sop_uid,
@@ -170,7 +170,7 @@ pub(super) fn run(mut p: PreviewPass) {
                     }
                     Job::Struct(s) => {
                         rendered = render_struct(&mut p, s, &obj);
-                        let detail = crate::app::rtstruct_worker::struct_detail(&obj);
+                        let detail = crate::dicomhelper::rt::structure_set::struct_detail(&obj);
                         details = collect_detail(
                             &mut p,
                             &s.sop_uid,

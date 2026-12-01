@@ -7,15 +7,18 @@ pub(in crate::app) use parametric_map::{
     pm_volume_origin, rwvm,
 };
 
+use crate::app::spawn::WorkerCtx;
 use crate::app::types::TabId;
+use crate::dicomhelper::rt::dose::{
+    cross3, decode_dose_object, dose_grid_from_pixels, frame_lattice, normalize3,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 
-use dicom_core::Tag;
 use log::{info, warn};
-use ndarray::{Array3, Axis, Zip};
+use ndarray::Array3;
 
-use crate::backend::{DicomBackend, RetrieveRef};
+use crate::backend::{DicomBackend, InstanceRef};
 use crate::model::matrix4::{Mat4, invert_4x4, is_identity, transform_point};
 use crate::model::{
     Colormap, DecodedDose, DoseFrame, DosePlacement, ImageVolume, OverlayLayer, RtDoseInfo,
@@ -24,21 +27,9 @@ use crate::model::{
 
 use super::object_download::{DownloadReport, retrieve_reporting};
 use super::types::TaskResult;
+use dicom_dictionary_std::tags;
 
 // ── DICOM tags ────────────────────────────────────────────────────────────────
-const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
-const TAG_COLS: Tag = Tag(0x0028, 0x0011);
-const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
-const TAG_BITS_ALLOCATED: Tag = Tag(0x0028, 0x0100);
-const TAG_PIXEL_REPRESENTATION: Tag = Tag(0x0028, 0x0103);
-const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
-const TAG_IMAGE_POSITION: Tag = Tag(0x0020, 0x0032);
-const TAG_IMAGE_ORIENTATION: Tag = Tag(0x0020, 0x0037);
-const TAG_DOSE_GRID_SCALING: Tag = Tag(0x3004, 0x000E);
-const TAG_GRID_FRAME_OFFSET_VEC: Tag = Tag(0x3004, 0x000C);
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
-const TAG_DOSE_COMMENT: Tag = Tag(0x3004, 0x0006);
-const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
 
 // ── Public entry points ───────────────────────────────────────────────────────
 
@@ -51,30 +42,18 @@ const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
 /// With a `placement`, a dose in another frame of reference is resampled into
 /// the canvas's through its registration, and one no registration reaches is
 /// not shown (a warning says so) — never drawn in the wrong frame.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn load_dose_overlay(
     backend: Arc<dyn DicomBackend>,
-    study_uid: String,
-    series_uid: String,
-    sop_uid: String,
-    sop_class_uid: String,
+    dose: InstanceRef,
     placement: Option<&DosePlacement>,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: &WorkerCtx,
 ) {
     let decoded = decode_dose(
         &backend,
-        &study_uid,
-        &series_uid,
-        &sop_uid,
-        &sop_class_uid,
+        &dose,
         &mut FirstImageGate::open(),
-        &DownloadReport {
-            tab_id,
-            tx: &tx,
-            ctx: &ctx,
-        },
+        &DownloadReport { tab_id, wctx },
     )
     .map_err(DoseLoadError::Failed)
     .and_then(|d| {
@@ -89,29 +68,29 @@ pub(super) fn load_dose_overlay(
                 dose_comment.clone()
             };
             let overlay = Box::new(dose_overlay_layer(&decoded, label));
-            let _ = tx.send(TaskResult::DoseOverlayReady {
+            wctx.send(TaskResult::DoseOverlayReady {
                 tab_id,
                 overlay,
                 dose_comment,
             });
         }
         Err(DoseLoadError::Unregistered(for_uid)) => {
-            let _ = tx.send(TaskResult::SeriesViewerWarning {
+            wctx.send(TaskResult::SeriesViewerWarning {
                 tab_id,
                 message: format!(
                     "A dose is not shown: its frame of reference is not registered to the \
-                     image.\nDose {sop_uid}, frame of reference {for_uid}"
+                     image.\nDose {}, frame of reference {for_uid}",
+                    dose.sop_uid
                 ),
             });
         }
         Err(DoseLoadError::Failed(e)) => {
-            let _ = tx.send(TaskResult::SeriesViewerError {
+            wctx.send(TaskResult::SeriesViewerError {
                 tab_id,
                 error: format!("RT Dose load failed: {e}"),
             });
         }
     }
-    ctx.request_repaint();
 }
 
 /// Why a dose could not be shown.
@@ -152,82 +131,59 @@ pub(super) fn place_dose(
 /// no referenced RTSTRUCT available).  Sends the standard
 /// `SeriesViewerSpacing` / `SeriesViewerIop` / `MprVolumeReady` results so
 /// the existing MPR pipeline handles it without special-casing.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn load_dose_as_primary(
     backend: Arc<dyn DicomBackend>,
-    study_uid: String,
-    series_uid: String,
-    sop_uid: String,
-    sop_class_uid: String,
+    dose: InstanceRef,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: &WorkerCtx,
 ) {
     match decode_dose(
         &backend,
-        &study_uid,
-        &series_uid,
-        &sop_uid,
-        &sop_class_uid,
+        &dose,
         &mut FirstImageGate::open(),
-        &DownloadReport {
-            tab_id,
-            tx: &tx,
-            ctx: &ctx,
-        },
+        &DownloadReport { tab_id, wctx },
     ) {
         Ok(DecodedObject {
             dose: decoded,
             comment: dose_comment,
             ..
         }) => {
-            send_dose_as_primary(&tx, tab_id, &decoded);
+            send_dose_as_primary(wctx, tab_id, &decoded);
             if !dose_comment.is_empty() {
-                let _ = tx.send(TaskResult::RtTabLabel {
+                wctx.send(TaskResult::RtTabLabel {
                     tab_id,
                     label: dose_comment,
                 });
             }
         }
         Err(e) => {
-            let _ = tx.send(TaskResult::SeriesViewerError {
+            wctx.send(TaskResult::SeriesViewerError {
                 tab_id,
                 error: format!("RT Dose load failed: {e}"),
             });
         }
     }
-    ctx.request_repaint();
 }
 
 /// Deliver a decoded dose grid as the primary MPR volume via the standard
 /// message sequence. Per the worker invariant, `SeriesViewerDone` must NOT be
 /// sent for in-memory volumes.
-fn send_dose_as_primary(tx: &mpsc::Sender<TaskResult>, tab_id: TabId, decoded: &DecodedDose) {
-    let _ = tx.send(TaskResult::SeriesViewerSpacing {
-        tab_id,
-        spacing_mm: decoded.volume.spacing,
-    });
-    let _ = tx.send(TaskResult::SeriesViewerIop {
+fn send_dose_as_primary(wctx: &WorkerCtx, tab_id: TabId, decoded: &DecodedDose) {
+    // No `SeriesViewerSpacing`: that is header input to a series build, and
+    // the dose arrives as a finished volume carrying its own geometry.
+    wctx.send(TaskResult::SeriesViewerIop {
         tab_id,
         iop: decoded.iop,
     });
     let wc = (decoded.max_gy / 2.0) as f64;
     let ww = decoded.max_gy.max(1.0) as f64;
-    let _ = tx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
+    wctx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
     // `ImageVolume` is deliberately not `Clone`; rebuild it from parts (the
     // voxel array clone is the unavoidable cost of handing over ownership).
     let v = decoded.volume.as_ref();
-    let _ = tx.send(TaskResult::MprVolumeReady {
+    wctx.send(TaskResult::MprVolumeReady {
         tab_id,
-        volume: ImageVolume {
-            data: v.data.clone(),
-            spacing: v.spacing,
-            origin: v.origin,
-            iop: v.iop,
-            modality: v.modality.clone(),
-            slice_source: v.slice_source.clone(),
-            mr: v.mr,
-        },
+        volume: v.with_data(v.data.clone()),
     });
 }
 
@@ -271,8 +227,7 @@ pub(super) fn load_dose_selection(
     placement: Option<Arc<DosePlacement>>,
     mut gate: FirstImageGate,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: &WorkerCtx,
 ) {
     let mut shown_indices: Vec<usize> = Vec::new();
     let mut grids: Vec<DecodedDose> = Vec::new();
@@ -286,13 +241,12 @@ pub(super) fn load_dose_selection(
             match fo_ref {
                 None => fo_ref = Some(&info.frame_of_reference_uid),
                 Some(f) if f != info.frame_of_reference_uid => {
-                    let _ = tx.send(TaskResult::SeriesViewerError {
+                    wctx.send(TaskResult::SeriesViewerError {
                         tab_id,
                         error:
                             "Selected doses use different frames of reference and cannot be summed."
                                 .to_owned(),
                     });
-                    ctx.request_repaint();
                     return;
                 }
                 _ => {}
@@ -303,16 +257,9 @@ pub(super) fn load_dose_selection(
         } else {
             match decode_dose(
                 &backend,
-                &info.study_uid,
-                &info.series_uid,
-                &info.sop_uid,
-                &info.sop_class_uid,
+                &InstanceRef::from(info),
                 &mut gate,
-                &DownloadReport {
-                    tab_id,
-                    tx: &tx,
-                    ctx: &ctx,
-                },
+                &DownloadReport { tab_id, wctx },
             )
             .map_err(DoseLoadError::Failed)
             .and_then(|d| place_dose(d.dose, &d.frame_of_reference_uid, placement.as_deref()))
@@ -336,11 +283,10 @@ pub(super) fn load_dose_selection(
     }
 
     if grids.is_empty() {
-        let _ = tx.send(TaskResult::SeriesViewerError {
+        wctx.send(TaskResult::SeriesViewerError {
             tab_id,
             error: "None of the selected RT Doses could be loaded.".to_owned(),
         });
-        ctx.request_repaint();
         return;
     }
 
@@ -349,11 +295,10 @@ pub(super) fn load_dose_selection(
         match combine_doses(&grids) {
             Ok(c) => c,
             Err(e) => {
-                let _ = tx.send(TaskResult::SeriesViewerError {
+                wctx.send(TaskResult::SeriesViewerError {
                     tab_id,
                     error: format!("RT Dose sum failed: {e}"),
                 });
-                ctx.request_repaint();
                 return;
             }
         }
@@ -370,7 +315,7 @@ pub(super) fn load_dose_selection(
     };
 
     let overlay = if as_primary {
-        send_dose_as_primary(&tx, tab_id, &combined);
+        send_dose_as_primary(wctx, tab_id, &combined);
         None
     } else {
         let overlay_label = if label.is_empty() {
@@ -381,14 +326,13 @@ pub(super) fn load_dose_selection(
         Some(Box::new(dose_overlay_layer(&combined, overlay_label)))
     };
 
-    let _ = tx.send(TaskResult::DoseSelectionReady {
+    wctx.send(TaskResult::DoseSelectionReady {
         tab_id,
         overlay,
         decoded: newly_decoded,
         shown_indices,
         label,
     });
-    ctx.request_repaint();
 }
 
 // ── Dose grid combination ─────────────────────────────────────────────────────
@@ -402,9 +346,7 @@ fn same_grid(a: &DecodedDose, b: &DecodedDose) -> bool {
     av.data.dim() == bv.data.dim()
         && (0..6).all(|i| (a.iop[i] - b.iop[i]).abs() < GRID_EPS)
         && (0..3).all(|i| (av.origin[i] - bv.origin[i]).abs() < GRID_EPS)
-        && (av.spacing.0 - bv.spacing.0).abs() < GRID_EPS
-        && (av.spacing.1 - bv.spacing.1).abs() < GRID_EPS
-        && (av.spacing.2 - bv.spacing.2).abs() < GRID_EPS
+        && av.geometry.approx_eq(&bv.geometry, GRID_EPS)
 }
 
 /// Voxel-wise sum of ≥ 2 dose grids. Identical grids are added directly;
@@ -420,15 +362,13 @@ fn combine_doses(grids: &[DecodedDose]) -> Result<DecodedDose, String> {
             data += &g.volume.data;
         }
         let max_gy = data.iter().copied().fold(0.0_f32, f32::max);
-        let volume = ImageVolume {
+        let volume = ImageVolume::with_geometry(
             data,
-            spacing: grids[0].volume.spacing,
-            origin: grids[0].volume.origin,
-            iop: Some(grids[0].iop),
-            modality: Some("RTDOSE".to_owned()),
-            slice_source: None,
-            mr: None,
-        };
+            grids[0].volume.geometry.clone(),
+            grids[0].volume.origin,
+            Some(grids[0].iop),
+            Some("RTDOSE".to_owned()),
+        );
         return Ok(DecodedDose {
             volume: Arc::new(volume),
             iop: grids[0].iop,
@@ -439,44 +379,19 @@ fn combine_doses(grids: &[DecodedDose]) -> Result<DecodedDose, String> {
     resample_and_sum(grids)
 }
 
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-/// Unit vector along `v`; `v` unchanged when it is (near) zero.
-fn normalize3(v: [f32; 3]) -> [f32; 3] {
-    let len = dot3(v, v).sqrt();
-    if len > 1e-6 { v.map(|c| c / len) } else { v }
-}
-
 /// Patient-space AABB of a grid's voxel centres.
 fn grid_bounds(g: &DecodedDose) -> ([f32; 3], [f32; 3]) {
     let v = &g.volume;
     let (nz, ny, nx) = v.data.dim();
-    let (dz, dy, dx) = v.spacing;
-    let col = [g.iop[0], g.iop[1], g.iop[2]];
-    let row = [g.iop[3], g.iop[4], g.iop[5]];
-    let nrm = cross3(col, row);
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     for &k in &[0.0, (nz.max(1) - 1) as f32] {
         for &r in &[0.0, (ny.max(1) - 1) as f32] {
             for &c in &[0.0, (nx.max(1) - 1) as f32] {
+                let p = v.geometry.voxel_to_patient(g.iop, v.origin, [c, r, k]);
                 for axis in 0..3 {
-                    let p = v.origin[axis]
-                        + col[axis] * c * dx
-                        + row[axis] * r * dy
-                        + nrm[axis] * k * dz;
-                    min[axis] = min[axis].min(p);
-                    max[axis] = max[axis].max(p);
+                    min[axis] = min[axis].min(p[axis]);
+                    max[axis] = max[axis].max(p[axis]);
                 }
             }
         }
@@ -486,9 +401,11 @@ fn grid_bounds(g: &DecodedDose) -> ([f32; 3], [f32; 3]) {
 
 /// Voxel size of `g` projected onto patient axis `axis`, taken from the grid
 /// direction whose dominant component is that axis (exact for axis-aligned
-/// grids, a reasonable proxy otherwise).
+/// grids, a reasonable proxy otherwise). A non-uniform slice axis contributes
+/// its finest step, so the union grid is at least as fine as every part of it.
 fn spacing_along_axis(g: &DecodedDose, axis: usize) -> Option<f32> {
-    let (dz, dy, dx) = g.volume.spacing;
+    let geom = &g.volume.geometry;
+    let (dz, dy, dx) = (geom.finest_step_mm(), geom.row_mm(), geom.col_mm());
     let col = [g.iop[0], g.iop[1], g.iop[2]];
     let row = [g.iop[3], g.iop[4], g.iop[5]];
     let nrm = cross3(col, row);
@@ -514,14 +431,11 @@ fn spacing_along_axis(g: &DecodedDose, axis: usize) -> Option<f32> {
 fn sample_dose(g: &DecodedDose, p: [f32; 3]) -> f32 {
     let v = &g.volume;
     let (nz, ny, nx) = v.data.dim();
-    let (dz, dy, dx) = v.spacing;
-    let col = [g.iop[0], g.iop[1], g.iop[2]];
-    let row = [g.iop[3], g.iop[4], g.iop[5]];
-    let nrm = cross3(col, row);
-    let off = [p[0] - v.origin[0], p[1] - v.origin[1], p[2] - v.origin[2]];
-    let c = dot3(off, col) / dx;
-    let r = dot3(off, row) / dy;
-    let k = dot3(off, nrm) / dz;
+    // Fractional slot `k` is linear in mm between neighbouring slots, so the
+    // trilinear blend below weights by true distance on a non-uniform axis too.
+    let Some([c, r, k]) = v.geometry.patient_to_voxel(g.iop, v.origin, p) else {
+        return 0.0;
+    };
     // Outside the voxel-centre hull (with half-voxel skirt) → no dose.
     if c < -0.5 || c > nx as f32 - 0.5 || r < -0.5 || r > ny as f32 - 0.5 {
         return 0.0;
@@ -618,15 +532,13 @@ fn resample_and_sum(grids: &[DecodedDose]) -> Result<DecodedDose, String> {
         }
     }
 
-    let volume = ImageVolume {
+    let volume = ImageVolume::uniform(
         data,
-        spacing: (spacing[2], spacing[1], spacing[0]),
-        origin: min,
-        iop: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-        modality: Some("RTDOSE".to_owned()),
-        slice_source: None,
-        mr: None,
-    };
+        (spacing[2], spacing[1], spacing[0]),
+        min,
+        Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        Some("RTDOSE".to_owned()),
+    );
     Ok(DecodedDose {
         volume: Arc::new(volume),
         iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
@@ -645,7 +557,13 @@ pub(super) fn resample_rigid(g: &DecodedDose, m: &Mat4) -> Result<DecodedDose, S
     let inv = invert_4x4(m).ok_or("singular registration matrix")?;
     let v = &g.volume;
     let (nz, ny, nx) = v.data.dim();
-    let (dz, dy, dx) = v.spacing;
+    // Resolution of the target grid only: a non-uniform axis gives its finest
+    // step. Positions go through the geometry.
+    let (dz, dy, dx) = (
+        v.geometry.finest_step_mm(),
+        v.geometry.row_mm(),
+        v.geometry.col_mm(),
+    );
     let col = [g.iop[0], g.iop[1], g.iop[2]];
     let row = [g.iop[3], g.iop[4], g.iop[5]];
     let nrm = normalize3(cross3(col, row));
@@ -655,9 +573,7 @@ pub(super) fn resample_rigid(g: &DecodedDose, m: &Mat4) -> Result<DecodedDose, S
     for &k in &[0.0, (nz.max(1) - 1) as f32] {
         for &r in &[0.0, (ny.max(1) - 1) as f32] {
             for &c in &[0.0, (nx.max(1) - 1) as f32] {
-                let p: [f32; 3] = std::array::from_fn(|a| {
-                    v.origin[a] + col[a] * c * dx + row[a] * r * dy + nrm[a] * k * dz
-                });
+                let p = v.geometry.voxel_to_patient(g.iop, v.origin, [c, r, k]);
                 let q = transform_point(m, p);
                 for a in 0..3 {
                     min[a] = min[a].min(q[a]);
@@ -718,15 +634,13 @@ pub(super) fn resample_rigid(g: &DecodedDose, m: &Mat4) -> Result<DecodedDose, S
     }
     let identity_iop = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     Ok(DecodedDose {
-        volume: Arc::new(ImageVolume {
+        volume: Arc::new(ImageVolume::uniform(
             data,
-            spacing: (spacing[2], spacing[1], spacing[0]),
-            origin: min,
-            iop: Some(identity_iop),
-            modality: Some("RTDOSE".to_owned()),
-            slice_source: None,
-            mr: None,
-        }),
+            (spacing[2], spacing[1], spacing[0]),
+            min,
+            Some(identity_iop),
+            Some("RTDOSE".to_owned()),
+        )),
         iop: identity_iop,
         max_gy,
     })
@@ -792,23 +706,16 @@ pub(super) struct DecodedObject {
 /// (see [`FirstImageGate`]).
 fn decode_dose(
     backend: &Arc<dyn DicomBackend>,
-    study_uid: &str,
-    series_uid: &str,
-    sop_uid: &str,
-    sop_class_uid: &str,
+    instance: &InstanceRef,
     gate: &mut FirstImageGate,
     report: &DownloadReport,
 ) -> Result<DecodedObject, String> {
+    let (sop_uid, sop_class_uid) = (&instance.sop_uid, &instance.sop_class_uid);
     let t_start = std::time::Instant::now();
     // Shown on the tab while it arrives: a dose can take minutes after the
     // last image over a slow link.
-    let obj = retrieve_reporting(
-        &**backend,
-        &RetrieveRef::new(study_uid, series_uid, sop_uid, sop_class_uid),
-        "RT Dose",
-        report,
-    )
-    .map_err(|e| format!("Could not retrieve RT Dose: {e}"))?;
+    let obj = retrieve_reporting(&**backend, instance, "RT Dose", report)
+        .map_err(|e| format!("Could not retrieve RT Dose: {e}"))?;
     let retrieve_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
     let held = gate.wait();
@@ -831,7 +738,7 @@ fn decode_dose(
         t_pixels.elapsed().as_secs_f64() * 1000.0
     );
     let frame_of_reference_uid = obj
-        .element_opt(TAG_FRAME_OF_REFERENCE_UID)
+        .element_opt(tags::FRAME_OF_REFERENCE_UID)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok())
@@ -842,339 +749,6 @@ fn decode_dose(
         comment,
         frame_of_reference_uid,
     })
-}
-
-/// Decode a retrieved RT Dose object into a `DecodedDose` grid. Returns
-/// `(decoded, dose_comment)`.
-pub(super) fn decode_dose_object(
-    obj: &dicom_object::DefaultDicomObject,
-) -> Result<(DecodedDose, String), String> {
-    // ── Geometry tags ─────────────────────────────────────────────────────────
-    let rows = obj
-        .element_opt(TAG_ROWS)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_int::<u32>().ok())
-        .ok_or("Missing Rows tag")? as usize;
-    let cols = obj
-        .element_opt(TAG_COLS)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_int::<u32>().ok())
-        .ok_or("Missing Columns tag")? as usize;
-    let nframes = obj
-        .element_opt(TAG_NUMBER_OF_FRAMES)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_int::<u32>().ok())
-        .unwrap_or(1) as usize;
-    let bits = obj
-        .element_opt(TAG_BITS_ALLOCATED)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_int::<u16>().ok())
-        .unwrap_or(32);
-
-    let iop: [f32; 6] = obj
-        .element_opt(TAG_IMAGE_ORIENTATION)
-        .ok()
-        .flatten()
-        .and_then(|e| e.strings().ok())
-        .and_then(|v| {
-            Some([
-                v.first()?.trim().parse().ok()?,
-                v.get(1)?.trim().parse().ok()?,
-                v.get(2)?.trim().parse().ok()?,
-                v.get(3)?.trim().parse().ok()?,
-                v.get(4)?.trim().parse().ok()?,
-                v.get(5)?.trim().parse().ok()?,
-            ])
-        })
-        .unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-
-    let origin: [f32; 3] = obj
-        .element_opt(TAG_IMAGE_POSITION)
-        .ok()
-        .flatten()
-        .and_then(|e| e.strings().ok())
-        .and_then(|v| {
-            let x = v.first()?.trim().parse().ok()?;
-            let y = v.get(1)?.trim().parse().ok()?;
-            let z = v.get(2)?.trim().parse().ok()?;
-            Some([x, y, z])
-        })
-        .unwrap_or([0.0, 0.0, 0.0]);
-
-    let (row_sp, col_sp) = obj
-        .element_opt(TAG_PIXEL_SPACING)
-        .ok()
-        .flatten()
-        .and_then(|e| e.strings().ok())
-        .and_then(|v| {
-            let r = v.first()?.trim().parse::<f32>().ok()?;
-            let c = v.get(1)?.trim().parse::<f32>().ok()?;
-            Some((r, c))
-        })
-        .unwrap_or((1.0, 1.0));
-
-    // GridFrameOffsetVector: per-frame offsets along the dose-grid normal (mm).
-    let offsets: Vec<f32> = obj
-        .element_opt(TAG_GRID_FRAME_OFFSET_VEC)
-        .ok()
-        .flatten()
-        .and_then(|e| e.strings().ok())
-        .map(|v| {
-            v.iter()
-                .filter_map(|s| s.trim().parse::<f32>().ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    let lattice = frame_lattice(&offsets, nframes);
-    let spacing = (lattice.step, row_sp, col_sp);
-
-    // The volume starts at the lowest plane along the normal, which is frame
-    // 0's IPP only when the offsets ascend.
-    let normal = normalize3(cross3([iop[0], iop[1], iop[2]], [iop[3], iop[4], iop[5]]));
-    let origin: [f32; 3] = std::array::from_fn(|i| origin[i] + lattice.first * normal[i]);
-
-    // DoseGridScaling: stored integer → Gy.
-    let scaling = obj
-        .element_opt(TAG_DOSE_GRID_SCALING)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_float64().ok())
-        .unwrap_or(1.0) as f32;
-
-    let dose_comment = obj
-        .element_opt(TAG_DOSE_COMMENT)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_str().ok())
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default();
-
-    // ── Pixel data ────────────────────────────────────────────────────────────
-    // Borrowed when the value is held as bytes, as it normally is; this used to
-    // copy the whole pixel payload (~100 MB for a plan dose) unconditionally.
-    let signed = obj
-        .element_opt(TAG_PIXEL_REPRESENTATION)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_int::<u16>().ok())
-        == Some(1);
-    let pixel_data = obj
-        .element_opt(TAG_PIXEL_DATA)
-        .ok()
-        .flatten()
-        .ok_or("Missing PixelData tag")?;
-    // Native (uncompressed) pixel data is read in place: dicom-rs already holds
-    // it in native byte order, whatever the transfer syntax. Only encapsulated
-    // (compressed) data goes through the decoder.
-    let (data, max_dose) = if pixel_data.value().fragments().is_some() {
-        use dicom_pixeldata::PixelDecoder as _;
-        let decoded = obj
-            .decode_pixel_data()
-            .map_err(|e| format!("Could not decode pixel data: {e}"))?;
-        dose_grid_from_pixels(decoded.data(), [nframes, rows, cols], bits, signed, scaling)?
-    } else {
-        let px_bytes = pixel_data
-            .to_bytes()
-            .map_err(|e| format!("Could not read pixel data: {e}"))?;
-        dose_grid_from_pixels(&px_bytes, [nframes, rows, cols], bits, signed, scaling)?
-    };
-    let data = lattice.resample(data);
-
-    let volume = ImageVolume {
-        data,
-        spacing,
-        origin,
-        iop: Some(iop),
-        // RTDose volumes self-identify so the 3D pane uses the Otsu strategy
-        // (HU thresholds make no sense for dose values).
-        modality: Some("RTDOSE".to_owned()),
-        slice_source: None,
-        mr: None,
-    };
-    Ok((
-        DecodedDose {
-            volume: Arc::new(volume),
-            iop,
-            max_gy: max_dose,
-        },
-        dose_comment,
-    ))
-}
-
-/// Where the frames of an RT Dose lie along the grid normal, and how to turn
-/// them into the evenly spaced, ascending stack an `ImageVolume` needs.
-///
-/// GridFrameOffsetVector (3004,000C) may descend (frame 0 is then the
-/// *highest* plane) and need not be evenly spaced. Stacking the frames in
-/// stored order `|offset1 - offset0|` apart mirrors a descending grid about
-/// frame 0, and puts every frame after an uneven step at the wrong height.
-#[derive(Debug, PartialEq)]
-struct FrameLattice {
-    /// Position of output slice 0 relative to frame 0 along the normal (mm).
-    first: f32,
-    /// Output slice spacing (mm), always positive.
-    step: f32,
-    /// Per output slice: the two source frames bracketing it and the weight of
-    /// the second. `None` when the output is the stored stack unchanged.
-    slices: Option<Vec<(usize, usize, f32)>>,
-}
-
-/// Relative tolerance on the frame steps for a grid to count as even.
-const FRAME_STEP_TOL: f32 = 1e-3;
-/// Cap on the resampled slice count, as a multiple of the frame count, so a
-/// single tiny step cannot blow the grid up.
-const MAX_RESAMPLE_FACTOR: usize = 4;
-
-/// Work out the frame lattice from GridFrameOffsetVector. Offsets are taken
-/// relative to the first entry, which covers both the relative form (starting
-/// at 0) and the absolute one (starting at the IPP's position).
-fn frame_lattice(offsets: &[f32], nframes: usize) -> FrameLattice {
-    let unchanged = |step: f32| FrameLattice {
-        first: 0.0,
-        step,
-        slices: None,
-    };
-    if nframes < 2 {
-        return unchanged(1.0);
-    }
-    if offsets.len() != nframes || offsets.iter().any(|o| !o.is_finite()) {
-        warn!(
-            "[dose_worker] GridFrameOffsetVector has {} usable values for {nframes} frames; \
-             assuming evenly spaced ascending frames",
-            offsets.len()
-        );
-        let step = match offsets {
-            [a, b, ..] if (b - a).abs() > 1e-4 => (b - a).abs(),
-            _ => 1.0,
-        };
-        return unchanged(step);
-    }
-
-    let rel: Vec<f32> = offsets.iter().map(|o| o - offsets[0]).collect();
-    let mut order: Vec<usize> = (0..nframes).collect();
-    order.sort_by(|&a, &b| rel[a].total_cmp(&rel[b]));
-    let pos: Vec<f32> = order.iter().map(|&i| rel[i]).collect();
-    let (lo, hi) = (pos[0], pos[nframes - 1]);
-    let (min_step, max_step) = pos
-        .windows(2)
-        .map(|w| w[1] - w[0])
-        .fold((f32::INFINITY, 0.0_f32), |(a, b), d| (a.min(d), b.max(d)));
-    if min_step <= 1e-4 {
-        warn!("[dose_worker] GridFrameOffsetVector repeats a plane; stacking frames as stored");
-        return unchanged(((hi - lo) / (nframes - 1) as f32).max(1.0));
-    }
-
-    let mean_step = (hi - lo) / (nframes - 1) as f32;
-    if max_step - min_step <= FRAME_STEP_TOL * mean_step {
-        if order.iter().enumerate().all(|(s, &i)| s == i) {
-            return unchanged(mean_step);
-        }
-        return FrameLattice {
-            first: lo,
-            step: mean_step,
-            slices: Some(order.iter().map(|&i| (i, i, 0.0)).collect()),
-        };
-    }
-
-    // Uneven: resample onto the finest step, linearly between the two frames
-    // bracketing each output plane.
-    let n_out = (((hi - lo) / min_step).round() as usize + 1).min(MAX_RESAMPLE_FACTOR * nframes);
-    let step = (hi - lo) / (n_out - 1) as f32;
-    warn!(
-        "[dose_worker] GridFrameOffsetVector is unevenly spaced (steps {min_step:.3} to \
-         {max_step:.3} mm); resampling {nframes} frames onto {n_out} planes {step:.3} mm apart"
-    );
-    let mut k = 0;
-    let slices = (0..n_out)
-        .map(|s| {
-            let z = lo + s as f32 * step;
-            while k + 2 < nframes && pos[k + 1] < z {
-                k += 1;
-            }
-            let t = ((z - pos[k]) / (pos[k + 1] - pos[k])).clamp(0.0, 1.0);
-            (order[k], order[k + 1], t)
-        })
-        .collect();
-    FrameLattice {
-        first: lo,
-        step,
-        slices: Some(slices),
-    }
-}
-
-impl FrameLattice {
-    /// Rearrange the stored `[frames, rows, columns]` grid onto this lattice.
-    fn resample(&self, data: Array3<f32>) -> Array3<f32> {
-        let Some(slices) = &self.slices else {
-            return data;
-        };
-        let (_, rows, cols) = data.dim();
-        let mut out = Array3::<f32>::zeros([slices.len(), rows, cols]);
-        for (s, &(a, b, t)) in slices.iter().enumerate() {
-            Zip::from(out.index_axis_mut(Axis(0), s))
-                .and(data.index_axis(Axis(0), a))
-                .and(data.index_axis(Axis(0), b))
-                .for_each(|o, &va, &vb| *o = va + (vb - va) * t);
-        }
-        out
-    }
-}
-
-/// Convert RT Dose pixel data into a `[frames, rows, columns]` grid in Gy, and
-/// the grid's maximum (never below 0).
-///
-/// Samples are read in native byte order (how dicom-rs holds native pixel
-/// data and how its decoder returns encapsulated data), as two's complement
-/// when `signed` (PixelRepresentation 1, allowed for DoseType ERROR), and
-/// scaled by DoseGridScaling (3004,000E). The grid is laid out in exactly the
-/// order the samples are stored, so it is built in one pass over the byte
-/// chunks rather than by indexing each voxel: a plan dose has tens of
-/// millions of them.
-fn dose_grid_from_pixels(
-    px_bytes: &[u8],
-    [nframes, rows, cols]: [usize; 3],
-    bits: u16,
-    signed: bool,
-    scaling: f32,
-) -> Result<(Array3<f32>, f32), String> {
-    let need = nframes * rows * cols * (bits as usize / 8);
-    if px_bytes.len() < need {
-        return Err(format!(
-            "Pixel data too short: got {} bytes, need {need} ({nframes}×{rows}×{cols}×{}B)",
-            px_bytes.len(),
-            bits / 8,
-        ));
-    }
-    let bytes = &px_bytes[..need];
-    let values: Vec<f32> = match (bits, signed) {
-        (32, false) => bytes
-            .chunks_exact(4)
-            .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as f32 * scaling)
-            .collect(),
-        (32, true) => bytes
-            .chunks_exact(4)
-            .map(|b| i32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as f32 * scaling)
-            .collect(),
-        (16, false) => bytes
-            .chunks_exact(2)
-            .map(|b| u16::from_ne_bytes([b[0], b[1]]) as f32 * scaling)
-            .collect(),
-        (16, true) => bytes
-            .chunks_exact(2)
-            .map(|b| i16::from_ne_bytes([b[0], b[1]]) as f32 * scaling)
-            .collect(),
-        _ => return Err(format!("Unsupported BitsAllocated for RT Dose: {bits}")),
-    };
-    let max = values
-        .iter()
-        .fold(0.0f32, |max, &v| if v > max { v } else { max });
-    let grid = Array3::from_shape_vec([nframes, rows, cols], values)
-        .map_err(|e| format!("RT Dose grid shape: {e}"))?;
-    Ok((grid, max))
 }
 
 #[cfg(test)]
@@ -1302,18 +876,24 @@ mod tests {
         );
     }
 
-    /// Uneven frames are resampled onto the finest step, linearly between
-    /// the frames bracketing each plane.
+    /// Uneven frames keep their own offsets: no plane is interpolated.
     #[test]
-    fn uneven_offsets_are_resampled() {
+    fn uneven_offsets_keep_their_positions() {
         let l = frame_lattice(&[0.0, 1.0, 3.0], 3);
         assert_eq!(l.first, 0.0);
-        assert!((l.step - 1.0).abs() < 1e-6);
-        let data = Array3::from_shape_vec([3, 1, 1], vec![0.0, 1.0, 5.0]).unwrap();
-        let out = l.resample(data);
+        assert_eq!(l.slices, None);
+        assert_eq!(l.positions, Some(vec![0.0, 1.0, 3.0]));
+        let g = l.geometry(3, 2.0, 2.0);
+        assert_eq!(g.uniform_step_mm(), None);
+        assert_eq!(g.slot_to_mm(2.0), 3.0);
+        // Descending and uneven: reversed, positions from the lowest plane.
+        let l = frame_lattice(&[0.0, -2.0, -3.0], 3);
+        assert!((l.first - -3.0).abs() < 1e-6);
+        assert_eq!(l.positions, Some(vec![0.0, 1.0, 3.0]));
+        let data = Array3::from_shape_vec([3, 1, 1], vec![10.0, 20.0, 30.0]).unwrap();
         assert_eq!(
-            out.iter().copied().collect::<Vec<_>>(),
-            vec![0.0, 1.0, 3.0, 5.0]
+            l.resample(data).iter().copied().collect::<Vec<_>>(),
+            vec![30.0, 20.0, 10.0]
         );
     }
 
@@ -1346,15 +926,13 @@ mod tests {
     ) -> DecodedDose {
         let data = Array3::<f32>::from_elem(dims, fill);
         DecodedDose {
-            volume: Arc::new(ImageVolume {
+            volume: Arc::new(ImageVolume::uniform(
                 data,
                 spacing,
                 origin,
-                iop: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-                modality: Some("RTDOSE".to_owned()),
-                slice_source: None,
-                mr: None,
-            }),
+                Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+                Some("RTDOSE".to_owned()),
+            )),
             iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             max_gy: fill,
         }
@@ -1419,11 +997,7 @@ mod tests {
             .max_by(|a, b| a.1.total_cmp(b.1))
             .map(|(i, _)| i)
             .unwrap();
-        let at = [
-            v.origin[0] + x as f32 * v.spacing.2,
-            v.origin[1] + y as f32 * v.spacing.1,
-            v.origin[2] + z as f32 * v.spacing.0,
-        ];
+        let at = v.voxel_to_patient([x as f32, y as f32, z as f32]);
         assert_eq!(at, [3.0 + 10.0, 1.0 - 4.0, 2.0 + 2.0]);
         assert!((moved.max_gy - 7.0).abs() < 1e-5);
         // The identity hands the grid back untouched.
@@ -1461,6 +1035,6 @@ mod tests {
         let sum = combine_doses(&[a, b]).expect("sum");
         // x spans 0..10.5 at 0.5 mm → 22 columns.
         assert_eq!(sum.volume.data.dim().2, 22);
-        assert!((sum.volume.spacing.2 - 0.5).abs() < 1e-5);
+        assert!((sum.volume.geometry.col_mm() - 0.5).abs() < 1e-5);
     }
 }

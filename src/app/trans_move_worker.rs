@@ -17,13 +17,13 @@ use std::time::Duration;
 use dicom_object::{DefaultDicomObject, open_file as dicom_open_file};
 
 use crate::backend::trans_move::{
-    InstanceRef, SeriesInstances, Shard, ShardInstance, StudySeries, TransMoveInstance,
+    SeriesInstances, Shard, ShardInstance, ShardSource, StudySeries, TransMoveInstance,
     TransMoveSeries, TransMoveSource, TransMoveSpec, TransMoveStudy, TransMoveTransport,
     TransMoveUpdate, chunk_into_shards, phase_label,
 };
 use crate::backend::{
-    BackendError, CMovePushScope, DicomBackend, Instance, SendRsResult, SendRsScope, SendRsStatus,
-    Series, StoreItem, StoreOutcome, StoreShardError, is_retryable_transfer_error,
+    BackendError, CMovePushScope, DicomBackend, Instance, InstanceRef, SendRsResult, SendRsScope,
+    SendRsStatus, Series, StoreItem, StoreOutcome, StoreShardError, is_retryable_transfer_error,
     new_transaction_uid,
 };
 
@@ -122,10 +122,7 @@ struct InstResult {
 /// association-level failures (source PACS momentarily out of slots).
 fn retrieve_with_retry(
     source: &dyn DicomBackend,
-    study_uid: &str,
-    series_uid: &str,
-    sop_uid: &str,
-    sop_class_uid: &str,
+    instance: &InstanceRef,
     cancel: &AtomicBool,
 ) -> Result<DefaultDicomObject, String> {
     let mut last_err = String::new();
@@ -139,7 +136,7 @@ fn retrieve_with_retry(
             }
             std::thread::sleep(Duration::from_millis(wait_ms));
         }
-        match source.get_instance_object(study_uid, series_uid, sop_uid, sop_class_uid) {
+        match source.get_object(instance) {
             Ok(obj) => return Ok(obj),
             Err(e) => {
                 last_err = e.to_string();
@@ -162,24 +159,12 @@ fn fetch_shard_item(
         Err("cancelled".to_owned())
     } else {
         match &si.instance_ref {
-            InstanceRef::Path(path) => {
+            ShardSource::Path(path) => {
                 dicom_open_file(path).map_err(|e| format!("open {}: {e}", path.display()))
             }
-            InstanceRef::Remote {
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-            } => {
+            ShardSource::Remote(instance) => {
                 let source = source.expect("remote shard instance without a source backend");
-                retrieve_with_retry(
-                    &**source,
-                    study_uid,
-                    series_uid,
-                    sop_uid,
-                    sop_class_uid,
-                    cancel,
-                )
+                retrieve_with_retry(&**source, instance, cancel)
             }
         }
     };
@@ -363,13 +348,13 @@ fn build_shards(
                                 .as_ref()
                                 .and_then(|paths| paths.get(&i.sop_uid))
                             {
-                                Some(path) => InstanceRef::Path(path.clone()),
-                                None => InstanceRef::Remote {
-                                    study_uid: study.study_uid.clone(),
-                                    series_uid: series.series_uid.clone(),
-                                    sop_uid: i.sop_uid,
-                                    sop_class_uid: i.sop_class_uid.clone(),
-                                },
+                                Some(path) => ShardSource::Path(path.clone()),
+                                None => ShardSource::Remote(InstanceRef::new(
+                                    &study.study_uid,
+                                    &series.series_uid,
+                                    i.sop_uid,
+                                    &i.sop_class_uid,
+                                )),
                             };
                             (
                                 i.sop_class_uid,
@@ -404,7 +389,7 @@ fn build_shards(
                             let item = (
                                 sop_class_uid,
                                 ShardInstance {
-                                    instance_ref: InstanceRef::Path(inst.path.clone()),
+                                    instance_ref: ShardSource::Path(inst.path.clone()),
                                     instance_number: inst.instance_number.clone(),
                                 },
                             );

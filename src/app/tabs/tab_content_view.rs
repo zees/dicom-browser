@@ -272,7 +272,7 @@ pub(super) fn show_active_tab_content(
                     });
                 }
             }
-            TabContent::ExtractData { viewer } => {
+            TabContent::ExtractData { viewer, .. } => {
                 if let Some(request) = viewer.show_inline(ui) {
                     actions.push(TabAction::StartExtraction {
                         tab_idx: active,
@@ -306,6 +306,14 @@ pub(super) fn show_active_tab_content(
             TabContent::Trace { viewer, .. } => {
                 if let Some(action) = viewer.show(ui) {
                     actions.push(TabAction::Trace {
+                        tab_idx: active,
+                        action,
+                    });
+                }
+            }
+            TabContent::MetaImageList { viewer } => {
+                if let Some(action) = viewer.show(ui) {
+                    actions.push(TabAction::MetaImageList {
                         tab_idx: active,
                         action,
                     });

@@ -7,7 +7,7 @@
 //! sorts and filters them, so an index into `rows` is not a stable identity;
 //! every side-map (texture cache, in-flight set, cache writes) keys on the UID.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::model::overview_view::{OverviewViewMode, OverviewViewOptions, sort_key};
@@ -188,6 +188,10 @@ pub struct SeriesOverviewState {
     /// A study without an entry follows the density's default, so a re-scale
     /// never overrides an explicit choice.
     pub timeline_expanded: HashMap<String, bool>,
+    /// Studies whose 🔗 chip has unfolded their registration groups inline in
+    /// the timeline, by study UID. Independent of `timeline_expanded`: the
+    /// series list and the registrations unfold separately.
+    pub timeline_reg_expanded: HashSet<String>,
     /// Series UIDs the registration view outlines — set when the timeline's 🔗
     /// chip jumps there, cleared as soon as another layout is shown. Display
     /// only, keyed by UID.
@@ -212,6 +216,7 @@ impl SeriesOverviewState {
             prefer_registrations: false,
             timeline_density: Density::default(),
             timeline_expanded: HashMap::new(),
+            timeline_reg_expanded: HashSet::new(),
             registration_highlight: Vec::new(),
             scroll_to_registration_highlight: false,
         }

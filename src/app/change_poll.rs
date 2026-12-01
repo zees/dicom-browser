@@ -266,7 +266,6 @@ impl DicomBrowserApp {
 /// It repaints after every report because the UI is otherwise idle — `pump` only
 /// runs on a frame, and without a repaint request a marker could sit unshown
 /// until the user moved the mouse.
-#[allow(clippy::too_many_arguments)]
 fn spawn_poller(
     address: String,
     feed: Arc<dyn ChangeFeed>,

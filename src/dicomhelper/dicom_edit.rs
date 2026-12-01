@@ -11,11 +11,10 @@ use dicom_core::header::Header;
 use dicom_core::value::{DataSetSequence, PrimitiveValue, Value};
 use dicom_core::{DataElement, Length, Tag, VR};
 use dicom_dictionary_std::StandardDataDictionary;
+use dicom_dictionary_std::tags;
 use dicom_encoding::text::{SpecificCharacterSet, TextCodec};
 use dicom_object::InMemDicomObject;
 use dicom_object::mem::InMemElement;
-
-const TAG_SPECIFIC_CHARACTER_SET: Tag = Tag(0x0008, 0x0005);
 
 // ---------------------------------------------------------------------------
 // Addressing
@@ -545,7 +544,7 @@ pub fn parse_value(vr: VR, text: &str, base: NumberBase) -> Result<PrimitiveValu
 
 /// The data set's Specific Character Set, if it declares one.
 pub fn declared_charset(obj: &InMemDicomObject) -> Option<String> {
-    obj.get(TAG_SPECIFIC_CHARACTER_SET)
+    obj.get(tags::SPECIFIC_CHARACTER_SET)
         .and_then(|e| e.value().to_str().ok().map(|s| s.into_owned()))
 }
 
@@ -704,10 +703,10 @@ mod tests {
     use super::*;
     use dicom_object::FileMetaTableBuilder;
 
-    const SEQ: Tag = Tag(0x3006, 0x0020); // StructureSetROISequence
-    const NESTED: Tag = Tag(0x3006, 0x0040); // ContourSequence
-    const ROI_NAME: Tag = Tag(0x3006, 0x0026);
-    const ROI_NUMBER: Tag = Tag(0x3006, 0x0022);
+    const SEQ: Tag = tags::STRUCTURE_SET_ROI_SEQUENCE; // StructureSetROISequence
+    const NESTED: Tag = tags::CONTOUR_SEQUENCE; // ContourSequence
+    const ROI_NAME: Tag = tags::ROI_NAME;
+    const ROI_NUMBER: Tag = tags::ROI_NUMBER;
 
     fn item(name: &str, nested: usize) -> InMemDicomObject {
         let mut it = InMemDicomObject::new_empty();
@@ -723,7 +722,7 @@ mod tests {
 
     fn object() -> InMemDicomObject {
         let mut obj = InMemDicomObject::new_empty();
-        obj.put(DataElement::new(Tag(0x0010, 0x0010), VR::PN, "Doe^John"));
+        obj.put(DataElement::new(tags::PATIENT_NAME, VR::PN, "Doe^John"));
         obj.put(sequence_element(SEQ, vec![item("A", 2), item("B", 0)]));
         obj
     }
@@ -771,7 +770,7 @@ mod tests {
     #[test]
     fn put_new_element_inside_an_item_undoes_by_removal() {
         let mut obj = object();
-        let tag = Tag(0x3006, 0x0028); // ROIDescription
+        let tag = tags::ROI_DESCRIPTION; // ROIDescription
         let undo = apply(
             &mut obj,
             EditOp::Put {
@@ -969,7 +968,7 @@ mod tests {
         );
         assert_eq!(
             parse_value(VR::AT, "(0010,0010)\\00100020", NumberBase::Dec).unwrap(),
-            PrimitiveValue::Tags([Tag(0x0010, 0x0010), Tag(0x0010, 0x0020)].as_slice().into())
+            PrimitiveValue::Tags([tags::PATIENT_NAME, tags::PATIENT_ID].as_slice().into())
         );
         assert_eq!(
             parse_value(VR::LO, "", NumberBase::Dec).unwrap(),
@@ -1030,16 +1029,16 @@ mod tests {
             AttrPath::item(&[], SEQ, 2)
         );
         // a path in another sequence is untouched
-        let other = AttrPath::element(&[(Tag(0x0008, 0x1140), 2)], ROI_NAME);
+        let other = AttrPath::element(&[(tags::REFERENCED_IMAGE_SEQUENCE, 2)], ROI_NAME);
         assert_eq!(other.shifted(&seq, 0, 1).unwrap(), other);
     }
 
     #[test]
     fn tags_parse_from_hex_and_keywords() {
-        assert_eq!(parse_tag("(0010,0010)").unwrap(), Tag(0x0010, 0x0010));
-        assert_eq!(parse_tag("00100020").unwrap(), Tag(0x0010, 0x0020));
-        assert_eq!(parse_tag("PatientWeight").unwrap(), Tag(0x0010, 0x1030));
+        assert_eq!(parse_tag("(0010,0010)").unwrap(), tags::PATIENT_NAME);
+        assert_eq!(parse_tag("00100020").unwrap(), tags::PATIENT_ID);
+        assert_eq!(parse_tag("PatientWeight").unwrap(), tags::PATIENT_WEIGHT);
         assert!(parse_tag("NoSuchKeyword").is_err());
-        assert_eq!(dictionary_vr(Tag(0x0010, 0x1030)), Some(VR::DS));
+        assert_eq!(dictionary_vr(tags::PATIENT_WEIGHT), Some(VR::DS));
     }
 }

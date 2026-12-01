@@ -312,7 +312,9 @@ use super::structure_mesh::StructureMesh;
 
 pub(super) struct StructureMaskCache {
     pub(super) dims: (usize, usize, usize), // (nz, ny, nx)
-    pub(super) spacing: (f32, f32, f32),    // (dz, dy, dx)
+    /// `(finest dz, dy, dx)` the meshes were built at — a resolution, never a
+    /// position (`VolumeGeometry::resolution_hint_mm`).
+    pub(super) resolution_mm: (f32, f32, f32),
     pub(super) per_structure: Vec<Option<Arc<StructureMesh>>>,
 }
 
@@ -555,10 +557,27 @@ pub struct LoadedInstanceRef {
     /// Short display label, e.g. "RTSTRUCT", "RTPLAN", "RTDOSE".
     pub label: String,
     pub modality: String,
-    pub study_uid: String,
-    pub series_uid: String,
-    pub sop_uid: String,
-    pub sop_class_uid: String,
+    /// Where the instance lives.
+    pub instance: crate::backend::InstanceRef,
+}
+
+impl LoadedInstanceRef {
+    pub fn new(
+        label: impl Into<String>,
+        modality: impl Into<String>,
+        instance: crate::backend::InstanceRef,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            modality: modality.into(),
+            instance,
+        }
+    }
+
+    /// An instance whose label is its modality ("RTSTRUCT", "RTPLAN", …).
+    pub fn of_modality(modality: &str, instance: crate::backend::InstanceRef) -> Self {
+        Self::new(modality, modality, instance)
+    }
 }
 
 /// Per-volume metadata staged during the streaming-build phase.

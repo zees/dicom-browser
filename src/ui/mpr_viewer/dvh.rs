@@ -34,6 +34,43 @@ use super::geometry::{cross3, dot3, normalize3};
 use super::slice_extraction::dose_sample;
 use super::structure_mesh::{StructureMesh, point_in_mesh};
 
+/// The DVH pane's per-structure caches and display toggles.
+///
+/// Both caches are keyed by structure index — `cache[i]` belongs to
+/// `MprViewer::structures[i]` — but are grown lazily, to the structure count,
+/// only once the DVH pane is shown. They are cleared whenever the structures
+/// are replaced or the dose changes (`MprViewer::invalidate_dvh_cache`), so a
+/// stale index never outlives the list it was computed for.
+pub(super) struct DvhState {
+    /// Cumulative DVH per structure.
+    pub(super) cache: Vec<Option<Dvh>>,
+    /// Conformity metrics per structure, filled lazily for the DVH-selected
+    /// prescription targets. Outer `None`: not computed yet; inner `None`:
+    /// computed, but the target misses the dose grid. Keyed and cleared like
+    /// `cache`.
+    pub(super) conformity: Vec<Option<Option<super::conformity::Conformity>>>,
+    /// Set when the caches should be discarded (structures or dose changed).
+    pub(super) dirty: bool,
+    /// When `true`, the DVH tooltip sorts entries alphabetically by name.
+    /// When `false` (default), sorts by volume fraction at cursor (largest first).
+    pub(super) sort_alphabetical: bool,
+    /// When `true`, the DVH plot labels its dose axis in absolute Gy.
+    /// When `false` (default), as a percentage of the maximum dose.
+    pub(super) dose_axis_gy: bool,
+}
+
+impl Default for DvhState {
+    fn default() -> Self {
+        Self {
+            cache: Vec::new(),
+            conformity: Vec::new(),
+            dirty: true,
+            sort_alphabetical: false,
+            dose_axis_gy: false,
+        }
+    }
+}
+
 /// One cumulative DVH curve.
 pub(super) struct Dvh {
     /// `(dose_gy, volume_fraction)` pairs. Sorted by ascending dose.
@@ -112,7 +149,9 @@ impl DoseFrame {
         dose_iop: [f32; 6],
         mesh_frame_origin: [f32; 3],
     ) -> Option<Self> {
-        let (dz, dy, dx) = dose.spacing;
+        // A uniform lattice only: callers resample a non-uniform dose grid
+        // first (`ImageVolume::uniform_resampled`).
+        let (dz, dy, dx) = dose.geometry.uniform_spacing()?;
         if dx.abs() < 1e-6 || dy.abs() < 1e-6 || dz.abs() < 1e-6 {
             return None;
         }
@@ -330,6 +369,14 @@ pub(super) fn compute_dvh_with_params(
     mode: DoseInterpolation,
     p: &DvhParams,
 ) -> Dvh {
+    // The DVH is a derived quantity: an uneven dose grid (non-uniform
+    // GridFrameOffsetVector) is sampled through a uniform resampling of it,
+    // linear in mm along the normal (plan-76 §3.5).
+    let resampled = dose.uniform_resampled();
+    let dose = resampled.as_ref().unwrap_or(dose);
+    let Some(spacing) = dose.geometry.uniform_spacing() else {
+        return empty_dvh();
+    };
     let nz = dose.n_slices();
     let nr = dose.rows();
     let nc = dose.cols();
@@ -363,7 +410,7 @@ pub(super) fn compute_dvh_with_params(
     }
     let box_max_gy = box_max_gy.max(1e-6);
 
-    let [fx, fy, fz] = choose_subdivision(mesh.voxel_mm3, dose.spacing, bbox.voxels(), p);
+    let [fx, fy, fz] = choose_subdivision(mesh.voxel_mm3, spacing, bbox.voxels(), p);
     let (inv_fx, inv_fy, inv_fz) = (1.0 / fx as f32, 1.0 / fy as f32, 1.0 / fz as f32);
 
     let bins = p.bins;
@@ -427,7 +474,7 @@ pub(super) fn compute_dvh_with_params(
     }
 
     let sub_voxel_mm3 = {
-        let (dz, dy, dx) = dose.spacing;
+        let (dz, dy, dx) = spacing;
         (dz * dy * dx).abs() / (fx as u64 * fy as u64 * fz as u64) as f32
     };
     let max_dose_gy = max_inside.max(1e-6);
@@ -501,15 +548,13 @@ mod tests {
                 }
             }
         }
-        ImageVolume {
+        ImageVolume::uniform(
             data,
             spacing,
             origin,
-            iop: Some(IDENTITY_IOP),
-            modality: Some("RTDOSE".to_string()),
-            slice_source: None,
-            mr: None,
-        }
+            Some(IDENTITY_IOP),
+            Some("RTDOSE".to_string()),
+        )
     }
 
     /// A dose grid comfortably bracketing a sphere at `center` of `radius`,

@@ -1,7 +1,7 @@
 use rayon::prelude::*;
 
 use crate::config::DoseInterpolation;
-use crate::model::{DoseColorStop, ImageVolume};
+use crate::model::{DoseColorStop, ImageVolume, VolumeGeometry};
 
 use super::super::geometry::{cross3, dot3};
 use super::params::DoseOverlayParams;
@@ -83,17 +83,24 @@ fn blend_dose_pixel(primary: egui::Color32, dose_color: egui::Color32) -> egui::
     )
 }
 
-/// Mapping from patient mm to continuous dose voxel coordinates
-/// `[col, row, slice]`. Voxel `k` covers `[k − 0.5, k + 0.5)` along each axis;
-/// that box is the grid's footprint, outside which nothing is drawn.
+/// Mapping from patient mm to continuous dose grid coordinates
+/// `[col, row, mm along the slice normal]`. Column `k` covers
+/// `[k − 0.5, k + 0.5)`, likewise rows; along the normal each slice covers its
+/// [`VolumeGeometry::slot_bounds_mm`] (a dose grid's `GridFrameOffsetVector`
+/// may be uneven, plan-76). The coordinates are affine in patient mm, so a row
+/// of texels is a straight line through them. That box is the grid's
+/// footprint, outside which nothing is drawn.
 pub(in crate::ui::mpr_viewer) struct DoseGridMap {
     origin: [f32; 3],
     /// Unit column, row and slice directions in patient space.
     dirs: [[f32; 3]; 3],
-    /// Spacing along `dirs`: `(dx, dy, dz)`.
+    /// Patient mm per coordinate unit along `dirs`: `(dx, dy, 1)`.
     spacing: [f32; 3],
     /// Voxel counts along `dirs`: `(cols, rows, slices)`.
     n: [usize; 3],
+    /// Footprint along each coordinate.
+    bounds: [(f32, f32); 3],
+    geometry: VolumeGeometry,
 }
 
 impl DoseGridMap {
@@ -105,12 +112,19 @@ impl DoseGridMap {
     pub(in crate::ui::mpr_viewer) fn from_grid(volume: &ImageVolume, iop: [f32; 6]) -> Self {
         let col = [iop[0], iop[1], iop[2]];
         let row = [iop[3], iop[4], iop[5]];
-        let (dz, dy, dx) = volume.spacing;
+        let geometry = volume.geometry.clone();
+        let n = [volume.cols(), volume.rows(), volume.n_slices()];
+        let slices = (
+            geometry.slot_bounds_mm(0).0,
+            geometry.slot_bounds_mm(n[2].saturating_sub(1)).1,
+        );
         Self {
             origin: volume.origin,
             dirs: [col, row, cross3(col, row)],
-            spacing: [dx, dy, dz],
-            n: [volume.cols(), volume.rows(), volume.n_slices()],
+            spacing: [geometry.col_mm(), geometry.row_mm(), 1.0],
+            n,
+            bounds: [(-0.5, n[0] as f32 - 0.5), (-0.5, n[1] as f32 - 0.5), slices],
+            geometry,
         }
     }
 
@@ -144,10 +158,10 @@ impl DoseGridMap {
         std::array::from_fn(|k| dot3(d, self.dirs[k]) / self.spacing[k])
     }
 
-    /// Whether voxel coordinates `v` lie inside the footprint.
+    /// Whether grid coordinates `v` lie inside the footprint.
     #[inline]
     fn inside(&self, v: [f32; 3]) -> bool {
-        (0..3).all(|k| v[k] >= -0.5 && v[k] < self.n[k] as f32 - 0.5)
+        (0..3).all(|k| v[k] >= self.bounds[k].0 && v[k] < self.bounds[k].1)
     }
 
     /// Dose at voxel coordinates `v` inside the footprint, trilinear or
@@ -156,6 +170,8 @@ impl DoseGridMap {
     /// `n = 1`).
     #[inline]
     fn sample(&self, vol: &ImageVolume, mode: DoseInterpolation, v: [f32; 3]) -> f32 {
+        // mm along the normal -> fractional slice, linear between slices.
+        let v = [v[0], v[1], self.geometry.mm_to_slot(v[2])];
         let v: [f32; 3] =
             std::array::from_fn(|k| v[k].clamp(0.0, self.n[k].saturating_sub(1) as f32));
         match (vol.data.as_slice(), mode) {
@@ -175,9 +191,9 @@ impl DoseGridMap {
         std::array::from_fn(|c| {
             let at: [f32; 3] = std::array::from_fn(|k| {
                 let idx = if c & (1 << k) != 0 {
-                    self.n[k] as f32 - 0.5
+                    self.bounds[k].1
                 } else {
-                    -0.5
+                    self.bounds[k].0
                 };
                 idx * self.spacing[k]
             });
@@ -195,7 +211,7 @@ impl DoseGridMap {
     fn row_span(&self, a: [f32; 3], b: [f32; 3], w: usize) -> Option<(usize, usize)> {
         let (mut lo, mut hi) = (0.0_f32, w as f32);
         for k in 0..3 {
-            let (min, max) = (-0.5, self.n[k] as f32 - 0.5);
+            let (min, max) = self.bounds[k];
             if b[k].abs() < 1e-9 {
                 if a[k] < min || a[k] >= max {
                     return None;
@@ -392,15 +408,13 @@ mod tests {
     fn binary_dose(interpolation: DoseInterpolation) -> DoseOverlayParams {
         let data = ndarray::Array3::from_shape_vec((1, 1, 2), vec![0.0, 1.0]).unwrap();
         DoseOverlayParams {
-            volume: Arc::new(ImageVolume {
+            volume: Arc::new(ImageVolume::uniform(
                 data,
-                spacing: (1.0, 1.0, 1.0),
-                origin: [0.0; 3],
-                iop: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-                modality: Some("RTDOSE".to_owned()),
-                slice_source: None,
-                mr: None,
-            }),
+                (1.0, 1.0, 1.0),
+                [0.0; 3],
+                Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+                Some("RTDOSE".to_owned()),
+            )),
             iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             alpha: 1.0,
             display_range: (0.0, 1.0),
@@ -451,6 +465,30 @@ mod tests {
             grid.dose_at(&dose.volume, dose.interpolation, [0.0, 0.6, 0.0]),
             None
         );
+    }
+
+    /// On an uneven dose grid the wash samples each slice at its own offset
+    /// and blends between slices by true mm distance.
+    #[test]
+    fn uneven_dose_grid_samples_by_mm() {
+        let data = ndarray::Array3::from_shape_vec((3, 1, 1), vec![0.0, 1.0, 4.0]).unwrap();
+        let geometry = VolumeGeometry::from_positions(&[0.0, 1.0, 3.0], 1.0, 1.0).unwrap();
+        let volume = ImageVolume::with_geometry(
+            data,
+            geometry,
+            [0.0; 3],
+            Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            Some("RTDOSE".to_owned()),
+        );
+        let grid = DoseGridMap::from_grid(&volume, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let at = |z: f32| grid.dose_at(&volume, DoseInterpolation::Linear, [0.0, 0.0, z]);
+        assert_eq!(at(1.0), Some(1.0));
+        assert_eq!(at(2.0), Some(2.5));
+        assert_eq!(at(3.0), Some(4.0));
+        // Footprint: half the end steps beyond the outer slices.
+        assert_eq!(at(-0.6), None);
+        assert_eq!(at(3.9), Some(4.0));
+        assert_eq!(at(4.0), None);
     }
 
     /// Switching the mode must invalidate every cached wash.

@@ -8,6 +8,7 @@
 //! they do with the result differs, so everything up to that point lives here
 //! — the same argument plan-33 §9.1 makes for `ScopeTree` itself.
 
+use crate::app::spawn::{WorkerCtx, spawn_stream};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
@@ -58,15 +59,17 @@ impl DicomBrowserApp {
         ii: Option<usize>,
         prefix: &str,
         salt: &'static str,
-        ui: &mut egui::Ui,
     ) -> Option<ScopeOpen> {
-        let Some(backend) = self.browser_tabs[self.active_browser].backend.as_ref() else {
+        let Some(backend) = self.browser().backend.as_ref() else {
             self.status = "No active backend".to_owned();
             return None;
         };
         let backend = Arc::clone(backend);
-        let seeded = self.seed_scope(pi, si, ri, ii, prefix, salt);
-        self.start_scope_fetch(backend, seeded, salt, ui.ctx())
+        let Some(seeded) = self.seed_scope(pi, si, ri, ii, prefix, salt) else {
+            self.tree_node_gone();
+            return None;
+        };
+        self.start_scope_fetch(backend, seeded, salt)
     }
 
     /// Start the query + retrieval of an already seeded scope into a new
@@ -77,7 +80,6 @@ impl DicomBrowserApp {
         backend: Arc<dyn DicomBackend>,
         seeded: SeededScope,
         salt: &'static str,
-        ctx: &egui::Context,
     ) -> Option<ScopeOpen> {
         // Per-tab temporary folder for retrieved instances. Wrapped in a shared
         // guard so it is removed only once both the tab and the worker have
@@ -93,7 +95,7 @@ impl DicomBrowserApp {
             backend,
             seeded.scope,
             FetchMode::QueryAndRetrieve(Arc::clone(&temp_guard)),
-            ctx,
+            self.worker(),
         );
         Some(ScopeOpen {
             tree: seeded.tree,
@@ -116,8 +118,12 @@ impl DicomBrowserApp {
         ii: Option<usize>,
         prefix: &str,
         salt: &'static str,
-    ) -> SeededScope {
-        let patient = &self.browser_tabs[self.active_browser].patients[pi];
+    ) -> Option<SeededScope> {
+        // Checked once for the whole scope: the indexing below stays in it.
+        if !self.browser().has_node(pi, si, ri, ii) {
+            return None;
+        }
+        let patient = self.browser().patient(pi)?;
         let patient_name = patient.patient_name.clone();
         let patient_id = patient.patient_id.clone();
 
@@ -217,12 +223,12 @@ impl DicomBrowserApp {
             }
         };
 
-        SeededScope {
+        Some(SeededScope {
             tree,
             scope,
             tab_label,
             context_label,
-        }
+        })
     }
 }
 
@@ -277,18 +283,18 @@ pub(super) fn scope_labels(
 }
 
 /// Run [`run_scope_fetch`] on its own thread. Returns the flag that stops it
-/// and the channel its progress arrives on.
+/// and the channel its progress arrives on; `wctx` reports a panic.
 pub(super) fn spawn_scope_fetch(
     backend: Arc<dyn DicomBackend>,
     scope: ScopeSpec,
     mode: FetchMode,
-    ctx: &egui::Context,
+    wctx: WorkerCtx,
 ) -> (Arc<AtomicBool>, Receiver<ScopeFetchMsg>) {
     let (tx, rx) = std::sync::mpsc::channel::<ScopeFetchMsg>();
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
-    let ctx = ctx.clone();
-    std::thread::spawn(move || {
+    let ctx = wctx.egui_ctx().clone();
+    spawn_stream("scope-fetch", wctx, move |_| {
         run_scope_fetch(backend, scope, mode, worker_cancel, tx, ctx);
     });
     (cancel, rx)

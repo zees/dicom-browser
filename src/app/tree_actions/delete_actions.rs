@@ -1,3 +1,4 @@
+use crate::app::spawn::spawn_task;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -26,11 +27,18 @@ impl DicomBrowserApp {
         si: Option<usize>,
         ri: Option<usize>,
         ii: Option<usize>,
-        ui: &mut egui::Ui,
     ) {
         use crate::backend::delete::DeleteScope;
 
-        let patient = &self.browser_tabs[self.active_browser].patients[pi];
+        // Checked once for the whole scope: the indexing below stays in it.
+        if !self.browser().has_node(pi, si, ri, ii) {
+            self.tree_node_gone();
+            return;
+        }
+        let Some(patient) = self.browser().patient(pi) else {
+            self.tree_node_gone();
+            return;
+        };
         let patient_name = patient.patient_name.clone();
         let patient_id = patient.patient_id.clone();
         let (scope, context_label, tab_label) = match (si, ri, ii) {
@@ -97,23 +105,19 @@ impl DicomBrowserApp {
             context_label,
             tab_label,
             self.patient_group(pi),
-            ui,
         );
     }
 
     /// Open a Delete-tree confirmation tab for the reference closure of an
     /// instance and enumerate that closure in the background.
-    pub(super) fn handle_delete_tree(
-        &mut self,
-        pi: usize,
-        si: usize,
-        ri: usize,
-        ii: usize,
-        ui: &mut egui::Ui,
-    ) {
-        let patient = &self.browser_tabs[self.active_browser].patients[pi];
-        let series = &patient.studies[si].series[ri];
-        let inst = &series.instances[ii];
+    pub(super) fn handle_delete_tree(&mut self, pi: usize, si: usize, ri: usize, ii: usize) {
+        let (Some(series), Some(inst)) = (
+            self.browser().series(pi, si, ri),
+            self.browser().instance(pi, si, ri, ii),
+        ) else {
+            self.tree_node_gone();
+            return;
+        };
         let context_label = format!(
             "Reference tree of #{} [{}] {}",
             inst.instance_number, series.modality, series.series_description
@@ -125,7 +129,6 @@ impl DicomBrowserApp {
             context_label,
             tab_label,
             self.patient_group(pi),
-            ui,
         );
     }
 
@@ -140,15 +143,10 @@ impl DicomBrowserApp {
         // Patient whose objects are being deleted; also files the tab under
         // that patient in the Viewer.
         group: TabGroup,
-        ui: &mut egui::Ui,
     ) {
         use crate::backend::delete::CoverLevel;
 
-        let Some(delete_backend) = self.browser_tabs[self.active_browser]
-            .delete_backend
-            .as_ref()
-            .map(Arc::clone)
-        else {
+        let Some(delete_backend) = self.browser().delete_backend.as_ref().map(Arc::clone) else {
             self.status = "Delete is not available for this backend.".to_owned();
             return;
         };
@@ -179,16 +177,14 @@ impl DicomBrowserApp {
             content: TabContent::Delete {
                 viewer: Box::new(tab),
                 backend: Arc::clone(&delete_backend),
-                browser_id: self.browser_tabs[self.active_browser].id,
+                browser_id: self.browser().id,
                 delete_id,
             },
         });
         self.active_tab = self.instance_tabs.len() - 1;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ui.ctx().clone();
-        std::thread::spawn(move || {
+        spawn_task("delete-collect", self.worker(), move || {
             let result = match request {
                 DeleteRequest::Scope(scope) => delete_backend.collect_scope(&scope),
                 DeleteRequest::ReferenceTree(sop_uid) => {
@@ -202,8 +198,7 @@ impl DicomBrowserApp {
                 log::warn!("[APP] delete enumeration failed: {e}");
                 e.0
             });
-            let _ = tx.send(TaskResult::DeleteSetReady { delete_id, result });
-            ctx.request_repaint();
+            TaskResult::DeleteSetReady { delete_id, result }
         });
     }
 }

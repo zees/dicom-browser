@@ -1,0 +1,59 @@
+name: check
+
+# Lints and tests for the whole workspace (src/doc/plan-77-maintainability.md,
+# phase 0). The two DIMSE tests that need dcmtk `storescp` stay `#[ignore]`d and
+# the tests that need clinical files no-op without their env var, so this runs
+# on a bare Rust image.
+
+on:
+  push:
+    paths-ignore:
+      - 'doc/**'
+      - 'README.md'
+      - '.gitignore'
+      - 'LICENSE'
+  pull_request:
+
+jobs:
+  clippy-and-test:
+    runs-on: linux-amd64
+    container:
+      image: rust:latest
+    steps:
+      # actions/checkout needs Node.js, which the rust image lacks (same as build.yaml).
+      - name: Install Node.js
+        run: apt-get update -q && apt-get install -y --no-install-recommends nodejs
+
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries
+        run: |
+          apt-get update -q
+          apt-get install -y --no-install-recommends \
+            libgl-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxkbcommon-dev \
+            pkg-config
+
+      # The pinned toolchain (rust-toolchain.toml) installs minimal in this image,
+      # so ensure clippy is present before invoking it.
+      - name: Ensure clippy
+        run: rustup component add clippy
+
+      - name: Cache cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-check-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-check-
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace

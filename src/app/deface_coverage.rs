@@ -14,15 +14,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 
-use dicom_core::Tag;
-
 use crate::dicomhelper::deident::deface::{ObjectKind, classify};
 use crate::dicomhelper::deident::strict::{FaceRisk, face_risk};
 use crate::model::deface::{DefaceJob, DefaceSpec, FillPolicy, ForCoverage, Mat4d, carry};
 
 use super::for_graph::{ForGraph, RegItem, parse_registration_items};
+use dicom_dictionary_std::tags;
 
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
 const SOP_SPATIAL_REGISTRATION: &str = "1.2.840.10008.5.1.4.1.1.66.1";
 
 /// One retrieved instance, as the scope tree knows it.
@@ -71,7 +69,7 @@ pub struct HeaderScan {
 pub fn scan_headers(items: &[ScanItem]) -> HeaderScan {
     let mut scan = HeaderScan::default();
     for item in items {
-        let obj = match crate::dicomhelper::open::open_lenient_until(&item.path, TAG_PIXEL_DATA) {
+        let obj = match crate::dicomhelper::open::open_lenient_until(&item.path, tags::PIXEL_DATA) {
             Ok(obj) => obj,
             Err(e) => {
                 scan.errors.push((item.sop_uid.clone(), e));
@@ -79,7 +77,7 @@ pub fn scan_headers(items: &[ScanItem]) -> HeaderScan {
             }
         };
         let sop_class = obj
-            .get(Tag(0x0008, 0x0016))
+            .get(tags::SOP_CLASS_UID)
             .and_then(|e| e.to_str().ok())
             .map(|s| s.trim_end_matches(['\0', ' ']).to_owned())
             .unwrap_or_default();

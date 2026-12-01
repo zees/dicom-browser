@@ -5,6 +5,7 @@ pub mod extract_data;
 pub mod fluence;
 pub mod image_volume;
 pub mod matrix4;
+pub mod metaimage;
 pub mod mlc_dynamics;
 pub mod mr_acquisition;
 pub mod object_download;
@@ -28,6 +29,7 @@ pub mod series_overview;
 pub mod slice_lattice;
 pub mod structures;
 pub mod timeline;
+pub mod volume_geometry;
 pub mod windowing;
 
 // Convenient re-exports used throughout the crate.
@@ -82,9 +84,10 @@ pub use series_overview::{
     SeriesOverviewPhase, SeriesOverviewState, SeriesPreviewRow, ThumbImage, ThumbState,
     sort_newest_first,
 };
-pub use slice_lattice::{SliceLattice, plan_slice_lattice};
+pub use slice_lattice::{SliceLattice, StackLayout, plan_slice_lattice};
 pub use structures::{
     ContourGeometricType, ContourGeometry, ContourSamplingMetadata, RoiKind, SamplingGeometry,
     SamplingGeometrySource, SegMask, Structure3D, StructureGeometry, StructureSource,
 };
+pub use volume_geometry::{RowBlend, SliceAxis, SliceRaster, VolumeGeometry};
 pub use windowing::{compute_auto_window, frame_to_color_image, hu_slice_to_color_image};

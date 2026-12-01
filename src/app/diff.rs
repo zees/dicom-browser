@@ -1,3 +1,4 @@
+use super::spawn::spawn_task;
 use std::sync::Arc;
 
 use dicom_object::DefaultDicomObject;
@@ -17,11 +18,11 @@ impl DicomBrowserApp {
         si: usize,
         ri: usize,
         ii: usize,
-    ) -> DiffSelection {
-        let tab = &self.browser_tabs[self.active_browser];
-        let study = &tab.patients[pi].studies[si];
-        let series = &study.series[ri];
-        let instance = &series.instances[ii];
+    ) -> Option<DiffSelection> {
+        let tab = self.browser();
+        let study = tab.study(pi, si)?;
+        let series = tab.series(pi, si, ri)?;
+        let instance = tab.instance(pi, si, ri, ii)?;
         // Include the connection name so cross-backend diff headers show where
         // each side came from.
         let label = match tab.connection.as_ref().and_then(|c| c.name()) {
@@ -31,13 +32,15 @@ impl DicomBrowserApp {
             ),
             None => format!("{} #{}", series.modality, instance.instance_number),
         };
-        DiffSelection {
-            study_uid: study.study_instance_uid.clone(),
-            series_uid: series.series_instance_uid.clone(),
-            sop_uid: instance.sop_instance_uid.clone(),
-            sop_class_uid: instance.sop_class_uid.clone(),
+        Some(DiffSelection {
+            instance: crate::backend::InstanceRef::new(
+                &study.study_instance_uid,
+                &series.series_instance_uid,
+                &instance.sop_instance_uid,
+                &instance.sop_class_uid,
+            ),
             label,
-        }
+        })
     }
 
     /// A remote diff source for a tree instance in the active browser tab,
@@ -49,17 +52,17 @@ impl DicomBrowserApp {
         si: usize,
         ri: usize,
         ii: usize,
-    ) -> DiffSource {
-        DiffSource::Remote {
-            selection: self.make_diff_selection(pi, si, ri, ii),
+    ) -> Option<DiffSource> {
+        Some(DiffSource::Remote {
+            selection: self.make_diff_selection(pi, si, ri, ii)?,
             backend: Arc::clone(
-                self.browser_tabs[self.active_browser]
+                self.browser()
                     .backend
                     .as_ref()
                     .expect("tree instances exist only with a connected backend"),
             ),
             group: self.patient_group(pi),
-        }
+        })
     }
 
     pub(super) fn find_open_diff_source_by_sop_uid(&self, sop_uid: &str) -> Option<DiffSource> {
@@ -133,7 +136,6 @@ impl DicomBrowserApp {
         &mut self,
         left: DiffSource,
         right: DiffSource,
-        ctx: &egui::Context,
     ) -> Option<TabId> {
         let left_uid = left.sop_uid().to_owned();
         let right_uid = right.sop_uid().to_owned();
@@ -184,20 +186,17 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
         let status_label = format!("Preparing diff: {} vs {}", left.label(), right.label());
-        std::thread::spawn(move || {
+        spawn_task("diff-load", self.worker(), move || {
             let result = (|| {
                 let (left_label, left_obj) = load_diff_source(&left)?;
                 let (right_label, right_obj) = load_diff_source(&right)?;
                 Ok((left_label, left_obj, right_label, right_obj))
             })();
-            let _ = tx.send(TaskResult::DiffViewerReady {
+            TaskResult::DiffViewerReady {
                 tab_id,
                 result: Box::new(result),
-            });
-            ctx.request_repaint();
+            }
         });
 
         self.status = status_label;
@@ -308,12 +307,7 @@ fn load_diff_source(source: &DiffSource) -> Result<(String, DefaultDicomObject),
             // Each side fetches from its own backend, so the two sides of a
             // diff may come from different browser tabs / servers.
             let obj = backend
-                .get_instance_object(
-                    &selection.study_uid,
-                    &selection.series_uid,
-                    &selection.sop_uid,
-                    &selection.sop_class_uid,
-                )
+                .get_object(&selection.instance)
                 .map_err(|e| format!("Could not retrieve {}: {e}", selection.label))?;
             Ok((selection.label.clone(), obj))
         }

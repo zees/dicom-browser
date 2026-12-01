@@ -13,6 +13,8 @@ mod hex_view;
 mod rt_panel;
 mod search;
 mod tree_view;
+#[cfg(test)]
+mod tree_view_tests;
 
 use self::detail_dialog::AttributeDetailState;
 pub use self::edit::{EditCapability, EditRequest};
@@ -54,14 +56,20 @@ pub struct AttributeEditorDialog {
     edit: edit::EditState,
     /// The instance's bytes, below the tree (plan-74).
     hex_pane: hex_pane::HexPaneState,
+    /// The tree's scroll offset after the last frame, for the tests.
+    #[cfg(test)]
+    last_tree_offset: Option<egui::Vec2>,
 }
 
 impl AttributeEditorDialog {
     pub fn open_file(&mut self, path: impl AsRef<std::path::Path>) {
         match DicomFileState::load(path) {
             Ok(state) => {
-                self.hex_pane
-                    .set_file(state.path.clone(), RawOrigin::File, state.obj.meta().transfer_syntax());
+                self.hex_pane.set_file(
+                    state.path.clone(),
+                    RawOrigin::File,
+                    state.obj.meta().transfer_syntax(),
+                );
                 self.file = Some(state);
                 self.edit = edit::EditState::fresh(self.edit.review_before_save);
                 self.view_tree = None;

@@ -13,17 +13,15 @@
 //! "Phantom"; its body, an RT ROI of type EXTERNAL, is the External Body
 //! Model like a head's.
 
-use dicom_core::Tag;
 use dicom_object::InMemDicomObject;
 use phantom::StructureInfo;
 
 use super::{code, put_seq};
-
-const TAG_SEGMENTED_PROPERTY_TYPE_MODIFIER_CODE_SEQ: Tag = Tag(0x0062, 0x0011);
+use dicom_dictionary_std::tags;
 
 /// A category and a type, the type carrying its laterality as a modifier
 /// (CID 244).
-pub(super) struct Codes {
+pub(crate) struct Codes {
     pub category: InMemDicomObject,
     pub kind: InMemDicomObject,
     /// Therapeutic Role Category and Type (3010,0064/0065), for a target.
@@ -61,7 +59,7 @@ fn phantom() -> InMemDicomObject {
 /// For a SEG segment: an anatomical structure (CID 7150), a lesion and its
 /// oedema as morphologically abnormal structures, or a part of a geometric
 /// phantom (`geometric`) as a physical object.
-pub(super) fn segment(info: &StructureInfo, geometric: bool) -> Codes {
+pub(crate) fn segment(info: &StructureInfo, geometric: bool) -> Codes {
     if geometric {
         return Codes {
             category: physical_object(),
@@ -93,7 +91,7 @@ pub(super) fn segment(info: &StructureInfo, geometric: bool) -> Codes {
     if let Some(side) = side {
         put_seq(
             &mut kind,
-            TAG_SEGMENTED_PROPERTY_TYPE_MODIFIER_CODE_SEQ,
+            tags::SEGMENTED_PROPERTY_TYPE_MODIFIER_CODE_SEQUENCE,
             vec![side],
         );
     }

@@ -30,10 +30,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::app::TempDirGuard;
 use crate::backend::scope_fetch::{InstanceSeed, ScopeFetchMsg, ScopeSpec, SeriesSeed};
-use crate::backend::{DicomBackend, RetrieveRef, is_scratch_retrieval};
+use crate::backend::{DicomBackend, InstanceRef, is_scratch_retrieval};
 
 /// Instances retrieved together — one instance, or one series' worth.
-type RetrieveJob = Vec<RetrieveRef>;
+type RetrieveJob = Vec<InstanceRef>;
 
 /// Whether a scope fetch also pulls the instances it finds.
 pub enum FetchMode {
@@ -45,7 +45,7 @@ pub enum FetchMode {
 
 /// Queue `refs` (all from one series) as one job, or one job per instance.
 /// `None`: nothing is retrieved.
-fn queue_series(ret_tx: Option<&Sender<RetrieveJob>>, per_series: bool, refs: Vec<RetrieveRef>) {
+fn queue_series(ret_tx: Option<&Sender<RetrieveJob>>, per_series: bool, refs: Vec<InstanceRef>) {
     let Some(ret_tx) = ret_tx else {
         return;
     };
@@ -83,7 +83,7 @@ pub fn run_scope_fetch(
         ScopeSpec::Instances(items) => {
             // Group by series (first-seen order) so a series-batching backend
             // can decide per series; otherwise each instance is its own job.
-            let mut series: Vec<Vec<RetrieveRef>> = Vec::new();
+            let mut series: Vec<Vec<InstanceRef>> = Vec::new();
             let mut index_of: std::collections::HashMap<(String, String), usize> =
                 std::collections::HashMap::new();
             for (study_uid, series_uid, sop_uid, sop_class_uid) in items {
@@ -93,7 +93,7 @@ pub fn run_scope_fetch(
                         series.push(Vec::new());
                         series.len() - 1
                     });
-                series[i].push(RetrieveRef::new(
+                series[i].push(InstanceRef::new(
                     study_uid,
                     series_uid,
                     sop_uid,
@@ -298,7 +298,7 @@ fn query_instances(
             let refs = instances
                 .into_iter()
                 .map(|i| {
-                    RetrieveRef::new(study_uid, series_uid, i.sop_instance_uid, i.sop_class_uid)
+                    InstanceRef::new(study_uid, series_uid, i.sop_instance_uid, i.sop_class_uid)
                 })
                 .collect();
             queue_series(ret_tx, per_series, refs);
@@ -422,7 +422,7 @@ mod tests {
         }
         fn get_instance_files(
             &self,
-            _: &[RetrieveRef],
+            _: &[InstanceRef],
             _: &mut crate::backend::OnBatchResult<'_, PathBuf>,
         ) {
             self.retrievals.fetch_add(1, Ordering::Relaxed);

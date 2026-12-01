@@ -12,9 +12,10 @@
 //! A set's volume loads only when it is selected, on its own thread, from the
 //! overview's backend.
 
+use super::spawn::{WorkerCtx, spawn_task};
 use crate::app::types::TabId;
 use std::collections::HashMap;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
 use log::{debug, warn};
 
@@ -25,9 +26,7 @@ use crate::model::{
     ImageSetCandidate, RtBundle, RtBundlePhase, SeriesOverviewPhase, SeriesPreviewRow,
     build_forest, registered_image_sets,
 };
-use crate::ui::mpr_viewer::{
-    BaseImageSet, BaseSetState, BundleImageSets, BundleImageSetsStatus, LoadedBaseSet,
-};
+use crate::ui::mpr_viewer::{BaseImageSet, BaseSetState, BundleImageSetsStatus, LoadedBaseSet};
 
 use super::DicomBrowserApp;
 use super::types::{TabContent, TabGroup, TaskResult};
@@ -41,10 +40,9 @@ pub(super) fn load_base_image_set(
     study_uid: String,
     series_uid: String,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: WorkerCtx,
 ) {
-    std::thread::spawn(move || {
+    spawn_task("base-image-set", wctx, move || {
         let result =
             super::reg_worker::build_series_volume(backend, &study_uid, &series_uid).map(|sv| {
                 LoadedBaseSet {
@@ -57,15 +55,10 @@ pub(super) fn load_base_image_set(
         if let Err(e) = &result {
             warn!("[images] image set {series_uid}: {e}");
         }
-        if tx
-            .send(TaskResult::BaseImageSetLoaded {
-                tab_id,
-                series_uid,
-                result,
-            })
-            .is_ok()
-        {
-            ctx.request_repaint();
+        TaskResult::BaseImageSetLoaded {
+            tab_id,
+            series_uid,
+            result,
         }
     });
 }
@@ -88,12 +81,7 @@ impl DicomBrowserApp {
         let TabContent::Mpr { viewer, .. } = &mut tab.content else {
             return;
         };
-        if viewer.bundle_image_sets.is_none() {
-            viewer.bundle_image_sets = Some(BundleImageSets {
-                browser_id,
-                status: BundleImageSetsStatus::NoOverview,
-            });
-        }
+        viewer.attach_bundle_image_sets(browser_id);
         let group = tab.group.clone();
         self.refresh_bundle_image_sets(&group, browser_id);
     }
@@ -122,7 +110,7 @@ impl DicomBrowserApp {
             .filter_map(|(i, t)| match &t.content {
                 TabContent::Mpr { viewer, .. }
                     if viewer
-                        .bundle_image_sets
+                        .bundle_image_sets()
                         .is_some_and(|b| b.browser_id == browser_id) =>
                 {
                     Some(i)
@@ -161,12 +149,10 @@ impl DicomBrowserApp {
         }) else {
             for i in bundle_tabs {
                 if let TabContent::Mpr { viewer, .. } = &mut self.instance_tabs[i].content
-                    && let Some(b) = viewer.bundle_image_sets.as_mut()
-                {
                     // Keep a list already built; just say where it came from.
-                    if viewer.alt_bases.is_empty() {
-                        b.status = BundleImageSetsStatus::NoOverview;
-                    }
+                    && !viewer.has_alt_base_sets()
+                {
+                    viewer.set_bundle_image_sets_status(BundleImageSetsStatus::NoOverview);
                 }
             }
             return;
@@ -213,9 +199,7 @@ impl DicomBrowserApp {
 
         for (i, sets, status) in updates {
             if let TabContent::Mpr { viewer, .. } = &mut self.instance_tabs[i].content {
-                if let Some(b) = viewer.bundle_image_sets.as_mut() {
-                    b.status = status;
-                }
+                viewer.set_bundle_image_sets_status(status);
                 let n = sets.len();
                 viewer.update_bundle_image_sets(sets);
                 debug!("[images] bundle tab {i}: {n} registered image set(s), {status:?}");
@@ -230,7 +214,6 @@ impl DicomBrowserApp {
         tab_id: TabId,
         study_uid: String,
         series_uid: String,
-        ctx: &egui::Context,
     ) {
         let Some(backend) = self.bundle_backend(tab_id) else {
             let why = "the Patient Overview whose archive holds this image set is closed";
@@ -238,14 +221,7 @@ impl DicomBrowserApp {
             return;
         };
         self.status = "Loading image set…".to_owned();
-        load_base_image_set(
-            backend,
-            study_uid,
-            series_uid,
-            tab_id,
-            self.task_tx.clone(),
-            ctx.clone(),
-        );
+        load_base_image_set(backend, study_uid, series_uid, tab_id, self.worker());
     }
 
     /// The backend of the Patient Overview the RT bundle tab `tab_id` was
@@ -256,7 +232,7 @@ impl DicomBrowserApp {
         let TabContent::Mpr { viewer, .. } = &tab.content else {
             return None;
         };
-        let id = viewer.bundle_image_sets.map(|b| b.browser_id)?;
+        let id = viewer.bundle_image_sets().map(|b| b.browser_id)?;
         self.instance_tabs.iter().find_map(|t| match &t.content {
             TabContent::PatientOverview {
                 backend,

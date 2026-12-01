@@ -16,10 +16,8 @@ impl DicomBrowserApp {
         si: Option<usize>,
         ri: Option<usize>,
         ii: Option<usize>,
-        ui: &mut egui::Ui,
     ) {
-        let Some(open) = self.prepare_scope_fetch(pi, si, ri, ii, "Zip", SCOPE_TREE_SALT, ui)
-        else {
+        let Some(open) = self.prepare_scope_fetch(pi, si, ri, ii, "Zip", SCOPE_TREE_SALT) else {
             return;
         };
         self.push_zip_tab(open, self.active_origin_address(), self.patient_group(pi));

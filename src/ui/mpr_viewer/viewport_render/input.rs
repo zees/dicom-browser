@@ -1,5 +1,7 @@
 use egui::Rect;
 
+use crate::model::VolumeGeometry;
+
 use super::super::MprViewer;
 use super::super::geometry;
 use super::super::slice_extraction::{fit_scale_phys, plane_phys_size};
@@ -100,7 +102,7 @@ pub(super) fn handle_left_drag(
     rect: Rect,
     plane: Plane,
     vol_dims: Option<(usize, usize, usize)>,
-    spacing: (f32, f32, f32),
+    geom: &VolumeGeometry,
     transform: Option<ViewportTransform>,
     dirty: &mut PaneDirtyFlags,
 ) {
@@ -144,9 +146,15 @@ pub(super) fn handle_left_drag(
             // ── Pan / navigate ─────────────────────────────────────────────
             let delta = response.drag_delta();
             if let Some((nz, ny, nx)) = vol_dims {
-                let (dz, dy, dx) = spacing;
-                let (phys_w, phys_h) = plane_phys_size(plane, nz, ny, nx, spacing);
+                let (dy, dx) = (geom.row_mm(), geom.col_mm());
+                let (phys_w, phys_h) = plane_phys_size(plane, ny, nx, geom);
                 let scale = fit_scale_phys(phys_w, phys_h, rect) * viewer.zoom;
+                // Vertical drag on a reformat moves the cursor by mm along the
+                // normal, converted through the (possibly non-uniform) axis.
+                let drag_z = |z: f32| {
+                    geom.mm_to_slot(geom.slot_to_mm(z) + delta.y / scale)
+                        .clamp(0.0, nz.saturating_sub(1) as f32)
+                };
                 if scale > 0.0 {
                     match plane {
                         Plane::Axial => {
@@ -160,16 +168,14 @@ pub(super) fn handle_left_drag(
                         Plane::Coronal => {
                             viewer.cursor.x = (viewer.cursor.x - delta.x / (dx * scale))
                                 .clamp(0.0, nx.saturating_sub(1) as f32);
-                            viewer.cursor.z = (viewer.cursor.z + delta.y / (dz * scale))
-                                .clamp(0.0, nz.saturating_sub(1) as f32);
+                            viewer.cursor.z = drag_z(viewer.cursor.z);
                             dirty.sagittal = true;
                             dirty.axial = true;
                         }
                         Plane::Sagittal => {
                             viewer.cursor.y = (viewer.cursor.y - delta.x / (dy * scale))
                                 .clamp(0.0, ny.saturating_sub(1) as f32);
-                            viewer.cursor.z = (viewer.cursor.z + delta.y / (dz * scale))
-                                .clamp(0.0, nz.saturating_sub(1) as f32);
+                            viewer.cursor.z = drag_z(viewer.cursor.z);
                             dirty.coronal = true;
                             dirty.axial = true;
                         }
@@ -221,12 +227,12 @@ pub(super) fn handle_reg_edit_drag(
     viewer: &mut MprViewer,
     rect: Rect,
     plane: Plane,
-    spacing: (f32, f32, f32),
+    geom: &VolumeGeometry,
     transform: Option<ViewportTransform>,
     dirty: &mut PaneDirtyFlags,
 ) -> bool {
     if !viewer.reg_edit_active() {
-        viewer.reg_edit_drag = None;
+        viewer.reg.edit_drag = None;
         return false;
     }
     let center = rect.center();
@@ -239,18 +245,19 @@ pub(super) fn handle_reg_edit_drag(
     };
 
     if response.drag_started_by(egui::PointerButton::Primary) {
-        viewer.reg_edit_drag = ui.input(|i| i.pointer.press_origin()).map(gesture_at);
+        viewer.reg.edit_drag = ui.input(|i| i.pointer.press_origin()).map(gesture_at);
     }
     if !ui.input(|i| i.pointer.primary_down()) {
-        viewer.reg_edit_drag = None;
+        viewer.reg.edit_drag = None;
     }
 
     if response.hovered() || response.dragged_by(egui::PointerButton::Primary) {
         let gesture = viewer
-            .reg_edit_drag
+            .reg
+            .edit_drag
             .or_else(|| response.hover_pos().map(gesture_at));
         ui.ctx().set_cursor_icon(match gesture {
-            Some(RegEditGesture::Rotate) if viewer.reg_edit_drag.is_some() => {
+            Some(RegEditGesture::Rotate) if viewer.reg.edit_drag.is_some() => {
                 egui::CursorIcon::Grabbing
             }
             Some(RegEditGesture::Rotate) => egui::CursorIcon::Grab,
@@ -259,7 +266,7 @@ pub(super) fn handle_reg_edit_drag(
     }
 
     let (Some(gesture), Some(t), Some(pos)) = (
-        viewer.reg_edit_drag,
+        viewer.reg.edit_drag,
         transform,
         response.interact_pointer_pos(),
     ) else {
@@ -290,14 +297,8 @@ pub(super) fn handle_reg_edit_drag(
                 return true;
             };
             let c = viewer.cursor;
-            let pivot = geometry::voxel_to_patient(
-                viewer.iop_or_identity(),
-                vol.origin,
-                spacing,
-                c.x,
-                c.y,
-                c.z,
-            );
+            let pivot =
+                geom.voxel_to_patient(viewer.iop_or_identity(), vol.origin, [c.x, c.y, c.z]);
             let axis = geometry::cross3(right, down);
             viewer.adjust_registration(|a| {
                 a.rotate_about(to64(axis), to64(pivot), f64::from(angle));
@@ -327,9 +328,9 @@ pub(super) fn handle_right_drag(
         if delta != egui::Vec2::ZERO || viewer.window_readout.is_some_and(|(i, _)| i == vp_idx) {
             viewer.window_readout = Some((vp_idx, response.ctx.input(|i| i.time)));
         }
-        if viewer.reg_drag_secondary && viewer.reg_secondary.is_some() {
-            viewer.reg_secondary_ww = (viewer.reg_secondary_ww + delta.x as f64 * 2.0).max(1.0);
-            viewer.reg_secondary_wc -= delta.y as f64 * 2.0;
+        if viewer.reg.drag_secondary && viewer.reg.secondary.is_some() {
+            viewer.reg.secondary_ww = (viewer.reg.secondary_ww + delta.x as f64 * 2.0).max(1.0);
+            viewer.reg.secondary_wc -= delta.y as f64 * 2.0;
             dirty.mark_all();
         } else {
             viewer.window_width = (viewer.window_width + delta.x as f64 * 2.0).max(1.0);
@@ -374,13 +375,13 @@ pub(super) fn probe_at_screen_pos(
     plane: Plane,
     pos: egui::Pos2,
     vol_dims: Option<(usize, usize, usize)>,
-    spacing: (f32, f32, f32),
+    geom: &VolumeGeometry,
     transform: Option<ViewportTransform>,
 ) -> Option<VoxelProbe> {
     let (nz, ny, nx) = vol_dims?;
     let t = transform?;
-    let (dz, dy, dx) = spacing;
-    if dx <= 0.0 || dy <= 0.0 || dz <= 0.0 {
+    let (dy, dx) = (geom.row_mm(), geom.col_mm());
+    if dx <= 0.0 || dy <= 0.0 || nz == 0 {
         return None;
     }
     let volume = viewer.volume.as_ref()?;
@@ -403,39 +404,47 @@ pub(super) fn probe_at_screen_pos(
         }
         raw.clamp(0.0, (n - 1) as f32) as usize
     };
+    // Along the normal: the acquired slice whose band holds the position.
+    let slot = |mm: f32| -> (usize, bool) {
+        match geom.slot_containing(mm) {
+            Some(z) => (z, true),
+            None => (geom.nearest_slot(mm).0, false),
+        }
+    };
+    let mut z_inside = true;
     let (xi, yi, zi) = match plane {
         Plane::Axial => (
             idx(u_mm, dx, nx),
             idx(v_mm, dy, ny),
             viewer.cursor.axial_index(),
         ),
-        Plane::Coronal => (
-            idx(u_mm, dx, nx),
-            viewer.cursor.coronal_index(),
-            idx(v_mm, dz, nz),
-        ),
-        Plane::Sagittal => (
-            viewer.cursor.sagittal_index(),
-            idx(u_mm, dy, ny),
-            idx(v_mm, dz, nz),
-        ),
+        Plane::Coronal => {
+            let (z, ok) = slot(v_mm);
+            z_inside = ok;
+            (idx(u_mm, dx, nx), viewer.cursor.coronal_index(), z)
+        }
+        Plane::Sagittal => {
+            let (z, ok) = slot(v_mm);
+            z_inside = ok;
+            (viewer.cursor.sagittal_index(), idx(u_mm, dy, ny), z)
+        }
     };
+    inside &= z_inside;
     let value = volume.data[[zi, yi, xi]];
 
     // Patient LPS position of that voxel.
     let p_iop = viewer.iop_or_identity();
     let orig = volume.origin;
-    let voxel_mm =
-        geometry::voxel_to_patient(p_iop, orig, spacing, xi as f32, yi as f32, zi as f32);
+    let voxel_mm = geom.voxel_to_patient(p_iop, orig, [xi as f32, yi as f32, zi as f32]);
 
     // The unsnapped position: continuous voxel coordinates along the two
     // in-plane axes, the displayed slice (as the wash uses it) through-plane.
     let (fx, fy, fz) = match plane {
         Plane::Axial => (u_mm / dx, v_mm / dy, zi as f32),
-        Plane::Coronal => (u_mm / dx, yi as f32, v_mm / dz),
-        Plane::Sagittal => (xi as f32, u_mm / dy, v_mm / dz),
+        Plane::Coronal => (u_mm / dx, yi as f32, geom.mm_to_slot(v_mm)),
+        Plane::Sagittal => (xi as f32, u_mm / dy, geom.mm_to_slot(v_mm)),
     };
-    let point_mm = geometry::voxel_to_patient(p_iop, orig, spacing, fx, fy, fz);
+    let point_mm = geom.voxel_to_patient(p_iop, orig, [fx, fy, fz]);
 
     let dose_gy = viewer.dose_at_patient(voxel_mm);
     let point_dose_gy = viewer.dose_at_patient(point_mm);
@@ -458,13 +467,13 @@ pub(super) fn handle_double_click_marker(
     viewer: &mut MprViewer,
     plane: Plane,
     vol_dims: Option<(usize, usize, usize)>,
-    spacing: (f32, f32, f32),
+    geom: &VolumeGeometry,
     transform: Option<ViewportTransform>,
 ) {
     if response.double_clicked()
         && matches!(viewer.active_geometry_tool, GeometryTool::None)
         && let Some(pos) = response.interact_pointer_pos()
-        && let Some(probe) = probe_at_screen_pos(viewer, plane, pos, vol_dims, spacing, transform)
+        && let Some(probe) = probe_at_screen_pos(viewer, plane, pos, vol_dims, geom, transform)
     {
         let label = next_point_label(&viewer.markers);
         viewer.markers.push(PointMarker {
@@ -495,7 +504,7 @@ pub(super) fn handle_single_click_geometry(
     viewer: &mut MprViewer,
     plane: Plane,
     vol_dims: Option<(usize, usize, usize)>,
-    spacing: (f32, f32, f32),
+    geom: &VolumeGeometry,
     transform: Option<ViewportTransform>,
 ) {
     if response.clicked()
@@ -503,10 +512,9 @@ pub(super) fn handle_single_click_geometry(
         && !matches!(viewer.active_geometry_tool, GeometryTool::None)
         && let (Some(pos), Some((_, ny, nx))) = (response.interact_pointer_pos(), vol_dims)
     {
-        let (dz, dy, dx) = spacing;
+        let (dy, dx) = (geom.row_mm(), geom.col_mm());
         if dx > 0.0
             && dy > 0.0
-            && dz > 0.0
             && let Some(t) = transform
         {
             let u_mm = (pos.x - t.origin.x) / t.scale;
@@ -517,11 +525,16 @@ pub(super) fn handle_single_click_geometry(
                 v_mm_raw
             };
             let pt: [f32; 3] = match plane {
-                Plane::Axial => [u_mm, v_mm, viewer.cursor.z * dz],
+                // The displayed acquired slice's own position.
+                Plane::Axial => [
+                    u_mm,
+                    v_mm,
+                    geom.slot_to_mm(viewer.cursor.axial_index() as f32),
+                ],
                 Plane::Coronal => [u_mm, viewer.cursor.y * dy, v_mm],
                 Plane::Sagittal => [viewer.cursor.x * dx, u_mm, v_mm],
             };
-            let _ = (nx, ny); // dims validated above via dx/dy/dz checks
+            let _ = (nx, ny); // dims validated above via dx/dy checks
             let tool = viewer.active_geometry_tool.clone();
             let new_tool = match tool {
                 GeometryTool::Distance(DistancePhase::WaitingFirst) => {

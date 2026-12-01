@@ -178,11 +178,12 @@ fn ensure_roi_shadows(
     sad_mm: Option<f32>,
 ) -> bool {
     let (mask_dims, mask_spacing) = viewer
-        .structure_masks
+        .structures
+        .masks
         .as_ref()
-        .map_or(((0, 0, 0), (0.0, 0.0, 0.0)), |m| (m.dims, m.spacing));
+        .map_or(((0, 0, 0), (0.0, 0.0, 0.0)), |m| (m.dims, m.resolution_mm));
     let key = ShadowKey {
-        mask_generation: viewer.structure_build_generation,
+        mask_generation: viewer.structures.build_generation,
         mask_dims,
         mask_spacing: [
             mask_spacing.0.to_bits(),
@@ -210,7 +211,8 @@ fn ensure_roi_shadows(
         .filter(|(_, s)| s.visible)
         .filter_map(|(si, _)| {
             viewer
-                .structure_masks
+                .structures
+                .masks
                 .as_ref()
                 .and_then(|m| m.per_structure.get(si))
                 .and_then(|o| o.as_ref())
@@ -403,7 +405,7 @@ pub(super) fn render_mlc_view(
     viewer: &mut MprViewer,
     ui: &mut Ui,
     _vol_dims: Option<(usize, usize, usize)>,
-    _spacing: (f32, f32, f32),
+    _geom: &crate::model::VolumeGeometry,
     _dirty: &mut PaneDirtyFlags,
 ) {
     use super::super::bev;
@@ -647,7 +649,8 @@ pub(super) fn render_mlc_view(
                 .map(std::borrow::Cow::Borrowed)
         } else {
             viewer
-                .structure_masks
+                .structures
+                .masks
                 .as_ref()
                 .and_then(|m| m.per_structure.get(si))
                 .and_then(|o| o.as_ref())
@@ -709,7 +712,7 @@ pub(super) fn render_mlc_view(
     {
         let region = body_region::classify(&body_region::SiteEvidence::gather(
             viewer.rt_plan.as_ref(),
-            &viewer.structures,
+            viewer.structures.items(),
             viewer.series_description.as_deref(),
         ));
         linac_room::draw(

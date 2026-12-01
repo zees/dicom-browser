@@ -6,7 +6,7 @@
 
 use egui::Rect;
 
-use crate::model::{Cursor3D, ImageVolume, windowing::hu_slice_to_color_image};
+use crate::model::{Cursor3D, ImageVolume, VolumeGeometry, windowing::hu_slice_to_color_image};
 
 use super::types::Plane;
 
@@ -28,6 +28,11 @@ pub(super) use params::{
 /// The dose wash is not part of this image: it is drawn on top as its own
 /// screen-resolution layer (see `dose_layer`), so it stays sharp regardless of
 /// the image grid and texture filter.
+///
+/// Coronal and sagittal images are laid out on the volume's display raster
+/// ([`VolumeGeometry::reformat_raster`]): one row per slot on a uniform axis, a
+/// fine raster on a non-uniform one, where `interpolate` (the *Image
+/// interpolation* setting) decides between repeated and blended slot rows.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn extract_slice_image(
     vol: &ImageVolume,
@@ -36,6 +41,7 @@ pub(super) fn extract_slice_image(
     plane: Plane,
     wc: f64,
     ww: f64,
+    interpolate: bool,
     reg_overlay: Option<&RegOverlayParams>,
     base_override: Option<&BaseOverrideParams>,
 ) -> egui::ColorImage {
@@ -52,7 +58,16 @@ pub(super) fn extract_slice_image(
             base,
         )
     } else if let Some(ov) = reg_overlay {
-        registration::extract_slice_image_overlay(vol, primary_iop, cursor, plane, wc, ww, ov)
+        registration::extract_slice_image_overlay(
+            vol,
+            primary_iop,
+            cursor,
+            plane,
+            wc,
+            ww,
+            interpolate,
+            ov,
+        )
     } else {
         match plane {
             Plane::Axial => {
@@ -62,13 +77,13 @@ pub(super) fn extract_slice_image(
                 hu_slice_to_color_image(slice.as_slice().unwrap_or(&[]), rows, cols, wc, ww)
             }
             Plane::Coronal => {
-                let slice = vol.coronal_slice(cursor.coronal_index());
+                let slice = vol.coronal_reformat(cursor.coronal_index(), interpolate);
                 let rows = slice.shape()[0];
                 let cols = slice.shape()[1];
                 hu_slice_to_color_image(slice.as_slice().unwrap_or(&[]), rows, cols, wc, ww)
             }
             Plane::Sagittal => {
-                let slice = vol.sagittal_slice(cursor.sagittal_index());
+                let slice = vol.sagittal_reformat(cursor.sagittal_index(), interpolate);
                 let rows = slice.shape()[0];
                 let cols = slice.shape()[1];
                 hu_slice_to_color_image(slice.as_slice().unwrap_or(&[]), rows, cols, wc, ww)
@@ -77,21 +92,86 @@ pub(super) fn extract_slice_image(
     }
 }
 
-/// Physical size of a plane's image in mm: `(width_mm, height_mm)`.
-///
-/// `spacing` is `(dz, dy, dx)` in mm.
+/// Maps an output pixel `(row, col)` of a plane's slice image to patient mm:
+/// the native slice on the axial plane, the display raster rows on the
+/// coronal / sagittal ones.
+pub(super) struct ReformatPixels {
+    origin: [f32; 3],
+    /// Patient-mm step per output column and per output row.
+    du: [f32; 3],
+    dv: [f32; 3],
+    /// Patient mm of output pixel (0, 0).
+    p00: [f32; 3],
+}
+
+impl ReformatPixels {
+    pub(super) fn new(vol: &ImageVolume, iop: [f32; 6], cursor: Cursor3D, plane: Plane) -> Self {
+        use super::geometry::{cross3, scale3};
+        let geom = &vol.geometry;
+        let col_dir = [iop[0], iop[1], iop[2]];
+        let row_dir = [iop[3], iop[4], iop[5]];
+        let normal = cross3(col_dir, row_dir);
+        let (dy, dx) = (geom.row_mm(), geom.col_mm());
+        let raster = geom.reformat_raster();
+        // (u step, v step, in-plane offset of pixel (0,0) along u/v/normal).
+        let (du, dv, [a, b, c]) = match plane {
+            Plane::Axial => (
+                scale3(col_dir, dx),
+                scale3(row_dir, dy),
+                [0.0, 0.0, geom.slot_to_mm(cursor.axial_index() as f32)],
+            ),
+            Plane::Coronal => (
+                scale3(col_dir, dx),
+                scale3(normal, raster.step_mm),
+                [0.0, cursor.coronal_index() as f32 * dy, raster.start_mm],
+            ),
+            Plane::Sagittal => (
+                scale3(row_dir, dy),
+                scale3(normal, raster.step_mm),
+                [cursor.sagittal_index() as f32 * dx, 0.0, raster.start_mm],
+            ),
+        };
+        // `[a, b, c]` are mm along (col_dir, row_dir, normal); axial stores the
+        // through-plane offset in `c`, coronal `b`, sagittal `a`.
+        let p00 = std::array::from_fn(|k| a * col_dir[k] + b * row_dir[k] + c * normal[k]);
+        Self {
+            origin: vol.origin,
+            du,
+            dv,
+            p00,
+        }
+    }
+
+    #[inline]
+    pub(super) fn patient(&self, row: usize, col: usize) -> [f32; 3] {
+        let (r, c) = (row as f32, col as f32);
+        std::array::from_fn(|k| self.origin[k] + self.p00[k] + c * self.du[k] + r * self.dv[k])
+    }
+}
+
+/// The acquired slot of `geom` nearest to offset `mm` along its normal, with
+/// that slot's own offset — `None` beyond the outer bounds of the stack.
+#[inline]
+pub(super) fn nearest_acquired_slot(geom: &VolumeGeometry, mm: f32) -> Option<(usize, f32)> {
+    let z = geom.slot_containing(mm)?;
+    Some((z, geom.slot_to_mm(z as f32)))
+}
+
+/// Physical size of a plane's image in mm: `(width_mm, height_mm)`. The
+/// height of a coronal / sagittal image is its display raster's
+/// ([`VolumeGeometry::reformat_raster`]): `nz · dz` on a uniform axis.
 #[inline]
 pub(super) fn plane_phys_size(
     plane: Plane,
-    nz: usize,
     ny: usize,
     nx: usize,
-    (dz, dy, dx): (f32, f32, f32),
+    geom: &VolumeGeometry,
 ) -> (f32, f32) {
+    let (dy, dx) = (geom.row_mm(), geom.col_mm());
     match plane {
         Plane::Axial => (nx as f32 * dx, ny as f32 * dy),
-        Plane::Coronal => (nx as f32 * dx, nz as f32 * dz),
-        Plane::Sagittal => (ny as f32 * dy, nz as f32 * dz),
+        Plane::Coronal => (nx as f32 * dx, geom.reformat_raster().height_mm()),
+        Plane::Sagittal => (ny as f32 * dy, geom.reformat_raster().height_mm()),
     }
 }
 
@@ -109,17 +189,17 @@ pub(super) fn fit_scale_phys(phys_w: f32, phys_h: f32, rect: Rect) -> f32 {
 /// maps to the viewport centre.
 ///
 /// Returns `(u_mm, v_mm)` where u is horizontal and v is vertical on screen.
-/// `spacing` is `(dz, dy, dx)` in mm.
 #[inline]
 pub(super) fn in_plane_cursor_mm(
     cursor: Cursor3D,
     plane: Plane,
-    (dz, dy, dx): (f32, f32, f32),
+    geom: &VolumeGeometry,
 ) -> (f32, f32) {
+    let (dy, dx) = (geom.row_mm(), geom.col_mm());
     match plane {
         Plane::Axial => (cursor.x * dx, cursor.y * dy),
-        Plane::Coronal => (cursor.x * dx, cursor.z * dz),
-        Plane::Sagittal => (cursor.y * dy, cursor.z * dz),
+        Plane::Coronal => (cursor.x * dx, geom.slot_to_mm(cursor.z)),
+        Plane::Sagittal => (cursor.y * dy, geom.slot_to_mm(cursor.z)),
     }
 }
 
@@ -132,19 +212,25 @@ pub(super) fn in_plane_cursor_mm(
 /// the rectangle starts half a voxel before 0, not at 0. Under `v_flip` the
 /// vertical axis runs the other way (`v_raw = phys_h − v`), so the half-voxel
 /// shift there is downwards.
+///
+/// Along the slice normal the rows are the display raster's: row `k` centred at
+/// `start + k · step` ([`VolumeGeometry::reformat_raster`]; `start = 0`,
+/// `step = dz` on a uniform axis).
 pub(super) fn slice_image_rect_mm(
     plane: Plane,
-    (dz, dy, dx): (f32, f32, f32),
+    geom: &VolumeGeometry,
     phys_w: f32,
     phys_h: f32,
     v_flip: bool,
 ) -> Rect {
-    let (du, dv) = match plane {
-        Plane::Axial => (dx, dy),
-        Plane::Coronal => (dx, dz),
-        Plane::Sagittal => (dy, dz),
+    let (dy, dx) = (geom.row_mm(), geom.col_mm());
+    let raster = geom.reformat_raster();
+    let (du, dv, v0) = match plane {
+        Plane::Axial => (dx, dy, 0.0),
+        Plane::Coronal => (dx, raster.step_mm, raster.start_mm),
+        Plane::Sagittal => (dy, raster.step_mm, raster.start_mm),
     };
-    let top = if v_flip { 0.5 * dv } else { -0.5 * dv };
+    let top = if v_flip { 0.5 * dv - v0 } else { v0 - 0.5 * dv };
     Rect::from_min_size(
         egui::Pos2::new(-0.5 * du, top),
         egui::Vec2::new(phys_w, phys_h),
@@ -167,6 +253,7 @@ mod tests {
     fn slice_image_pixel_centres_match_overlay_voxel_centres() {
         let (nz, ny, nx) = (7_usize, 5_usize, 4_usize);
         let spacing = (2.5_f32, 1.2_f32, 0.8_f32);
+        let geom = VolumeGeometry::uniform(spacing, nz);
         let (dz, dy, dx) = spacing;
         for (plane, du, dv, nu, nv) in [
             (Plane::Axial, dx, dy, nx, ny),
@@ -174,8 +261,8 @@ mod tests {
             (Plane::Sagittal, dy, dz, ny, nz),
         ] {
             let v_flip = matches!(plane, Plane::Coronal | Plane::Sagittal);
-            let (phys_w, phys_h) = plane_phys_size(plane, nz, ny, nx, spacing);
-            let r = slice_image_rect_mm(plane, spacing, phys_w, phys_h, v_flip);
+            let (phys_w, phys_h) = plane_phys_size(plane, ny, nx, &geom);
+            let r = slice_image_rect_mm(plane, &geom, phys_w, phys_h, v_flip);
             for i in 0..nu {
                 for j in 0..nv {
                     // Pixel (i, j) of the texture; under v_flip the texture is
@@ -198,5 +285,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// On a non-uniform axis the reformat raster row centred at offset `mm`
+    /// must land exactly where an overlay draws that offset, and every slot's
+    /// band must be centred on the slot's own position.
+    #[test]
+    fn non_uniform_raster_rows_match_overlay_offsets() {
+        let geom =
+            VolumeGeometry::from_positions(&[0.0, 5.0, 10.0, 13.0, 16.0, 21.0], 1.0, 1.0).unwrap();
+        let raster = geom.reformat_raster();
+        for plane in [Plane::Coronal, Plane::Sagittal] {
+            for v_flip in [false, true] {
+                let (phys_w, phys_h) = plane_phys_size(plane, 4, 4, &geom);
+                assert_eq!(phys_h, raster.height_mm());
+                let r = slice_image_rect_mm(plane, &geom, phys_w, phys_h, v_flip);
+                let nv = raster.rows;
+                for k in 0..nv {
+                    let row = if v_flip { nv - 1 - k } else { k };
+                    let pv = r.min.y + (row as f32 + 0.5) * r.height() / nv as f32;
+                    let want = v_raw(raster.row_mm(k), v_flip, phys_h);
+                    assert!((pv - want).abs() < 1e-3, "{plane:?} flip {v_flip} row {k}");
+                }
+            }
+        }
+        // The image spans exactly the slots' bands: from half the first step
+        // below slot 0 to half the last step above the last slot.
+        let r = slice_image_rect_mm(Plane::Coronal, &geom, 4.0, raster.height_mm(), false);
+        assert!((r.min.y - -2.5).abs() < 1e-4);
+        assert!((r.max.y - 23.5).abs() < 1e-4);
     }
 }

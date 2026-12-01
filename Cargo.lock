@@ -1259,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "dicom_browser"
-version = "26.11.0"
+version = "26.12.1"
 dependencies = [
  "bytemuck",
  "bytes",
@@ -1277,6 +1277,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "flate2",
  "gethostname",
  "hayro",
  "hex",

@@ -272,25 +272,27 @@ impl RowMasker {
 /// The removed voxels of a volume laid out `[nz, ny, nx]` (plan-57 §5.3), as
 /// a flat `nz·ny·nx` mask. `origin` is the patient position of voxel
 /// `(0, 0, 0)`, `iop` the volume's ImageOrientationPatient (first triplet =
-/// direction of increasing column index), `spacing = (dz, dy, dx)`; slice `z`
-/// lies at `origin + z·dz·(iop₀ × iop₁)`, as `geometry::voxel_to_patient` has
-/// it. Each slice goes through [`RowMasker`] like an instance does.
+/// direction of increasing column index), `(dy, dx)` the in-plane spacing;
+/// slice `z` lies at `origin + slice_offsets_mm[z]·(iop₀ × iop₁)` — its own
+/// position, which need not be evenly stepped (plan-76), so `nz` is
+/// `slice_offsets_mm.len()`. Each slice goes through [`RowMasker`] like an
+/// instance does.
 pub fn preview_mask(
     spec: &DefaceSpec,
     origin: [f64; 3],
     iop: [f64; 6],
-    spacing: (f64, f64, f64),
-    dims: (usize, usize, usize),
+    (dy, dx): (f64, f64),
+    slice_offsets_mm: &[f64],
+    (ny, nx): (usize, usize),
 ) -> Vec<bool> {
-    let (nz, ny, nx) = dims;
-    let (dz, dy, dx) = spacing;
+    let nz = slice_offsets_mm.len();
     let row_dir = [iop[0], iop[1], iop[2]];
     let col_dir = [iop[3], iop[4], iop[5]];
     let normal = cross(row_dir, col_dir);
     let mut out = vec![false; nz * ny * nx];
-    for z in 0..nz {
+    for (z, &w) in slice_offsets_mm.iter().enumerate() {
         let geom = ImagePlane {
-            origin: std::array::from_fn(|i| origin[i] + z as f64 * dz * normal[i]),
+            origin: std::array::from_fn(|i| origin[i] + w * normal[i]),
             row_dir,
             col_dir,
             spacing: (dy, dx),

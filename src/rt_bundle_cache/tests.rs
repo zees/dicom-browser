@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use crate::backend::RetrieveRef;
+use crate::backend::InstanceRef;
 use std::sync::Arc;
 
 use crate::model::{
@@ -426,7 +426,7 @@ fn dose_without_extent_round_trips_as_none() {
 #[test]
 fn failure_round_trips_and_counts_as_known() {
     let t = tmp_cache("failure");
-    let item = RetrieveRef::new("ST1", "SE3", "D1", "1.2.840.10008.5.1.4.1.1.481.2");
+    let item = InstanceRef::new("ST1", "SE3", "D1", "1.2.840.10008.5.1.4.1.1.481.2");
     t.cache
         .put_failure("k", RtKind::Dose, &item, "association rejected");
     let scope = t.cache.scope_rows("k", &studies());
@@ -597,7 +597,7 @@ fn forget_archive_is_scoped_to_one_archive() {
 #[test]
 fn forget_archive_drops_failures_too() {
     let t = tmp_cache("forgetfail");
-    let item = RetrieveRef::new("ST1", "SE3", "D1", "1.2.840.10008.5.1.4.1.1.481.2");
+    let item = InstanceRef::new("ST1", "SE3", "D1", "1.2.840.10008.5.1.4.1.1.481.2");
     t.cache.put_failure("k", RtKind::Dose, &item, "boom");
     t.cache.forget_archive("k");
     assert_eq!(t.cache.stats().rows, 0);

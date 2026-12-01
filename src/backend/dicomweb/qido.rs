@@ -245,6 +245,7 @@ mod tests {
     use super::{includefield_paths, parse_qido_body};
     use dicom_core::value::{DataSetSequence, Value as DicomValue};
     use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+    use dicom_dictionary_std::tags;
     use dicom_object::InMemDicomObject;
     use reqwest::StatusCode;
 
@@ -270,22 +271,22 @@ mod tests {
     #[test]
     fn a_template_becomes_one_path_per_leaf() {
         let template = InMemDicomObject::from_element_iter(vec![
-            key(Tag(0x3004, 0x0004), VR::CS),
+            key(tags::DOSE_TYPE, VR::CS),
             seq_key(
-                Tag(0x300C, 0x0002),
+                tags::REFERENCED_RT_PLAN_SEQUENCE,
                 vec![
-                    key(Tag(0x0008, 0x1155), VR::UI),
+                    key(tags::REFERENCED_SOP_INSTANCE_UID, VR::UI),
                     seq_key(
-                        Tag(0x300C, 0x0020),
+                        tags::REFERENCED_FRACTION_GROUP_SEQUENCE,
                         vec![seq_key(
-                            Tag(0x300C, 0x0004),
-                            vec![key(Tag(0x300C, 0x0006), VR::IS)],
+                            tags::REFERENCED_BEAM_SEQUENCE,
+                            vec![key(tags::REFERENCED_BEAM_NUMBER, VR::IS)],
                         )],
                     ),
                 ],
             ),
             DataElement::new(
-                Tag(0x3006, 0x0020),
+                tags::STRUCTURE_SET_ROI_SEQUENCE,
                 VR::SQ,
                 DicomValue::Sequence(DataSetSequence::from(Vec::<InMemDicomObject>::new())),
             ),

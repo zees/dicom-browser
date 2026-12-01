@@ -24,15 +24,11 @@ use std::collections::{HashMap, VecDeque};
 use dicom_core::{Tag, value::Value as DicomValue};
 use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
 
+use crate::dicomhelper::read::prim_str;
 use crate::model::matrix4::{identity4, invert_4x4, mat_mul};
+use dicom_dictionary_std::tags;
 
 // ── DICOM tags ────────────────────────────────────────────────────────────────
-const TAG_REGISTRATION_SEQ: Tag = Tag(0x0070, 0x0308);
-const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
-const TAG_MATRIX_REGISTRATION_SEQ: Tag = Tag(0x0070, 0x0309);
-const TAG_MATRIX_SEQ: Tag = Tag(0x0070, 0x030A);
-const TAG_MATRIX_TYPE: Tag = Tag(0x0070, 0x030C);
-const TAG_FOR_TRANSFORMATION_MATRIX: Tag = Tag(0x3006, 0x00C6);
 
 /// One parsed Registration Sequence item: the frame of reference it describes and
 /// the rigid 4×4 matrix mapping that frame's patient coordinates into the REG's
@@ -48,11 +44,11 @@ pub(in crate::app) struct RegItem {
 /// readable matrix, and non-`RIGID` matrix types, are skipped.
 pub(in crate::app) fn parse_registration_items(obj: &DefaultDicomObject) -> Vec<RegItem> {
     let mut out = Vec::new();
-    let Some(items) = seq_items(obj, TAG_REGISTRATION_SEQ) else {
+    let Some(items) = seq_items(obj, tags::REGISTRATION_SEQUENCE) else {
         return out;
     };
     for item in items {
-        let for_uid = prim_str(item, TAG_FRAME_OF_REFERENCE_UID);
+        let for_uid = prim_str(item, tags::FRAME_OF_REFERENCE_UID);
         if for_uid.is_empty() {
             continue;
         }
@@ -67,17 +63,17 @@ pub(in crate::app) fn parse_registration_items(obj: &DefaultDicomObject) -> Vec<
 /// MatrixRegistrationSequence → MatrixSequence → FrameOfReferenceTransformationMatrix.
 /// Returns `None` for non-`RIGID` matrix types or malformed data.
 pub(in crate::app) fn read_item_matrix(item: &InMemDicomObject) -> Option<[[f32; 4]; 4]> {
-    let mat_reg = seq_items(item, TAG_MATRIX_REGISTRATION_SEQ)?.first()?;
+    let mat_reg = seq_items(item, tags::MATRIX_REGISTRATION_SEQUENCE)?.first()?;
 
     // Only rigid transforms are supported; a missing type is assumed rigid.
-    let mtype = prim_str(mat_reg, TAG_MATRIX_TYPE);
+    let mtype = prim_str(mat_reg, tags::FRAME_OF_REFERENCE_TRANSFORMATION_MATRIX_TYPE);
     if !mtype.is_empty() && mtype != "RIGID" {
         return None;
     }
 
-    let mat_item = seq_items(mat_reg, TAG_MATRIX_SEQ)?.first()?;
+    let mat_item = seq_items(mat_reg, tags::MATRIX_SEQUENCE)?.first()?;
     let raw = mat_item
-        .element(TAG_FOR_TRANSFORMATION_MATRIX)
+        .element(tags::FRAME_OF_REFERENCE_TRANSFORMATION_MATRIX)
         .ok()?
         .to_str()
         .ok()?
@@ -214,16 +210,6 @@ fn seq_items(item: &InMemDicomObject, tag: Tag) -> Option<&[InMemDicomObject]> {
         DicomValue::Sequence(seq) => Some(seq.items()),
         _ => None,
     }
-}
-
-fn prim_str(item: &InMemDicomObject, tag: Tag) -> String {
-    item.element(tag)
-        .ok()
-        .and_then(|e| match e.value() {
-            DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
-            _ => None,
-        })
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

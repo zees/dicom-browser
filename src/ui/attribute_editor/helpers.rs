@@ -1,11 +1,10 @@
 use crate::dicomhelper::dicom_edit::AttrPath;
 use crate::dicomhelper::dicom_file::{AttrNode, NodeValue};
 use dicom_core::Tag;
+use dicom_dictionary_std::tags;
 use egui::{Color32, RichText};
 
 pub(super) const VALUE_PREVIEW_MAX_CHARS: usize = 100;
-
-const TAG_SPECIFIC_CHARACTER_SET: Tag = Tag(0x0008, 0x0005);
 
 pub(super) fn truncate_preview(value: &str, max_chars: usize) -> String {
     let mut iter = value.chars();
@@ -450,7 +449,7 @@ pub(super) fn node_matches_query(node: &AttrNode, query: &str) -> bool {
             {
                 return true;
             }
-            if node.tag == TAG_SPECIFIC_CHARACTER_SET
+            if node.tag == tags::SPECIFIC_CHARACTER_SET
                 && display
                     .split('\\')
                     .filter_map(crate::dicomhelper::character_set::resolve_character_set_name)
@@ -598,17 +597,17 @@ mod tests {
 
     #[test]
     fn enclosing_item_attrs_reaches_roi_contour_item() {
-        let color = Tag(0x3006, 0x002A);
-        let geom_type = Tag(0x3006, 0x0042);
-        let data = Tag(0x3006, 0x0050);
+        let color = tags::ROI_DISPLAY_COLOR;
+        let geom_type = tags::CONTOUR_GEOMETRIC_TYPE;
+        let data = tags::CONTOUR_DATA;
         let tree = vec![
-            prim(Tag(0x0008, 0x0016), "1.2.840.10008.5.1.4.1.1.481.3"),
+            prim(tags::SOP_CLASS_UID, "1.2.840.10008.5.1.4.1.1.481.3"),
             seq(
-                Tag(0x3006, 0x0039),
+                tags::ROI_CONTOUR_SEQUENCE,
                 vec![vec![
                     prim(color, "255\\0\\0"),
                     seq(
-                        Tag(0x3006, 0x0040),
+                        tags::CONTOUR_SEQUENCE,
                         vec![vec![
                             prim(geom_type, "CLOSED_PLANAR"),
                             prim(data, "1\\2\\3"),

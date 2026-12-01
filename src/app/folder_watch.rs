@@ -8,6 +8,7 @@
 //! the input `WatchableRoot::sync_paths` takes — the reconciliation itself is
 //! incremental and never re-walks the whole root.
 
+use super::spawn::spawn_task;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -186,7 +187,7 @@ impl DicomBrowserApp {
     /// The reconciliation is `sync_paths` — incremental, scoped to the changed
     /// paths — so it must not run on the UI thread but is far cheaper than the
     /// full rescan a query performs.
-    pub(super) fn pump_folder_watch(&mut self, ctx: &egui::Context) {
+    pub(super) fn pump_folder_watch(&mut self) {
         // Rebuilding the watch set means allocating a root string per tab, and
         // this runs every frame — so do it only when the tabs actually changed.
         // Address and mode are in the signature because a tab can be
@@ -233,8 +234,6 @@ impl DicomBrowserApp {
         }
 
         for change in self.folder_watch.pump() {
-            let tx = self.task_tx.clone();
-            let ctx = ctx.clone();
             // Which studies are expanded is UI state, so it is snapshotted here
             // and handed to the worker; the worker never touches the tree.
             let loaded: Vec<(String, String)> = self
@@ -251,13 +250,12 @@ impl DicomBrowserApp {
                 })
                 .collect();
 
-            std::thread::spawn(move || {
+            spawn_task("folder-sync", self.worker(), move || {
                 let update = gather_folder_update(&change, &loaded);
-                let _ = tx.send(TaskResult::FolderSynced {
+                TaskResult::FolderSynced {
                     browser_ids: change.browser_ids,
                     update: Box::new(update),
-                });
-                ctx.request_repaint();
+                }
             });
         }
     }

@@ -21,8 +21,8 @@ use reqwest::blocking::Client;
 use serde::Deserialize;
 
 use super::{
-    BackendError, DicomBackend, Instance, LoadState, Patient, QueryCancel, RetrieveOutcome,
-    RetrieveRef, SendRsCapable, Series, StudyQuery, StudyQueryObserver, TRANSFER_ABORTED,
+    BackendError, DicomBackend, Instance, InstanceRef, LoadState, Patient, QueryCancel,
+    RetrieveOutcome, SendRsCapable, Series, StudyQuery, StudyQueryObserver, TRANSFER_ABORTED,
     TransferMeter, is_image_modality, is_rtdose, is_rtplan, is_rtstruct,
 };
 use crate::config::{DicomWebConfig, InstanceEncoding, RtMetadataQuery};
@@ -135,7 +135,7 @@ impl DicomwebBackend {
     /// `meter`, when given, is fed every body as it arrives.
     fn retrieve_batch(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<dicom_core::Tag>,
         meter: Option<&TransferMeter>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
@@ -482,8 +482,13 @@ impl DicomBackend for DicomwebBackend {
         series_instance_uid: &str,
         sop_instance_uid: &str,
         _sop_class_uid: &str,
-    ) -> Result<(DefaultDicomObject, Option<crate::dicomhelper::raw_bytes::RawInstance>), BackendError>
-    {
+    ) -> Result<
+        (
+            DefaultDicomObject,
+            Option<crate::dicomhelper::raw_bytes::RawInstance>,
+        ),
+        BackendError,
+    > {
         debug!("WADO-RS get_instance (with bytes): sop={sop_instance_uid}");
         self.fetch_instance_object_raw(study_instance_uid, series_instance_uid, sop_instance_uid)
     }
@@ -523,7 +528,7 @@ impl DicomBackend for DicomwebBackend {
 
     fn get_instance_objects(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<dicom_core::Tag>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
     ) -> Result<(), BackendError> {
@@ -532,7 +537,7 @@ impl DicomBackend for DicomwebBackend {
 
     fn get_instance_objects_metered(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<dicom_core::Tag>,
         meter: &TransferMeter,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
@@ -585,6 +590,7 @@ impl DicomBackend for DicomwebBackend {
 pub(super) mod tests {
     use super::DicomwebBackend;
     use crate::config::DicomWebConfig;
+    use dicom_dictionary_std::tags;
 
     /// A backend pointed at an address nothing is listening on, so any HTTP
     /// request the probe made would be obvious: it would have to time out.
@@ -651,9 +657,9 @@ pub(super) mod tests {
                 &series.series_instance_uid,
                 &inst.sop_instance_uid,
                 &inst.sop_class_uid,
-                dicom_core::Tag(0x7FE0, 0x0010),
+                tags::PIXEL_DATA,
             )
             .unwrap();
-        assert!(header.get(dicom_core::Tag(0x7FE0, 0x0010)).is_none());
+        assert!(header.get(tags::PIXEL_DATA).is_none());
     }
 }

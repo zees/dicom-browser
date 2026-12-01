@@ -1,5 +1,6 @@
 use dicom_core::Tag;
 use dicom_core::value::Value as DicomValue;
+use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
 use egui::{Color32, RichText, ScrollArea};
 
@@ -7,27 +8,27 @@ use egui::{Color32, RichText, ScrollArea};
 // DICOM SR tag constants
 // ---------------------------------------------------------------------------
 
-const CONCEPT_NAME_SEQ: Tag = Tag(0x0040, 0xA043);
-const VALUE_TYPE: Tag = Tag(0x0040, 0xA040);
-const RELATIONSHIP_TYPE: Tag = Tag(0x0040, 0xA010);
-const CONTENT_SEQ: Tag = Tag(0x0040, 0xA730);
-const TEXT_VALUE: Tag = Tag(0x0040, 0xA160);
-const CONCEPT_CODE_SEQ: Tag = Tag(0x0040, 0xA168);
-const MEASURED_VALUE_SEQ: Tag = Tag(0x0040, 0xA300);
-const NUMERIC_VALUE: Tag = Tag(0x0040, 0xA30A);
-const MEASUREMENT_UNITS_SEQ: Tag = Tag(0x0040, 0x08EA);
-const DATE_VALUE: Tag = Tag(0x0040, 0xA121);
-const TIME_VALUE: Tag = Tag(0x0040, 0xA122);
-const DATETIME_VALUE: Tag = Tag(0x0040, 0xA120);
-const UID_VALUE: Tag = Tag(0x0040, 0xA124);
-const PNAME_VALUE: Tag = Tag(0x0040, 0xA123);
-const REF_SOP_SEQ: Tag = Tag(0x0008, 0x1199);
-const REF_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
-const REF_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
-const CODE_MEANING: Tag = Tag(0x0008, 0x0104);
-const COMPLETION_FLAG: Tag = Tag(0x0040, 0xA491);
-const VERIFICATION_FLAG: Tag = Tag(0x0040, 0xA493);
-const GRAPHIC_TYPE: Tag = Tag(0x0070, 0x0023);
+const CONCEPT_NAME_SEQ: Tag = tags::CONCEPT_NAME_CODE_SEQUENCE;
+const VALUE_TYPE: Tag = tags::VALUE_TYPE;
+const RELATIONSHIP_TYPE: Tag = tags::RELATIONSHIP_TYPE;
+const CONTENT_SEQ: Tag = tags::CONTENT_SEQUENCE;
+const TEXT_VALUE: Tag = tags::TEXT_VALUE;
+const CONCEPT_CODE_SEQ: Tag = tags::CONCEPT_CODE_SEQUENCE;
+const MEASURED_VALUE_SEQ: Tag = tags::MEASURED_VALUE_SEQUENCE;
+const NUMERIC_VALUE: Tag = tags::NUMERIC_VALUE;
+const MEASUREMENT_UNITS_SEQ: Tag = tags::MEASUREMENT_UNITS_CODE_SEQUENCE;
+const DATE_VALUE: Tag = tags::DATE;
+const TIME_VALUE: Tag = tags::TIME;
+const DATETIME_VALUE: Tag = tags::DATE_TIME;
+const UID_VALUE: Tag = tags::UID;
+const PNAME_VALUE: Tag = tags::PERSON_NAME;
+const REF_SOP_SEQ: Tag = tags::REFERENCED_SOP_SEQUENCE;
+const REF_SOP_INSTANCE_UID: Tag = tags::REFERENCED_SOP_INSTANCE_UID;
+const REF_SOP_CLASS_UID: Tag = tags::REFERENCED_SOP_CLASS_UID;
+const CODE_MEANING: Tag = tags::CODE_MEANING;
+const COMPLETION_FLAG: Tag = tags::COMPLETION_FLAG;
+const VERIFICATION_FLAG: Tag = tags::VERIFICATION_FLAG;
+const GRAPHIC_TYPE: Tag = tags::GRAPHIC_TYPE;
 const GRAPHIC_TYPE_3D: Tag = Tag(0x0070, 0x0297);
 
 // ---------------------------------------------------------------------------

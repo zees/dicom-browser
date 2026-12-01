@@ -10,10 +10,8 @@ use log::{debug, warn};
 use serde_json::{Map, Value};
 
 use super::super::json::{bare_media_type, media_type_param};
-use super::{
-    ElementPath, OCTET_STREAM, TAG_PIXEL_DATA, default_ts_for_media_type, is_native_ts,
-    parse_tag_key,
-};
+use super::{ElementPath, OCTET_STREAM, default_ts_for_media_type, is_native_ts, parse_tag_key};
+use dicom_dictionary_std::tags;
 
 // ---------------------------------------------------------------------------
 // Retrieve: metadata → bulk references
@@ -32,7 +30,7 @@ impl BulkRef {
     /// Top-level Pixel Data: the one bulk value that may come back
     /// encapsulated and so decides the object's transfer syntax.
     pub fn is_pixel_data(&self) -> bool {
-        self.path.is_top_level(TAG_PIXEL_DATA)
+        self.path.is_top_level(tags::PIXEL_DATA)
     }
 }
 

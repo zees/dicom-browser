@@ -24,10 +24,10 @@ use super::pdu::{
     split_command_data,
 };
 use crate::backend::{
-    CMovePushCapable, CMovePushProgress, CMovePushScope, DicomBackend, RetrieveOutcome, RetrieveRef,
+    CMovePushCapable, CMovePushProgress, CMovePushScope, DicomBackend, InstanceRef, RetrieveOutcome,
 };
 use crate::config::RetrieveMode;
-use dicom_core::{DataElement, Tag, VR};
+use dicom_core::{DataElement, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use dicom_ul::association::server::{ServerAssociation, ServerAssociationOptions};
@@ -139,7 +139,7 @@ enum MoveUnit {
 /// requested instance skips the count query: SERIES or IMAGE level, it is one
 /// move. Units keep the batch's first-seen series order.
 fn plan_move_units(
-    items: &[RetrieveRef],
+    items: &[InstanceRef],
     series_mode: bool,
     image_level_unsupported: bool,
     mut series_count: impl FnMut(&str, &str) -> Option<usize>,
@@ -286,10 +286,17 @@ impl DimseBackend {
     ) -> Result<(), BackendError> {
         let t_total = std::time::Instant::now();
         let mut received = 0usize;
-        let end = self.do_cmove(study_uid, series_uid, None, false, on_total, &mut |obj, _| {
-            received += 1;
-            on_instance(obj);
-        })?;
+        let end = self.do_cmove(
+            study_uid,
+            series_uid,
+            None,
+            false,
+            on_total,
+            &mut |obj, _| {
+                received += 1;
+                on_instance(obj);
+            },
+        )?;
         info!(
             "C-MOVE SERIES {series_uid} DONE: {received} instances, {}, total={:.0}ms",
             end.describe(),
@@ -310,7 +317,7 @@ impl DimseBackend {
     /// calling thread, in completion order, one per item.
     pub(super) fn do_cmove_batch(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         on_instance: &mut dyn FnMut(RetrieveOutcome),
     ) -> Result<(), BackendError> {
         if items.is_empty() {
@@ -391,7 +398,7 @@ impl DimseBackend {
 
     /// [`plan_move_units`] with this connection's mode, what it has learned
     /// about IMAGE level, and the archive's series instance counts.
-    fn plan_cmove_units(&self, items: &[RetrieveRef]) -> Vec<MoveUnit> {
+    fn plan_cmove_units(&self, items: &[InstanceRef]) -> Vec<MoveUnit> {
         plan_move_units(
             items,
             matches!(self.config.retrieve_mode, RetrieveMode::SeriesGet),
@@ -405,7 +412,7 @@ impl DimseBackend {
     /// requested ones that never arrive are reported as failures.
     fn cmove_series_subset(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         group: &[usize],
         on_result: &mut dyn FnMut(usize, Result<DefaultDicomObject, BackendError>),
     ) {
@@ -948,7 +955,7 @@ fn handle_cmove_scp_connection(
                     continue 'conn;
                 }
 
-                let move_orig_msg_id = get_u16(&cmd_obj, Tag(0x0000, 0x1031));
+                let move_orig_msg_id = get_u16(&cmd_obj, tags::MOVE_ORIGINATOR_MESSAGE_ID);
                 let sop_class = get_str(&cmd_obj, tags::AFFECTED_SOP_CLASS_UID);
                 let sop_instance = get_str(&cmd_obj, tags::AFFECTED_SOP_INSTANCE_UID);
                 let store_msg_id = get_u16(&cmd_obj, tags::MESSAGE_ID);
@@ -995,7 +1002,8 @@ fn handle_cmove_scp_connection(
                         let raw = keep_bytes
                             .then(|| part10_with_meta(obj.meta(), &store_data))
                             .and_then(|r| {
-                                r.map_err(|e| warn!("[C-MOVE SCP] bytes not kept: {e}")).ok()
+                                r.map_err(|e| warn!("[C-MOVE SCP] bytes not kept: {e}"))
+                                    .ok()
                             })
                             .map(Bytes::from);
                         (obj, raw)
@@ -1389,7 +1397,7 @@ mod tests {
             0,
         );
         let backend = cmove_backend(addr, move_port);
-        let items = [RetrieveRef::new("1.2.3", "1.2.3.1", "1.2.3.4", CT_IMAGE)];
+        let items = [InstanceRef::new("1.2.3", "1.2.3.1", "1.2.3.4", CT_IMAGE)];
 
         let mut got = Vec::new();
         backend
@@ -1509,8 +1517,8 @@ mod tests {
         );
         let backend = cmove_backend(addr, move_port);
         let items = [
-            RetrieveRef::new("1.2.3", "1.2.3.1", "1.2.3.4", CT_IMAGE),
-            RetrieveRef::new("1.2.3", "1.2.3.1", "1.2.3.5", CT_IMAGE),
+            InstanceRef::new("1.2.3", "1.2.3.1", "1.2.3.4", CT_IMAGE),
+            InstanceRef::new("1.2.3", "1.2.3.1", "1.2.3.5", CT_IMAGE),
         ];
 
         let mut got: Vec<(usize, String)> = Vec::new();
@@ -1536,10 +1544,10 @@ mod tests {
         assert_eq!(got, [(0, "1.2.3.4".to_owned()), (1, "1.2.3.5".to_owned())]);
     }
 
-    fn refs(specs: &[(&str, &str)]) -> Vec<RetrieveRef> {
+    fn refs(specs: &[(&str, &str)]) -> Vec<InstanceRef> {
         specs
             .iter()
-            .map(|(series, sop)| RetrieveRef::new("study", *series, *sop, CT_IMAGE))
+            .map(|(series, sop)| InstanceRef::new("study", *series, *sop, CT_IMAGE))
             .collect()
     }
 

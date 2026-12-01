@@ -21,32 +21,8 @@ use crate::model::deface::{
     DefaceJob, DefaceSpec, FillPolicy, ForCoverage, ImagePlane, RowMasker, normalize, shapes_label,
 };
 
-use super::report::DefaceOutcome;
-
-const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
-const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
-const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
-const TAG_IMAGE_POSITION: Tag = Tag(0x0020, 0x0032);
-const TAG_IMAGE_ORIENTATION: Tag = Tag(0x0020, 0x0037);
-const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
-const TAG_SAMPLES_PER_PIXEL: Tag = Tag(0x0028, 0x0002);
-const TAG_PLANAR_CONFIGURATION: Tag = Tag(0x0028, 0x0006);
-const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
-const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
-const TAG_COLUMNS: Tag = Tag(0x0028, 0x0011);
-const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
-const TAG_BITS_ALLOCATED: Tag = Tag(0x0028, 0x0100);
-const TAG_PIXEL_PADDING_VALUE: Tag = Tag(0x0028, 0x0120);
-const TAG_RECOGNIZABLE_VISUAL_FEATURES: Tag = Tag(0x0028, 0x0302);
-const TAG_RESCALE_INTERCEPT: Tag = Tag(0x0028, 0x1052);
-const TAG_RESCALE_SLOPE: Tag = Tag(0x0028, 0x1053);
-const TAG_LOSSY_IMAGE_COMPRESSION: Tag = Tag(0x0028, 0x2110);
-const TAG_SHARED_FG_SEQ: Tag = Tag(0x5200, 0x9229);
-const TAG_PER_FRAME_FG_SEQ: Tag = Tag(0x5200, 0x9230);
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
-const TAG_STRUCTURE_SET_ROI_SEQ: Tag = Tag(0x3006, 0x0020);
-const TAG_ROI_NUMBER: Tag = Tag(0x3006, 0x0022);
-const TAG_REF_FRAME_OF_REFERENCE_UID: Tag = Tag(0x3006, 0x0024);
+use super::report::{DefaceFailure, DefaceFailureKind, DefaceOutcome};
+use dicom_dictionary_std::tags;
 
 pub const SOP_RTSTRUCT: &str = "1.2.840.10008.5.1.4.1.1.481.3";
 pub const SOP_RTDOSE: &str = "1.2.840.10008.5.1.4.1.1.481.2";
@@ -93,12 +69,12 @@ pub enum ObjectKind {
 }
 
 pub fn classify(obj: &InMemDicomObject) -> ObjectKind {
-    let sop_class = text(obj, TAG_SOP_CLASS_UID);
+    let sop_class = text(obj, tags::SOP_CLASS_UID);
     match sop_class.as_str() {
         SOP_RTSTRUCT => {
-            let mut roi_fors: Vec<String> = items(obj, TAG_STRUCTURE_SET_ROI_SEQ)
+            let mut roi_fors: Vec<String> = items(obj, tags::STRUCTURE_SET_ROI_SEQUENCE)
                 .iter()
-                .map(|item| text(item, TAG_REF_FRAME_OF_REFERENCE_UID))
+                .map(|item| text(item, tags::REFERENCED_FRAME_OF_REFERENCE_UID))
                 .collect();
             roi_fors.sort();
             roi_fors.dedup();
@@ -106,7 +82,7 @@ pub fn classify(obj: &InMemDicomObject) -> ObjectKind {
         }
         SOP_SEG | SOP_LABELMAP_SEG => {
             return ObjectKind::Seg {
-                for_uid: text(obj, TAG_FRAME_OF_REFERENCE_UID),
+                for_uid: text(obj, tags::FRAME_OF_REFERENCE_UID),
             };
         }
         SOP_RTDOSE => return ObjectKind::NotApplicable,
@@ -114,7 +90,7 @@ pub fn classify(obj: &InMemDicomObject) -> ObjectKind {
         // a dose like RTDOSE: no anatomy, left as it is so it stays aligned
         // with the images. A parametric map of any other modality (an ADC
         // map, say) is derived from anatomy and is judged as an image.
-        SOP_PARAMETRIC_MAP if text(obj, TAG_MODALITY).eq_ignore_ascii_case("RT") => {
+        SOP_PARAMETRIC_MAP if text(obj, tags::MODALITY).eq_ignore_ascii_case("RT") => {
             return ObjectKind::NotApplicable;
         }
         _ => {}
@@ -122,19 +98,23 @@ pub fn classify(obj: &InMemDicomObject) -> ObjectKind {
     // An image is anything with the Image Pixel module. Rows/Columns rather
     // than PixelData itself, so a header read that stopped before the pixels
     // classifies the object the same way as the engine.
-    if obj.get(TAG_ROWS).is_none() || obj.get(TAG_COLUMNS).is_none() {
+    if obj.get(tags::ROWS).is_none() || obj.get(tags::COLUMNS).is_none() {
         return ObjectKind::NotApplicable;
     }
-    if obj.get(TAG_SHARED_FG_SEQ).is_some() || obj.get(TAG_PER_FRAME_FG_SEQ).is_some() {
+    if obj.get(tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE).is_some()
+        || obj
+            .get(tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
+            .is_some()
+    {
         return ObjectKind::Enhanced;
     }
-    let samples = int(obj, TAG_SAMPLES_PER_PIXEL).unwrap_or(1);
+    let samples = int(obj, tags::SAMPLES_PER_PIXEL).unwrap_or(1);
     if samples != 1 {
         return ObjectKind::Unmaskable {
             reason: "colour image".to_owned(),
         };
     }
-    if int(obj, TAG_NUMBER_OF_FRAMES).unwrap_or(1) > 1 {
+    if int(obj, tags::NUMBER_OF_FRAMES).unwrap_or(1) > 1 {
         return ObjectKind::Unmaskable {
             reason: "multi-frame image without per-frame geometry".to_owned(),
         };
@@ -144,7 +124,7 @@ pub fn classify(obj: &InMemDicomObject) -> ObjectKind {
             reason: "no plane geometry".to_owned(),
         };
     }
-    let for_uid = text(obj, TAG_FRAME_OF_REFERENCE_UID);
+    let for_uid = text(obj, tags::FRAME_OF_REFERENCE_UID);
     if for_uid.is_empty() {
         return ObjectKind::Unmaskable {
             reason: "no frame of reference".to_owned(),
@@ -161,7 +141,7 @@ pub fn classify(obj: &InMemDicomObject) -> ObjectKind {
 #[derive(Debug, Clone)]
 pub(super) enum Prepared {
     NotApplicable,
-    Fail(String),
+    Fail(DefaceFailure),
     Unmasked(String),
     Image {
         spec: DefaceSpec,
@@ -200,12 +180,15 @@ impl Claim {
 
 /// Decide, from the original object, what the job does with it.
 pub(super) fn prepare(job: &DefaceJob, obj: &DefaultDicomObject) -> Prepared {
-    let coverage = |for_uid: &str| -> Result<Option<(DefaceSpec, bool)>, String> {
+    let coverage = |for_uid: &str| -> Result<Option<(DefaceSpec, bool)>, DefaceFailure> {
         match job.get(for_uid) {
-            None => Err(format!(
-                "frame of reference …{} is not covered by the defacing job",
-                tail(for_uid)
-            )),
+            None => Err(DefaceFailure {
+                kind: DefaceFailureKind::NotCovered,
+                text: format!(
+                    "frame of reference …{} is not covered by the defacing job",
+                    tail(for_uid)
+                ),
+            }),
             Some(ForCoverage::WriteUnmasked | ForCoverage::NoFace { .. }) => Ok(None),
             Some(c) => Ok(c.spec().map(|s| (s.clone(), c.is_registered()))),
         }
@@ -224,17 +207,17 @@ pub(super) fn prepare(job: &DefaceJob, obj: &DefaultDicomObject) -> Prepared {
     };
     match classify(obj) {
         ObjectKind::NotApplicable => Prepared::NotApplicable,
-        ObjectKind::Enhanced => {
-            Prepared::Fail("enhanced multi-frame is not supported for defacing".to_owned())
-        }
+        ObjectKind::Enhanced => Prepared::Fail(DefaceFailure::other(
+            "enhanced multi-frame is not supported for defacing",
+        )),
         ObjectKind::Unmaskable { reason } => {
-            let series = text(obj, TAG_SERIES_INSTANCE_UID);
+            let series = text(obj, tags::SERIES_INSTANCE_UID);
             if job.unmasked_series.contains(&series) {
                 Prepared::Unmasked(reason)
             } else {
-                Prepared::Fail(format!(
+                Prepared::Fail(DefaceFailure::other(format!(
                     "cannot be masked ({reason}); leave it out or write it unmasked"
-                ))
+                )))
             }
         }
         ObjectKind::Image { for_uid } => match coverage(&for_uid) {
@@ -249,12 +232,17 @@ pub(super) fn prepare(job: &DefaceJob, obj: &DefaultDicomObject) -> Prepared {
         },
         ObjectKind::Rtstruct { .. } => {
             let mut rois = HashMap::new();
-            for item in items(obj, TAG_STRUCTURE_SET_ROI_SEQ) {
-                let Some(number) = int(item, TAG_ROI_NUMBER) else {
+            for item in items(obj, tags::STRUCTURE_SET_ROI_SEQUENCE) {
+                let Some(number) = int(item, tags::ROI_NUMBER) else {
                     continue;
                 };
-                match coverage(&text(item, TAG_REF_FRAME_OF_REFERENCE_UID)) {
-                    Err(e) => return Prepared::Fail(format!("ROI {number}: {e}")),
+                match coverage(&text(item, tags::REFERENCED_FRAME_OF_REFERENCE_UID)) {
+                    Err(e) => {
+                        return Prepared::Fail(DefaceFailure {
+                            kind: e.kind,
+                            text: format!("ROI {number}: {}", e.text),
+                        });
+                    }
                     Ok(entry) => {
                         rois.insert(number, entry);
                     }
@@ -284,7 +272,7 @@ pub(super) fn execute(
                     image_module: true,
                 }),
             ),
-            Err(e) => (DefaceOutcome::Failed(e), None),
+            Err(e) => (DefaceOutcome::Failed(DefaceFailure::other(e)), None),
         },
         Prepared::Seg { spec, registered } => match super::deface_rt::clip_seg(obj, spec) {
             Ok((frames, voxels)) => (
@@ -295,7 +283,7 @@ pub(super) fn execute(
                     image_module: true,
                 }),
             ),
-            Err(e) => (DefaceOutcome::Failed(e), None),
+            Err(e) => (DefaceOutcome::Failed(DefaceFailure::other(e)), None),
         },
         Prepared::Rtstruct { rois } => match super::deface_rt::clip_rtstruct(obj, rois) {
             Ok((cut, removed)) => {
@@ -317,7 +305,7 @@ pub(super) fn execute(
                 });
                 (outcome, claim)
             }
-            Err(e) => (DefaceOutcome::Failed(e), None),
+            Err(e) => (DefaceOutcome::Failed(DefaceFailure::other(e)), None),
         },
     }
 }
@@ -326,7 +314,7 @@ pub(super) fn execute(
 /// General Image module that was defaced.
 pub(super) fn stamp_visual_features(obj: &mut DefaultDicomObject) {
     obj.put(DataElement::new(
-        TAG_RECOGNIZABLE_VISUAL_FEATURES,
+        tags::RECOGNIZABLE_VISUAL_FEATURES,
         VR::CS,
         PrimitiveValue::from("NO"),
     ));
@@ -338,11 +326,11 @@ pub(super) fn stamp_visual_features(obj: &mut DefaultDicomObject) {
 
 /// The plane geometry of a single-frame image, from its own attributes.
 pub fn image_plane(obj: &InMemDicomObject) -> Option<ImagePlane> {
-    let ipp = floats(obj, TAG_IMAGE_POSITION)?;
-    let iop = floats(obj, TAG_IMAGE_ORIENTATION)?;
-    let spacing = floats(obj, TAG_PIXEL_SPACING)?;
-    let rows = int(obj, TAG_ROWS)?;
-    let cols = int(obj, TAG_COLUMNS)?;
+    let ipp = floats(obj, tags::IMAGE_POSITION_PATIENT)?;
+    let iop = floats(obj, tags::IMAGE_ORIENTATION_PATIENT)?;
+    let spacing = floats(obj, tags::PIXEL_SPACING)?;
+    let rows = int(obj, tags::ROWS)?;
+    let cols = int(obj, tags::COLUMNS)?;
     plane_from(&ipp, &iop, &spacing, rows, cols)
 }
 
@@ -460,7 +448,7 @@ pub(super) fn resolve_fill(
 /// (§3.4). An image with nothing to remove still goes through this path.
 pub(super) fn mask_image(obj: &mut DefaultDicomObject, spec: &DefaceSpec) -> Result<usize, String> {
     let geom = image_plane(obj).ok_or("no plane geometry")?;
-    if obj.get(TAG_PIXEL_DATA).is_none() {
+    if obj.get(tags::PIXEL_DATA).is_none() {
         return Err("no integer pixel data to mask".to_owned());
     }
     let source_ts = obj
@@ -501,10 +489,10 @@ pub(super) fn mask_image(obj: &mut DefaultDicomObject, spec: &DefaceSpec) -> Res
 
     let fill = resolve_fill(
         spec.fill,
-        &text(obj, TAG_MODALITY),
-        float(obj, TAG_RESCALE_SLOPE).unwrap_or(1.0),
-        float(obj, TAG_RESCALE_INTERCEPT).unwrap_or(0.0),
-        int(obj, TAG_PIXEL_PADDING_VALUE),
+        &text(obj, tags::MODALITY),
+        float(obj, tags::RESCALE_SLOPE).unwrap_or(1.0),
+        float(obj, tags::RESCALE_INTERCEPT).unwrap_or(0.0),
+        int(obj, tags::PIXEL_PADDING_VALUE),
         format,
     );
     let word = format.encode(fill).to_le_bytes();
@@ -518,10 +506,10 @@ pub(super) fn mask_image(obj: &mut DefaultDicomObject, spec: &DefaceSpec) -> Res
 
     write_native(obj, data, format)?;
     if LOSSY_TRANSFER_SYNTAXES.contains(&source_ts.as_str())
-        && text(obj, TAG_LOSSY_IMAGE_COMPRESSION).is_empty()
+        && text(obj, tags::LOSSY_IMAGE_COMPRESSION).is_empty()
     {
         obj.put(DataElement::new(
-            TAG_LOSSY_IMAGE_COMPRESSION,
+            tags::LOSSY_IMAGE_COMPRESSION,
             VR::CS,
             PrimitiveValue::from("01"),
         ));
@@ -536,7 +524,7 @@ pub(super) fn write_native(
     format: SampleFormat,
 ) -> Result<(), String> {
     let element = if format.bits_allocated <= 8 {
-        DataElement::new(TAG_PIXEL_DATA, VR::OB, PrimitiveValue::U8(data.into()))
+        DataElement::new(tags::PIXEL_DATA, VR::OB, PrimitiveValue::U8(data.into()))
     } else {
         if !data.len().is_multiple_of(2) {
             return Err("odd-length 16-bit pixel data".to_owned());
@@ -545,15 +533,15 @@ pub(super) fn write_native(
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
-        DataElement::new(TAG_PIXEL_DATA, VR::OW, PrimitiveValue::U16(words.into()))
+        DataElement::new(tags::PIXEL_DATA, VR::OW, PrimitiveValue::U16(words.into()))
     };
     obj.put(element);
     obj.put(DataElement::new(
-        TAG_BITS_ALLOCATED,
+        tags::BITS_ALLOCATED,
         VR::US,
         PrimitiveValue::from(format.bits_allocated),
     ));
-    obj.remove_element(TAG_PLANAR_CONFIGURATION);
+    obj.remove_element(tags::PLANAR_CONFIGURATION);
     let meta = obj.meta_mut();
     meta.set_transfer_syntax(&dicom_transfer_syntax_registry::entries::EXPLICIT_VR_LITTLE_ENDIAN);
     meta.update_information_group_length();

@@ -1,29 +1,15 @@
 use egui::{Color32, RichText, Ui};
 
-use super::super::geometry::{patient_to_voxel_unclamped, voxel_to_patient};
 use super::super::types::PaneDirtyFlags;
 use super::super::{MprViewer, format_dicom_date};
 use super::{TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
 
 pub(super) fn show_loaded_instances(viewer: &mut MprViewer, ui: &mut Ui) {
     // Snapshot to avoid borrow conflicts when setting pending_open_instance.
-    let instances: Vec<(String, String, String, String, String, String)> = viewer
-        .loaded_instances
-        .iter()
-        .map(|r| {
-            (
-                r.label.clone(),
-                r.modality.clone(),
-                r.study_uid.clone(),
-                r.series_uid.clone(),
-                r.sop_uid.clone(),
-                r.sop_class_uid.clone(),
-            )
-        })
-        .collect();
+    let instances = viewer.loaded_instances.clone();
 
     let mut open_idx: Option<usize> = None;
-    for (i, (label, ..)) in instances.iter().enumerate() {
+    for (i, label) in instances.iter().map(|r| &r.label).enumerate() {
         // Right-to-left so the View button keeps its room in the narrow sidebar
         // and the variable-length label truncates into whatever is left instead
         // of running past the pane edge. A truncated label already shows its
@@ -47,15 +33,7 @@ pub(super) fn show_loaded_instances(viewer: &mut MprViewer, ui: &mut Ui) {
     }
 
     if let Some(i) = open_idx {
-        let (label, modality, study_uid, series_uid, sop_uid, sop_class_uid) = instances[i].clone();
-        viewer.pending_open_instance = Some(super::super::types::LoadedInstanceRef {
-            label,
-            modality,
-            study_uid,
-            series_uid,
-            sop_uid,
-            sop_class_uid,
-        });
+        viewer.pending_open_instance = Some(instances[i].clone());
     }
 }
 
@@ -135,8 +113,14 @@ fn patient_position_row(viewer: &MprViewer) -> Option<(String, bool, String)> {
 pub(super) fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
     let dim = TEXT_MUTED;
     let position_row = patient_position_row(viewer);
+    // Status line for a non-uniform slice axis (plan-76): every image is at
+    // its own position, and reformats show bands of the slices' thickness.
+    let slices_row = viewer.volume.as_ref().and_then(|v| {
+        let summary = v.geometry.non_uniform_summary()?;
+        Some((summary, v.spacing_notice.clone().unwrap_or_default()))
+    });
 
-    if position_row.is_none() && viewer.rt_bundle_info.is_none() {
+    if position_row.is_none() && viewer.rt_bundle_info.is_none() && slices_row.is_none() {
         ui.label(
             RichText::new("No patient metadata loaded.")
                 .small()
@@ -159,6 +143,22 @@ pub(super) fn show_patient_summary(viewer: &MprViewer, ui: &mut Ui) {
                 };
                 ui.add(egui::Label::new(RichText::new(text).small().color(color)).truncate())
                     .on_hover_text(hover);
+                ui.end_row();
+            }
+
+            if let Some((summary, notice)) = &slices_row {
+                ui.label(RichText::new("Slices").color(dim).small());
+                let label = ui.add(
+                    egui::Label::new(
+                        RichText::new(summary)
+                            .small()
+                            .color(egui::Color32::from_rgb(230, 160, 30)),
+                    )
+                    .truncate(),
+                );
+                if !notice.is_empty() {
+                    label.on_hover_text(notice);
+                }
                 ui.end_row();
             }
 
@@ -226,7 +226,7 @@ pub(super) fn show_cursor_coordinates(
     viewer: &mut MprViewer,
     ui: &mut Ui,
     vol_dims: Option<(usize, usize, usize)>,
-    spacing: (f32, f32, f32),
+    geom: &crate::model::VolumeGeometry,
     dirty: &mut PaneDirtyFlags,
 ) {
     let Some((nz, ny, nx)) = vol_dims else {
@@ -239,27 +239,23 @@ pub(super) fn show_cursor_coordinates(
         return;
     };
 
-    let (dz, dy, dx) = spacing;
     let iop = viewer.iop_or_identity();
     let origin = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
-    let lps = voxel_to_patient(
-        iop,
-        origin,
-        spacing,
-        viewer.cursor.x,
-        viewer.cursor.y,
-        viewer.cursor.z,
-    );
+    let c = viewer.cursor;
+    let lps = geom.voxel_to_patient(iop, origin, [c.x, c.y, c.z]);
     let mut x_mm = lps[0];
     let mut y_mm = lps[1];
     let mut z_mm = lps[2];
 
-    let step = dx.min(dy).min(dz).max(0.1);
+    // A drag step, not a position: the finest step on any axis.
+    let step = geom
+        .col_mm()
+        .min(geom.row_mm())
+        .min(geom.finest_step_mm())
+        .max(0.1);
 
     let mut apply = |viewer: &mut MprViewer, x_mm: f32, y_mm: f32, z_mm: f32| {
-        if let Some((vx, vy, vz)) =
-            patient_to_voxel_unclamped(iop, origin, spacing, [x_mm, y_mm, z_mm])
-        {
+        if let Some([vx, vy, vz]) = geom.patient_to_voxel(iop, origin, [x_mm, y_mm, z_mm]) {
             viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
             viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
             viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);

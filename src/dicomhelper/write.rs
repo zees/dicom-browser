@@ -22,7 +22,8 @@ pub fn write_atomic(obj: &DefaultDicomObject, dest: &Path) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dicom_core::{DataElement, Tag, VR};
+    use dicom_core::{DataElement, VR};
+    use dicom_dictionary_std::tags;
     use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
 
     #[test]
@@ -31,15 +32,11 @@ mod tests {
         // writer must not stamp its own implementation identity.
         let mut obj = InMemDicomObject::new_empty();
         obj.put(DataElement::new(
-            Tag(0x0008, 0x0016),
+            tags::SOP_CLASS_UID,
             VR::UI,
             "1.2.840.10008.5.1.4.1.1.2",
         ));
-        obj.put(DataElement::new(
-            Tag(0x0008, 0x0018),
-            VR::UI,
-            "1.2.3.2",
-        ));
+        obj.put(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, "1.2.3.2"));
         // Numeric UIDs only: dicom-object (0.10.1+) refuses to read a meta UID
         // with any other character.
         // `with_exact_meta`: a meta that disagrees with the data set, as a file
@@ -76,7 +73,11 @@ mod tests {
                 .map(|s| s.trim()),
             Some("THEIRS_1")
         );
-        let sop = back.element(Tag(0x0008, 0x0018)).unwrap().to_str().unwrap();
+        let sop = back
+            .element(tags::SOP_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap();
         assert_eq!(sop.trim_end_matches('\0'), "1.2.3.2");
         let _ = std::fs::remove_dir_all(&dir);
     }

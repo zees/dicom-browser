@@ -33,23 +33,16 @@ use super::activity::{ArchiveActivity, ForegroundGuard, is_background_thread};
 use super::delete::DeleteCapable;
 use super::references::ReferenceQueryable;
 use super::{
-    BackendError, CMovePushCapable, DicomBackend, Instance, Patient, QueryCancel, RetrieveOutcome,
-    RetrieveRef, SendRsCapable, Series, StoreItem, StoreOutcome, StoreShardError, StudyQuery,
+    BackendError, CMovePushCapable, DicomBackend, Instance, InstanceRef, Patient, QueryCancel,
+    RetrieveOutcome, SendRsCapable, Series, StoreItem, StoreOutcome, StoreShardError, StudyQuery,
     StudyQueryObserver,
 };
-
-const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
-const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
-const TAG_PATIENT_BIRTH_DATE: Tag = Tag(0x0010, 0x0030);
-const TAG_PATIENT_SEX: Tag = Tag(0x0010, 0x0040);
-const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
-const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
-const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
-const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
+use crate::dicomhelper::read::prim_str;
+use dicom_dictionary_std::tags;
 
 /// Stop reading just past Patient Sex — enough for the whole patient identity,
 /// cheap enough to run on every instance retrieved as a bare file path.
-const PATIENT_STOP_TAG: Tag = Tag(0x0010, 0x0041);
+const PATIENT_STOP_TAG: Tag = tags::GENDER_IDENTITY_SEQUENCE;
 
 /// The four patient attributes that identify an instance's patient.
 ///
@@ -70,10 +63,10 @@ impl PatientAttrs {
     /// attributes degrade to empty strings.
     pub fn from_object(obj: &DefaultDicomObject) -> Self {
         Self {
-            id: prim_str(obj, TAG_PATIENT_ID),
-            name: prim_str(obj, TAG_PATIENT_NAME),
-            birth_date: prim_str(obj, TAG_PATIENT_BIRTH_DATE),
-            sex: prim_str(obj, TAG_PATIENT_SEX),
+            id: prim_str(obj, tags::PATIENT_ID),
+            name: prim_str(obj, tags::PATIENT_NAME),
+            birth_date: prim_str(obj, tags::PATIENT_BIRTH_DATE),
+            sex: prim_str(obj, tags::PATIENT_SEX),
         }
     }
 
@@ -218,10 +211,10 @@ impl RecordingBackend {
             if v.is_empty() { fallback.to_owned() } else { v }
         };
         self.record.record(RecordedInstance {
-            study_uid: from_obj(TAG_STUDY_INSTANCE_UID, study_uid),
-            series_uid: from_obj(TAG_SERIES_INSTANCE_UID, series_uid),
-            sop_uid: from_obj(TAG_SOP_INSTANCE_UID, sop_uid),
-            sop_class_uid: from_obj(TAG_SOP_CLASS_UID, sop_class_uid),
+            study_uid: from_obj(tags::STUDY_INSTANCE_UID, study_uid),
+            series_uid: from_obj(tags::SERIES_INSTANCE_UID, series_uid),
+            sop_uid: from_obj(tags::SOP_INSTANCE_UID, sop_uid),
+            sop_class_uid: from_obj(tags::SOP_CLASS_UID, sop_class_uid),
             patient: Some(PatientAttrs::from_object(obj)),
         });
     }
@@ -432,7 +425,7 @@ impl DicomBackend for RecordingBackend {
             series_uid: series_instance_uid.to_owned(),
             sop_uid: sop_instance_uid.to_owned(),
             sop_class_uid: sop_class_uid.to_owned(),
-            patient: (stop_tag > TAG_PATIENT_SEX).then(|| PatientAttrs::from_object(&obj)),
+            patient: (stop_tag > tags::PATIENT_SEX).then(|| PatientAttrs::from_object(&obj)),
         });
         Ok(obj)
     }
@@ -464,7 +457,7 @@ impl DicomBackend for RecordingBackend {
     // out to fix.
     fn get_instance_objects(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<Tag>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
     ) -> Result<(), BackendError> {
@@ -478,7 +471,7 @@ impl DicomBackend for RecordingBackend {
 
     fn get_instance_objects_metered(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<Tag>,
         meter: &crate::backend::TransferMeter,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
@@ -493,7 +486,7 @@ impl DicomBackend for RecordingBackend {
 
     fn get_instance_files(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         on_file: &mut crate::backend::OnBatchResult<'_, PathBuf>,
     ) {
         let _foreground = self.foreground();
@@ -629,15 +622,6 @@ pub fn build_recording_backend(connection: crate::config::Connection) -> Recorde
         edit: built.edit,
         record,
     }
-}
-
-fn prim_str(obj: &DefaultDicomObject, tag: Tag) -> String {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_str().ok())
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

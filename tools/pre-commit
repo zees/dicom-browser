@@ -1,4 +1,15 @@
 #!/usr/bin/env bash
-# Local pre-commit hook: block commits that break the layering boundary.
+# Local pre-commit hook: block commits that break the layering boundary or
+# leave the tree unformatted (the same two checks CI runs without compiling).
 # Install once with:   ln -sf ../../tools/pre-commit .git/hooks/pre-commit
-exec bash "$(git rev-parse --show-toplevel)/tools/check-layering.sh"
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+bash tools/check-layering.sh
+
+if ! cargo fmt --all -- --check >/dev/null 2>&1; then
+  echo "✗ rustfmt: the tree is not formatted. Files:" >&2
+  cargo fmt --all -- --check 2>/dev/null | sed -n 's/^Diff in \(.*\):[0-9]*:$/      \1/p' | sort -u >&2
+  echo "  Fix with: cargo fmt --all" >&2
+  exit 1
+fi

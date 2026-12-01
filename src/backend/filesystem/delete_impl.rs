@@ -1,15 +1,17 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use log::warn;
 
 use super::db::{
-    REFERENCES_FROM_SQL, delete_sops_in_root_txn, file_path_for_sop_in_root, query_references,
-    record_for_sop_in_root, records_for_scope, referrers_in_root,
+    delete_sops_in_root_txn, file_path_for_sop_in_root, record_for_sop_in_root, records_for_scope,
+    referrers_in_root,
 };
 use super::parser::InstanceRecord;
+use super::references::closure_edges_from;
 use super::scan::FilesystemBackend;
 use crate::backend::BackendError;
 use crate::backend::delete::{DeleteCapable, DeleteReport, DeleteScope, DeleteTarget};
+use crate::backend::reference_closure::{ClosureOptions, outgoing_closure};
 
 // ---------------------------------------------------------------------------
 // DeleteCapable implementation
@@ -38,28 +40,32 @@ impl DeleteCapable for FilesystemBackend {
         let root = self.root_path_str();
         self.with_db_connection(|conn| {
             // ── 1. Build the outgoing-reference closure under the active root ──
-            let mut targets = Vec::new();
-            let mut visited: HashSet<String> = HashSet::new();
-            let mut queue: VecDeque<String> = VecDeque::new();
-            visited.insert(sop_uid.to_owned());
-            queue.push_back(sop_uid.to_owned());
-
-            while let Some(sop) = queue.pop_front() {
-                // Only instances present under the active root can be deleted.
-                // A node absent here (e.g. referenced but not local, or living
-                // under a different root) is skipped entirely — we neither
-                // delete it nor traverse through it.
-                let Some(rec) = record_for_sop_in_root(conn, &sop, &root)? else {
-                    continue;
-                };
-                targets.push(delete_target_from_record(rec));
-
-                for edge in query_references(conn, REFERENCES_FROM_SQL, &sop, &root, true)? {
-                    if edge.available && visited.insert(edge.to_sop_instance_uid.clone()) {
-                        queue.push_back(edge.to_sop_instance_uid);
-                    }
-                }
-            }
+            // Per instance, never completing image series (plan-78 §7 O2).
+            // Only instances present under the active root can be deleted. A
+            // node absent here (e.g. referenced but not local, or living under
+            // a different root) is skipped entirely — we neither delete it nor
+            // traverse through it.
+            let mut records: HashMap<String, InstanceRecord> = HashMap::new();
+            let closure = outgoing_closure(
+                &[sop_uid.to_owned()],
+                &ClosureOptions {
+                    complete_image_series: false,
+                },
+                |sop| {
+                    let Some(rec) = record_for_sop_in_root(conn, sop, &root)? else {
+                        return Ok(Vec::new());
+                    };
+                    records.insert(sop.to_owned(), rec);
+                    closure_edges_from(conn, sop, &root)
+                },
+                |_| Ok(None),
+            )?;
+            let mut targets: Vec<DeleteTarget> = closure
+                .members
+                .into_iter()
+                .filter_map(|m| records.remove(&m.sop_uid))
+                .map(delete_target_from_record)
+                .collect();
 
             // ── 2. Flag dependencies that are still needed elsewhere ──────────
             // A dependency is "shared" if any instance outside the deletion set

@@ -10,78 +10,94 @@ use super::{
     CT_IMAGE_STORAGE, CtSeries, Extra, Header, SEG_SERIES_NUMBER, SEGMENTATION_STORAGE, code,
     codes, ds, finish, put, put_seq, sop_ref, strs, text,
 };
+use dicom_dictionary_std::tags;
 
-const TAG_IMAGE_TYPE: Tag = Tag(0x0008, 0x0008);
-const TAG_REFERENCED_SERIES_SEQ: Tag = Tag(0x0008, 0x1115);
-const TAG_REFERENCED_INSTANCE_SEQ: Tag = Tag(0x0008, 0x114A);
-const TAG_SOURCE_IMAGE_SEQ: Tag = Tag(0x0008, 0x2112);
-const TAG_DERIVATION_IMAGE_SEQ: Tag = Tag(0x0008, 0x9124);
-const TAG_DERIVATION_CODE_SEQ: Tag = Tag(0x0008, 0x9215);
-const TAG_DEVICE_SERIAL_NUMBER: Tag = Tag(0x0018, 0x1000);
-const TAG_SLICE_THICKNESS: Tag = Tag(0x0018, 0x0050);
-const TAG_SPACING_BETWEEN_SLICES: Tag = Tag(0x0018, 0x0088);
-const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
-const TAG_INSTANCE_NUMBER: Tag = Tag(0x0020, 0x0013);
-const TAG_IMAGE_POSITION_PATIENT: Tag = Tag(0x0020, 0x0032);
-const TAG_IMAGE_ORIENTATION_PATIENT: Tag = Tag(0x0020, 0x0037);
-const TAG_FRAME_CONTENT_SEQ: Tag = Tag(0x0020, 0x9111);
-const TAG_PLANE_POSITION_SEQ: Tag = Tag(0x0020, 0x9113);
-const TAG_PLANE_ORIENTATION_SEQ: Tag = Tag(0x0020, 0x9116);
-const TAG_DIMENSION_INDEX_VALUES: Tag = Tag(0x0020, 0x9157);
-const TAG_DIMENSION_ORGANIZATION_UID: Tag = Tag(0x0020, 0x9164);
-const TAG_DIMENSION_INDEX_POINTER: Tag = Tag(0x0020, 0x9165);
-const TAG_FUNCTIONAL_GROUP_POINTER: Tag = Tag(0x0020, 0x9167);
-const TAG_DIMENSION_ORGANIZATION_SEQ: Tag = Tag(0x0020, 0x9221);
-const TAG_DIMENSION_INDEX_SEQ: Tag = Tag(0x0020, 0x9222);
-const TAG_SAMPLES_PER_PIXEL: Tag = Tag(0x0028, 0x0002);
-const TAG_PHOTOMETRIC_INTERPRETATION: Tag = Tag(0x0028, 0x0004);
-const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
-const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
-const TAG_COLUMNS: Tag = Tag(0x0028, 0x0011);
-const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
-const TAG_BITS_ALLOCATED: Tag = Tag(0x0028, 0x0100);
-const TAG_BITS_STORED: Tag = Tag(0x0028, 0x0101);
-const TAG_HIGH_BIT: Tag = Tag(0x0028, 0x0102);
-const TAG_PIXEL_REPRESENTATION: Tag = Tag(0x0028, 0x0103);
-const TAG_LOSSY_IMAGE_COMPRESSION: Tag = Tag(0x0028, 0x2110);
-const TAG_PIXEL_MEASURES_SEQ: Tag = Tag(0x0028, 0x9110);
-const TAG_PURPOSE_OF_REFERENCE_CODE_SEQ: Tag = Tag(0x0040, 0xA170);
-const TAG_SEGMENTATION_TYPE: Tag = Tag(0x0062, 0x0001);
-const TAG_SEGMENT_SEQ: Tag = Tag(0x0062, 0x0002);
-const TAG_SEGMENTED_PROPERTY_CATEGORY_CODE_SEQ: Tag = Tag(0x0062, 0x0003);
-const TAG_SEGMENT_NUMBER: Tag = Tag(0x0062, 0x0004);
-const TAG_SEGMENT_LABEL: Tag = Tag(0x0062, 0x0005);
-const TAG_SEGMENT_ALGORITHM_TYPE: Tag = Tag(0x0062, 0x0008);
-const TAG_SEGMENT_ALGORITHM_NAME: Tag = Tag(0x0062, 0x0009);
-const TAG_SEGMENT_IDENTIFICATION_SEQ: Tag = Tag(0x0062, 0x000A);
-const TAG_REFERENCED_SEGMENT_NUMBER: Tag = Tag(0x0062, 0x000B);
-const TAG_RECOMMENDED_DISPLAY_CIELAB: Tag = Tag(0x0062, 0x000D);
-const TAG_SEGMENTED_PROPERTY_TYPE_CODE_SEQ: Tag = Tag(0x0062, 0x000F);
-const TAG_CONTENT_LABEL: Tag = Tag(0x0070, 0x0080);
-const TAG_CONTENT_DESCRIPTION: Tag = Tag(0x0070, 0x0081);
-const TAG_CONTENT_CREATOR_NAME: Tag = Tag(0x0070, 0x0084);
-const TAG_SHARED_FG_SEQ: Tag = Tag(0x5200, 0x9229);
-const TAG_PER_FRAME_FG_SEQ: Tag = Tag(0x5200, 0x9230);
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
+/// The image grid a SEG is written on: the source series' frame size,
+/// pixel measures, orientation and, per source image, its position and
+/// identity. Frames reference the image of their slice.
+pub(crate) struct SegGeometry {
+    pub rows: usize,
+    pub cols: usize,
+    /// Pixel Spacing as DICOM orders it: row spacing (between rows), then
+    /// column spacing (between columns), mm.
+    pub pixel_spacing: [f64; 2],
+    pub slice_thickness: Option<f64>,
+    pub spacing_between_slices: Option<f64>,
+    /// Image Orientation (Patient): row direction, then column direction.
+    pub iop: [f64; 6],
+    /// The source images, in slice order; a mask's slice index `k` names
+    /// `slices[k]`.
+    pub slices: Vec<SegSourceSlice>,
+    pub source_series_uid: String,
+}
 
-/// Build the Segmentation of `masks` over the CT series `ct`.
-pub(super) fn build(
-    header: &Header,
-    ct: &CtSeries,
-    masks: &[RoiMask],
-    structures: &[StructureInfo],
-) -> Extra {
-    let g = ct.grid();
-    let uids = &header.uids;
-    let (nx, ny) = (g.nx(), g.ny());
+/// One image of the source series.
+pub(crate) struct SegSourceSlice {
+    pub ipp: [f64; 3],
+    pub sop_class_uid: String,
+    pub sop_instance_uid: String,
+}
+
+/// One segment's pixels: a box of the grid (`min` and `dims` as
+/// `[column, row, slice]`), occupancy column fastest, then row, then slice.
+pub(crate) struct SegmentMask<'a> {
+    pub min: [usize; 3],
+    pub dims: [usize; 3],
+    pub occupancy: &'a [bool],
+}
+
+/// What a segment is: its Segment Sequence item, without the number.
+pub(crate) struct SegmentDescription {
+    pub label: String,
+    pub color: [u8; 3],
+    /// `AUTOMATIC`, `SEMIAUTOMATIC` or `MANUAL`.
+    pub algorithm_type: &'static str,
+    /// Required unless the type is `MANUAL`.
+    pub algorithm_name: Option<String>,
+    pub codes: codes::Codes,
+    /// The instance the segment was made from: the Definition Source
+    /// Sequence (0008,1156), one item.
+    pub definition_source: Option<DefinitionSource>,
+}
+
+/// The source of a segment's definition (PS3.3 Table C.8.20-4).
+pub(crate) struct DefinitionSource {
+    pub sop_class_uid: String,
+    pub sop_instance_uid: String,
+    /// Referenced ROI Number (3006,0084): the ROI Number in the referenced
+    /// instance. Required when that is an RT Structure Set.
+    pub roi_number: Option<i64>,
+}
+
+/// Content Identification of a SEG.
+pub(crate) struct SegContent<'a> {
+    pub label: &'a str,
+    pub description: &'a str,
+    pub creator: &'a str,
+}
+
+/// The core of a BINARY Segmentation: everything that follows from the
+/// masks and the grid. `obj` already carries the SOP common, patient, study,
+/// series, frame of reference and equipment attributes; this adds the image,
+/// segmentation, multi-frame functional groups, dimension organisation and
+/// pixel data. Segment `n` (1-based) is `segments[n - 1]`; frames go segment
+/// by segment, slice by slice, one per slice the segment has a pixel on.
+pub(crate) fn write_binary_seg(
+    obj: &mut InMemDicomObject,
+    geometry: &SegGeometry,
+    content: &SegContent,
+    segments: &[(SegmentDescription, SegmentMask)],
+    dimension_uid: &str,
+) {
+    let g = geometry;
+    let (nx, ny) = (g.cols, g.rows);
     let frame_len = nx * ny;
-    let description = header.series_description(&format!(" SEG {}", ct.grid_label()));
 
     // Frames, segment by segment, slice by slice; bits packed across frame
     // boundaries, least significant bit first.
     let mut frames: Vec<(u16, usize)> = Vec::new();
     let mut bits: Vec<u8> = Vec::new();
-    for (n, m) in masks.iter().enumerate() {
+    for (n, (_, m)) in segments.iter().enumerate() {
         let segment = (n + 1) as u16;
         let plane_len = m.dims[0] * m.dims[1];
         for kk in 0..m.dims[2] {
@@ -103,6 +119,273 @@ pub(super) fn build(
         bits.push(0);
     }
 
+    let o = obj;
+    put(o, tags::INSTANCE_NUMBER, VR::IS, text("1"));
+    put(
+        o,
+        tags::IMAGE_TYPE,
+        VR::CS,
+        strs(["DERIVED", "PRIMARY"].map(String::from)),
+    );
+    put(o, tags::CONTENT_LABEL, VR::CS, text(content.label));
+    put(
+        o,
+        tags::CONTENT_DESCRIPTION,
+        VR::LO,
+        text(content.description),
+    );
+    put(o, tags::CONTENT_CREATOR_NAME, VR::PN, text(content.creator));
+    put(
+        o,
+        tags::SAMPLES_PER_PIXEL,
+        VR::US,
+        PrimitiveValue::from(1u16),
+    );
+    put(
+        o,
+        tags::PHOTOMETRIC_INTERPRETATION,
+        VR::CS,
+        text("MONOCHROME2"),
+    );
+    put(o, tags::ROWS, VR::US, PrimitiveValue::from(ny as u16));
+    put(o, tags::COLUMNS, VR::US, PrimitiveValue::from(nx as u16));
+    put(o, tags::BITS_ALLOCATED, VR::US, PrimitiveValue::from(1u16));
+    put(o, tags::BITS_STORED, VR::US, PrimitiveValue::from(1u16));
+    put(o, tags::HIGH_BIT, VR::US, PrimitiveValue::from(0u16));
+    put(
+        o,
+        tags::PIXEL_REPRESENTATION,
+        VR::US,
+        PrimitiveValue::from(0u16),
+    );
+    put(o, tags::LOSSY_IMAGE_COMPRESSION, VR::CS, text("00"));
+    put(o, tags::SEGMENTATION_TYPE, VR::CS, text("BINARY"));
+    put(
+        o,
+        tags::NUMBER_OF_FRAMES,
+        VR::IS,
+        text(&frames.len().to_string()),
+    );
+
+    put_seq(
+        o,
+        tags::SEGMENT_SEQUENCE,
+        segments
+            .iter()
+            .enumerate()
+            .map(|(n, (d, _))| segment_item((n + 1) as u16, d))
+            .collect(),
+    );
+
+    // Dimensions: segment, then position.
+    let mut org = InMemDicomObject::new_empty();
+    put(
+        &mut org,
+        tags::DIMENSION_ORGANIZATION_UID,
+        VR::UI,
+        text(dimension_uid),
+    );
+    put_seq(o, tags::DIMENSION_ORGANIZATION_SEQUENCE, vec![org]);
+    let dim = |index: Tag, group: Tag| {
+        let mut item = InMemDicomObject::new_empty();
+        put(
+            &mut item,
+            tags::DIMENSION_ORGANIZATION_UID,
+            VR::UI,
+            text(dimension_uid),
+        );
+        put(
+            &mut item,
+            tags::DIMENSION_INDEX_POINTER,
+            VR::AT,
+            PrimitiveValue::Tags(std::iter::once(index).collect()),
+        );
+        put(
+            &mut item,
+            tags::FUNCTIONAL_GROUP_POINTER,
+            VR::AT,
+            PrimitiveValue::Tags(std::iter::once(group).collect()),
+        );
+        item
+    };
+    put_seq(
+        o,
+        tags::DIMENSION_INDEX_SEQUENCE,
+        vec![
+            dim(
+                tags::REFERENCED_SEGMENT_NUMBER,
+                tags::SEGMENT_IDENTIFICATION_SEQUENCE,
+            ),
+            dim(tags::IMAGE_POSITION_PATIENT, tags::PLANE_POSITION_SEQUENCE),
+        ],
+    );
+
+    // Shared functional groups: pixel measures and orientation.
+    let mut measures = InMemDicomObject::new_empty();
+    put(
+        &mut measures,
+        tags::PIXEL_SPACING,
+        VR::DS,
+        strs(g.pixel_spacing.map(ds)),
+    );
+    if let Some(t) = g.slice_thickness {
+        put(&mut measures, tags::SLICE_THICKNESS, VR::DS, text(&ds(t)));
+    }
+    if let Some(s) = g.spacing_between_slices {
+        put(
+            &mut measures,
+            tags::SPACING_BETWEEN_SLICES,
+            VR::DS,
+            text(&ds(s)),
+        );
+    }
+    let mut orientation = InMemDicomObject::new_empty();
+    put(
+        &mut orientation,
+        tags::IMAGE_ORIENTATION_PATIENT,
+        VR::DS,
+        strs(g.iop.map(ds)),
+    );
+    let mut shared = InMemDicomObject::new_empty();
+    put_seq(&mut shared, tags::PIXEL_MEASURES_SEQUENCE, vec![measures]);
+    put_seq(
+        &mut shared,
+        tags::PLANE_ORIENTATION_SEQUENCE,
+        vec![orientation],
+    );
+    put_seq(o, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE, vec![shared]);
+
+    // Per-frame functional groups.
+    let per_frame = frames
+        .iter()
+        .map(|&(segment, k)| {
+            let image = &g.slices[k];
+            let mut source = sop_ref(&image.sop_class_uid, &image.sop_instance_uid);
+            put_seq(
+                &mut source,
+                tags::PURPOSE_OF_REFERENCE_CODE_SEQUENCE,
+                vec![code(
+                    "121322",
+                    "DCM",
+                    "Source image for image processing operation",
+                )],
+            );
+            let mut derivation = InMemDicomObject::new_empty();
+            put_seq(&mut derivation, tags::SOURCE_IMAGE_SEQUENCE, vec![source]);
+            put_seq(
+                &mut derivation,
+                tags::DERIVATION_CODE_SEQUENCE,
+                vec![code("113076", "DCM", "Segmentation")],
+            );
+
+            let mut content = InMemDicomObject::new_empty();
+            put(
+                &mut content,
+                tags::DIMENSION_INDEX_VALUES,
+                VR::UL,
+                PrimitiveValue::U32([segment as u32, k as u32 + 1].into()),
+            );
+            let mut position = InMemDicomObject::new_empty();
+            put(
+                &mut position,
+                tags::IMAGE_POSITION_PATIENT,
+                VR::DS,
+                strs(image.ipp.map(ds)),
+            );
+            let mut ident = InMemDicomObject::new_empty();
+            put(
+                &mut ident,
+                tags::REFERENCED_SEGMENT_NUMBER,
+                VR::US,
+                PrimitiveValue::from(segment),
+            );
+
+            let mut item = InMemDicomObject::new_empty();
+            put_seq(&mut item, tags::DERIVATION_IMAGE_SEQUENCE, vec![derivation]);
+            put_seq(&mut item, tags::FRAME_CONTENT_SEQUENCE, vec![content]);
+            put_seq(&mut item, tags::PLANE_POSITION_SEQUENCE, vec![position]);
+            put_seq(
+                &mut item,
+                tags::SEGMENT_IDENTIFICATION_SEQUENCE,
+                vec![ident],
+            );
+            item
+        })
+        .collect();
+    put_seq(o, tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE, per_frame);
+
+    // The source series (Common Instance Reference): the SEG viewer finds
+    // its background volume through it.
+    let mut series = InMemDicomObject::new_empty();
+    put(
+        &mut series,
+        tags::SERIES_INSTANCE_UID,
+        VR::UI,
+        text(&g.source_series_uid),
+    );
+    put_seq(
+        &mut series,
+        tags::REFERENCED_INSTANCE_SEQUENCE,
+        g.slices
+            .iter()
+            .map(|s| sop_ref(&s.sop_class_uid, &s.sop_instance_uid))
+            .collect(),
+    );
+    put_seq(o, tags::REFERENCED_SERIES_SEQUENCE, vec![series]);
+
+    put(o, tags::PIXEL_DATA, VR::OB, PrimitiveValue::U8(bits.into()));
+}
+
+/// Build the Segmentation of `masks` over the CT series `ct`.
+pub(crate) fn build(
+    header: &Header,
+    ct: &CtSeries,
+    masks: &[RoiMask],
+    structures: &[StructureInfo],
+) -> Extra {
+    let g = ct.grid();
+    let uids = &header.uids;
+    let description = header.series_description(&format!(" SEG {}", ct.grid_label()));
+
+    let (row, col) = (g.direction.x_axis, g.direction.y_axis);
+    let geometry = SegGeometry {
+        rows: g.ny(),
+        cols: g.nx(),
+        pixel_spacing: [g.spacing[1], g.spacing[0]],
+        slice_thickness: Some(g.slab_thickness_mm),
+        spacing_between_slices: Some(g.spacing[2]),
+        iop: [row.x, row.y, row.z, col.x, col.y, col.z],
+        slices: (0..ct.len())
+            .map(|k| SegSourceSlice {
+                ipp: g.voxel_to_world(DVec3::new(0.0, 0.0, k as f64)).to_array(),
+                sop_class_uid: CT_IMAGE_STORAGE.to_owned(),
+                sop_instance_uid: uids.sop(k),
+            })
+            .collect(),
+        source_series_uid: uids.series.clone(),
+    };
+    let segments: Vec<(SegmentDescription, SegmentMask)> = masks
+        .iter()
+        .filter_map(|m| {
+            let info = structures.get((m.id as usize).checked_sub(1)?)?;
+            Some((
+                SegmentDescription {
+                    label: info.name.clone(),
+                    color: info.color,
+                    algorithm_type: "AUTOMATIC",
+                    algorithm_name: Some("dicom-browser phantom".to_owned()),
+                    codes: codes::segment(info, header.geometric()),
+                    definition_source: None,
+                },
+                SegmentMask {
+                    min: m.min,
+                    dims: m.dims,
+                    occupancy: &m.occupancy,
+                },
+            ))
+        })
+        .collect();
+
     let mut obj = header.base(
         SEGMENTATION_STORAGE,
         &uids.seg_sop,
@@ -111,211 +394,19 @@ pub(super) fn build(
         SEG_SERIES_NUMBER,
         &description,
     );
-    let o = &mut obj;
-    header.put_frame_of_reference(o);
-    put(o, TAG_DEVICE_SERIAL_NUMBER, VR::LO, text("0"));
-    put(o, TAG_INSTANCE_NUMBER, VR::IS, text("1"));
-    put(
-        o,
-        TAG_IMAGE_TYPE,
-        VR::CS,
-        strs(["DERIVED", "PRIMARY"].map(String::from)),
+    header.put_frame_of_reference(&mut obj);
+    put(&mut obj, tags::DEVICE_SERIAL_NUMBER, VR::LO, text("0"));
+    write_binary_seg(
+        &mut obj,
+        &geometry,
+        &SegContent {
+            label: "PHANTOM",
+            description: &description,
+            creator: "",
+        },
+        &segments,
+        &uids.other("seg-dimensions"),
     );
-    put(o, TAG_CONTENT_LABEL, VR::CS, text("PHANTOM"));
-    put(o, TAG_CONTENT_DESCRIPTION, VR::LO, text(&description));
-    put(o, TAG_CONTENT_CREATOR_NAME, VR::PN, text(""));
-    put(o, TAG_SAMPLES_PER_PIXEL, VR::US, PrimitiveValue::from(1u16));
-    put(
-        o,
-        TAG_PHOTOMETRIC_INTERPRETATION,
-        VR::CS,
-        text("MONOCHROME2"),
-    );
-    put(o, TAG_ROWS, VR::US, PrimitiveValue::from(ny as u16));
-    put(o, TAG_COLUMNS, VR::US, PrimitiveValue::from(nx as u16));
-    put(o, TAG_BITS_ALLOCATED, VR::US, PrimitiveValue::from(1u16));
-    put(o, TAG_BITS_STORED, VR::US, PrimitiveValue::from(1u16));
-    put(o, TAG_HIGH_BIT, VR::US, PrimitiveValue::from(0u16));
-    put(
-        o,
-        TAG_PIXEL_REPRESENTATION,
-        VR::US,
-        PrimitiveValue::from(0u16),
-    );
-    put(o, TAG_LOSSY_IMAGE_COMPRESSION, VR::CS, text("00"));
-    put(o, TAG_SEGMENTATION_TYPE, VR::CS, text("BINARY"));
-    put(
-        o,
-        TAG_NUMBER_OF_FRAMES,
-        VR::IS,
-        text(&frames.len().to_string()),
-    );
-
-    put_seq(
-        o,
-        TAG_SEGMENT_SEQ,
-        masks
-            .iter()
-            .enumerate()
-            .filter_map(|(n, m)| {
-                let info = structures.get((m.id as usize).checked_sub(1)?)?;
-                Some(segment_item((n + 1) as u16, info, header.geometric()))
-            })
-            .collect(),
-    );
-
-    // Dimensions: segment, then position.
-    let dim_uid = uids.other("seg-dimensions");
-    let mut org = InMemDicomObject::new_empty();
-    put(
-        &mut org,
-        TAG_DIMENSION_ORGANIZATION_UID,
-        VR::UI,
-        text(&dim_uid),
-    );
-    put_seq(o, TAG_DIMENSION_ORGANIZATION_SEQ, vec![org]);
-    let dim = |index: Tag, group: Tag| {
-        let mut item = InMemDicomObject::new_empty();
-        put(
-            &mut item,
-            TAG_DIMENSION_ORGANIZATION_UID,
-            VR::UI,
-            text(&dim_uid),
-        );
-        put(
-            &mut item,
-            TAG_DIMENSION_INDEX_POINTER,
-            VR::AT,
-            PrimitiveValue::Tags(std::iter::once(index).collect()),
-        );
-        put(
-            &mut item,
-            TAG_FUNCTIONAL_GROUP_POINTER,
-            VR::AT,
-            PrimitiveValue::Tags(std::iter::once(group).collect()),
-        );
-        item
-    };
-    put_seq(
-        o,
-        TAG_DIMENSION_INDEX_SEQ,
-        vec![
-            dim(
-                TAG_REFERENCED_SEGMENT_NUMBER,
-                TAG_SEGMENT_IDENTIFICATION_SEQ,
-            ),
-            dim(TAG_IMAGE_POSITION_PATIENT, TAG_PLANE_POSITION_SEQ),
-        ],
-    );
-
-    // Shared functional groups: pixel measures and orientation.
-    let (row, col) = (g.direction.x_axis, g.direction.y_axis);
-    let mut measures = InMemDicomObject::new_empty();
-    put(
-        &mut measures,
-        TAG_PIXEL_SPACING,
-        VR::DS,
-        strs([ds(g.spacing[1]), ds(g.spacing[0])]),
-    );
-    put(
-        &mut measures,
-        TAG_SLICE_THICKNESS,
-        VR::DS,
-        text(&ds(g.slab_thickness_mm)),
-    );
-    put(
-        &mut measures,
-        TAG_SPACING_BETWEEN_SLICES,
-        VR::DS,
-        text(&ds(g.spacing[2])),
-    );
-    let mut orientation = InMemDicomObject::new_empty();
-    put(
-        &mut orientation,
-        TAG_IMAGE_ORIENTATION_PATIENT,
-        VR::DS,
-        strs([row.x, row.y, row.z, col.x, col.y, col.z].map(ds)),
-    );
-    let mut shared = InMemDicomObject::new_empty();
-    put_seq(&mut shared, TAG_PIXEL_MEASURES_SEQ, vec![measures]);
-    put_seq(&mut shared, TAG_PLANE_ORIENTATION_SEQ, vec![orientation]);
-    put_seq(o, TAG_SHARED_FG_SEQ, vec![shared]);
-
-    // Per-frame functional groups.
-    let per_frame = frames
-        .iter()
-        .map(|&(segment, k)| {
-            let ct_sop = uids.sop(k);
-            let mut source = sop_ref(CT_IMAGE_STORAGE, &ct_sop);
-            put_seq(
-                &mut source,
-                TAG_PURPOSE_OF_REFERENCE_CODE_SEQ,
-                vec![code(
-                    "121322",
-                    "DCM",
-                    "Source image for image processing operation",
-                )],
-            );
-            let mut derivation = InMemDicomObject::new_empty();
-            put_seq(&mut derivation, TAG_SOURCE_IMAGE_SEQ, vec![source]);
-            put_seq(
-                &mut derivation,
-                TAG_DERIVATION_CODE_SEQ,
-                vec![code("113076", "DCM", "Segmentation")],
-            );
-
-            let mut content = InMemDicomObject::new_empty();
-            put(
-                &mut content,
-                TAG_DIMENSION_INDEX_VALUES,
-                VR::UL,
-                PrimitiveValue::U32([segment as u32, k as u32 + 1].into()),
-            );
-            let ipp = g.voxel_to_world(DVec3::new(0.0, 0.0, k as f64));
-            let mut position = InMemDicomObject::new_empty();
-            put(
-                &mut position,
-                TAG_IMAGE_POSITION_PATIENT,
-                VR::DS,
-                strs(ipp.to_array().map(ds)),
-            );
-            let mut ident = InMemDicomObject::new_empty();
-            put(
-                &mut ident,
-                TAG_REFERENCED_SEGMENT_NUMBER,
-                VR::US,
-                PrimitiveValue::from(segment),
-            );
-
-            let mut item = InMemDicomObject::new_empty();
-            put_seq(&mut item, TAG_DERIVATION_IMAGE_SEQ, vec![derivation]);
-            put_seq(&mut item, TAG_FRAME_CONTENT_SEQ, vec![content]);
-            put_seq(&mut item, TAG_PLANE_POSITION_SEQ, vec![position]);
-            put_seq(&mut item, TAG_SEGMENT_IDENTIFICATION_SEQ, vec![ident]);
-            item
-        })
-        .collect();
-    put_seq(o, TAG_PER_FRAME_FG_SEQ, per_frame);
-
-    // The source series (Common Instance Reference): the SEG viewer finds
-    // its background volume through it.
-    let mut series = InMemDicomObject::new_empty();
-    put(
-        &mut series,
-        TAG_SERIES_INSTANCE_UID,
-        VR::UI,
-        text(&uids.series),
-    );
-    put_seq(
-        &mut series,
-        TAG_REFERENCED_INSTANCE_SEQ,
-        (0..ct.len())
-            .map(|k| sop_ref(CT_IMAGE_STORAGE, &uids.sop(k)))
-            .collect(),
-    );
-    put_seq(o, TAG_REFERENCED_SERIES_SEQ, vec![series]);
-
-    put(o, TAG_PIXEL_DATA, VR::OB, PrimitiveValue::U8(bits.into()));
 
     Extra {
         dirs: header.dirs("SEG", &description, &uids.seg_series),
@@ -326,44 +417,52 @@ pub(super) fn build(
 }
 
 /// One item of the Segment Sequence.
-fn segment_item(number: u16, info: &StructureInfo, geometric: bool) -> InMemDicomObject {
+fn segment_item(number: u16, d: &SegmentDescription) -> InMemDicomObject {
     let mut item = InMemDicomObject::new_empty();
     put(
         &mut item,
-        TAG_SEGMENT_NUMBER,
+        tags::SEGMENT_NUMBER,
         VR::US,
         PrimitiveValue::from(number),
     );
-    put(&mut item, TAG_SEGMENT_LABEL, VR::LO, text(&info.name));
+    put(&mut item, tags::SEGMENT_LABEL, VR::LO, text(&d.label));
     put(
         &mut item,
-        TAG_SEGMENT_ALGORITHM_TYPE,
+        tags::SEGMENT_ALGORITHM_TYPE,
         VR::CS,
-        text("AUTOMATIC"),
+        text(d.algorithm_type),
     );
-    put(
-        &mut item,
-        TAG_SEGMENT_ALGORITHM_NAME,
-        VR::LO,
-        text("dicom-browser phantom"),
-    );
-    let codes = codes::segment(info, geometric);
+    if let Some(name) = &d.algorithm_name {
+        put(&mut item, tags::SEGMENT_ALGORITHM_NAME, VR::LO, text(name));
+    }
     put_seq(
         &mut item,
-        TAG_SEGMENTED_PROPERTY_CATEGORY_CODE_SEQ,
-        vec![codes.category],
+        tags::SEGMENTED_PROPERTY_CATEGORY_CODE_SEQUENCE,
+        vec![d.codes.category.clone()],
     );
     put_seq(
         &mut item,
-        TAG_SEGMENTED_PROPERTY_TYPE_CODE_SEQ,
-        vec![codes.kind],
+        tags::SEGMENTED_PROPERTY_TYPE_CODE_SEQUENCE,
+        vec![d.codes.kind.clone()],
     );
     put(
         &mut item,
-        TAG_RECOMMENDED_DISPLAY_CIELAB,
+        tags::RECOMMENDED_DISPLAY_CIE_LAB_VALUE,
         VR::US,
-        PrimitiveValue::U16(srgb_to_dicom_lab(info.color).into_iter().collect()),
+        PrimitiveValue::U16(srgb_to_dicom_lab(d.color).into_iter().collect()),
     );
+    if let Some(source) = &d.definition_source {
+        let mut reference = sop_ref(&source.sop_class_uid, &source.sop_instance_uid);
+        if let Some(roi) = source.roi_number {
+            put(
+                &mut reference,
+                tags::REFERENCED_ROI_NUMBER,
+                VR::IS,
+                text(&roi.to_string()),
+            );
+        }
+        put_seq(&mut item, tags::DEFINITION_SOURCE_SEQUENCE, vec![reference]);
+    }
     item
 }
 

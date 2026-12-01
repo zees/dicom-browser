@@ -11,9 +11,56 @@ use crate::dicomhelper::dicom_file::{AttrNode, NodeValue};
 use crate::ui::attribute_renderers::RenderContext;
 use crate::ui::table_selection::{SELECTION_BG, handle_cell, in_selection};
 use dicom_core::Tag;
+use dicom_dictionary_std::tags;
 use egui_extras::{Column, TableBuilder};
 
-const TAG_SPECIFIC_CHARACTER_SET: Tag = Tag(0x0008, 0x0005);
+/// Height of every tree row.
+const ROW_HEIGHT: f32 = 20.0;
+
+/// Rows the table actually laid out this frame. A row outside the view is
+/// culled and its response rect is `Rect::NOTHING` (`min = +inf, max = -inf`):
+/// centring on that gives a NaN scroll offset, which egui can never clamp
+/// back and eframe persists to `app.ron` — the tree then stays blank for good.
+#[derive(Default)]
+pub(super) struct LaidOutRows {
+    /// The first laid-out row: index and rect.
+    first: Option<(usize, egui::Rect)>,
+    /// Distance between two consecutive laid-out rows.
+    pitch: Option<f32>,
+}
+
+impl LaidOutRows {
+    pub(super) fn note(&mut self, idx: usize, rect: egui::Rect) {
+        if !rect.is_finite() {
+            return;
+        }
+        match self.first {
+            None => self.first = Some((idx, rect)),
+            Some((first, first_rect)) if self.pitch.is_none() && idx > first => {
+                self.pitch = Some((rect.min.y - first_rect.min.y) / (idx - first) as f32);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Where visible row `idx` is: its own rect when it was laid out, else one
+/// row pitch per row away from a row that was. `None` when nothing was laid
+/// out, so a scroll is never asked for a non-finite rect.
+pub(super) fn row_scroll_target(
+    idx: usize,
+    own: Option<egui::Rect>,
+    laid_out: &LaidOutRows,
+    fallback_pitch: f32,
+) -> Option<egui::Rect> {
+    if let Some(rect) = own.filter(|r| r.is_finite()) {
+        return Some(rect);
+    }
+    let (first, first_rect) = laid_out.first?;
+    let pitch = laid_out.pitch.unwrap_or(fallback_pitch);
+    let dy = (idx as f32 - first as f32) * pitch;
+    Some(first_rect.translate(egui::vec2(0.0, dy))).filter(|r| r.is_finite())
+}
 
 impl AttributeEditorDialog {
     pub(super) fn show_tree(&mut self, ui: &mut egui::Ui, max_height: f32) {
@@ -104,10 +151,13 @@ impl AttributeEditorDialog {
             // Scroll to the row's laid-out rect rather than a computed offset:
             // a row's pitch is its height plus the item spacing. The table's
             // own `scroll_to_row` can't be used — with `vscroll(false)` its
-            // inner scroll area swallows the scroll target.
+            // inner scroll area swallows the scroll target. A row the table
+            // culled (outside the view) has no rect, so its place is derived
+            // from one that was laid out (see `row_scroll_target`).
             let scroll_row = self.scroll_to_row.take();
             let mut scroll_rect: Option<egui::Rect> = None;
-            scroll_area.show(ui, |ui| {
+            let mut laid_out = LaidOutRows::default();
+            let scroll_out = scroll_area.show(ui, |ui| {
                 ui.set_max_width(scroll_width);
                 TableBuilder::new(ui)
                     .id_salt("attr_tree_table")
@@ -162,7 +212,7 @@ impl AttributeEditorDialog {
                                 );
                             let indent = *depth as f32 * 16.0;
 
-                            body.row(20.0, |mut row: egui_extras::TableRow<'_, '_>| {
+                            body.row(ROW_HEIGHT, |mut row: egui_extras::TableRow<'_, '_>| {
                                 let mut row_double_clicked = false;
                                 let row_id = egui::Id::unique("attr_row_dbl").with(row_idx);
                                 row.set_selected(_is_selected);
@@ -207,7 +257,7 @@ impl AttributeEditorDialog {
                                         display,
                                         multiplicity,
                                     } => {
-                                        if tag == TAG_SPECIFIC_CHARACTER_SET {
+                                        if tag == tags::SPECIFIC_CHARACTER_SET {
                                             truncate_preview(
                                                 &crate::dicomhelper::character_set::format_specific_character_set(display),
                                                 VALUE_PREVIEW_MAX_CHARS,
@@ -512,8 +562,10 @@ impl AttributeEditorDialog {
                                     );
                                     highlighted_label(ui, &val_str, &search_query, sel, val_color);
                                 });
+                                let row_rect = row.response().rect;
+                                laid_out.note(row_idx, row_rect);
                                 if scroll_row == Some(row_idx) {
-                                    scroll_rect = Some(row.response().rect);
+                                    scroll_rect = Some(row_rect);
                                 }
 
                                 if row_double_clicked
@@ -559,7 +611,12 @@ impl AttributeEditorDialog {
                             });
                         }
                     });
-                if let Some(rect) = scroll_rect {
+                if let Some(rect) = scroll_row
+                    .and_then(|idx| {
+                        let fallback_pitch = ROW_HEIGHT + ui.spacing().item_spacing.y;
+                        row_scroll_target(idx, scroll_rect, &laid_out, fallback_pitch)
+                    })
+                {
                     // Vertical only: the alignment applies to both axes, and a
                     // row is wider than the view, so centring its full rect
                     // would scroll sideways. The visible x range keeps the
@@ -568,6 +625,20 @@ impl AttributeEditorDialog {
                     ui.scroll_to_rect(rect, Some(egui::Align::Center));
                 }
             });
+            // An offset saved as NaN by an earlier version (in `app.ron`)
+            // never clears by itself: egui clamps NaN to NaN.
+            if !scroll_out.state.clamped_offset().is_finite() {
+                log::warn!(
+                    "[attr] tree scroll offset {:?} is not finite, reset",
+                    scroll_out.state.clamped_offset()
+                );
+                egui::scroll_area::State::default().store(ui.ctx(), scroll_out.id);
+                ui.ctx().request_repaint();
+            }
+            #[cfg(test)]
+            {
+                self.last_tree_offset = Some(scroll_out.state.clamped_offset());
+            }
 
             let _ = row_count;
 

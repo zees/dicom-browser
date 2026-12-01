@@ -26,14 +26,13 @@ use dicom_object::DefaultDicomObject;
 use log::{debug, info, warn};
 
 use super::{
-    BackendError, CMovePushCapable, DicomBackend, Instance, OnBatchResult, Patient, QueryCancel,
-    RetrieveOutcome, RetrieveRef, SendRsCapable, Series, StoreItem, StoreOutcome, StoreShardError,
+    BackendError, CMovePushCapable, DicomBackend, Instance, InstanceRef, OnBatchResult, Patient,
+    QueryCancel, RetrieveOutcome, SendRsCapable, Series, StoreItem, StoreOutcome, StoreShardError,
     StudyQuery, StudyQueryObserver, TransferMeter, run_batch_with,
 };
 use crate::dicomhelper::raw_bytes::{RawInstance, RawOrigin};
 use crate::instance_cache::{CachedEntry, EntryMeta, InstanceCache};
-
-const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
+use dicom_dictionary_std::tags;
 
 /// How many cached files are parsed at once when a batch has several hits.
 const HIT_POOL: usize = 4;
@@ -54,7 +53,7 @@ impl CachingBackend {
         }
     }
 
-    fn lookup_items(&self, items: &[RetrieveRef]) -> HashMap<String, CachedEntry> {
+    fn lookup_items(&self, items: &[InstanceRef]) -> HashMap<String, CachedEntry> {
         let sops: Vec<&str> = items.iter().map(|i| i.sop_uid.as_str()).collect();
         self.cache.lookup_many(&self.archive_key, &sops)
     }
@@ -71,7 +70,7 @@ impl CachingBackend {
     /// must be fetched from the archive.
     fn serve_hits(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         hits: &HashMap<String, CachedEntry>,
         stop_tag: Option<Tag>,
         on_object: &mut dyn FnMut(usize, DefaultDicomObject),
@@ -82,7 +81,7 @@ impl CachingBackend {
         if hit_idx.is_empty() {
             return Vec::new();
         }
-        let hit_items: Vec<RetrieveRef> = hit_idx.iter().map(|&i| items[i].clone()).collect();
+        let hit_items: Vec<InstanceRef> = hit_idx.iter().map(|&i| items[i].clone()).collect();
         let mut failed = Vec::new();
         run_batch_with(
             &hit_items,
@@ -108,7 +107,7 @@ impl CachingBackend {
     /// always in the caller's numbering.
     fn get_objects(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<Tag>,
         meter: Option<&TransferMeter>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
@@ -144,12 +143,12 @@ impl CachingBackend {
 
         // No hits at all: hand the caller's own slice through, no remapping.
         let all_missed = misses.len() == items.len();
-        let sub: Vec<RetrieveRef> = if all_missed {
+        let sub: Vec<InstanceRef> = if all_missed {
             Vec::new()
         } else {
             misses.iter().map(|&i| items[i].clone()).collect()
         };
-        let batch: &[RetrieveRef] = if all_missed { items } else { &sub };
+        let batch: &[InstanceRef] = if all_missed { items } else { &sub };
         let mut forward = |out: RetrieveOutcome| {
             let index = if all_missed {
                 out.index
@@ -204,7 +203,7 @@ impl CachingBackend {
     }
 }
 
-fn meta_of(item: &RetrieveRef) -> EntryMeta {
+fn meta_of(item: &InstanceRef) -> EntryMeta {
     EntryMeta::new(
         &item.study_uid,
         &item.series_uid,
@@ -214,7 +213,7 @@ fn meta_of(item: &RetrieveRef) -> EntryMeta {
 }
 
 fn sop_uid_of(obj: &DefaultDicomObject) -> String {
-    obj.element_opt(TAG_SOP_INSTANCE_UID)
+    obj.element_opt(tags::SOP_INSTANCE_UID)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok())
@@ -402,10 +401,9 @@ impl DicomBackend for CachingBackend {
             sop_class_uid,
         );
         match raw.as_ref().and_then(RawInstance::full_bytes) {
-            Some(bytes) => {
-                self.cache
-                    .store_bytes(&self.archive_key, meta, &obj, bytes.clone())
-            }
+            Some(bytes) => self
+                .cache
+                .store_bytes(&self.archive_key, meta, &obj, bytes.clone()),
             None => self.cache.store_object(&self.archive_key, meta, &obj),
         }
         Ok((obj, raw))
@@ -440,7 +438,7 @@ impl DicomBackend for CachingBackend {
 
     fn get_instance_objects(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<Tag>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
     ) -> Result<(), BackendError> {
@@ -449,7 +447,7 @@ impl DicomBackend for CachingBackend {
 
     fn get_instance_objects_metered(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<Tag>,
         meter: &TransferMeter,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
@@ -457,7 +455,7 @@ impl DicomBackend for CachingBackend {
         self.get_objects(items, stop_tag, Some(meter), on_instance)
     }
 
-    fn get_instance_files(&self, items: &[RetrieveRef], on_file: &mut OnBatchResult<'_, PathBuf>) {
+    fn get_instance_files(&self, items: &[InstanceRef], on_file: &mut OnBatchResult<'_, PathBuf>) {
         let hits = self.lookup_items(items);
         let mut misses = Vec::new();
         for (index, item) in items.iter().enumerate() {
@@ -470,7 +468,7 @@ impl DicomBackend for CachingBackend {
         if misses.is_empty() {
             return;
         }
-        let sub: Vec<RetrieveRef> = misses.iter().map(|&i| items[i].clone()).collect();
+        let sub: Vec<InstanceRef> = misses.iter().map(|&i| items[i].clone()).collect();
         self.inner
             .get_instance_files(&sub, &mut |sub_index, _, result| {
                 let index = misses[sub_index];
@@ -524,10 +522,10 @@ impl DicomBackend for CachingBackend {
                     );
                 }
             };
-        let items: Vec<RetrieveRef> = instances
+        let items: Vec<InstanceRef> = instances
             .iter()
             .map(|inst| {
-                RetrieveRef::new(
+                InstanceRef::new(
                     study_instance_uid,
                     series_instance_uid,
                     &inst.sop_instance_uid,
@@ -593,7 +591,7 @@ impl DicomBackend for CachingBackend {
         }
 
         misses.sort_unstable();
-        let sub: Vec<RetrieveRef> = misses.iter().map(|&i| items[i].clone()).collect();
+        let sub: Vec<InstanceRef> = misses.iter().map(|&i| items[i].clone()).collect();
         let mut first_error: Option<BackendError> = None;
         self.get_objects(&sub, None, None, &mut |out| match out.object {
             Ok(obj) => {

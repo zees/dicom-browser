@@ -3,10 +3,12 @@
 mod app;
 mod archive_tree_cache;
 mod backend;
+mod cli;
 pub mod config;
 pub mod dicom_attribute_lookup;
 pub mod dicomhelper;
 mod instance_cache;
+mod instance_ref_from;
 mod logging;
 pub mod model;
 mod os_identity;
@@ -172,6 +174,14 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Headless modes first (plan-75 §4.1): before the single-instance
+    // hand-off, which would pass the arguments to a running GUI as paths,
+    // before file logging under the config dir, and before any window or
+    // GPU setup. A file named `rt2seg` still opens as `./rt2seg`.
+    if args.first().map(String::as_str) == Some(cli::RT2SEG) {
+        std::process::exit(cli::main(&args[1..]));
+    }
 
     let startup_single_file = (args.len() == 1)
         .then_some(args.first().cloned().unwrap_or_default())

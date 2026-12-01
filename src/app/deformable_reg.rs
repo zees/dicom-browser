@@ -18,29 +18,10 @@ use dicom_core::{PrimitiveValue, Tag, value::Value as DicomValue};
 use dicom_object::mem::InMemDicomObject;
 use log::warn;
 
+use crate::dicomhelper::read::{prim_str, sequence_items};
 use crate::model::matrix4::{Mat4, identity4, invert_4x4, is_identity};
 use crate::model::{DeformableInfo, DeformableMapping, DeformationField, DeformationGrid};
-
-const TAG_REFERENCED_IMAGE_SEQ: Tag = Tag(0x0008, 0x1140);
-const TAG_REFERENCED_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
-const TAG_CODE_VALUE: Tag = Tag(0x0008, 0x0100);
-const TAG_CODE_MEANING: Tag = Tag(0x0008, 0x0104);
-const TAG_IMAGE_POSITION_PATIENT: Tag = Tag(0x0020, 0x0032);
-const TAG_IMAGE_ORIENTATION_PATIENT: Tag = Tag(0x0020, 0x0037);
-const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
-const TAG_DEFORMABLE_REGISTRATION_SEQ: Tag = Tag(0x0064, 0x0002);
-const TAG_SOURCE_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0064, 0x0003);
-const TAG_DEFORMABLE_REGISTRATION_GRID_SEQ: Tag = Tag(0x0064, 0x0005);
-const TAG_GRID_DIMENSIONS: Tag = Tag(0x0064, 0x0007);
-const TAG_GRID_RESOLUTION: Tag = Tag(0x0064, 0x0008);
-const TAG_VECTOR_GRID_DATA: Tag = Tag(0x0064, 0x0009);
-const TAG_PRE_DEFORMATION_MATRIX_REG_SEQ: Tag = Tag(0x0064, 0x000F);
-const TAG_POST_DEFORMATION_MATRIX_REG_SEQ: Tag = Tag(0x0064, 0x0010);
-const TAG_CONTENT_LABEL: Tag = Tag(0x0070, 0x0080);
-const TAG_CONTENT_DESCRIPTION: Tag = Tag(0x0070, 0x0081);
-const TAG_REGISTRATION_TYPE_CODE_SEQ: Tag = Tag(0x0070, 0x030D);
-const TAG_MATRIX_TYPE: Tag = Tag(0x0070, 0x030C);
-const TAG_FOR_TRANSFORMATION_MATRIX: Tag = Tag(0x3006, 0x00C6);
+use dicom_dictionary_std::tags;
 
 /// Frame of Reference Identity (DCM 125021): the Registered item's type.
 const CODE_FOR_IDENTITY: &str = "125021";
@@ -58,7 +39,7 @@ pub(in crate::app) fn split_items<'a>(
     obj: &'a InMemDicomObject,
     own_frame: &str,
 ) -> Result<DeformableItems<'a>, String> {
-    let items = sequence_items(obj, TAG_DEFORMABLE_REGISTRATION_SEQ);
+    let items = sequence_items(obj, tags::DEFORMABLE_REGISTRATION_SEQUENCE);
     let mut warnings = Vec::new();
     if items.len() != 2 {
         warnings.push(format!(
@@ -67,10 +48,10 @@ pub(in crate::app) fn split_items<'a>(
         ));
     }
     let has_grid = |it: &InMemDicomObject| {
-        !sequence_items(it, TAG_DEFORMABLE_REGISTRATION_GRID_SEQ).is_empty()
+        !sequence_items(it, tags::DEFORMABLE_REGISTRATION_GRID_SEQUENCE).is_empty()
     };
     let in_own_frame = |it: &InMemDicomObject| {
-        !own_frame.is_empty() && prim_str(it, TAG_SOURCE_FRAME_OF_REFERENCE_UID) == own_frame
+        !own_frame.is_empty() && prim_str(it, tags::SOURCE_FRAME_OF_REFERENCE_UID) == own_frame
     };
 
     let (sources, others): (Vec<&InMemDicomObject>, Vec<&InMemDicomObject>) =
@@ -100,7 +81,7 @@ pub(in crate::app) fn split_items<'a>(
         Some(r) if !own_frame.is_empty() && !in_own_frame(r) => warnings.push(format!(
             "Registered item's Source Frame of Reference UID is {}, not the registration's \
              own frame {own_frame}",
-            prim_str(r, TAG_SOURCE_FRAME_OF_REFERENCE_UID)
+            prim_str(r, tags::SOURCE_FRAME_OF_REFERENCE_UID)
         )),
         Some(_) => {}
     }
@@ -130,11 +111,11 @@ pub(in crate::app) struct ParsedDeformable {
 /// Registered → Source mapping. Conformance problems that still allow display
 /// end up in `info.warnings`; the `Err`s are the ones that do not.
 pub(in crate::app) fn parse_deformable(obj: &InMemDicomObject) -> Result<ParsedDeformable, String> {
-    let own_frame = prim_str(obj, TAG_FRAME_OF_REFERENCE_UID);
+    let own_frame = prim_str(obj, tags::FRAME_OF_REFERENCE_UID);
     let items = split_items(obj, &own_frame)?;
     let mut warnings = items.warnings;
 
-    let grid_items = sequence_items(items.source, TAG_DEFORMABLE_REGISTRATION_GRID_SEQ);
+    let grid_items = sequence_items(items.source, tags::DEFORMABLE_REGISTRATION_GRID_SEQUENCE);
     let Some(grid_item) = grid_items.first() else {
         return Err("No item of the Deformable Registration Sequence carries a \
                     deformation grid"
@@ -150,7 +131,12 @@ pub(in crate::app) fn parse_deformable(obj: &InMemDicomObject) -> Result<ParsedD
     let vectors = read_vectors(grid_item, grid.n_points())?;
     let field = DeformationField::new(grid, vectors)?;
 
-    let pre = match sequence_items(items.source, TAG_PRE_DEFORMATION_MATRIX_REG_SEQ).first() {
+    let pre = match sequence_items(
+        items.source,
+        tags::PRE_DEFORMATION_MATRIX_REGISTRATION_SEQUENCE,
+    )
+    .first()
+    {
         None => identity4(),
         Some(it) => {
             let m = read_matrix(it, "Pre-deformation")?;
@@ -160,7 +146,12 @@ pub(in crate::app) fn parse_deformable(obj: &InMemDicomObject) -> Result<ParsedD
             m
         }
     };
-    let post = match sequence_items(items.source, TAG_POST_DEFORMATION_MATRIX_REG_SEQ).first() {
+    let post = match sequence_items(
+        items.source,
+        tags::POST_DEFORMATION_MATRIX_REGISTRATION_SEQUENCE,
+    )
+    .first()
+    {
         Some(it) => {
             let m = read_matrix(it, "Post-deformation")?;
             if is_identity(&m) {
@@ -187,7 +178,7 @@ pub(in crate::app) fn parse_deformable(obj: &InMemDicomObject) -> Result<ParsedD
                 .to_owned(),
         ),
         Some(r)
-            if sequence_items(r, TAG_PRE_DEFORMATION_MATRIX_REG_SEQ)
+            if sequence_items(r, tags::PRE_DEFORMATION_MATRIX_REGISTRATION_SEQUENCE)
                 .first()
                 .and_then(|it| read_matrix(it, "").ok())
                 .is_some_and(|m| !is_identity(&m)) =>
@@ -196,8 +187,8 @@ pub(in crate::app) fn parse_deformable(obj: &InMemDicomObject) -> Result<ParsedD
         }
         _ => {}
     }
-    let label = prim_str(obj, TAG_CONTENT_LABEL);
-    let description = prim_str(obj, TAG_CONTENT_DESCRIPTION);
+    let label = prim_str(obj, tags::CONTENT_LABEL);
+    let description = prim_str(obj, tags::CONTENT_DESCRIPTION);
     if description.is_empty() {
         warnings.push("Content Description is empty".to_owned());
     }
@@ -207,10 +198,10 @@ pub(in crate::app) fn parse_deformable(obj: &InMemDicomObject) -> Result<ParsedD
 
     let side = |it: Option<&InMemDicomObject>| DeformableSide {
         sop_uids: it
-            .map(|it| sequence_items(it, TAG_REFERENCED_IMAGE_SEQ))
+            .map(|it| sequence_items(it, tags::REFERENCED_IMAGE_SEQUENCE))
             .unwrap_or_default()
             .iter()
-            .map(|r| prim_str(r, TAG_REFERENCED_SOP_INSTANCE_UID))
+            .map(|r| prim_str(r, tags::REFERENCED_SOP_INSTANCE_UID))
             .filter(|s| !s.is_empty())
             .collect(),
     };
@@ -275,14 +266,14 @@ fn parse_grid(item: &InMemDicomObject) -> Result<DeformationGrid, String> {
         }
         Ok(v.into_iter().map(|x| x as f32).collect())
     };
-    let ipp = floats(TAG_IMAGE_POSITION_PATIENT, "Image Position (Patient)", 3)?;
+    let ipp = floats(tags::IMAGE_POSITION_PATIENT, "Image Position (Patient)", 3)?;
     let iop = floats(
-        TAG_IMAGE_ORIENTATION_PATIENT,
+        tags::IMAGE_ORIENTATION_PATIENT,
         "Image Orientation (Patient)",
         6,
     )?;
-    let res = floats(TAG_GRID_RESOLUTION, "Grid Resolution", 3)?;
-    let dims = numbers(item, TAG_GRID_DIMENSIONS)
+    let res = floats(tags::GRID_RESOLUTION, "Grid Resolution", 3)?;
+    let dims = numbers(item, tags::GRID_DIMENSIONS)
         .filter(|d| d.len() >= 3 && d.iter().take(3).all(|x| x.is_finite() && *x >= 0.0))
         .ok_or("Deformation grid has no readable Grid Dimensions")?;
     let dims = [dims[0] as usize, dims[1] as usize, dims[2] as usize];
@@ -302,7 +293,8 @@ fn parse_grid(item: &InMemDicomObject) -> Result<DeformationGrid, String> {
 /// other than `3 · n_points` is an error; it also catches encrypted or
 /// placeholder data.
 fn read_vectors(item: &InMemDicomObject, n_points: usize) -> Result<Vec<[f32; 3]>, String> {
-    let pv = prim(item, TAG_VECTOR_GRID_DATA).ok_or("Deformation grid has no Vector Grid Data")?;
+    let pv =
+        prim(item, tags::VECTOR_GRID_DATA).ok_or("Deformation grid has no Vector Grid Data")?;
     let want = 3 * n_points;
     let mismatch = |have: usize| {
         format!(
@@ -342,13 +334,13 @@ fn read_vectors(item: &InMemDicomObject, n_points: usize) -> Result<Vec<[f32; 3]
 /// A `RIGID` 4×4 from a pre/post-deformation matrix registration item; the
 /// matrix sits directly in the item.
 fn read_matrix(item: &InMemDicomObject, what: &str) -> Result<Mat4, String> {
-    let ty = prim_str(item, TAG_MATRIX_TYPE);
+    let ty = prim_str(item, tags::FRAME_OF_REFERENCE_TRANSFORMATION_MATRIX_TYPE);
     if !ty.is_empty() && ty != "RIGID" {
         return Err(format!(
             "{what} matrix type {ty} is not supported (only RIGID)"
         ));
     }
-    let vals = numbers(item, TAG_FOR_TRANSFORMATION_MATRIX)
+    let vals = numbers(item, tags::FRAME_OF_REFERENCE_TRANSFORMATION_MATRIX)
         .filter(|v| v.len() >= 16 && v.iter().take(16).all(|x| x.is_finite()))
         .ok_or_else(|| format!("{what} matrix has no 16 readable values"))?;
     Ok(std::array::from_fn(|i| {
@@ -358,18 +350,16 @@ fn read_matrix(item: &InMemDicomObject, what: &str) -> Result<Mat4, String> {
 
 /// `(code value, code meaning)` of an item's Registration Type Code Sequence.
 fn codes(item: &InMemDicomObject) -> Vec<(String, String)> {
-    sequence_items(item, TAG_REGISTRATION_TYPE_CODE_SEQ)
+    sequence_items(item, tags::REGISTRATION_TYPE_CODE_SEQUENCE)
         .iter()
-        .map(|c| (prim_str(c, TAG_CODE_VALUE), prim_str(c, TAG_CODE_MEANING)))
+        .map(|c| {
+            (
+                prim_str(c, tags::CODE_VALUE),
+                prim_str(c, tags::CODE_MEANING),
+            )
+        })
         .filter(|(v, _)| !v.is_empty())
         .collect()
-}
-
-fn sequence_items(item: &InMemDicomObject, tag: Tag) -> &[InMemDicomObject] {
-    match item.element(tag).map(|e| e.value()) {
-        Ok(DicomValue::Sequence(seq)) => seq.items(),
-        _ => &[],
-    }
 }
 
 fn prim(item: &InMemDicomObject, tag: Tag) -> Option<&PrimitiveValue> {
@@ -399,12 +389,6 @@ fn numbers(item: &InMemDicomObject, tag: Tag) -> Option<Vec<f64>> {
     (!v.is_empty()).then_some(v)
 }
 
-fn prim_str(item: &InMemDicomObject, tag: Tag) -> String {
-    prim(item, tag)
-        .map(|pv| pv.to_str().trim().to_owned())
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 pub(in crate::app) mod tests {
     use super::*;
@@ -427,36 +411,46 @@ pub(in crate::app) mod tests {
 
     fn code(value: &str) -> InMemDicomObject {
         let mut c = InMemDicomObject::new_empty();
-        put_str(&mut c, TAG_CODE_VALUE, VR::SH, value);
-        put_str(&mut c, Tag(0x0008, 0x0102), VR::SH, "DCM");
-        put_str(&mut c, TAG_CODE_MEANING, VR::LO, "meaning");
+        put_str(&mut c, tags::CODE_VALUE, VR::SH, value);
+        put_str(&mut c, tags::CODING_SCHEME_DESIGNATOR, VR::SH, "DCM");
+        put_str(&mut c, tags::CODE_MEANING, VR::LO, "meaning");
         c
     }
 
     fn matrix_item(m: &str) -> InMemDicomObject {
         let mut it = InMemDicomObject::new_empty();
-        put_str(&mut it, TAG_MATRIX_TYPE, VR::CS, "RIGID");
-        put_str(&mut it, TAG_FOR_TRANSFORMATION_MATRIX, VR::DS, m);
+        put_str(
+            &mut it,
+            tags::FRAME_OF_REFERENCE_TRANSFORMATION_MATRIX_TYPE,
+            VR::CS,
+            "RIGID",
+        );
+        put_str(
+            &mut it,
+            tags::FRAME_OF_REFERENCE_TRANSFORMATION_MATRIX,
+            VR::DS,
+            m,
+        );
         it
     }
 
     /// A 2×2×2 axial grid at the origin, 10 mm spacing, `n_values` floats.
     fn grid_item(n_values: usize, value: f32) -> InMemDicomObject {
         let mut g = InMemDicomObject::new_empty();
-        put_str(&mut g, TAG_IMAGE_POSITION_PATIENT, VR::DS, "0\\0\\0");
+        put_str(&mut g, tags::IMAGE_POSITION_PATIENT, VR::DS, "0\\0\\0");
         put_str(
             &mut g,
-            TAG_IMAGE_ORIENTATION_PATIENT,
+            tags::IMAGE_ORIENTATION_PATIENT,
             VR::DS,
             "1\\0\\0\\0\\1\\0",
         );
         g.put(DataElement::new(
-            TAG_GRID_DIMENSIONS,
+            tags::GRID_DIMENSIONS,
             VR::UL,
             PrimitiveValue::U32(C::from_slice(&[2, 2, 2])),
         ));
         g.put(DataElement::new(
-            TAG_GRID_RESOLUTION,
+            tags::GRID_RESOLUTION,
             VR::FD,
             PrimitiveValue::F64(C::from_slice(&[10.0, 10.0, 10.0])),
         ));
@@ -464,7 +458,7 @@ pub(in crate::app) mod tests {
             .map(|i| if i % 3 == 0 { value } else { 0.0 })
             .collect();
         g.put(DataElement::new(
-            TAG_VECTOR_GRID_DATA,
+            tags::VECTOR_GRID_DATA,
             VR::OF,
             PrimitiveValue::F32(C::from_vec(data)),
         ));
@@ -473,10 +467,10 @@ pub(in crate::app) mod tests {
 
     pub(in crate::app) fn registered_item(frame: &str, sops: &[&str]) -> InMemDicomObject {
         let mut it = InMemDicomObject::new_empty();
-        put_str(&mut it, TAG_SOURCE_FRAME_OF_REFERENCE_UID, VR::UI, frame);
+        put_str(&mut it, tags::SOURCE_FRAME_OF_REFERENCE_UID, VR::UI, frame);
         put_seq(
             &mut it,
-            TAG_REGISTRATION_TYPE_CODE_SEQ,
+            tags::REGISTRATION_TYPE_CODE_SEQUENCE,
             vec![code(CODE_FOR_IDENTITY)],
         );
         put_refs(&mut it, sops);
@@ -489,15 +483,15 @@ pub(in crate::app) mod tests {
         shift_x: f32,
     ) -> InMemDicomObject {
         let mut it = InMemDicomObject::new_empty();
-        put_str(&mut it, TAG_SOURCE_FRAME_OF_REFERENCE_UID, VR::UI, frame);
+        put_str(&mut it, tags::SOURCE_FRAME_OF_REFERENCE_UID, VR::UI, frame);
         put_seq(
             &mut it,
-            TAG_REGISTRATION_TYPE_CODE_SEQ,
+            tags::REGISTRATION_TYPE_CODE_SEQUENCE,
             vec![code("125024")],
         );
         put_seq(
             &mut it,
-            TAG_DEFORMABLE_REGISTRATION_GRID_SEQ,
+            tags::DEFORMABLE_REGISTRATION_GRID_SEQUENCE,
             vec![grid_item(24, shift_x)],
         );
         put_refs(&mut it, sops);
@@ -512,24 +506,24 @@ pub(in crate::app) mod tests {
             .iter()
             .map(|s| {
                 let mut r = InMemDicomObject::new_empty();
-                put_str(&mut r, TAG_REFERENCED_SOP_INSTANCE_UID, VR::UI, s);
+                put_str(&mut r, tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, s);
                 r
             })
             .collect();
-        put_seq(it, TAG_REFERENCED_IMAGE_SEQ, refs);
+        put_seq(it, tags::REFERENCED_IMAGE_SEQUENCE, refs);
     }
 
     pub(in crate::app) fn drro(own_frame: &str, items: Vec<InMemDicomObject>) -> InMemDicomObject {
         let mut obj = InMemDicomObject::new_empty();
-        put_str(&mut obj, TAG_FRAME_OF_REFERENCE_UID, VR::UI, own_frame);
-        put_str(&mut obj, TAG_CONTENT_LABEL, VR::CS, "DIR");
+        put_str(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, own_frame);
+        put_str(&mut obj, tags::CONTENT_LABEL, VR::CS, "DIR");
         put_str(
             &mut obj,
-            TAG_CONTENT_DESCRIPTION,
+            tags::CONTENT_DESCRIPTION,
             VR::LO,
             "CBCT to planning CT",
         );
-        put_seq(&mut obj, TAG_DEFORMABLE_REGISTRATION_SEQ, items);
+        put_seq(&mut obj, tags::DEFORMABLE_REGISTRATION_SEQUENCE, items);
         obj
     }
 
@@ -563,7 +557,9 @@ pub(in crate::app) mod tests {
             ],
         );
         let items = split_items(&obj, "FOR-CT").unwrap();
-        assert!(!sequence_items(items.source, TAG_DEFORMABLE_REGISTRATION_GRID_SEQ).is_empty());
+        assert!(
+            !sequence_items(items.source, tags::DEFORMABLE_REGISTRATION_GRID_SEQUENCE).is_empty()
+        );
         assert!(items.registered.is_some());
         assert!(parse_deformable(&obj).is_ok());
     }
@@ -586,7 +582,7 @@ pub(in crate::app) mod tests {
         let mut src = source_item("FOR-CB", &[], 0.0);
         put_seq(
             &mut src,
-            TAG_DEFORMABLE_REGISTRATION_GRID_SEQ,
+            tags::DEFORMABLE_REGISTRATION_GRID_SEQUENCE,
             vec![grid_item(23, 0.0)],
         );
         let obj = drro("FOR-CT", vec![registered_item("FOR-CT", &[]), src]);
@@ -599,7 +595,7 @@ pub(in crate::app) mod tests {
         let mut src = source_item("FOR-CB", &[], 0.0);
         put_seq(
             &mut src,
-            TAG_POST_DEFORMATION_MATRIX_REG_SEQ,
+            tags::POST_DEFORMATION_MATRIX_REGISTRATION_SEQUENCE,
             vec![matrix_item(
                 "1\\0\\0\\0\\0\\1\\0\\7\\0\\0\\1\\0\\0\\0\\0\\1",
             )],
@@ -621,7 +617,7 @@ pub(in crate::app) mod tests {
         let mut src = source_item("FOR-CB", &[], 0.0);
         put_seq(
             &mut src,
-            TAG_PRE_DEFORMATION_MATRIX_REG_SEQ,
+            tags::PRE_DEFORMATION_MATRIX_REGISTRATION_SEQUENCE,
             vec![matrix_item(
                 "1\\0\\0\\4\\0\\1\\0\\0\\0\\0\\1\\0\\0\\0\\0\\1",
             )],
@@ -632,8 +628,17 @@ pub(in crate::app) mod tests {
         assert!((p.mapping.map([1.0, 1.0, 1.0]).unwrap()[0] - 5.0).abs() < 1e-4);
 
         let mut affine = matrix_item(IDENTITY);
-        put_str(&mut affine, TAG_MATRIX_TYPE, VR::CS, "AFFINE");
-        put_seq(&mut src, TAG_PRE_DEFORMATION_MATRIX_REG_SEQ, vec![affine]);
+        put_str(
+            &mut affine,
+            tags::FRAME_OF_REFERENCE_TRANSFORMATION_MATRIX_TYPE,
+            VR::CS,
+            "AFFINE",
+        );
+        put_seq(
+            &mut src,
+            tags::PRE_DEFORMATION_MATRIX_REGISTRATION_SEQUENCE,
+            vec![affine],
+        );
         let obj = drro("FOR-CT", vec![registered_item("FOR-CT", &[]), src]);
         assert!(parse_deformable(&obj).unwrap_err().contains("AFFINE"));
     }
@@ -641,7 +646,7 @@ pub(in crate::app) mod tests {
     #[test]
     fn missing_identity_code_is_only_a_warning() {
         let mut reg = registered_item("FOR-CT", &[]);
-        put_seq(&mut reg, TAG_REGISTRATION_TYPE_CODE_SEQ, vec![]);
+        put_seq(&mut reg, tags::REGISTRATION_TYPE_CODE_SEQUENCE, vec![]);
         let obj = drro("FOR-CT", vec![reg, source_item("FOR-CB", &[], 0.0)]);
         let p = parse_deformable(&obj).unwrap();
         assert!(p.info.warnings.iter().any(|w| w.contains("125021")));
@@ -650,7 +655,11 @@ pub(in crate::app) mod tests {
     #[test]
     fn no_grid_anywhere_is_an_error_for_the_viewer() {
         let mut src = source_item("FOR-CB", &[], 0.0);
-        put_seq(&mut src, TAG_DEFORMABLE_REGISTRATION_GRID_SEQ, vec![]);
+        put_seq(
+            &mut src,
+            tags::DEFORMABLE_REGISTRATION_GRID_SEQUENCE,
+            vec![],
+        );
         let obj = drro("FOR-CT", vec![registered_item("FOR-CT", &[]), src]);
         // The scan still tells the sides apart by frame...
         assert!(split_items(&obj, "FOR-CT").is_ok());

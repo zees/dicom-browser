@@ -1,10 +1,10 @@
 use log::warn;
+use spawn::spawn_detached;
 use std::sync::mpsc::{self, Receiver};
 
 use eframe::CreationContext;
 
 mod anonymize_worker;
-mod shell;
 mod attr_edit;
 mod browser_tab;
 mod bundle_image_sets;
@@ -12,6 +12,7 @@ pub(crate) mod change_poll;
 pub(crate) mod deface_coverage;
 mod deformable_reg;
 mod delete_worker;
+mod dicom_export;
 mod diff;
 mod dose_worker;
 mod extract_data_worker;
@@ -23,6 +24,8 @@ mod instance_title;
 mod kos_refs;
 mod kos_worker;
 mod local_files;
+mod metaimage_export;
+mod metaimage_worker;
 mod navigation;
 mod object_download;
 mod pdf_external;
@@ -31,10 +34,12 @@ mod phantom_export;
 mod phantom_worker;
 mod recent_dialog;
 mod recent_items;
+mod reference_selection_worker;
 mod reg_worker;
 mod rt_bundle_worker;
 mod rtimage_worker;
 mod rtplan_worker;
+pub(crate) mod rtstruct_to_seg;
 mod rtstruct_worker;
 mod scope_fetch_worker;
 mod search;
@@ -42,6 +47,8 @@ mod search_results;
 mod seg_worker;
 mod series_overview;
 mod series_worker;
+mod shell;
+mod spawn;
 mod tab_ids;
 mod tabs;
 mod task_handler;
@@ -58,7 +65,6 @@ mod workspace_ops;
 mod workspace_restore;
 mod zip_extract;
 
-pub(crate) use rtstruct_worker::structures_from_rtstruct_standalone;
 pub(crate) use temp_dir::TempDirGuard;
 pub(crate) use types::TabId;
 
@@ -256,10 +262,19 @@ impl DicomBrowserApp {
             .unwrap_or_default()
     }
 
+    /// The browser tab in front (plan-77 phase 3).
+    pub(in crate::app) fn browser(&self) -> &BrowserTab {
+        &self.browser_tabs[self.active_browser]
+    }
+
+    pub(in crate::app) fn browser_mut(&mut self) -> &mut BrowserTab {
+        &mut self.browser_tabs[self.active_browser]
+    }
+
     /// The patient group for a tree patient in the active browser tab. Every
     /// viewer tab opened from the tree is filed under it.
     pub(in crate::app) fn patient_group(&self, pi: usize) -> TabGroup {
-        match self.browser_tabs[self.active_browser].patients.get(pi) {
+        match self.browser().patients.get(pi) {
             Some(p) => TabGroup::of(PatientTag::from_patient(p)),
             None => TabGroup::Unresolved,
         }
@@ -298,7 +313,7 @@ impl DicomBrowserApp {
             let tree_cap = app_settings
                 .archive_tree_cache_mb
                 .saturating_mul(1024 * 1024);
-            std::thread::spawn(move || {
+            spawn_detached("cache-prune", move || {
                 crate::preview_cache::PreviewCache::open_default().prune(cap);
                 crate::rt_bundle_cache::RtBundleCache::open_default().prune(
                     crate::rt_bundle_cache::DEFAULT_MAX_ROWS,
@@ -322,7 +337,7 @@ impl DicomBrowserApp {
             ),
         );
         if let Some(cache) = crate::instance_cache::global() {
-            std::thread::spawn(move || {
+            spawn_detached("instance-cache-reconcile", move || {
                 crate::backend::activity::run_in_background(|| {
                     cache.reconcile();
                     cache.enforce_limits();

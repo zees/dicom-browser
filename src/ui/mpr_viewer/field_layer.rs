@@ -66,7 +66,7 @@ struct Lattice<'a> {
 
 impl<'a> Lattice<'a> {
     fn new(viewer: &'a MprViewer, rect: Rect, vp_idx: usize, t: ViewportTransform) -> Option<Self> {
-        let (mapping, _) = viewer.reg_deformable.as_ref()?;
+        let (mapping, _) = viewer.reg.deformable.as_ref()?;
         if t.scale <= 0.0 {
             return None;
         }
@@ -78,7 +78,7 @@ impl<'a> Lattice<'a> {
             .footprint(field.grid.corners())
             .map(|f| f.intersect(t.image_mm).intersect(view_mm))
             .filter(|r| r.is_positive())?;
-        let pitch = viewer.reg_field.spacing.max(*SPACING_RANGE.start()) / t.scale;
+        let pitch = viewer.reg.field.spacing.max(*SPACING_RANGE.start()) / t.scale;
         let i = ((area.min.x / pitch).ceil(), (area.max.x / pitch).floor());
         let j = ((area.min.y / pitch).ceil(), (area.max.y / pitch).floor());
         if i.1 < i.0 || j.1 < j.0 || (i.1 - i.0 + 1.0) * (j.1 - j.0 + 1.0) > MAX_POINTS {
@@ -123,7 +123,7 @@ pub(super) fn draw_field_overlay(
     vp_idx: usize,
     transform: Option<ViewportTransform>,
 ) {
-    let s = viewer.reg_field;
+    let s = viewer.reg.field;
     if !(s.arrows || s.grid) {
         return;
     }

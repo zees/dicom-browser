@@ -18,6 +18,17 @@ CLI argument forms (see `src/main.rs`):
 - `<file>` — one existing file: open it directly (viewer/attribute view)
 - `<fileA> <fileB>` — two existing files: open the Attribute Differ
 - anything else — treated as startup input (e.g. a `dicom://` locator)
+- `rt2seg …` — headless RTSTRUCT → SEG conversion (plan-75, `src/cli.rs`), no
+  window, dispatched before the single-instance guard so a running GUI is not
+  affected: `dicom_browser rt2seg --rtstruct RS.dcm --images <dir|file>… -o SEG.dcm
+  [--roi NAME]… [--tolerance-mm 1.5] [--codes map.toml] [--series-number N]
+  [--ignore-for] [--split] [--report report.json] [-v]`, plus destinations
+  `--c-store AET@host:port`, `--stow-rs <base url>`, `--calling-aet NAME` (with
+  one of them, `-o` is optional), and `--rle` (RLE Lossless; Columns must be a
+  multiple of 8); `--help` lists them. Exit 0 / 1 (error, nothing
+  written or sent) / 2 (converted with warnings) / 3 (not every instance sent). Logs go to stderr, not
+  `<config_dir>/logs`. A *release* build is a Windows GUI program: in PowerShell
+  pipe it (`… | Out-Default`) so the shell waits and `$LASTEXITCODE` is set.
 
 ## Gotchas
 

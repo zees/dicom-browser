@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashSet};
 use dicom_object::InMemDicomObject;
 use log::{debug, info, warn};
 
-use crate::backend::{DicomBackend, RetrieveRef, is_rtdose, is_rtplan, is_rtstruct};
+use crate::backend::{DicomBackend, InstanceRef, is_rtdose, is_rtplan, is_rtstruct};
 use crate::model::{RtDoseInfo, RtPlanInfo, RtStructInfo};
 use crate::rt_bundle_cache::{QueryVerdict, RtBundleCache, RtKind};
 
@@ -80,7 +80,7 @@ enum Info {
 }
 
 impl Info {
-    fn build(kind: RtKind, item: &RetrieveRef, obj: &InMemDicomObject) -> Self {
+    fn build(kind: RtKind, item: &InstanceRef, obj: &InMemDicomObject) -> Self {
         match kind {
             RtKind::Plan => Info::Plan(extract::plan_info(item, obj)),
             RtKind::Struct => Info::Struct(extract::rtstruct_info(item, obj)),
@@ -253,7 +253,7 @@ pub(super) fn resolve_by_query(
             let Some((study, series_uid, class, _)) = live.get(sop) else {
                 continue;
             };
-            let item = RetrieveRef::new(study, series_uid, sop, class);
+            let item = InstanceRef::new(study, series_uid, sop, class);
             complete.push(Info::build(kind, &item, obj));
         }
         if complete.is_empty() {
@@ -301,7 +301,7 @@ fn verify(
     let Some((study, series_uid, class, _)) = live.get(sop) else {
         return (None, Vec::new());
     };
-    let item = RetrieveRef::new(study, series_uid, sop, class);
+    let item = InstanceRef::new(study, series_uid, sop, class);
     let mut read = None;
     let batch = backend.get_instance_objects(
         std::slice::from_ref(&item),
@@ -373,6 +373,7 @@ fn file(work: &mut WorkingSet, cache: &RtBundleCache, archive_key: &str, infos: 
 
 #[cfg(test)]
 mod tests {
+    use dicom_dictionary_std::tags;
     use std::path::PathBuf;
     use std::sync::Mutex;
 
@@ -466,7 +467,7 @@ mod tests {
                             // The archive's own ROI items, but one image.
                             let mut a = answer_through(keys, &full_struct(1));
                             a.put(
-                                obj.element(dicom_core::Tag(0x3006, 0x0020))
+                                obj.element(tags::STRUCTURE_SET_ROI_SEQUENCE)
                                     .unwrap()
                                     .clone(),
                             );
@@ -487,7 +488,7 @@ mod tests {
         }
         fn get_instance_objects(
             &self,
-            items: &[RetrieveRef],
+            items: &[InstanceRef],
             _: Option<dicom_core::Tag>,
             on_instance: &mut dyn FnMut(RetrieveOutcome),
         ) -> Result<(), BackendError> {
@@ -646,7 +647,7 @@ mod tests {
     /// query path files are the ones the retrieve path would.
     #[test]
     fn every_kind_builds_the_same_info_from_a_perfect_answer() {
-        let item = RetrieveRef::new("ST", "SE", "SOP", STRUCT_CLASS);
+        let item = InstanceRef::new("ST", "SE", "SOP", STRUCT_CLASS);
         for (kind, obj) in [
             (RtKind::Plan, full_plan()),
             (RtKind::Struct, full_struct(3)),

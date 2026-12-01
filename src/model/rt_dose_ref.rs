@@ -4,7 +4,7 @@
 //! per-beam dose each reference receives, computed from the two DICOM mechanisms:
 //! the Fraction Group's *Referenced Beam Sequence* `BeamDose` (300A,0084) and the
 //! Control Point's *Referenced Dose Reference Sequence* `CumulativeDoseReferenceCoefficient`
-//! (300A,010C). See `crate::app::rtplan_worker::parse_dose_reference_overview`.
+//! (300A,010C). See `crate::dicomhelper::rt::plan::parse_dose_reference_overview`.
 
 #[derive(Debug, Clone)]
 pub struct DoseReferenceOverview {

@@ -28,6 +28,7 @@ use dicom_core::Tag;
 use sha2::{Digest, Sha256};
 
 use super::UidSource;
+use dicom_dictionary_std::tags;
 
 /// UIDs under the DICOM-defined root are assigned by the standard — SOP
 /// classes, transfer syntaxes, coding schemes, well-known instances. Remapping
@@ -46,11 +47,11 @@ const MAX_UID_LEN: usize = 64;
 /// `UI`. Rule 1 (the DICOM root) already covers the standard values; this list
 /// is what protects *private* SOP class UIDs, which do not sit under that root.
 const NEVER_MAPPED: [Tag; 5] = [
-    Tag(0x0008, 0x0016), // SOPClassUID
-    Tag(0x0002, 0x0002), // MediaStorageSOPClassUID
-    Tag(0x0002, 0x0010), // TransferSyntaxUID
-    Tag(0x0002, 0x0012), // ImplementationClassUID
-    Tag(0x0004, 0x1510), // ReferencedSOPClassUIDInFile
+    tags::SOP_CLASS_UID,                    // SOPClassUID
+    tags::MEDIA_STORAGE_SOP_CLASS_UID,      // MediaStorageSOPClassUID
+    tags::TRANSFER_SYNTAX_UID,              // TransferSyntaxUID
+    tags::IMPLEMENTATION_CLASS_UID,         // ImplementationClassUID
+    tags::REFERENCED_SOP_CLASS_UID_IN_FILE, // ReferencedSOPClassUIDInFile
 ];
 
 /// Whether a `UI` value at `tag` should be replaced.
@@ -222,23 +223,41 @@ mod tests {
     #[test]
     fn uid_exclusions() {
         // Anything under the DICOM root: SOP classes, transfer syntaxes, …
-        assert!(!is_mappable(Tag(0x0008, 0x1155), SOP_CT));
-        assert!(!is_mappable(Tag(0x0008, 0x1150), "1.2.840.10008.1.2.1"));
+        assert!(!is_mappable(tags::REFERENCED_SOP_INSTANCE_UID, SOP_CT));
+        assert!(!is_mappable(
+            tags::REFERENCED_SOP_CLASS_UID,
+            "1.2.840.10008.1.2.1"
+        ));
         // The deny list, which is what protects *private* SOP class UIDs — they
         // do not sit under the DICOM root, so rule 1 would let them through.
-        assert!(!is_mappable(Tag(0x0008, 0x0016), "1.3.6.1.4.1.5962.99"));
-        assert!(!is_mappable(Tag(0x0002, 0x0002), "1.3.6.1.4.1.5962.99"));
-        assert!(!is_mappable(Tag(0x0002, 0x0010), "1.3.6.1.4.1.5962.99"));
-        assert!(!is_mappable(Tag(0x0002, 0x0012), "1.3.6.1.4.1.5962.99"));
-        assert!(!is_mappable(Tag(0x0004, 0x1510), "1.3.6.1.4.1.5962.99"));
+        assert!(!is_mappable(tags::SOP_CLASS_UID, "1.3.6.1.4.1.5962.99"));
+        assert!(!is_mappable(
+            tags::MEDIA_STORAGE_SOP_CLASS_UID,
+            "1.3.6.1.4.1.5962.99"
+        ));
+        assert!(!is_mappable(
+            tags::TRANSFER_SYNTAX_UID,
+            "1.3.6.1.4.1.5962.99"
+        ));
+        assert!(!is_mappable(
+            tags::IMPLEMENTATION_CLASS_UID,
+            "1.3.6.1.4.1.5962.99"
+        ));
+        assert!(!is_mappable(
+            tags::REFERENCED_SOP_CLASS_UID_IN_FILE,
+            "1.3.6.1.4.1.5962.99"
+        ));
         // Empty values have nothing to map.
-        assert!(!is_mappable(Tag(0x0008, 0x0018), "   "));
+        assert!(!is_mappable(tags::SOP_INSTANCE_UID, "   "));
         // Anything else is fair game.
-        assert!(is_mappable(Tag(0x0008, 0x0018), "1.2.3.4"));
-        assert!(is_mappable(Tag(0x0020, 0x000D), "1.3.6.1.4.1.9590.100"));
+        assert!(is_mappable(tags::SOP_INSTANCE_UID, "1.2.3.4"));
+        assert!(is_mappable(
+            tags::STUDY_INSTANCE_UID,
+            "1.3.6.1.4.1.9590.100"
+        ));
         // A SOP *Instance* UID that happens to sit under the DICOM root is a
         // well-known instance and is still left alone.
-        assert!(!is_mappable(Tag(0x0008, 0x0018), "1.2.840.10008.1.1"));
+        assert!(!is_mappable(tags::SOP_INSTANCE_UID, "1.2.840.10008.1.1"));
     }
 
     #[test]

@@ -64,8 +64,99 @@ pub struct DeidReport {
     /// Why the object must not be written, when the engine could not finish
     /// it cleanly — a sequence nested too deep to walk, or a check of the
     /// Strict preset that failed. The first reason wins. Carries no values.
-    pub refused: Option<String>,
+    pub refused: Option<Refusal>,
 }
+
+/// Why the engine or a check of the Strict preset refused an object. The
+/// report and the Anonymize tab tell these apart; [`Refusal::text`] is what
+/// they show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalKind {
+    /// Burned In Annotation is YES, or missing where burned-in text is common.
+    BurnedIn,
+    /// The replacement Patient ID contains the original one.
+    PseudonymConflict,
+    /// An encapsulated document, whose content nothing examines.
+    EncapsulatedDocument,
+    /// Strict without a defacing job.
+    NoDefacingJob,
+    /// The image may show the face and was not defaced.
+    FaceNotDefaced,
+    /// No Body Part Examined, not defaced, and not confirmed to show no face.
+    FaceUnconfirmed,
+    /// Sequences nested deeper than the engine walks.
+    TooDeep,
+}
+
+/// A refusal: what kind, and the sentence that states it. The sentence names
+/// what failed, never a value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub kind: RefusalKind,
+    pub text: String,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// Why the defacing stage refused an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaceFailureKind {
+    /// The object's frame of reference is not covered by the defacing job.
+    NotCovered,
+    /// Anything else: an object it cannot mask, pixel data it cannot read, …
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaceFailure {
+    pub kind: DefaceFailureKind,
+    pub text: String,
+}
+
+impl DefaceFailure {
+    pub fn other(text: impl Into<String>) -> Self {
+        Self {
+            kind: DefaceFailureKind::Other,
+            text: text.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for DefaceFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// Why an instance of a run was not written. Displays as the worker logs and
+/// the tab lists it; [`failure_reason`] is what the report may carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotWritten {
+    /// The engine or a Strict check refused it.
+    Refused(Refusal),
+    /// The defacing stage refused it.
+    Defacing(DefaceFailure),
+    /// The retrieved copy could not be opened; the detail names the file.
+    Unreadable(String),
+    /// Writing the result failed; the detail names the file.
+    Unwritable(String),
+}
+
+impl std::fmt::Display for NotWritten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(r) => write!(f, "{REFUSED_PREFIX}{r}"),
+            Self::Defacing(d) => write!(f, "{DEFACE_PREFIX}{d}"),
+            Self::Unreadable(detail) | Self::Unwritable(detail) => f.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for NotWritten {}
 
 /// What pipeline step 7a did to one object.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -86,7 +177,7 @@ pub enum DefaceOutcome {
     /// Written as it was, by the operator's choice; the reason says why.
     WrittenUnmasked(String),
     /// Not written.
-    Failed(String),
+    Failed(DefaceFailure),
 }
 
 // ---------------------------------------------------------------------------
@@ -157,7 +248,7 @@ pub struct RunReport {
     written: WrittenTree,
     /// `(original SOP Instance UID, error)` for the instances that failed.
     /// The de-identification report states only [`failure_reason`]s.
-    pub failures: Vec<(String, String)>,
+    pub failures: Vec<(String, NotWritten)>,
     /// The defacing section, when the job defaced (plan-57 §7).
     pub deface: Option<DefaceSummary>,
     /// Who ran a Strict job, where and when — set only for the locked preset,
@@ -473,7 +564,7 @@ impl RunReport {
         out
     }
 
-    pub fn add_failure(&mut self, sop_uid: String, error: String) {
+    pub fn add_failure(&mut self, sop_uid: String, error: NotWritten) {
         self.instances_failed += 1;
         self.failures.push((sop_uid, error));
     }
@@ -681,13 +772,9 @@ impl RunReport {
         out
     }
 
-    /// Failed instances whose error mentions `marker` — the Strict refusals
-    /// name their reason in fixed words.
-    fn failures_mentioning(&self, markers: &[&str]) -> usize {
-        self.failures
-            .iter()
-            .filter(|(_, e)| markers.iter().any(|m| e.contains(m)))
-            .count()
+    /// Failed instances `is` accepts.
+    fn failures_where(&self, is: impl Fn(&NotWritten) -> bool) -> usize {
+        self.failures.iter().filter(|(_, e)| is(e)).count()
     }
 
     /// How the measures of a Strict run relate to HIPAA Safe Harbor and the
@@ -695,10 +782,19 @@ impl RunReport {
     /// software did and names what it cannot decide.
     fn regulatory_section(&self, audit: &RunAudit) -> String {
         let deface = self.deface.clone().unwrap_or_default();
-        let burned_in = self.failures_mentioning(&["Burned In Annotation"]);
-        let not_defaced = self.failures_mentioning(&["not defaced", DEFACE_PREFIX]);
-        let pseudonym = self.failures_mentioning(&["replacement Patient ID"]);
-        let documents = self.failures_mentioning(&["encapsulated document"]);
+        fn refused(e: &NotWritten, kinds: &[RefusalKind]) -> bool {
+            matches!(e, NotWritten::Refused(r) if kinds.contains(&r.kind))
+        }
+        let burned_in = self.failures_where(|e| refused(e, &[RefusalKind::BurnedIn]));
+        let not_defaced = self.failures_where(|e| {
+            matches!(e, NotWritten::Defacing(_))
+                || refused(
+                    e,
+                    &[RefusalKind::FaceNotDefaced, RefusalKind::FaceUnconfirmed],
+                )
+        });
+        let pseudonym = self.failures_where(|e| refused(e, &[RefusalKind::PseudonymConflict]));
+        let documents = self.failures_where(|e| refused(e, &[RefusalKind::EncapsulatedDocument]));
         let refused = self.failures.len();
 
         let mut out = String::from("\n## Regulatory reference (informative)\n\n");
@@ -996,24 +1092,21 @@ impl RunReport {
     }
 }
 
-/// How an instance's error starts when the engine or a Strict check refused
-/// it.
-pub const REFUSED_PREFIX: &str = "not written: ";
-/// How it starts when the defacing stage refused it.
-pub const DEFACE_PREFIX: &str = "defacing: ";
+/// How a [`NotWritten::Refused`] reads in the log and the tab. Formatting
+/// only: nothing parses it back.
+const REFUSED_PREFIX: &str = "not written: ";
+/// How a [`NotWritten::Defacing`] reads, there and in the report's reasons.
+const DEFACE_PREFIX: &str = "defacing: ";
 
 /// Why an instance was not written, in words the report may carry into the
 /// output: the refusal's reason without any UID, and no file path — an I/O
 /// error names only what went wrong.
-pub fn failure_reason(error: &str) -> String {
-    if let Some(why) = error.strip_prefix(REFUSED_PREFIX) {
-        redact_uids(why)
-    } else if let Some(why) = error.strip_prefix(DEFACE_PREFIX) {
-        format!("defacing: {}", redact_uids(why))
-    } else if error.starts_with("open ") {
-        "the retrieved copy could not be read".to_owned()
-    } else {
-        "the file could not be written".to_owned()
+pub fn failure_reason(error: &NotWritten) -> String {
+    match error {
+        NotWritten::Refused(r) => redact_uids(&r.text),
+        NotWritten::Defacing(d) => format!("{DEFACE_PREFIX}{}", redact_uids(&d.text)),
+        NotWritten::Unreadable(_) => "the retrieved copy could not be read".to_owned(),
+        NotWritten::Unwritable(_) => "the file could not be written".to_owned(),
     }
 }
 
@@ -1144,9 +1237,12 @@ impl DeidReport {
     }
 
     /// Refuse the object. A second reason does not replace the first.
-    pub fn refuse(&mut self, why: impl Into<String>) {
+    pub fn refuse(&mut self, kind: RefusalKind, why: impl Into<String>) {
         if self.refused.is_none() {
-            self.refused = Some(why.into());
+            self.refused = Some(Refusal {
+                kind,
+                text: why.into(),
+            });
         }
     }
 
@@ -1165,12 +1261,172 @@ impl DeidReport {
     }
 }
 
+/// One failure of every kind the anonymize worker records, with the text it
+/// logged before the failures were typed — what `Display` must still give
+/// (plan-77 phase 7 step 3 pinned the report and the tab's hints on these).
+#[cfg(test)]
+pub(crate) fn failure_fixture() -> Vec<(&'static str, NotWritten, &'static str)> {
+    let refused = |kind, text: &str| {
+        NotWritten::Refused(Refusal {
+            kind,
+            text: text.to_owned(),
+        })
+    };
+    let defacing = |kind, text: &str| {
+        NotWritten::Defacing(DefaceFailure {
+            kind,
+            text: text.to_owned(),
+        })
+    };
+    use DefaceFailureKind::{NotCovered, Other};
+    use RefusalKind::*;
+    vec![
+        (
+            "1.2.10",
+            refused(BurnedIn, "Burned In Annotation is YES"),
+            "not written: Burned In Annotation is YES",
+        ),
+        (
+            "1.2.11",
+            refused(
+                BurnedIn,
+                "a US image without Burned In Annotation (0028,0301) may carry burned-in text",
+            ),
+            "not written: a US image without Burned In Annotation (0028,0301) may carry \
+             burned-in text",
+        ),
+        (
+            "1.2.12",
+            refused(
+                BurnedIn,
+                "a secondary capture without Burned In Annotation (0028,0301) may carry \
+                 burned-in text",
+            ),
+            "not written: a secondary capture without Burned In Annotation (0028,0301) may \
+             carry burned-in text",
+        ),
+        (
+            "1.2.13",
+            refused(
+                PseudonymConflict,
+                "the replacement Patient ID contains the original Patient ID",
+            ),
+            "not written: the replacement Patient ID contains the original Patient ID",
+        ),
+        (
+            "1.2.14",
+            refused(
+                EncapsulatedDocument,
+                "an encapsulated document's content cannot be de-identified",
+            ),
+            "not written: an encapsulated document's content cannot be de-identified",
+        ),
+        (
+            "1.2.15",
+            refused(
+                NoDefacingJob,
+                "Strict requires a defacing job, and this run has none",
+            ),
+            "not written: Strict requires a defacing job, and this run has none",
+        ),
+        (
+            "1.2.16",
+            refused(
+                FaceNotDefaced,
+                "the image may show the face and was not defaced",
+            ),
+            "not written: the image may show the face and was not defaced",
+        ),
+        (
+            "1.2.17",
+            refused(
+                FaceNotDefaced,
+                "the image may show the face and was not defaced",
+            ),
+            "not written: the image may show the face and was not defaced",
+        ),
+        (
+            "1.2.18",
+            refused(
+                FaceUnconfirmed,
+                "the image has no Body Part Examined, was not defaced, and was not \
+                 confirmed to show no face",
+            ),
+            "not written: the image has no Body Part Examined, was not defaced, and was not \
+             confirmed to show no face",
+        ),
+        (
+            "1.2.19",
+            refused(
+                TooDeep,
+                "sequences are nested deeper than 32 levels; what lies below was not processed",
+            ),
+            "not written: sequences are nested deeper than 32 levels; what lies below was not \
+             processed",
+        ),
+        (
+            "1.2.20",
+            defacing(
+                NotCovered,
+                "frame of reference …99.7 is not covered by the defacing job",
+            ),
+            "defacing: frame of reference …99.7 is not covered by the defacing job",
+        ),
+        (
+            "1.2.21",
+            defacing(
+                NotCovered,
+                "ROI 3: frame of reference …99.7 is not covered by the defacing job",
+            ),
+            "defacing: ROI 3: frame of reference …99.7 is not covered by the defacing job",
+        ),
+        (
+            "1.2.22",
+            defacing(Other, "enhanced multi-frame is not supported for defacing"),
+            "defacing: enhanced multi-frame is not supported for defacing",
+        ),
+        (
+            "1.2.23",
+            defacing(
+                Other,
+                "cannot be masked (no pixel data); leave it out or write it unmasked",
+            ),
+            "defacing: cannot be masked (no pixel data); leave it out or write it unmasked",
+        ),
+        (
+            "1.2.24",
+            NotWritten::Unreadable("open /data/in/1.2.24.dcm: No such file or directory".into()),
+            "open /data/in/1.2.24.dcm: No such file or directory",
+        ),
+        (
+            "1.2.25",
+            NotWritten::Unwritable("writing /data/out/x.dcm.part: No space left on device".into()),
+            "writing /data/out/x.dcm.part: No space left on device",
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
-    const REF_SOP_UID: Tag = Tag(0x0008, 0x1155);
+    fn refused(kind: RefusalKind, text: &str) -> NotWritten {
+        NotWritten::Refused(Refusal {
+            kind,
+            text: text.to_owned(),
+        })
+    }
+
+    fn defacing(kind: DefaceFailureKind, text: &str) -> NotWritten {
+        NotWritten::Defacing(DefaceFailure {
+            kind,
+            text: text.to_owned(),
+        })
+    }
+    use dicom_dictionary_std::tags;
+
+    const PATIENT_NAME: Tag = tags::PATIENT_NAME;
+    const REF_SOP_UID: Tag = tags::REFERENCED_SOP_INSTANCE_UID;
 
     fn instance(sop: &str, changes: &[(Tag, u8, Action)], notes: &[&str]) -> DeidReport {
         let mut report = DeidReport {
@@ -1281,7 +1537,10 @@ mod tests {
     fn failures_are_counted_apart_from_writes() {
         let mut run = RunReport::new("now".into(), "Full".into(), vec![]);
         run.add(&instance("1.2.3", &[(PATIENT_NAME, 0, Action::Zero)], &[]));
-        run.add_failure("1.2.4".into(), "open: no such file".into());
+        run.add_failure(
+            "1.2.4".into(),
+            NotWritten::Unreadable("open: no such file".into()),
+        );
         assert_eq!(run.instances_written, 1);
         assert_eq!(run.instances_failed, 1);
         assert_eq!(run.failures.len(), 1);
@@ -1345,11 +1604,14 @@ mod tests {
         run.deface = Some(DefaceSummary::new(&job, vec![]));
         run.add_failure(
             "1.2.5".into(),
-            "not written: Burned In Annotation is YES".into(),
+            refused(RefusalKind::BurnedIn, "Burned In Annotation is YES"),
         );
         run.add_failure(
             "1.2.6".into(),
-            "not written: the image may show the face and was not defaced".into(),
+            refused(
+                RefusalKind::FaceNotDefaced,
+                "the image may show the face and was not defaced",
+            ),
         );
 
         let md = run.to_markdown();
@@ -1393,7 +1655,7 @@ mod tests {
         ));
         run.add_failure(
             "1.2.840.99.4".into(),
-            r"open C:\temp\1.2.840.99.4.dcm: no such file".into(),
+            NotWritten::Unreadable(r"open C:\temp\1.2.840.99.4.dcm: no such file".into()),
         );
         run.destination = std::path::Path::new("exports")
             .join("Doe_John")
@@ -1459,34 +1721,48 @@ mod tests {
     #[test]
     fn failure_reasons_carry_no_uid() {
         assert_eq!(
-            failure_reason("not written: Burned In Annotation is YES"),
+            failure_reason(&refused(
+                RefusalKind::BurnedIn,
+                "Burned In Annotation is YES"
+            )),
             "Burned In Annotation is YES"
         );
         assert_eq!(
-            failure_reason("defacing: frame of reference …99.7 is not covered by the defacing job"),
+            failure_reason(&defacing(
+                DefaceFailureKind::NotCovered,
+                "frame of reference …99.7 is not covered by the defacing job"
+            )),
             "defacing: frame of reference (UID) is not covered by the defacing job"
         );
         assert_eq!(
-            failure_reason("not written: see 1.2.840.10008.5.1.4.1.1.7."),
+            failure_reason(&refused(
+                RefusalKind::TooDeep,
+                "see 1.2.840.10008.5.1.4.1.1.7."
+            )),
             "see (UID)."
         );
         assert_eq!(
-            failure_reason("defacing: ROI 3: plane at 1.5 mm …"),
+            failure_reason(&defacing(
+                DefaceFailureKind::Other,
+                "ROI 3: plane at 1.5 mm …"
+            )),
             "defacing: ROI 3: plane at 1.5 mm …"
         );
         assert_eq!(
-            failure_reason(r"writing D:\out\x.dcm.part: disk full"),
+            failure_reason(&NotWritten::Unwritable(
+                r"writing D:\out\x.dcm.part: disk full".into()
+            )),
             "the file could not be written"
         );
 
         let mut run = RunReport::new("now".into(), "Strict (locked)".into(), vec![]);
         run.add_failure(
             "1.2.5".into(),
-            "not written: Burned In Annotation is YES".into(),
+            refused(RefusalKind::BurnedIn, "Burned In Annotation is YES"),
         );
         run.add_failure(
             "1.2.6".into(),
-            "not written: Burned In Annotation is YES".into(),
+            refused(RefusalKind::BurnedIn, "Burned In Annotation is YES"),
         );
         assert_eq!(
             run.failure_reasons(),
@@ -1587,5 +1863,50 @@ mod tests {
             "- `113102` Clean Recognizable Visual Features: claimed by defaced objects\n"
         ));
         assert!(!md.contains("Codes claimed"));
+    }
+
+    /// The whole Strict report of a run that failed in every way the worker
+    /// records, against the snapshot taken before the failures became typed.
+    #[test]
+    fn a_run_with_every_failure_kind_reports_as_before() {
+        let mut run = RunReport::new(
+            "2026-10-14 09:00:00".into(),
+            "Strict (locked)".into(),
+            vec![],
+        );
+        run.audit = Some(RunAudit {
+            operator: r"CLINIC\jdoe".into(),
+            workstation: "WS-RT-07".into(),
+            finished: "2026-10-14 09:05:12 +02:00".into(),
+        });
+        run.add(&instance("1.2.3", &[(PATIENT_NAME, 0, Action::Zero)], &[]));
+        run.deface = Some(DefaceSummary::new(
+            &crate::model::deface::DefaceJob::default(),
+            vec![],
+        ));
+        for (sop, error, _) in super::failure_fixture() {
+            run.add_failure(sop.into(), error);
+        }
+        let md = run.to_markdown();
+        if std::env::var_os("UPDATE_REPORT_SNAPSHOT").is_some() {
+            std::fs::write(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/src/dicomhelper/deident/testdata/failures_report.md"
+                ),
+                &md,
+            )
+            .unwrap();
+        }
+        assert_eq!(md, include_str!("testdata/failures_report.md"));
+    }
+
+    /// A typed failure still reads exactly as the string it replaced: in the
+    /// log, in the tab's instance list, in the report's appendix.
+    #[test]
+    fn a_typed_failure_displays_as_the_old_text() {
+        for (sop, error, text) in super::failure_fixture() {
+            assert_eq!(error.to_string(), text, "{sop}");
+        }
     }
 }

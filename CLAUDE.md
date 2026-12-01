@@ -1,6 +1,6 @@
 # dicom-browser
 
-Desktop DICOM query/retrieve browser and RT viewer. Rust 2024, egui/eframe 0.36
+Desktop DICOM query/retrieve browser and RT viewer. Rust 2024, egui/eframe 0.37
 (immediate-mode GUI, wgpu), dicom-rs 0.10 for DICOM. A cargo workspace: the app
 (root package, one binary) plus `crates/phantom` and `crates/dicom-trace`.
 
@@ -46,12 +46,15 @@ the UI thread on network/disk.
 
 ## Invariants (bugs live here)
 
-- **Structure index `i` is identity.** `MprViewer.structures[i]` is keyed by position
-  into parallel side-arrays (`structure_dvh_selected`, `structure_volume_mm3`,
-  `structure_deferred_large`, `structure_visibility_touched`, DVH cache, structure
-  mask cache). Never reorder, renumber, or filter `structures` without updating every
-  consumer; UI-level grouping/sorting must be display-only and keep addressing by the
-  stored index.
+- **Structure index `i` is identity.** `MprViewer.structures` is a `StructureSet`
+  (`ui/mpr_viewer/structure_set.rs`): structure `i`, its `StructureState`
+  (DVH selection, volume, deferral, visibility-touched) and its mask-cache mesh
+  share the index, as do the DVH/conformity caches (`DvhState`, grown lazily,
+  cleared on every replace). The type keeps them in step: `replace` is the only way
+  to change the list, and no `&mut` slice is handed out, so nothing can sort or
+  filter it. Keep it that way — no `push`/`retain`/`sort` on `StructureSet`, and a
+  new per-structure value goes into `StructureState`, not a side `Vec`. UI-level
+  grouping/sorting must be display-only and keep addressing by the stored index.
 - **MLC layer index `l` is identity.** `beam.mlc.layers[l]` is keyed by position
   to `cp.mlc_leaf_positions_mm[l]`, to `MlcStrip::pair[l]` and to every per-layer
   side-array (visibility toggles, `moving_leaves_per_layer`, the fluence layout).
@@ -84,6 +87,15 @@ the UI thread on network/disk.
   slices* setting on, a one-slice gap holds a neighbour's pixels
   (`ImageVolume::fill_single_slice_gaps`) but is still `Copied`, never `Instance` —
   nothing may attribute a copied slice to the instance it was copied from.
+  And Z positions come from `ImageVolume::geometry` (`VolumeGeometry`), never
+  `z · dz`: the slice axis may be non-uniform (plan-76 — a stack acquired in 5 / 3 /
+  5 mm zones keeps one slot per image at its own IPP). Convert with `slot_to_mm` /
+  `mm_to_slot` / `voxel_to_patient` / `patient_to_voxel`; `uniform_step_mm()` is
+  `None` on such an axis and must be handled. `finest_step_mm()` /
+  `resolution_hint_mm()` are resolution hints for grids built in patient mm, never
+  positions. Consumers that need a uniform lattice (marching cubes, DVH) use
+  `ImageVolume::uniform_resampled()` — a derived volume, never displayed as acquired.
+  Reformats are drawn on `VolumeGeometry::reformat_raster()`.
 - **`Structure3D.geometry`** is either `Contours` (RTSTRUCT) or `VoxelMask` (SEG);
   downstream code must handle both — they reconstruct into the same mesh type.
 - **Viewer tabs are addressed across frames by `TabId`, never by position.**
@@ -93,15 +105,30 @@ the UI thread on network/disk.
   `None` means the tab was closed and the result is dropped. Positions
   (`active_tab`, `TabAction`, patient groups) are fine within one frame. New
   tabs go through `push_tab`, removals through `remove_tab` (`app/tab_ids.rs`).
+- **Browser-tree nodes, likewise, by identity across frames.** A tree position
+  `(pi, si, ri, ii)` is valid within one frame only: reloads, partial merges and
+  the folder watcher insert, remove and re-sort rows. Anything that outlives the
+  frame names the node by UID — `StudyKey` in a `TaskResult`, `NodeKey` in
+  state (resolved with `BrowserTab::find_node`), `InstanceRef`, or plain UIDs —
+  and treats a failed lookup as "gone", dropping the result. Browser tabs
+  themselves go by `BrowserTab::id`. `TreeAction` may carry positions (produced
+  and consumed in one frame); selection and expansion are kept in step by
+  `TreeCursor`; `SearchMarks` is positional and cleared on every reshape.
 - Workers signal completion carefully: streamed-frame paths need
   `SeriesViewerTotal`/`SeriesViewerDone`; in-memory volumes use `MprVolumeReady` and
   must NOT send `SeriesViewerDone` (it would rebuild from an empty frame inbox).
 
 ## Conventions
 
-- DICOM tags as `const TAG_*: Tag = Tag(0xGGGG, 0xEEEE);` per file; read via the local
-  `prim_str`/`sequence_items`/`int_at` helper pattern. Parse leniently: missing/bad
-  attributes degrade with a `warn!`/`debug!` log, they don't panic.
+- DICOM tags come from `dicom_dictionary_std::tags` (`tags::IMAGE_POSITION_PATIENT`).
+  A local `const TAG_*` only for a private tag or a parse-stop marker, and then
+  defined from the dictionary constant where one exists, never a fresh literal.
+  Read attributes with `dicomhelper::read` (`prim_str`, `str_at`,
+  `sequence_items`, `int_at`, `float_at`, `floats_at`) — don't add a local
+  copy. Parse leniently: missing/bad attributes degrade with a `warn!`/`debug!`
+  log, they don't panic. DICOM parsers that return DICOM-level data live in
+  `dicomhelper` (RT ones in `dicomhelper::rt`), not in the worker files; `model`
+  stays free of dicom-rs.
 - egui: mutate state only after closures return (snapshot + deferred-changes pattern)
   to avoid borrow conflicts; stable widget ids via `id_salt`/`make_persistent_id`.
 
@@ -110,7 +137,7 @@ the UI thread on network/disk.
 - Verify with `cargo build`, `cargo clippy --workspace --all-targets`,
   `cargo test --workspace` (plain `cargo test` skips the `crates/*` members). The suite is
   machine-independent; tests that need real clinical files are opt-in via env var
-  (`KO_TEST_FILE`, `SEG_TEST_FILE`, `TRACE_TEST_PCAP`) and no-op when unset. Keep it that way — never
+  (`KO_TEST_FILE`, `SEG_TEST_FILE`, `TRACE_TEST_PCAP`, `METAIMAGE_MANIFEST_DIR`) and no-op when unset. Keep it that way — never
   hardcode a fixture path. Two DIMSE tests are `#[ignore]`d without dcmtk `storescp`.
 - GUI changes are verified **manually by the user** — give a test checklist, don't
   automate the GUI. See `.claude/skills/`: `verify` (protocol), `run` (launching),

@@ -1,6 +1,7 @@
 //! Entry points for Encapsulated PDF instances (plan-63 §6): the preview tab,
 //! and *Open in PDF viewer* from a tab or straight from the tree.
 
+use super::spawn::spawn_task;
 use std::sync::Arc;
 
 use crate::dicomhelper::encapsulated_doc::extract_pdf;
@@ -21,17 +22,20 @@ impl DicomBrowserApp {
         si: usize,
         ri: usize,
         ii: usize,
-        ctx: &egui::Context,
     ) {
-        if self.browser_tabs[self.active_browser].backend.is_none() {
+        if self.browser().backend.is_none() {
             self.status = "No active backend".to_owned();
             return;
         }
-        let modality = self.browser_tabs[self.active_browser].patients[pi].studies[si].series[ri]
-            .modality
-            .clone();
-        let source = self.make_diff_source(pi, si, ri, ii);
-        self.open_pdf_view(source, modality, ctx);
+        let (Some(series), Some(source)) = (
+            self.browser().series(pi, si, ri),
+            self.make_diff_source(pi, si, ri, ii),
+        ) else {
+            self.tree_node_gone();
+            return;
+        };
+        let modality = series.modality.clone();
+        self.open_pdf_view(source, modality);
     }
 
     /// The preview tab of the instance `source` names: fetched through its
@@ -42,7 +46,6 @@ impl DicomBrowserApp {
         &mut self,
         source: DiffSource,
         label: String,
-        ctx: &egui::Context,
     ) -> Option<TabId> {
         let (selection, backend, group) = match source {
             DiffSource::Local { path, .. } => {
@@ -55,7 +58,7 @@ impl DicomBrowserApp {
                 group,
             } => (selection, backend, group),
         };
-        if let Some(idx) = self.focus_pdf_tab(&selection.sop_uid) {
+        if let Some(idx) = self.focus_pdf_tab(&selection.instance.sop_uid) {
             return Some(self.instance_tabs[idx].id);
         }
         let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
@@ -64,7 +67,7 @@ impl DicomBrowserApp {
             label,
             detail: None,
             content: TabContent::EncapsulatedPdf {
-                sop_uid: selection.sop_uid.clone(),
+                sop_uid: selection.instance.sop_uid.clone(),
                 diff_source: DiffSource::Remote {
                     selection: selection.clone(),
                     backend: Arc::clone(&backend),
@@ -77,24 +80,16 @@ impl DicomBrowserApp {
         self.active_tab = tab_idx;
         self.show_viewer = true;
 
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let result = backend.get_instance_object(
-                &selection.study_uid,
-                &selection.series_uid,
-                &selection.sop_uid,
-                &selection.sop_class_uid,
-            );
-            let _ = tx.send(TaskResult::InstanceFileReady {
+        spawn_task("pdf-view", self.worker(), move || {
+            let result = backend.get_object(&selection.instance);
+            TaskResult::InstanceFileReady {
                 series_desc: String::new(),
                 inst_num: String::new(),
                 tab_id,
                 result,
                 edit_path: None,
                 raw: None,
-            });
-            ctx.request_repaint();
+            }
         });
         Some(tab_id)
     }
@@ -199,32 +194,35 @@ impl DicomBrowserApp {
         si: usize,
         ri: usize,
         ii: usize,
-        ctx: &egui::Context,
     ) {
-        let Some(backend) = self.browser_tabs[self.active_browser].backend.clone() else {
+        let Some(backend) = self.browser().backend.clone() else {
             self.status = "No active backend".to_owned();
             return;
         };
-        let study = &self.browser_tabs[self.active_browser].patients[pi].studies[si];
-        let series = &study.series[ri];
-        let instance = &series.instances[ii];
-        let study_uid = study.study_instance_uid.clone();
-        let series_uid = series.series_instance_uid.clone();
-        let sop_uid = instance.sop_instance_uid.clone();
-        let sop_class_uid = instance.sop_class_uid.clone();
+        let (Some(study), Some(series), Some(instance)) = (
+            self.browser().study(pi, si),
+            self.browser().series(pi, si, ri),
+            self.browser().instance(pi, si, ri, ii),
+        ) else {
+            self.tree_node_gone();
+            return;
+        };
+        let target = crate::backend::InstanceRef::new(
+            &study.study_instance_uid,
+            &series.series_instance_uid,
+            &instance.sop_instance_uid,
+            &instance.sop_class_uid,
+        );
         self.status = "Fetching the PDF…".to_owned();
 
         let session = Arc::clone(&self.pdf_session);
-        let tx = self.task_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        spawn_task("pdf-external", self.worker(), move || {
             let result = backend
-                .get_instance_object(&study_uid, &series_uid, &sop_uid, &sop_class_uid)
+                .get_object(&target)
                 .map_err(|e| format!("Could not retrieve the instance: {e}"))
                 .and_then(|obj| extract_pdf(&obj))
-                .and_then(|pdf| session.open(&pdf, &sop_uid));
-            let _ = tx.send(TaskResult::PdfExternalOpened { result });
-            ctx.request_repaint();
+                .and_then(|pdf| session.open(&pdf, &target.sop_uid));
+            TaskResult::PdfExternalOpened { result }
         });
     }
 }

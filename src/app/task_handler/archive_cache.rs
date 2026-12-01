@@ -152,8 +152,8 @@ impl DicomBrowserApp {
         // The same three continuations `on_patients_loaded` runs: a deep link
         // can now resolve, a `.dwz` restore was waiting on a tree, and a Patient
         // Overview asked to be rebuilt from one.
-        self.try_progress_pending_navigation(bi, ui.ctx());
-        self.try_finish_bundle_restore(browser_id, ui.ctx());
+        self.try_progress_pending_navigation(bi);
+        self.try_finish_bundle_restore(browser_id);
         self.try_finish_overview_reload(bi, ui.ctx());
     }
 }

@@ -19,26 +19,9 @@ use crate::model::deface::{
 };
 
 use super::deface::{SampleFormat, int, items, text, write_native};
+use dicom_dictionary_std::tags;
 
-const TAG_STRUCTURE_SET_ROI_SEQ: Tag = Tag(0x3006, 0x0020);
-const TAG_ROI_NUMBER: Tag = Tag(0x3006, 0x0022);
-const TAG_ROI_VOLUME: Tag = Tag(0x3006, 0x002C);
-const TAG_ROI_CONTOUR_SEQ: Tag = Tag(0x3006, 0x0039);
-const TAG_CONTOUR_SEQ: Tag = Tag(0x3006, 0x0040);
-const TAG_CONTOUR_GEOMETRIC_TYPE: Tag = Tag(0x3006, 0x0042);
-const TAG_NUMBER_OF_CONTOUR_POINTS: Tag = Tag(0x3006, 0x0046);
-const TAG_CONTOUR_NUMBER: Tag = Tag(0x3006, 0x0048);
 const TAG_ATTACHED_CONTOURS: Tag = Tag(0x3006, 0x0049);
-const TAG_CONTOUR_DATA: Tag = Tag(0x3006, 0x0050);
-const TAG_REFERENCED_ROI_NUMBER: Tag = Tag(0x3006, 0x0084);
-
-const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
-const TAG_COLUMNS: Tag = Tag(0x0028, 0x0011);
-const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
-const TAG_BITS_ALLOCATED: Tag = Tag(0x0028, 0x0100);
-const TAG_BITS_STORED: Tag = Tag(0x0028, 0x0101);
-const TAG_HIGH_BIT: Tag = Tag(0x0028, 0x0102);
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
 
 /// Segments shorter than this (as a fraction of a segment) do not count as
 /// cut: touching the region in a point removes nothing.
@@ -62,9 +45,10 @@ pub(super) fn clip_rtstruct(
     // Contours of an ROI the structure set does not define have no frame of
     // reference to be cut in. Leaving them unclipped under a defacing claim
     // is not an option, so the object fails.
-    for roi in items(obj, TAG_ROI_CONTOUR_SEQ) {
-        let number = int(roi, TAG_REFERENCED_ROI_NUMBER);
-        if !number.is_some_and(|n| rois.contains_key(&n)) && !items(roi, TAG_CONTOUR_SEQ).is_empty()
+    for roi in items(obj, tags::ROI_CONTOUR_SEQUENCE) {
+        let number = int(roi, tags::REFERENCED_ROI_NUMBER);
+        if !number.is_some_and(|n| rois.contains_key(&n))
+            && !items(roi, tags::CONTOUR_SEQUENCE).is_empty()
         {
             return Err(format!(
                 "ROI contour {} references an ROI the structure set does not define",
@@ -73,13 +57,13 @@ pub(super) fn clip_rtstruct(
         }
     }
 
-    if obj.get(TAG_ROI_CONTOUR_SEQ).is_some() {
-        obj.update_value(TAG_ROI_CONTOUR_SEQ, |value| {
+    if obj.get(tags::ROI_CONTOUR_SEQUENCE).is_some() {
+        obj.update_value(tags::ROI_CONTOUR_SEQUENCE, |value| {
             let Some(roi_items) = value.items_mut() else {
                 return;
             };
             for roi in roi_items.iter_mut() {
-                let Some(number) = int(roi, TAG_REFERENCED_ROI_NUMBER) else {
+                let Some(number) = int(roi, tags::REFERENCED_ROI_NUMBER) else {
                     continue;
                 };
                 // `None`: an ROI in a frame written unmasked, left alone.
@@ -97,12 +81,12 @@ pub(super) fn clip_rtstruct(
     }
 
     // A clipped ROI's volume is stale.
-    if !clipped_rois.is_empty() && obj.get(TAG_STRUCTURE_SET_ROI_SEQ).is_some() {
-        obj.update_value(TAG_STRUCTURE_SET_ROI_SEQ, |value| {
+    if !clipped_rois.is_empty() && obj.get(tags::STRUCTURE_SET_ROI_SEQUENCE).is_some() {
+        obj.update_value(tags::STRUCTURE_SET_ROI_SEQUENCE, |value| {
             if let Some(roi_items) = value.items_mut() {
                 for item in roi_items.iter_mut() {
-                    if int(item, TAG_ROI_NUMBER).is_some_and(|n| clipped_rois.contains(&n)) {
-                        item.remove_element(TAG_ROI_VOLUME);
+                    if int(item, tags::ROI_NUMBER).is_some_and(|n| clipped_rois.contains(&n)) {
+                        item.remove_element(tags::ROI_VOLUME);
                     }
                 }
             }
@@ -113,13 +97,13 @@ pub(super) fn clip_rtstruct(
 
 /// Clip one `ROIContourSequence` item. Returns `(cut, removed)`.
 fn clip_roi(roi: &mut InMemDicomObject, spec: &DefaceSpec) -> (usize, usize) {
-    let contours: Vec<InMemDicomObject> = items(roi, TAG_CONTOUR_SEQ).to_vec();
+    let contours: Vec<InMemDicomObject> = items(roi, tags::CONTOUR_SEQUENCE).to_vec();
     if contours.is_empty() {
         return (0, 0);
     }
     let mut next_number = contours
         .iter()
-        .filter_map(|c| int(c, TAG_CONTOUR_NUMBER))
+        .filter_map(|c| int(c, tags::CONTOUR_NUMBER))
         .max()
         .unwrap_or(0)
         + 1;
@@ -128,7 +112,7 @@ fn clip_roi(roi: &mut InMemDicomObject, spec: &DefaceSpec) -> (usize, usize) {
     let (mut cut, mut removed) = (0, 0);
     for item in contours {
         let points = contour_points(&item);
-        let kind = text(&item, TAG_CONTOUR_GEOMETRIC_TYPE).to_uppercase();
+        let kind = text(&item, tags::CONTOUR_GEOMETRIC_TYPE).to_uppercase();
         let pieces = match kind.as_str() {
             "POINT" => {
                 if points.iter().any(|p| masks(spec, *p)) {
@@ -157,7 +141,7 @@ fn clip_roi(roi: &mut InMemDicomObject, spec: &DefaceSpec) -> (usize, usize) {
             new_item.remove_element(TAG_ATTACHED_CONTOURS);
             if i > 0 {
                 new_item.put(DataElement::new(
-                    TAG_CONTOUR_NUMBER,
+                    tags::CONTOUR_NUMBER,
                     VR::IS,
                     PrimitiveValue::from(next_number.to_string()),
                 ));
@@ -170,10 +154,10 @@ fn clip_roi(roi: &mut InMemDicomObject, spec: &DefaceSpec) -> (usize, usize) {
 
     if out.is_empty() {
         // The ROI keeps its definition; only its contours are gone (Type 3).
-        roi.remove_element(TAG_CONTOUR_SEQ);
+        roi.remove_element(tags::CONTOUR_SEQUENCE);
     } else {
         roi.put(DataElement::new(
-            TAG_CONTOUR_SEQ,
+            tags::CONTOUR_SEQUENCE,
             VR::SQ,
             DicomValue::Sequence(DataSetSequence::from(out)),
         ));
@@ -182,7 +166,7 @@ fn clip_roi(roi: &mut InMemDicomObject, spec: &DefaceSpec) -> (usize, usize) {
 }
 
 fn contour_points(item: &InMemDicomObject) -> Vec<[f64; 3]> {
-    let values: Vec<f64> = match item.get(TAG_CONTOUR_DATA) {
+    let values: Vec<f64> = match item.get(tags::CONTOUR_DATA) {
         Some(e) => e.to_multi_float64().unwrap_or_default(),
         None => Vec::new(),
     };
@@ -192,12 +176,12 @@ fn contour_points(item: &InMemDicomObject) -> Vec<[f64; 3]> {
 fn set_points(item: &mut InMemDicomObject, points: &[[f64; 3]]) {
     let values: Vec<String> = points.iter().flatten().map(|v| format_ds(*v)).collect();
     item.put(DataElement::new(
-        TAG_CONTOUR_DATA,
+        tags::CONTOUR_DATA,
         VR::DS,
         PrimitiveValue::Strs(values.into()),
     ));
     item.put(DataElement::new(
-        TAG_NUMBER_OF_CONTOUR_POINTS,
+        tags::NUMBER_OF_CONTOUR_POINTS,
         VR::IS,
         PrimitiveValue::from(points.len().to_string()),
     ));
@@ -505,10 +489,10 @@ pub(super) fn clip_seg(
     obj: &mut DefaultDicomObject,
     spec: &DefaceSpec,
 ) -> Result<(usize, usize), String> {
-    let rows = int(obj, TAG_ROWS).ok_or("missing Rows")? as usize;
-    let cols = int(obj, TAG_COLUMNS).ok_or("missing Columns")? as usize;
-    let nframes = int(obj, TAG_NUMBER_OF_FRAMES).unwrap_or(1).max(0) as usize;
-    let bits = int(obj, TAG_BITS_ALLOCATED).unwrap_or(1) as u16;
+    let rows = int(obj, tags::ROWS).ok_or("missing Rows")? as usize;
+    let cols = int(obj, tags::COLUMNS).ok_or("missing Columns")? as usize;
+    let nframes = int(obj, tags::NUMBER_OF_FRAMES).unwrap_or(1).max(0) as usize;
+    let bits = int(obj, tags::BITS_ALLOCATED).unwrap_or(1) as u16;
     let planes = crate::dicomhelper::seg_geometry::frame_planes(obj);
     if let Some(f) = planes.iter().position(Option::is_none) {
         return Err(format!(
@@ -564,8 +548,8 @@ pub(super) fn clip_seg(
         }
     }
 
-    let bits_stored = int(obj, TAG_BITS_STORED).unwrap_or(bits as i64) as u16;
-    let high_bit = int(obj, TAG_HIGH_BIT).unwrap_or(bits_stored as i64 - 1) as u16;
+    let bits_stored = int(obj, tags::BITS_STORED).unwrap_or(bits as i64) as u16;
+    let high_bit = int(obj, tags::HIGH_BIT).unwrap_or(bits_stored as i64 - 1) as u16;
     write_native(
         obj,
         data,
@@ -584,7 +568,7 @@ fn seg_pixel_bytes(obj: &DefaultDicomObject, bits: u16) -> Result<Vec<u8>, Strin
     if !matches!(bits, 1 | 8 | 16) {
         return Err(format!("SEG with BitsAllocated {bits} is not supported"));
     }
-    let element = obj.get(TAG_PIXEL_DATA).ok_or("missing PixelData")?;
+    let element = obj.get(tags::PIXEL_DATA).ok_or("missing PixelData")?;
     match element.value() {
         DicomValue::Primitive(PrimitiveValue::U16(words)) => {
             Ok(words.iter().flat_map(|w| w.to_le_bytes()).collect())

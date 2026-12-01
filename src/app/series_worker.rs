@@ -1,3 +1,4 @@
+use super::spawn::WorkerCtx;
 use crate::app::types::TabId;
 use log::{debug, error};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,16 +13,10 @@ use crate::backend::DicomBackend;
 use crate::model::{MrAcquisition, RawFrame, compute_auto_window};
 
 use super::types::TaskResult;
+use dicom_dictionary_std::tags;
 
 // MR acquisition parameters (plan-38). Read only for MR instances, where they
 // tell the 3-D surface extraction what "bright" and "dark" mean.
-const TAG_REPETITION_TIME: Tag = Tag(0x0018, 0x0080);
-const TAG_ECHO_TIME: Tag = Tag(0x0018, 0x0081);
-const TAG_INVERSION_TIME: Tag = Tag(0x0018, 0x0082);
-const TAG_SCANNING_SEQUENCE: Tag = Tag(0x0018, 0x0020);
-const TAG_SCAN_OPTIONS: Tag = Tag(0x0018, 0x0022);
-const TAG_BODY_PART_EXAMINED: Tag = Tag(0x0018, 0x0015);
-const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
 
 pub(super) struct InstanceResult {
     pub instance_number: i32,
@@ -52,17 +47,12 @@ pub(super) struct InstanceResult {
 
 /// Decode all frames from an in-memory DICOM object.
 pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult, String> {
-    if obj
-        .element_opt(Tag(0x7FE0, 0x0010))
-        .ok()
-        .flatten()
-        .is_none()
-    {
+    if obj.element_opt(tags::PIXEL_DATA).ok().flatten().is_none() {
         return Err("This series has no pixel data.".to_owned());
     }
 
     let instance_number = obj
-        .element_opt(Tag(0x0020, 0x0013))
+        .element_opt(tags::INSTANCE_NUMBER)
         .ok()
         .flatten()
         .and_then(|e| e.to_int::<i32>().ok())
@@ -87,7 +77,7 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
 
     // ImagePositionPatient (0020,0032): position of the first voxel in mm.
     let ipp: Option<[f32; 3]> = obj
-        .element_opt(Tag(0x0020, 0x0032))
+        .element_opt(tags::IMAGE_POSITION_PATIENT)
         .ok()
         .flatten()
         .and_then(|e| e.strings().ok())
@@ -100,7 +90,7 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
 
     // ImageOrientationPatient (0020,0037): row + column direction cosines.
     let iop: Option<[f32; 6]> = obj
-        .element_opt(Tag(0x0020, 0x0037))
+        .element_opt(tags::IMAGE_ORIENTATION_PATIENT)
         .ok()
         .flatten()
         .and_then(|e| e.strings().ok())
@@ -117,7 +107,7 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
 
     // PatientPosition (0018,5100): HFS, FFS, HFP, …
     let patient_position = obj
-        .element_opt(Tag(0x0018, 0x5100))
+        .element_opt(tags::PATIENT_POSITION)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok())
@@ -125,7 +115,7 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
 
     // PixelSpacing (0028,0030): [row_spacing_mm, col_spacing_mm]
     let pixel_spacing = obj
-        .element_opt(Tag(0x0028, 0x0030))
+        .element_opt(tags::PIXEL_SPACING)
         .ok()
         .flatten()
         .and_then(|e| e.strings().ok());
@@ -158,14 +148,14 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
     // some scanners (Philips) write a negative spacing for a descending
     // acquisition — taken as is, it mirrors the volume.
     let slice_thickness = obj
-        .element_opt(Tag(0x0018, 0x0050))
+        .element_opt(tags::SLICE_THICKNESS)
         .ok()
         .flatten()
         .and_then(|e| e.to_float64().ok())
         .map(|v| v as f32)
         .unwrap_or(1.0);
     let dz = obj
-        .element_opt(Tag(0x0018, 0x0088))
+        .element_opt(tags::SPACING_BETWEEN_SLICES)
         .ok()
         .flatten()
         .and_then(|e| e.to_float64().ok())
@@ -174,21 +164,21 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
         .unwrap_or(slice_thickness);
 
     let modality = obj
-        .element_opt(Tag(0x0008, 0x0060))
+        .element_opt(tags::MODALITY)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok().map(|s| s.trim().to_ascii_uppercase()))
         .filter(|s| !s.is_empty());
 
     let sop_uid = obj
-        .element_opt(Tag(0x0008, 0x0018))
+        .element_opt(tags::SOP_INSTANCE_UID)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
         .unwrap_or_default();
 
     let sop_class_uid = obj
-        .element_opt(Tag(0x0008, 0x0016))
+        .element_opt(tags::SOP_CLASS_UID)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
@@ -197,7 +187,7 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
     let mr = (modality.as_deref() == Some("MR")).then(|| mr_acquisition(&obj));
 
     let frame_of_reference_uid = obj
-        .element_opt(Tag(0x0020, 0x0052))
+        .element_opt(tags::FRAME_OF_REFERENCE_UID)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
@@ -240,13 +230,13 @@ fn mr_acquisition(obj: &DefaultDicomObject) -> MrAcquisition {
     };
 
     crate::model::mr_acquisition::classify(
-        ms(TAG_REPETITION_TIME),
-        ms(TAG_ECHO_TIME),
-        ms(TAG_INVERSION_TIME),
-        &text(TAG_SCAN_OPTIONS),
-        &text(TAG_SCANNING_SEQUENCE),
-        &text(TAG_SERIES_DESCRIPTION),
-        &text(TAG_BODY_PART_EXAMINED),
+        ms(tags::REPETITION_TIME),
+        ms(tags::ECHO_TIME),
+        ms(tags::INVERSION_TIME),
+        &text(tags::SCAN_OPTIONS),
+        &text(tags::SCANNING_SEQUENCE),
+        &text(tags::SERIES_DESCRIPTION),
+        &text(tags::BODY_PART_EXAMINED),
     )
 }
 
@@ -261,8 +251,7 @@ pub(super) fn decode_series_frames(
     study_uid: String,
     series_uid: String,
     tab_id: TabId,
-    tx: mpsc::Sender<TaskResult>,
-    ctx: egui::Context,
+    wctx: &WorkerCtx,
 ) {
     // ── Pipeline: retrieval → decode ────────────────────────────────────────
 
@@ -352,7 +341,7 @@ pub(super) fn decode_series_frames(
                 frame_of_reference_uid,
             }) => {
                 retrieved += 1;
-                let _ = tx.send(TaskResult::SeriesViewerRetrieveProgress {
+                wctx.send(TaskResult::SeriesViewerRetrieveProgress {
                     tab_id,
                     retrieved,
                     // 0 while the backend could not state a count up front; the
@@ -364,12 +353,14 @@ pub(super) fn decode_series_frames(
                 let instance_order = instance_number.max(0) as usize;
 
                 if !native_ref_sent && !sop_uid.is_empty() {
-                    let _ = tx.send(TaskResult::SeriesViewerNativeRef {
+                    wctx.send(TaskResult::SeriesViewerNativeRef {
                         tab_id,
-                        study_uid: study_uid_for_ref.clone(),
-                        series_uid: series_uid_for_ref.clone(),
-                        sop_uid: sop_uid.clone(),
-                        sop_class_uid: sop_class_uid.clone(),
+                        instance: crate::backend::InstanceRef::new(
+                            &study_uid_for_ref,
+                            &series_uid_for_ref,
+                            &sop_uid,
+                            &sop_class_uid,
+                        ),
                         modality: modality.clone().unwrap_or_default(),
                         frame_of_reference_uid: frame_of_reference_uid.clone(),
                     });
@@ -382,12 +373,12 @@ pub(super) fn decode_series_frames(
                             Some((c, w)) => (c, w),
                             None => compute_auto_window(&frame),
                         };
-                        let _ = tx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
+                        wctx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
                         wl_sent = true;
                     }
                     if !spacing_sent {
                         if let Some(s) = spacing_mm {
-                            let _ = tx.send(TaskResult::SeriesViewerSpacing {
+                            wctx.send(TaskResult::SeriesViewerSpacing {
                                 tab_id,
                                 spacing_mm: s,
                             });
@@ -396,13 +387,13 @@ pub(super) fn decode_series_frames(
                     }
                     if !iop_sent {
                         if let Some(o) = iop {
-                            let _ = tx.send(TaskResult::SeriesViewerIop { tab_id, iop: o });
+                            wctx.send(TaskResult::SeriesViewerIop { tab_id, iop: o });
                         }
                         iop_sent = true;
                     }
                     if !patient_position_sent {
                         if let Some(p) = patient_position {
-                            let _ = tx.send(TaskResult::SeriesViewerPatientPosition {
+                            wctx.send(TaskResult::SeriesViewerPatientPosition {
                                 tab_id,
                                 patient_position: p,
                             });
@@ -411,7 +402,7 @@ pub(super) fn decode_series_frames(
                     }
                     if !modality_sent {
                         if let Some(m) = modality.clone() {
-                            let _ = tx.send(TaskResult::SeriesViewerModality {
+                            wctx.send(TaskResult::SeriesViewerModality {
                                 tab_id,
                                 modality: m,
                             });
@@ -421,11 +412,11 @@ pub(super) fn decode_series_frames(
                     if !mr_sent {
                         if let Some(mr) = mr {
                             debug!("MR acquisition: {}", mr.summary());
-                            let _ = tx.send(TaskResult::SeriesViewerMrAcquisition { tab_id, mr });
+                            wctx.send(TaskResult::SeriesViewerMrAcquisition { tab_id, mr });
                         }
                         mr_sent = true;
                     }
-                    let _ = tx.send(TaskResult::SeriesViewerFrame {
+                    wctx.send(TaskResult::SeriesViewerFrame {
                         tab_id,
                         instance_order,
                         frame_in_instance: frame_idx,
@@ -433,11 +424,9 @@ pub(super) fn decode_series_frames(
                         sop_uid: sop_uid.clone(),
                     });
                 }
-                ctx.request_repaint();
             }
             Err(err) => {
-                let _ = tx.send(TaskResult::SeriesViewerError { tab_id, error: err });
-                ctx.request_repaint();
+                wctx.send(TaskResult::SeriesViewerError { tab_id, error: err });
                 return;
             }
         }
@@ -453,26 +442,24 @@ pub(super) fn decode_series_frames(
     if retrieved == 0 {
         let error = retrieval_error
             .unwrap_or_else(|| "No instances could be retrieved for this series.".to_owned());
-        let _ = tx.send(TaskResult::SeriesViewerError {
+        wctx.send(TaskResult::SeriesViewerError {
             tab_id,
             error: format!("Could not retrieve series: {error}"),
         });
-        ctx.request_repaint();
         return;
     }
     if let Some(error) = retrieval_error {
         // Some instances made it: build what we have and say what is missing.
-        let _ = tx.send(TaskResult::SeriesViewerWarning {
+        wctx.send(TaskResult::SeriesViewerWarning {
             tab_id,
             message: format!("Series retrieval was incomplete: {error}"),
         });
     }
 
     // Now the actual frame count is known.
-    let _ = tx.send(TaskResult::SeriesViewerTotal {
+    wctx.send(TaskResult::SeriesViewerTotal {
         tab_id,
         total: retrieved,
     });
-    let _ = tx.send(TaskResult::SeriesViewerDone { tab_id });
-    ctx.request_repaint();
+    wctx.send(TaskResult::SeriesViewerDone { tab_id });
 }

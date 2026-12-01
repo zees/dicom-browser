@@ -91,7 +91,7 @@ impl DicomBrowserApp {
     ) {
         let open_attribute_files = self.open_attribute_files();
         let has_fhir_backend = self.active_fhir_config().is_some();
-        let tab = &self.browser_tabs[self.active_browser];
+        let tab = self.browser();
         let has_ref_backend = tab.reference_backend.is_some();
         let has_delete_backend = tab.delete_backend.is_some();
         let enabled = tab.selection.level() != tree_view::SelectionLevel::None;
@@ -158,7 +158,7 @@ impl DicomBrowserApp {
                 BrowserTabAction::NewTab => self.new_browser_tab(),
             }
         }
-        if self.browser_tabs[self.active_browser].connection.is_none() {
+        if self.browser().connection.is_none() {
             self.show_browser_tab_picker(ui);
         } else {
             // The tree's scrollbar belongs at the visible right edge of the
@@ -178,7 +178,7 @@ impl DicomBrowserApp {
             if ui.rect_contains_pointer(area_rect)
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
             {
-                let sel = self.browser_tabs[self.active_browser].selection.clone();
+                let sel = self.browser().selection.clone();
                 if let Some(pi) = sel.patient_idx {
                     self.handle_tree_actions(
                         vec![tree_view::TreeAction::OpenSearch {
@@ -206,16 +206,16 @@ impl DicomBrowserApp {
                 if full {
                     self.refresh_tab_from_backend(self.active_browser);
                 } else if scoped {
-                    let sel = self.browser_tabs[self.active_browser].selection.clone();
+                    let sel = self.browser().selection.clone();
                     match (sel.patient_idx, sel.study_idx) {
                         // A series or instance selection reloads its study:
                         // that is the smallest scope the archive can be asked
                         // about as a whole.
                         (Some(pi), Some(si)) => {
-                            self.start_study_reload(self.active_browser, pi, si, ui.ctx());
+                            self.start_study_reload(self.active_browser, pi, si);
                         }
                         (Some(pi), None) => {
-                            self.start_patient_reload(self.active_browser, pi, ui.ctx());
+                            self.start_patient_reload(self.active_browser, pi);
                         }
                         _ => {
                             self.status = "Select a patient or study in the tree to reload it, \
@@ -229,9 +229,7 @@ impl DicomBrowserApp {
             // F3 / Shift+F3 step the selection through the search matches once a
             // search has run. Scoped to the hovered Tree View area, like Ctrl+F,
             // so it doesn't collide with the attribute editor's own F3.
-            if self.browser_tabs[self.active_browser].search_marks.active
-                && ui.rect_contains_pointer(area_rect)
-            {
+            if self.browser().search_marks.active && ui.rect_contains_pointer(area_rect) {
                 let (next, prev) = ui.input_mut(|i| {
                     (
                         i.consume_key(egui::Modifiers::NONE, egui::Key::F3),
@@ -269,7 +267,7 @@ impl DicomBrowserApp {
                 if enter {
                     // Enter behaves like a double-click on the selected node:
                     // activate an instance, or fold/unfold a patient/study/series.
-                    let sel = self.browser_tabs[self.active_browser].selection.clone();
+                    let sel = self.browser().selection.clone();
                     if let (Some(pi), Some(si), Some(ri), Some(ii)) = (
                         sel.patient_idx,
                         sel.study_idx,
@@ -413,7 +411,7 @@ impl DicomBrowserApp {
         // ── Active tab body ─────────────────────────────────────────────────
         let mut close_request = false;
         let mut show_results = false;
-        let tab = &mut self.browser_tabs[self.active_browser];
+        let tab = self.browser_mut();
         let result_count = if tab.search.running {
             0
         } else {
@@ -439,26 +437,21 @@ impl DicomBrowserApp {
         );
         if close_request {
             // Esc in an empty search field: close the panel and drop highlights.
-            self.browser_tabs[self.active_browser].search.active = false;
-            self.browser_tabs[self.active_browser].search_marks.clear();
+            self.browser_mut().search.active = false;
+            self.browser_mut().search_marks.clear();
         }
         if show_results {
             self.open_search_results(self.active_browser);
         }
         if search_triggered {
-            if self.browser_tabs[self.active_browser].search.running {
+            if self.browser().search.running {
                 // Queue for after current search finishes
-                self.browser_tabs[self.active_browser].search.queued =
-                    Some(self.browser_tabs[self.active_browser].search.text.clone());
-            } else if self.browser_tabs[self.active_browser]
-                .search
-                .text
-                .is_empty()
-            {
+                self.browser_mut().search.queued = Some(self.browser().search.text.clone());
+            } else if self.browser().search.text.is_empty() {
                 // "Clear" pressed
-                self.browser_tabs[self.active_browser].search_marks.clear();
+                self.browser_mut().search_marks.clear();
             } else {
-                self.start_search_queries(self.active_browser, ui.ctx());
+                self.start_search_queries(self.active_browser);
             }
         }
     }
@@ -484,7 +477,7 @@ impl DicomBrowserApp {
                 }
                 // The folder changed underneath us and the index has already
                 // been reconciled; only the tree is behind (plan-35 4.4).
-                if self.browser_tabs[self.active_browser].folder_changed {
+                if self.browser().folder_changed {
                     ui.label(
                         egui::RichText::new("●").color(egui::Color32::from_rgb(0xE8, 0xA3, 0x3D)),
                     )
@@ -495,16 +488,10 @@ impl DicomBrowserApp {
                     );
                 }
                 if ui.small_button(" + ").on_hover_text("Unfold all").clicked() {
-                    for v in &mut self.browser_tabs[self.active_browser]
-                        .tree_state
-                        .patients_open
-                    {
+                    for v in &mut self.browser_mut().tree_state.patients_open {
                         *v = true;
                     }
-                    for row in &mut self.browser_tabs[self.active_browser]
-                        .tree_state
-                        .studies_open
-                    {
+                    for row in &mut self.browser_mut().tree_state.studies_open {
                         for v in row {
                             *v = true;
                         }
@@ -515,10 +502,7 @@ impl DicomBrowserApp {
                     .on_hover_text("Collapse all")
                     .clicked()
                 {
-                    for v in &mut self.browser_tabs[self.active_browser]
-                        .tree_state
-                        .patients_open
-                    {
+                    for v in &mut self.browser_mut().tree_state.patients_open {
                         *v = false;
                     }
                 }
@@ -526,8 +510,8 @@ impl DicomBrowserApp {
         });
         ui.separator();
 
-        if self.browser_tabs[self.active_browser].loading_patients {
-            match self.browser_tabs[self.active_browser].patients_load_progress {
+        if self.browser().loading_patients {
+            match self.browser().patients_load_progress {
                 Some((processed, total, parsed)) if total > 0 => {
                     let progress = processed as f32 / total as f32;
                     ui.add(
@@ -558,9 +542,9 @@ impl DicomBrowserApp {
             fetched_at,
             complete,
             failure,
-        } = &self.browser_tabs[self.active_browser].browse_hint
+        } = &self.browser().browse_hint
         {
-            let updating = self.browser_tabs[self.active_browser].loading_patients;
+            let updating = self.browser().loading_patients;
             let line = cached_view_line(*fetched_at, *complete, updating, failure.is_some());
             if let Some(err) = failure {
                 ui.label(
@@ -586,10 +570,9 @@ impl DicomBrowserApp {
 
         // A stopped query keeps the patients it had found (plan-45), so say
         // the list is partial above them.
-        if !self.browser_tabs[self.active_browser].loading_patients
-            && !self.browser_tabs[self.active_browser].patients.is_empty()
-            && let crate::app::types::BrowseHint::Stopped(secs) =
-                &self.browser_tabs[self.active_browser].browse_hint
+        if !self.browser().loading_patients
+            && !self.browser().patients.is_empty()
+            && let crate::app::types::BrowseHint::Stopped(secs) = &self.browser().browse_hint
         {
             ui.label(
                 RichText::new(format!(
@@ -603,10 +586,8 @@ impl DicomBrowserApp {
         // Empty-state hint: connected without querying, or the last
         // query timed out. Both ask the user to search.
         let mut show_last_known = false;
-        if !self.browser_tabs[self.active_browser].loading_patients
-            && self.browser_tabs[self.active_browser].patients.is_empty()
-        {
-            match &self.browser_tabs[self.active_browser].browse_hint {
+        if !self.browser().loading_patients && self.browser().patients.is_empty() {
+            match &self.browser().browse_hint {
                 crate::app::types::BrowseHint::Available(msg) => {
                     ui.add_space(8.0);
                     ui.label(RichText::new(format!("✓ Archive is available ({msg}).")).strong());
@@ -654,7 +635,7 @@ impl DicomBrowserApp {
 
         let open_attribute_files = self.open_attribute_files();
         let has_fhir_backend = self.active_fhir_config().is_some();
-        let tab = &mut self.browser_tabs[self.active_browser];
+        let tab = self.browser_mut();
         let has_ref_backend = tab.reference_backend.is_some();
         let has_delete_backend = tab.delete_backend.is_some();
         // Salt the tree's egui state (scroll position, collapsing
@@ -779,19 +760,16 @@ impl DicomBrowserApp {
             ui.label(RichText::new("Select a connection for this tab:").strong());
             ui.add_space(8.0);
             let mut picked: Option<String> = None;
-            egui::ComboBox::from_id_salt((
-                "browser_tab_picker",
-                self.browser_tabs[self.active_browser].id,
-            ))
-            .width(320.0)
-            .selected_text("Choose a connection…")
-            .show_ui(ui, |ui| {
-                for conn in self.address_bar.history.iter().filter(|c| !c.send_only()) {
-                    if ui.selectable_label(false, conn.display_label()).clicked() {
-                        picked = Some(conn.address().to_owned());
+            egui::ComboBox::from_id_salt(("browser_tab_picker", self.browser().id))
+                .width(320.0)
+                .selected_text("Choose a connection…")
+                .show_ui(ui, |ui| {
+                    for conn in self.address_bar.history.iter().filter(|c| !c.send_only()) {
+                        if ui.selectable_label(false, conn.display_label()).clicked() {
+                            picked = Some(conn.address().to_owned());
+                        }
                     }
-                }
-            });
+                });
             ui.add_space(8.0);
             ui.label(RichText::new("…or type an address in the address bar above.").weak());
             if let Some(addr) = picked {

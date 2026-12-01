@@ -23,15 +23,19 @@ impl DicomBrowserApp {
         ri: Option<usize>,
         ii: Option<usize>,
     ) -> Option<TransMoveSpec> {
-        let backend = self.browser_tabs[self.active_browser].backend.as_ref()?;
+        let backend = self.browser().backend.as_ref()?;
+        // Checked once for the whole scope: the indexing below stays in it.
+        if !self.browser().has_node(pi, si, ri, ii) {
+            return None;
+        }
         let source_label = format!(
             "{} — {}",
             backend.name(),
-            self.build_scope_label(pi, si, ri, ii)
+            self.build_scope_label(pi, si, ri, ii)?
         );
 
-        let tab = &self.browser_tabs[self.active_browser];
-        let patient = &tab.patients[pi];
+        let tab = self.browser();
+        let patient = tab.patient(pi)?;
         // A node selects everything below it (`All`, carrying what is already
         // loaded); only an instance node is a proper subset of its series.
         let studies = match (si, ri, ii) {
@@ -75,46 +79,42 @@ impl DicomBrowserApp {
         si: Option<usize>,
         ri: Option<usize>,
         ii: Option<usize>,
-    ) -> String {
-        let patient = &self.browser_tabs[self.active_browser].patients[pi];
-        match (si, ri, ii) {
+    ) -> Option<String> {
+        let tab = self.browser();
+        Some(match (si, ri, ii) {
             (Some(si), Some(ri), Some(ii)) => {
-                let inst = &patient.studies[si].series[ri].instances[ii];
+                let inst = tab.instance(pi, si, ri, ii)?;
                 format!("Instance #{}", inst.instance_number)
             }
             (Some(si), Some(ri), None) => {
-                let s = &patient.studies[si].series[ri];
+                let s = tab.series(pi, si, ri)?;
                 format!("[{}] {}", s.modality, s.series_description)
             }
             (Some(si), None, _) => {
-                let study = &patient.studies[si];
+                let study = tab.study(pi, si)?;
                 format!("Study {}", study.study_date)
             }
-            _ => format!("Patient {}", patient.patient_name),
-        }
+            _ => format!("Patient {}", tab.patient(pi)?.patient_name),
+        })
     }
 
     pub(super) fn build_trans_move_spec_for_selection(
         &self,
         selection: &DiffSelection,
     ) -> Option<TransMoveSpec> {
-        for (pi, patient) in self.browser_tabs[self.active_browser]
-            .patients
-            .iter()
-            .enumerate()
-        {
+        for (pi, patient) in self.browser().patients.iter().enumerate() {
             for (si, study) in patient.studies.iter().enumerate() {
-                if study.study_instance_uid != selection.study_uid {
+                if study.study_instance_uid != selection.instance.study_uid {
                     continue;
                 }
                 for (ri, series) in study.series.iter().enumerate() {
-                    if series.series_instance_uid != selection.series_uid {
+                    if series.series_instance_uid != selection.instance.series_uid {
                         continue;
                     }
                     if let Some(ii) = series
                         .instances
                         .iter()
-                        .position(|inst| inst.sop_instance_uid == selection.sop_uid)
+                        .position(|inst| inst.sop_instance_uid == selection.instance.sop_uid)
                     {
                         return self.build_trans_move_spec(pi, Some(si), Some(ri), Some(ii));
                     }
@@ -293,14 +293,14 @@ impl DicomBrowserApp {
 fn spec_for_selection(selection: &DiffSelection, backend_name: &str) -> TransMoveSpec {
     TransMoveSpec {
         studies: vec![TransMoveStudy {
-            study_uid: selection.study_uid.clone(),
+            study_uid: selection.instance.study_uid.clone(),
             series: StudySeries::Only(vec![TransMoveSeries {
-                series_uid: selection.series_uid.clone(),
+                series_uid: selection.instance.series_uid.clone(),
                 series_label: selection.label.clone(),
                 modality: String::new(),
                 instances: SeriesInstances::Only(vec![TransMoveInstance {
-                    sop_uid: selection.sop_uid.clone(),
-                    sop_class_uid: selection.sop_class_uid.clone(),
+                    sop_uid: selection.instance.sop_uid.clone(),
+                    sop_class_uid: selection.instance.sop_class_uid.clone(),
                     instance_number: String::new(),
                 }]),
             }]),
@@ -367,6 +367,7 @@ mod download_tests {
     use crate::backend::filesystem::FilesystemBackend;
     use crate::config::{AppSettings, FileSystemConfig, StoreLayout};
     use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+    use dicom_dictionary_std::tags;
     use dicom_object::mem::InMemDicomObject;
     use dicom_object::{DefaultDicomObject, FileMetaTableBuilder};
     use std::path::{Path, PathBuf};
@@ -395,15 +396,15 @@ mod download_tests {
         series_desc: &str,
     ) -> DefaultDicomObject {
         let inner = InMemDicomObject::from_element_iter(vec![
-            el(Tag(0x0010, 0x0010), VR::PN, "DOE^JOHN"),
-            el(Tag(0x0010, 0x0020), VR::LO, patient_id),
-            el(Tag(0x0008, 0x0020), VR::DA, "20240101"),
-            el(Tag(0x0008, 0x1030), VR::LO, study_desc),
-            el(Tag(0x0020, 0x000D), VR::UI, study_uid),
-            el(Tag(0x0008, 0x0060), VR::CS, "CT"),
-            el(Tag(0x0008, 0x103E), VR::LO, series_desc),
-            el(Tag(0x0020, 0x000E), VR::UI, series_uid),
-            el(Tag(0x0008, 0x0018), VR::UI, sop),
+            el(tags::PATIENT_NAME, VR::PN, "DOE^JOHN"),
+            el(tags::PATIENT_ID, VR::LO, patient_id),
+            el(tags::STUDY_DATE, VR::DA, "20240101"),
+            el(tags::STUDY_DESCRIPTION, VR::LO, study_desc),
+            el(tags::STUDY_INSTANCE_UID, VR::UI, study_uid),
+            el(tags::MODALITY, VR::CS, "CT"),
+            el(tags::SERIES_DESCRIPTION, VR::LO, series_desc),
+            el(tags::SERIES_INSTANCE_UID, VR::UI, series_uid),
+            el(tags::SOP_INSTANCE_UID, VR::UI, sop),
         ]);
         let meta = FileMetaTableBuilder::new()
             .media_storage_sop_class_uid(SOP_CT)

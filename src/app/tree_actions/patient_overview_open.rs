@@ -49,7 +49,7 @@ impl DicomBrowserApp {
     /// tab, if one is already open from that browser tab.
     pub(in crate::app) fn find_patient_overview_tab(&self, pi: usize) -> Option<usize> {
         let group = self.patient_group(pi);
-        let browser_id = self.browser_tabs[self.active_browser].id;
+        let browser_id = self.browser().id;
         self.instance_tabs
             .iter()
             .position(|t| overview_rt_bundles(t, &group, browser_id).is_some())
@@ -63,7 +63,7 @@ impl DicomBrowserApp {
         pi: usize,
     ) -> Option<&crate::model::RtBundleState> {
         let group = self.patient_group(pi);
-        let browser_id = self.browser_tabs[self.active_browser].id;
+        let browser_id = self.browser().id;
         self.instance_tabs
             .iter()
             .find_map(|t| overview_rt_bundles(t, &group, browser_id).flatten())
@@ -162,7 +162,7 @@ impl DicomBrowserApp {
             self.status = "No active backend".to_owned();
             return;
         };
-        self.run_series_overview_for_tab(tab_id, studies, ctx);
+        self.run_series_overview_for_tab(tab_id, studies);
         self.run_rt_bundles_for_tab(tab_id, study_uids, false, ctx);
         // Each half sets its own `self.status` as it starts, so the last one to
         // run would otherwise leave only half the story on the status bar.
@@ -199,7 +199,6 @@ impl DicomBrowserApp {
                 self.handle_series_overview_action(
                     tab_id,
                     crate::ui::series_overview::SeriesOverviewAction::Rescan,
-                    ui,
                 );
             }
             PatientOverviewAction::ReloadFromServer => {
@@ -233,14 +232,12 @@ impl DicomBrowserApp {
                 self.handle_series_overview_action(
                     tab_id,
                     crate::ui::series_overview::SeriesOverviewAction::Stop,
-                    ui,
                 );
             }
             PatientOverviewAction::ResumeSeriesThumbs => {
                 self.handle_series_overview_action(
                     tab_id,
                     crate::ui::series_overview::SeriesOverviewAction::Resume,
-                    ui,
                 );
             }
             PatientOverviewAction::SelectSeries {
@@ -253,26 +250,12 @@ impl DicomBrowserApp {
                         study_uid,
                         series_uid,
                     },
-                    ui,
                 );
             }
-            PatientOverviewAction::OpenRegistration {
-                pi,
-                study_uid,
-                series_uid,
-                sop_uid,
-                sop_class_uid,
-            } => {
+            PatientOverviewAction::OpenRegistration { pi, reg } => {
                 self.handle_series_overview_action(
                     tab_id,
-                    crate::ui::series_overview::SeriesOverviewAction::OpenRegistration {
-                        pi,
-                        study_uid,
-                        series_uid,
-                        sop_uid,
-                        sop_class_uid,
-                    },
-                    ui,
+                    crate::ui::series_overview::SeriesOverviewAction::OpenRegistration { pi, reg },
                 );
             }
         }

@@ -175,3 +175,43 @@ Each lesion is its own ROI, **GTV1**, **GTV2**, … (in Random mode GTV1 is the 
 ## XML Data View
 
 Some DICOM attributes carry embedded XML (for example structured content in text VRs such as ST/LT/UT, or XML wrapped in binary VRs such as OB/OW). The browser detects well-formed XML automatically and lets you expand it as a nested tree in the [attribute viewer](main_window.md#query-attributes-mode-default) — the same way a DICOM sequence expands. Element and attribute names appear as child rows with their values, and you can fold/unfold elements individually. No special action is required; the decoded XML simply becomes expandable wherever it is present, including within the [Diff Viewer](main_window.md#diff-viewer).
+
+---
+
+## RTSTRUCT → SEG (command line)
+
+The browser binary also converts an RT Structure Set into a binary DICOM Segmentation, without opening a window:
+
+```text
+dicom_browser rt2seg --rtstruct RS.dcm --images <folder|file>... -o SEG.dcm
+                     [--roi NAME]... [--tolerance-mm 1.5] [--codes map.toml]
+                     [--series-number N] [--ignore-for] [--split] [--report report.json] [-v]
+                     [--c-store AET@host:port]... [--stow-rs http://host/dicom-web]...
+                     [--calling-aet NAME] [--rle]
+dicom_browser rt2seg --help
+```
+
+The SEG is written on the grid of the image series the RTSTRUCT references and joins the same study. It has one segment per converted ROI and one frame per segment and image slice. Each segment points back to its ROI through a Definition Source Sequence (0008,1156): the RTSTRUCT's SOP Class and Instance UID and the ROI's number as Referenced ROI Number (3006,0084).
+
+- **Images:** `--images` takes folders (searched recursively) and files. Only images of the referenced series are used; the others are counted as ignored. Only the headers are read.
+- **What converts:** ROIs with closed contours (`CLOSED_PLANAR`, `CLOSEDPLANAR_XOR`). All closed contours of an ROI on one slice are combined even-odd, so a ring's hole stays empty. `POINT` and open contours, and ROIs without a closed contour (markers, isocentres), are skipped and listed in the report. `--roi` (name, case-insensitive, or number; repeatable) converts only the ROIs it names.
+- **Fill rule:** a pixel is set when its centre lies inside the contours. There is no partial-volume rule, so a structure thinner than a pixel can disappear (the report says so).
+- **Contours and slices:** a contour goes on the image it references, or on the nearest image, if it lies within the tolerance (default: half the slice spacing). Otherwise, for example on a missing slice, it is dropped and reported. Contours that are not parallel to the images are skipped.
+- **Refused series:** images that differ in size, pixel spacing or orientation, radial series, multi-frame images, and a Frame of Reference other than the RTSTRUCT's. `--ignore-for` converts anyway; the SEG says so in its Content Description and Image Comments.
+- **Segment codes:** taken from `--codes` (TOML, by ROI name), else from the browser's TG-263 table, else from the RT ROI Interpreted Type (`EXTERNAL`, `GTV`, `CTV`, `PTV`), else the generic *Tissue*. The report lists every ROI that got the generic codes.
+
+  ```toml
+  [roi."Parotid_L"]
+  category = ["123037004", "SCT", "Anatomical Structure"]
+  type = ["45289007", "SCT", "Parotid gland"]
+  modifier = ["7771000", "SCT", "Left"]   # optional
+  ```
+
+- **Output:** the SEG is written atomically, with Series Number 900 unless `--series-number` is given. When `-o` names an existing folder, the SEG goes into it as `SEG_<SOP Instance UID>.dcm`. With `--split` every converted ROI becomes its own SEG instance (one segment each). The instances share one new series and are numbered 1, 2, …, and `-o` is a folder (created if missing) that receives `SEG_<nn>_<ROI name>.dcm`. If one file fails to write, the ones already written are removed. The report goes to stderr as text, and with `--report` to a JSON file with stable keys (`status`, `exit_code`, `error`, `outputs`, `sent`, `seg_sop_instance_uids`, `rois`, …), also when the conversion fails.
+- **Sending:** `--c-store AET@host:port` sends the SEG by C-STORE (Calling AE title `DICOM_BROWSER`, or `--calling-aet`), and `--stow-rs <base URL>` POSTs it to `<base URL>/studies`. Both may be repeated and combined with `-o`, and `-o` is then optional. Files are written first; the instances are then sent in order, one destination after the other. A destination that fails an instance gets no further ones. Instances it already stored stay there, because a send cannot be taken back. The JSON's `sent` lists every instance per destination as `stored`, `failed` (with `error`) or `not_sent`. The command uses no saved connection: no TLS client certificate, no JWT. A server warning (a C-STORE warning status, HTTP 202) counts as stored and shows up only in the stderr log.
+- **RLE Lossless (`--rle`, opt-in):** the SEG is written and sent with transfer syntax 1.2.840.10008.1.2.5 instead of uncompressed. That is one fragment per frame, which PS3.5 §8.2.2 allows for a BINARY SEG. On a CT set with 894 frames the files shrank from 30.7 MB to 2.9 MB. The images' column count must be a multiple of 8; otherwise the command stops before writing anything, and you run it without `--rle`. A C-STORE SCP that refuses an RLE instance gets it uncompressed instead; STOW-RS sends RLE as is. The JSON says `"encoding": "rle"`, and every `sent` entry names the encoding that was stored. Not every DICOM reader decodes 1-bit RLE yet, so test with the receiving system first.
+- **Exit codes:** `0` converted, `1` error (nothing written or sent), `2` converted with warnings (dropped contours, skipped ROIs, generic codes, ignored Frame of Reference), `3` converted and written, but not every instance was sent.
+
+The command runs independently of a browser window that is already open, and it reads no connection settings or caches (`--c-store` and `--stow-rs` take the address as given). On Windows the release build is a GUI program: in PowerShell, pipe its output (`dicom_browser rt2seg … | Out-Default`) so the shell waits for it and sets `$LASTEXITCODE`.
+
+> The ROI volume the MPR viewer shows will not exactly equal the SEG's pixel count times the voxel volume. The viewer measures a mesh that interpolates between slices; the SEG follows the per-slice fill.

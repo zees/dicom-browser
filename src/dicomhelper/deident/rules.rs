@@ -433,6 +433,7 @@ pub fn expand(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dicom_dictionary_std::tags;
 
     fn one(text: &str) -> Rule {
         let (rules, errors) = parse_rules(text);
@@ -451,7 +452,7 @@ mod tests {
     #[test]
     fn parses_a_bare_assign() {
         let rule = one("(0010,0010)=ANON");
-        assert_eq!(rule.path.leaf, Tag(0x0010, 0x0010));
+        assert_eq!(rule.path.leaf, tags::PATIENT_NAME);
         assert!(rule.path.steps.is_empty());
         assert_eq!(rule.action, RuleAction::Assign("ANON".to_owned()));
         assert_eq!(rule.line, 1);
@@ -460,7 +461,7 @@ mod tests {
     #[test]
     fn parses_a_delete() {
         let rule = one("-(0010,0010)");
-        assert_eq!(rule.path.leaf, Tag(0x0010, 0x0010));
+        assert_eq!(rule.path.leaf, tags::PATIENT_NAME);
         assert_eq!(rule.action, RuleAction::Delete);
     }
 
@@ -483,32 +484,32 @@ mod tests {
             a.path.steps,
             vec![
                 PathStep {
-                    tag: Tag(0x0008, 0x1115),
+                    tag: tags::REFERENCED_SERIES_SEQUENCE,
                     index: Index::All
                 },
                 PathStep {
-                    tag: Tag(0x0008, 0x1140),
+                    tag: tags::REFERENCED_IMAGE_SEQUENCE,
                     index: Index::Item(2)
                 },
             ]
         );
-        assert_eq!(a.path.leaf, Tag(0x0008, 0x1155));
+        assert_eq!(a.path.leaf, tags::REFERENCED_SOP_INSTANCE_UID);
 
         let b = one("(0008,1115):2->(0008,1140)->(0008,1155)=x");
         assert_eq!(
             b.path.steps,
             vec![
                 PathStep {
-                    tag: Tag(0x0008, 0x1115),
+                    tag: tags::REFERENCED_SERIES_SEQUENCE,
                     index: Index::Item(2)
                 },
                 PathStep {
-                    tag: Tag(0x0008, 0x1140),
+                    tag: tags::REFERENCED_IMAGE_SEQUENCE,
                     index: Index::All
                 },
             ]
         );
-        assert_eq!(b.path.leaf, Tag(0x0008, 0x1155));
+        assert_eq!(b.path.leaf, tags::REFERENCED_SOP_INSTANCE_UID);
 
         assert_ne!(a.path, b.path, "the two paths must not resolve alike");
     }

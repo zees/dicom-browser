@@ -115,7 +115,7 @@ impl DicomBackend for Fake {
     /// Delivers in reverse — completion order is not submission order.
     fn get_instance_objects(
         &self,
-        items: &[RetrieveRef],
+        items: &[InstanceRef],
         stop_tag: Option<Tag>,
         on_instance: &mut dyn FnMut(RetrieveOutcome),
     ) -> Result<(), BackendError> {
@@ -131,7 +131,7 @@ impl DicomBackend for Fake {
         }
         Ok(())
     }
-    fn get_instance_files(&self, items: &[RetrieveRef], on_file: &mut OnBatchResult<'_, PathBuf>) {
+    fn get_instance_files(&self, items: &[InstanceRef], on_file: &mut OnBatchResult<'_, PathBuf>) {
         self.calls()
             .files
             .push(items.iter().map(|i| i.sop_uid.clone()).collect());
@@ -191,9 +191,9 @@ fn get(deco: &CachingBackend, sop: &str) -> DefaultDicomObject {
         .unwrap()
 }
 
-fn refs(sops: &[&str]) -> Vec<RetrieveRef> {
+fn refs(sops: &[&str]) -> Vec<InstanceRef> {
     sops.iter()
-        .map(|s| RetrieveRef::new(STUDY, SERIES, *s, CT_IMAGE))
+        .map(|s| InstanceRef::new(STUDY, SERIES, *s, CT_IMAGE))
         .collect()
 }
 

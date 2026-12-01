@@ -116,9 +116,10 @@ impl PlaneFrame {
         let iop = viewer.iop_or_identity();
         // The slice image shows the rounded cursor index, so overlays are
         // taken on exactly that plane.
-        let (dz, dy, dx) = volume.spacing;
+        let geom = &volume.geometry;
+        let (dy, dx) = (geom.row_mm(), geom.col_mm());
         let fixed_mm = match plane {
-            Plane::Axial => viewer.cursor.axial_index() as f32 * dz,
+            Plane::Axial => geom.slot_to_mm(viewer.cursor.axial_index() as f32),
             Plane::Coronal => viewer.cursor.coronal_index() as f32 * dy,
             Plane::Sagittal => viewer.cursor.sagittal_index() as f32 * dx,
         };

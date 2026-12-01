@@ -50,6 +50,15 @@ pub(in crate::app) enum TabAction {
         tab_idx: usize,
         action: crate::ui::trace_view::TraceAction,
     },
+    /// A MetaImage list tab's request: open files, list again (plan-79).
+    MetaImageList {
+        tab_idx: usize,
+        action: crate::ui::metaimage_list::MetaImageListAction,
+    },
+    /// *Add label map…* on the MetaImage MPR tab at this index (plan-79 §6).
+    AddMetaImageLabelMap(usize),
+    /// *Convert to DICOM…* on the MetaImage MPR tab at this index (§7.3).
+    ConvertMetaImage(usize),
     StartDelete {
         tab_idx: usize,
         request: crate::ui::delete_tab::ConfirmedDelete,
@@ -148,7 +157,6 @@ pub(in crate::app) enum TabAction {
 /// in a `TabAction`, in `active_tab` — stays a global index into `tabs`, valid
 /// for this frame only. Tabs closed here are removed from `tabs` directly; the
 /// caller then drops their per-tab app state (`forget_closed_tabs`).
-#[allow(clippy::too_many_arguments)]
 pub(in crate::app) fn show_instance_tabs(
     tabs: &mut Vec<ViewerTab>,
     active_tab: &mut usize,
@@ -705,6 +713,32 @@ fn tab_menu_body(
             }
             ui.separator();
         }
+        if crate::app::metaimage_worker::metaimage_path_of(tab).is_some() {
+            if ui
+                .add_enabled(!tab_is_loading(tab), egui::Button::new("Add label map…"))
+                .on_hover_text(
+                    "Show an integer MetaImage on this image's grid as structures, one \
+                     per label. Replaces the label map shown before.",
+                )
+                .on_disabled_hover_text("The image is still loading.")
+                .clicked()
+            {
+                actions.push(TabAction::AddMetaImageLabelMap(i));
+                ui.close();
+            }
+            if ui
+                .button("Convert to DICOM…")
+                .on_hover_text(
+                    "Open this folder's MetaImage list with this file selected and \
+                     the conversion form shown.",
+                )
+                .clicked()
+            {
+                actions.push(TabAction::ConvertMetaImage(i));
+                ui.close();
+            }
+            ui.separator();
+        }
         if ui.button("Close tab").clicked() {
             *close_idx = Some(i);
             ui.close();
@@ -733,6 +767,7 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         TabContent::Selection { .. } => false,
         TabContent::Phantom { .. } => false,
         TabContent::Trace { viewer, .. } => viewer.busy(),
+        TabContent::MetaImageList { viewer } => viewer.busy(),
         TabContent::Anonymize { .. } => false,
         TabContent::Delete { .. } => false,
         TabContent::DoseReference { loading, .. } => *loading,
@@ -769,7 +804,11 @@ fn tab_hover_base(tab: &ViewerTab) -> String {
             .map(|n| n.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| sop_uid.clone()),
-        TabContent::Mpr { series_uid, .. } => series_uid.clone(),
+        // A MetaImage tab's key is `metaimage:<path>`: show the path.
+        TabContent::Mpr { series_uid, .. } => series_uid
+            .strip_prefix(crate::app::metaimage_worker::METAIMAGE_TAB_PREFIX)
+            .unwrap_or(series_uid)
+            .to_owned(),
         TabContent::Radial {
             series_uid, viewer, ..
         } => {
@@ -782,11 +821,12 @@ fn tab_hover_base(tab: &ViewerTab) -> String {
         } => format!("{} vs {}", left_sop_uid, right_sop_uid),
         TabContent::StructuredReport { sop_uid, .. }
         | TabContent::EncapsulatedPdf { sop_uid, .. } => sop_uid.clone(),
-        TabContent::ExtractData { viewer } => viewer.context_label.clone(),
+        TabContent::ExtractData { viewer, .. } => viewer.context_label.clone(),
         TabContent::CreateZip { viewer } => viewer.context_label.clone(),
         TabContent::Selection { viewer, .. } => viewer.context_label.clone(),
         TabContent::Phantom { viewer } => viewer.context_label(),
         TabContent::Trace { viewer, .. } => viewer.title(),
+        TabContent::MetaImageList { viewer } => viewer.context_label(),
         TabContent::Anonymize { viewer, .. } => viewer.context_label.clone(),
         TabContent::Delete { viewer, .. } => viewer.context_label.clone(),
         TabContent::DoseReference { sop_uid, .. } => sop_uid.clone(),

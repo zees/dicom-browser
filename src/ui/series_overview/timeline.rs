@@ -9,10 +9,12 @@
 //! length. An expanded study is the ☰ list's rows, so its series click,
 //! double-click and ⋮ exactly like a row.
 //!
-//! Registrations are not drawn here — 🔗 is their layout — but a study that
-//! takes part in one wears a 🔗 chip: its tooltip lists the registered series
-//! with how far apart in time they lie, and a click jumps to the registration
-//! view with those series outlined.
+//! A study that takes part in a registration wears a 🔗 chip: its tooltip
+//! lists the registered series with how far apart in time they lie, a click
+//! unfolds the study's own registrations right under the entry — its series
+//! and their direct partners, drawn as the 🔗 layout draws a group, with this
+//! study's series outlined — and its context menu jumps to the 🔗 layout,
+//! where the whole connected group is.
 
 use std::collections::{HashMap, HashSet};
 
@@ -23,7 +25,8 @@ use crate::model::timeline::{
     build_events, build_markers, format_day, format_gap, layout, merge_items, year_starts,
 };
 use crate::model::{
-    RegPartner, RtBundle, RtBundleState, SeriesOverviewState, SeriesPreviewRow, partners_of,
+    RegLink, RegPartner, RegTree, RtBundle, RtBundleState, SeriesOverviewState, SeriesPreviewRow,
+    build_forest, partners_of,
 };
 use crate::ui::overview_common::{
     ACCENT, LIST_BOX, LIST_ROW_H, TextCursor, card_colors, paint_card_bg,
@@ -32,6 +35,7 @@ use crate::ui::rt_bundle_viewer::{bundle_date, bundle_open_action};
 
 use super::registrations::{
     CHIP_H, Flow, all_deformable, distinct_regs, flow, gap_between, paint_chip, series_title,
+    show_tree, tree_height,
 };
 use super::{
     CardSink, description_line, head_line, open_series, paint_thumb, select_series, show_list_row,
@@ -43,8 +47,11 @@ use super::{
 pub(super) struct TimelineOutput {
     /// Expand/collapse clicks, by study UID.
     pub toggles: Vec<(String, bool)>,
-    /// A study's 🔗 chip was clicked: switch to the registration view and
-    /// outline these series there.
+    /// 🔗 chip clicks: unfold (`true`) or fold a study's registrations, by
+    /// study UID.
+    pub reg_toggles: Vec<(String, bool)>,
+    /// "Show in the 🔗 layout" from a chip's context menu: switch to the
+    /// registration view and outline these series there.
     pub show_in_registrations: Option<Vec<String>>,
 }
 
@@ -63,7 +70,20 @@ const GAP_LABEL_MIN: f32 = 14.0;
 /// RT markers, distinct from the series accent.
 const RT_COLOR: Color32 = Color32::from_rgb(0xD9, 0x6C, 0x2B);
 /// The 🔗 chip at the right end of a registered study's header.
-const REG_CHIP_W: f32 = 40.0;
+const REG_CHIP_W: f32 = 52.0;
+/// The caption line over an unfolded registration section.
+const REG_CAPTION_H: f32 = 18.0;
+/// Space after each tree of an unfolded registration section.
+const REG_TREE_GAP: f32 = 6.0;
+/// How far the registration trees sit right of the study's own series list.
+const REG_INDENT: f32 = 16.0;
+
+/// The height of an unfolded registration section: caption, then each tree
+/// and its gap (one gap alone when no tree is there to draw).
+fn reg_section_height(trees: &[RegTree]) -> f32 {
+    let body: f32 = trees.iter().map(|t| tree_height(t) + REG_TREE_GAP).sum();
+    REG_CAPTION_H + body.max(REG_TREE_GAP)
+}
 
 /// How one event is drawn.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,11 +150,63 @@ pub(super) fn show_timeline_view(
 
     let shape =
         |ev: &TimelineEvent| shape_of(density, state.timeline_expanded.get(&ev.study_uid).copied());
+
+    // What each event's 🔗 chip has unfolded, by event index: the study's
+    // own registrations only — its series and the series they are directly
+    // registered with, laid out as the 🔗 layout lays out a group — not the
+    // whole connected group, which in an RT history is often every series of
+    // the patient. `None` while folded, or when no link touches the study (it
+    // has no chip then).
+    let links = &state.registrations.links;
+    let order: Vec<&str> = if state.timeline_reg_expanded.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .rows
+            .iter()
+            .map(|r| r.series_instance_uid.as_str())
+            .collect()
+    };
+    let reg_sections: Vec<Option<Vec<RegTree>>> = events
+        .iter()
+        .map(|ev| {
+            if !state.timeline_reg_expanded.contains(&ev.study_uid) {
+                return None;
+            }
+            let own: HashSet<&str> = ev
+                .rows
+                .iter()
+                .map(|&i| state.rows[i].series_instance_uid.as_str())
+                .collect();
+            let own_links: Vec<RegLink> = links
+                .iter()
+                .filter(|l| own.contains(l.moving.as_str()) || own.contains(l.fixed.as_str()))
+                .cloned()
+                .collect();
+            (!own_links.is_empty()).then(|| build_forest(&own_links, &order))
+        })
+        .collect();
+    // An entry shows its series (rows or strip) or its registrations, never
+    // both: two lists of the same series one under the other read as one
+    // list. While the registrations are unfolded, the series fold to the
+    // header line; folding the registrations brings back what was there.
+    let shape_at = |e: usize| {
+        if reg_sections[e].is_some() {
+            Shape::Line
+        } else {
+            shape(&events[e])
+        }
+    };
+    let event_height = |e: usize| {
+        shape_height(shape_at(e), events[e].rows.len())
+            + reg_sections[e].as_deref().map_or(0.0, reg_section_height)
+    };
+
     let sizes: Vec<(i32, f32)> = items
         .iter()
         .map(|it| {
             let h = match it.kind {
-                ItemKind::Event(e) => shape_height(shape(&events[e]), events[e].rows.len()),
+                ItemKind::Event(e) => event_height(e),
                 ItemKind::Marker(_) => HEADER_H,
             };
             (it.day, h)
@@ -142,7 +214,9 @@ pub(super) fn show_timeline_view(
         .collect();
     let lay = layout(&sizes, &LayoutParams::new(&days));
 
-    let undated: Vec<&TimelineEvent> = events.iter().filter(|e| e.when.is_none()).collect();
+    let undated: Vec<usize> = (0..events.len())
+        .filter(|&e| events[e].when.is_none())
+        .collect();
 
     if items.is_empty() && undated.is_empty() {
         ui.add_space(4.0);
@@ -169,7 +243,8 @@ pub(super) fn show_timeline_view(
             match (item.kind, rt) {
                 (ItemKind::Event(e), _) => {
                     let ev = &events[e];
-                    show_event(ui, r, ev, shape(ev), state, &by_uid, sink, out);
+                    let reg = reg_sections[e].as_deref();
+                    show_event(ui, r, ev, shape_at(e), reg, state, &by_uid, sink, out);
                 }
                 (ItemKind::Marker(m), Some(rt)) => show_marker(ui, r, rt, &markers[m], sink),
                 (ItemKind::Marker(_), None) => {}
@@ -185,15 +260,16 @@ pub(super) fn show_timeline_view(
             ui.label(RichText::new("Undated").strong());
         });
         ui.add_space(4.0);
-        for ev in undated {
-            let shape = shape(ev);
+        for e in undated {
+            let ev = &events[e];
             let (r, _) = ui.allocate_exact_size(
-                Vec2::new(ui.available_width(), shape_height(shape, ev.rows.len())),
+                Vec2::new(ui.available_width(), event_height(e)),
                 Sense::hover(),
             );
             let r = Rect::from_min_max(Pos2::new(r.left() + AXIS_W, r.top()), r.max);
             if ui.is_rect_visible(r) {
-                show_event(ui, r, ev, shape, state, &by_uid, sink, out);
+                let reg = reg_sections[e].as_deref();
+                show_event(ui, r, ev, shape_at(e), reg, state, &by_uid, sink, out);
             }
             ui.add_space(4.0);
         }
@@ -360,6 +436,7 @@ fn show_event(
     r: Rect,
     ev: &TimelineEvent,
     shape: Shape,
+    reg: Option<&[RegTree]>,
     state: &SeriesOverviewState,
     by_uid: &HashMap<&str, &SeriesPreviewRow>,
     sink: &mut CardSink<'_>,
@@ -442,7 +519,14 @@ fn show_event(
         c.strong,
     );
     if resp.clicked() && !chip_clicked {
-        out.toggles.push((ev.study_uid.clone(), !expanded));
+        if reg.is_some() {
+            // Registrations showing: the header swaps them for the series
+            // list (see `shape_at`, never both).
+            out.reg_toggles.push((ev.study_uid.clone(), false));
+            out.toggles.push((ev.study_uid.clone(), true));
+        } else {
+            out.toggles.push((ev.study_uid.clone(), !expanded));
+        }
     }
     let _ = resp.on_hover_ui(|ui| {
         ui.label(RichText::new(study).strong());
@@ -471,17 +555,29 @@ fn show_event(
             .map(|r| r.sop_uid.as_str())
             .collect::<HashSet<_>>()
             .len();
-        paint_chip(ui, chip_rect, &format!("🔗 {n_regs}"), chip_resp.hovered());
+        let reg_open = reg.is_some();
+        paint_chip(
+            ui,
+            chip_rect,
+            &format!("{} 🔗 {n_regs}", if reg_open { "▾" } else { "▸" }),
+            chip_resp.hovered(),
+        );
         if chip_clicked {
-            // Every series of this study that a registration touches, once.
-            let mut own: Vec<String> = Vec::new();
-            for p in &partners {
-                if !own.contains(&p.own) {
-                    own.push(p.own.clone());
-                }
-            }
-            out.show_in_registrations = Some(own);
+            out.reg_toggles.push((ev.study_uid.clone(), !reg_open));
         }
+        chip_resp.context_menu(|ui| {
+            if ui.button("Show in the 🔗 Registrations layout").clicked() {
+                // Every series of this study that a registration touches, once.
+                let mut own: Vec<String> = Vec::new();
+                for p in &partners {
+                    if !own.contains(&p.own) {
+                        own.push(p.own.clone());
+                    }
+                }
+                out.show_in_registrations = Some(own);
+                ui.close();
+            }
+        });
         let _ = chip_resp.on_hover_ui(|ui| {
             ui.label(
                 RichText::new(format!(
@@ -493,12 +589,23 @@ fn show_event(
             );
             partner_lines(ui, &partners, by_uid);
             ui.label(
-                RichText::new("Click to show them in the 🔗 Registrations layout")
-                    .small()
-                    .weak(),
+                RichText::new(if reg_open {
+                    "Click to fold them · right-click to show them in the 🔗 Registrations layout"
+                } else {
+                    "Click to unfold them here · right-click to show them in the 🔗 \
+                     Registrations layout"
+                })
+                .small()
+                .weak(),
             );
         });
     }
+
+    // This study's series, outlined in its unfolded registration trees.
+    let own_uids: Vec<String> = match reg {
+        Some(_) => rows.iter().map(|r| r.series_instance_uid.clone()).collect(),
+        None => Vec::new(),
+    };
 
     match shape {
         Shape::Line => {}
@@ -533,6 +640,40 @@ fn show_event(
                     }
                 }
             });
+        }
+    }
+
+    // ── Unfolded registrations: the 🔗 layout's groups for this study ──────
+    // Heights must match `reg_section_height`.
+    if let Some(trees) = reg {
+        let (cr, _) = ui.allocate_exact_size(Vec2::new(r.width(), REG_CAPTION_H), Sense::hover());
+        let caption = if trees.is_empty() {
+            "🔗 The registered series are not in this overview"
+        } else {
+            "🔗 This study's registrations · its series outlined"
+        };
+        ui.painter().text(
+            Pos2::new(cr.left() + REG_INDENT, cr.center().y),
+            Align2::LEFT_CENTER,
+            caption,
+            FontId::proportional(11.0),
+            ui.visuals().weak_text_color(),
+        );
+        let mut no_scroll = false;
+        for tree in trees {
+            show_tree(
+                ui,
+                tree,
+                by_uid,
+                &own_uids,
+                &mut no_scroll,
+                REG_INDENT,
+                sink,
+            );
+            ui.add_space(REG_TREE_GAP);
+        }
+        if trees.is_empty() {
+            ui.add_space(REG_TREE_GAP);
         }
     }
 }

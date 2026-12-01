@@ -1,7 +1,7 @@
 use egui::{Color32, RichText, Sense, Ui};
 
 use super::super::MprViewer;
-use super::super::geometry::{dot3, normalize3, patient_to_voxel_unclamped};
+use super::super::geometry::{dot3, normalize3};
 use super::super::types::{
     AnglePhase, DistancePhase, GeometryItem, GeometryTool, MarkerKind, PaneDirtyFlags,
 };
@@ -86,7 +86,7 @@ pub(super) fn render_geometry_compact(
     viewer: &mut MprViewer,
     ui: &mut Ui,
     vol_dims: Option<(usize, usize, usize)>,
-    spacing: (f32, f32, f32),
+    geom: &crate::model::VolumeGeometry,
     dirty: &mut PaneDirtyFlags,
 ) {
     render_geometry_tool_buttons(viewer, ui);
@@ -230,9 +230,7 @@ pub(super) fn render_geometry_compact(
         let snap = &snaps[i];
         let iop = viewer.iop_or_identity();
         let origin = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
-        if let Some((vx, vy, vz)) =
-            patient_to_voxel_unclamped(iop, origin, spacing, [snap.x, snap.y, snap.z])
-        {
+        if let Some([vx, vy, vz]) = geom.patient_to_voxel(iop, origin, [snap.x, snap.y, snap.z]) {
             viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
             viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
             viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);
@@ -282,7 +280,7 @@ pub(super) fn render_geometry(
     viewer: &mut MprViewer,
     ui: &mut Ui,
     vol_dims: Option<(usize, usize, usize)>,
-    spacing: (f32, f32, f32),
+    geom: &crate::model::VolumeGeometry,
     dirty: &mut PaneDirtyFlags,
 ) {
     render_geometry_tool_buttons(viewer, ui);
@@ -429,8 +427,7 @@ pub(super) fn render_geometry(
             let (x, y, z, ..) = marker_data[i];
             let iop = viewer.iop_or_identity();
             let origin = viewer.volume.as_ref().map(|v| v.origin).unwrap_or([0.0; 3]);
-            if let Some((vx, vy, vz)) = patient_to_voxel_unclamped(iop, origin, spacing, [x, y, z])
-            {
+            if let Some([vx, vy, vz]) = geom.patient_to_voxel(iop, origin, [x, y, z]) {
                 viewer.cursor.x = vx.clamp(0.0, nx.saturating_sub(1) as f32);
                 viewer.cursor.y = vy.clamp(0.0, ny.saturating_sub(1) as f32);
                 viewer.cursor.z = vz.clamp(0.0, nz.saturating_sub(1) as f32);

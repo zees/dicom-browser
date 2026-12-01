@@ -15,31 +15,8 @@ use dicom_object::{DefaultDicomObject, mem::InMemDicomObject};
 
 use crate::backend::{is_image_modality, is_rtimage, modality_from_sop_class_uid};
 use crate::dicomhelper::datetime::format_dicom_datetime;
-
-const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
-const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
-const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
-const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
-const TAG_CONTENT_DATE: Tag = Tag(0x0008, 0x0023);
-const TAG_CONTENT_TIME: Tag = Tag(0x0008, 0x0033);
-const TAG_CODE_MEANING: Tag = Tag(0x0008, 0x0104);
-const TAG_INSTANCE_NUMBER: Tag = Tag(0x0020, 0x0013);
-const TAG_CONTENT_LABEL: Tag = Tag(0x0070, 0x0080);
-const TAG_CONTENT_DESCRIPTION: Tag = Tag(0x0070, 0x0081);
-const TAG_CONCEPT_NAME_CODE_SEQ: Tag = Tag(0x0040, 0xA043);
-const TAG_DOCUMENT_TITLE: Tag = Tag(0x0042, 0x0010);
-const TAG_SEGMENT_SEQ: Tag = Tag(0x0062, 0x0002);
-const TAG_SEGMENT_LABEL: Tag = Tag(0x0062, 0x0005);
-const TAG_STRUCTURE_SET_LABEL: Tag = Tag(0x3006, 0x0002);
-const TAG_STRUCTURE_SET_NAME: Tag = Tag(0x3006, 0x0004);
-const TAG_STRUCTURE_SET_DATE: Tag = Tag(0x3006, 0x0008);
-const TAG_STRUCTURE_SET_TIME: Tag = Tag(0x3006, 0x0009);
-const TAG_DOSE_TYPE: Tag = Tag(0x3004, 0x0004);
-const TAG_DOSE_COMMENT: Tag = Tag(0x3004, 0x0006);
-const TAG_RT_PLAN_LABEL: Tag = Tag(0x300A, 0x0002);
-const TAG_RT_PLAN_NAME: Tag = Tag(0x300A, 0x0003);
-const TAG_RT_PLAN_DATE: Tag = Tag(0x300A, 0x0006);
-const TAG_RT_PLAN_TIME: Tag = Tag(0x300A, 0x0007);
+use crate::dicomhelper::read::prim_str;
+use dicom_dictionary_std::tags;
 
 pub(super) struct InstanceTitle {
     /// Tab strip label.
@@ -63,8 +40,8 @@ impl InstanceTitle {
 /// is missing, so a malformed object still gets a label that distinguishes it
 /// from its siblings.
 pub(super) fn instance_title(obj: &DefaultDicomObject) -> InstanceTitle {
-    let sop_class_uid = prim_str(obj, TAG_SOP_CLASS_UID);
-    let modality_attr = prim_str(obj, TAG_MODALITY);
+    let sop_class_uid = prim_str(obj, tags::SOP_CLASS_UID);
+    let modality_attr = prim_str(obj, tags::MODALITY);
 
     // The SOP Class decides how to read the object; the Modality attribute is
     // only consulted for classes the mapping doesn't cover (RT Ion Plan, …).
@@ -80,56 +57,56 @@ pub(super) fn instance_title(obj: &DefaultDicomObject) -> InstanceTitle {
     } else {
         modality_attr.as_str()
     };
-    let fallback = || fallback_label(shown_modality, &prim_str(obj, TAG_SOP_INSTANCE_UID));
+    let fallback = || fallback_label(shown_modality, &prim_str(obj, tags::SOP_INSTANCE_UID));
 
     let title = match kind {
         // By SOP Class: an Encapsulated PDF's modality is not reliable.
         _ if crate::dicomhelper::encapsulated_doc::is_encapsulated_pdf(&sop_class_uid, None) => {
             InstanceTitle::new(
-                first_non_empty(obj, &[TAG_DOCUMENT_TITLE, TAG_SERIES_DESCRIPTION]),
+                first_non_empty(obj, &[tags::DOCUMENT_TITLE, tags::SERIES_DESCRIPTION]),
                 content_datetime(obj),
             )
         }
         "RTSTRUCT" => InstanceTitle::new(
-            first_non_empty(obj, &[TAG_STRUCTURE_SET_LABEL, TAG_STRUCTURE_SET_NAME]),
+            first_non_empty(obj, &[tags::STRUCTURE_SET_LABEL, tags::STRUCTURE_SET_NAME]),
             format_dicom_datetime(
-                &prim_str(obj, TAG_STRUCTURE_SET_DATE),
-                &prim_str(obj, TAG_STRUCTURE_SET_TIME),
+                &prim_str(obj, tags::STRUCTURE_SET_DATE),
+                &prim_str(obj, tags::STRUCTURE_SET_TIME),
             ),
         ),
         "RTPLAN" => InstanceTitle::new(
-            first_non_empty(obj, &[TAG_RT_PLAN_LABEL, TAG_RT_PLAN_NAME]),
+            first_non_empty(obj, &[tags::RT_PLAN_LABEL, tags::RT_PLAN_NAME]),
             format_dicom_datetime(
-                &prim_str(obj, TAG_RT_PLAN_DATE),
-                &prim_str(obj, TAG_RT_PLAN_TIME),
+                &prim_str(obj, tags::RT_PLAN_DATE),
+                &prim_str(obj, tags::RT_PLAN_TIME),
             ),
         ),
         "RTDOSE" => InstanceTitle::new(
-            first_non_empty(obj, &[TAG_DOSE_COMMENT, TAG_SERIES_DESCRIPTION]),
-            prim_str(obj, TAG_DOSE_TYPE),
+            first_non_empty(obj, &[tags::DOSE_COMMENT, tags::SERIES_DESCRIPTION]),
+            prim_str(obj, tags::DOSE_TYPE),
         ),
         "REG" => InstanceTitle::new(
-            prim_str(obj, TAG_CONTENT_LABEL),
+            prim_str(obj, tags::CONTENT_LABEL),
             join_detail(&[
-                prim_str(obj, TAG_CONTENT_DESCRIPTION),
+                prim_str(obj, tags::CONTENT_DESCRIPTION),
                 content_datetime(obj),
             ]),
         ),
         "SEG" => InstanceTitle::new(first_segment_label(obj), content_datetime(obj)),
         "SR" | "KO" => InstanceTitle::new(
-            first_non_empty_of(&[document_title(obj), prim_str(obj, TAG_SERIES_DESCRIPTION)]),
+            first_non_empty_of(&[document_title(obj), prim_str(obj, tags::SERIES_DESCRIPTION)]),
             content_datetime(obj),
         ),
         m if is_image_modality(m) || is_rtimage(m) => {
-            let inst_num = prim_str(obj, TAG_INSTANCE_NUMBER);
+            let inst_num = prim_str(obj, tags::INSTANCE_NUMBER);
             let label = if inst_num.is_empty() {
                 String::new()
             } else {
                 format!("{shown_modality} #{inst_num}")
             };
-            InstanceTitle::new(label, prim_str(obj, TAG_SERIES_DESCRIPTION))
+            InstanceTitle::new(label, prim_str(obj, tags::SERIES_DESCRIPTION))
         }
-        _ => InstanceTitle::new(String::new(), prim_str(obj, TAG_SERIES_DESCRIPTION)),
+        _ => InstanceTitle::new(String::new(), prim_str(obj, tags::SERIES_DESCRIPTION)),
     };
 
     if title.label.is_empty() {
@@ -158,14 +135,14 @@ fn fallback_label(modality: &str, sop_uid: &str) -> String {
 /// Content Date/Time (0008,0023 / 0008,0033), formatted for display.
 fn content_datetime(obj: &DefaultDicomObject) -> String {
     format_dicom_datetime(
-        &prim_str(obj, TAG_CONTENT_DATE),
-        &prim_str(obj, TAG_CONTENT_TIME),
+        &prim_str(obj, tags::CONTENT_DATE),
+        &prim_str(obj, tags::CONTENT_TIME),
     )
 }
 
 /// The Segment Label (0062,0005) of the first item of the Segment Sequence.
 fn first_segment_label(obj: &DefaultDicomObject) -> String {
-    let Ok(Some(elem)) = obj.element_opt(TAG_SEGMENT_SEQ) else {
+    let Ok(Some(elem)) = obj.element_opt(tags::SEGMENT_SEQUENCE) else {
         return String::new();
     };
     let DicomValue::Sequence(seq) = elem.value() else {
@@ -173,13 +150,13 @@ fn first_segment_label(obj: &DefaultDicomObject) -> String {
     };
     seq.items()
         .first()
-        .map(|item| item_str(item, TAG_SEGMENT_LABEL))
+        .map(|item| item_str(item, tags::SEGMENT_LABEL))
         .unwrap_or_default()
 }
 
 /// The document title of an SR/KOS: the Code Meaning of the root Concept Name.
 fn document_title(obj: &DefaultDicomObject) -> String {
-    let Ok(Some(elem)) = obj.element_opt(TAG_CONCEPT_NAME_CODE_SEQ) else {
+    let Ok(Some(elem)) = obj.element_opt(tags::CONCEPT_NAME_CODE_SEQUENCE) else {
         return String::new();
     };
     let DicomValue::Sequence(seq) = elem.value() else {
@@ -187,7 +164,7 @@ fn document_title(obj: &DefaultDicomObject) -> String {
     };
     seq.items()
         .first()
-        .map(|item| item_str(item, TAG_CODE_MEANING))
+        .map(|item| item_str(item, tags::CODE_MEANING))
         .unwrap_or_default()
 }
 
@@ -216,15 +193,6 @@ fn join_detail(parts: &[String]) -> String {
         .join(", ")
 }
 
-fn prim_str(obj: &DefaultDicomObject, tag: Tag) -> String {
-    obj.element_opt(tag)
-        .ok()
-        .flatten()
-        .and_then(|e| e.to_str().ok())
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
-}
-
 fn item_str(item: &InMemDicomObject, tag: Tag) -> String {
     item.element_opt(tag)
         .ok()
@@ -244,12 +212,12 @@ mod tests {
     fn object(sop_class: &str, elems: &[(Tag, VR, &str)]) -> DefaultDicomObject {
         let mut obj = InMemDicomObject::new_empty();
         obj.put(DataElement::new(
-            TAG_SOP_CLASS_UID,
+            tags::SOP_CLASS_UID,
             VR::UI,
             PrimitiveValue::from(sop_class),
         ));
         obj.put(DataElement::new(
-            TAG_SOP_INSTANCE_UID,
+            tags::SOP_INSTANCE_UID,
             VR::UI,
             PrimitiveValue::from("1.2.3.4.5.98765432"),
         ));
@@ -270,9 +238,9 @@ mod tests {
         let obj = object(
             "1.2.840.10008.5.1.4.1.1.2",
             &[
-                (TAG_MODALITY, VR::CS, "CT"),
-                (TAG_INSTANCE_NUMBER, VR::IS, "42"),
-                (TAG_SERIES_DESCRIPTION, VR::LO, "Planning CT"),
+                (tags::MODALITY, VR::CS, "CT"),
+                (tags::INSTANCE_NUMBER, VR::IS, "42"),
+                (tags::SERIES_DESCRIPTION, VR::LO, "Planning CT"),
             ],
         );
         let title = instance_title(&obj);
@@ -285,10 +253,10 @@ mod tests {
         let obj = object(
             "1.2.840.10008.5.1.4.1.1.481.3",
             &[
-                (TAG_MODALITY, VR::CS, "RTSTRUCT"),
-                (TAG_STRUCTURE_SET_LABEL, VR::SH, "BODY+OARs"),
-                (TAG_STRUCTURE_SET_DATE, VR::DA, "20240503"),
-                (TAG_STRUCTURE_SET_TIME, VR::TM, "142233"),
+                (tags::MODALITY, VR::CS, "RTSTRUCT"),
+                (tags::STRUCTURE_SET_LABEL, VR::SH, "BODY+OARs"),
+                (tags::STRUCTURE_SET_DATE, VR::DA, "20240503"),
+                (tags::STRUCTURE_SET_TIME, VR::TM, "142233"),
             ],
         );
         let title = instance_title(&obj);
@@ -301,8 +269,8 @@ mod tests {
         let obj = object(
             "1.2.840.10008.5.1.4.1.1.481.5",
             &[
-                (TAG_MODALITY, VR::CS, "RTPLAN"),
-                (TAG_RT_PLAN_NAME, VR::LO, "Prostate 78Gy"),
+                (tags::MODALITY, VR::CS, "RTPLAN"),
+                (tags::RT_PLAN_NAME, VR::LO, "Prostate 78Gy"),
             ],
         );
         assert_eq!(instance_title(&obj).label, "Prostate 78Gy");
@@ -313,8 +281,8 @@ mod tests {
         let obj = object(
             "1.2.840.10008.5.1.4.1.1.481.8",
             &[
-                (TAG_MODALITY, VR::CS, "RTPLAN"),
-                (TAG_RT_PLAN_LABEL, VR::SH, "IonPlan1"),
+                (tags::MODALITY, VR::CS, "RTPLAN"),
+                (tags::RT_PLAN_LABEL, VR::SH, "IonPlan1"),
             ],
         );
         assert_eq!(instance_title(&obj).label, "IonPlan1");
@@ -325,10 +293,10 @@ mod tests {
         let obj = object(
             "1.2.840.10008.5.1.4.1.1.481.2",
             &[
-                (TAG_MODALITY, VR::CS, "RTDOSE"),
-                (TAG_DOSE_COMMENT, VR::LO, "Boost plan sum"),
-                (TAG_SERIES_DESCRIPTION, VR::LO, "RTDOSE series"),
-                (TAG_DOSE_TYPE, VR::CS, "PHYSICAL"),
+                (tags::MODALITY, VR::CS, "RTDOSE"),
+                (tags::DOSE_COMMENT, VR::LO, "Boost plan sum"),
+                (tags::SERIES_DESCRIPTION, VR::LO, "RTDOSE series"),
+                (tags::DOSE_TYPE, VR::CS, "PHYSICAL"),
             ],
         );
         let title = instance_title(&obj);
@@ -341,8 +309,8 @@ mod tests {
         let obj = object(
             "1.2.840.10008.5.1.4.1.1.481.2",
             &[
-                (TAG_MODALITY, VR::CS, "RTDOSE"),
-                (TAG_SERIES_DESCRIPTION, VR::LO, "RTDOSE series"),
+                (tags::MODALITY, VR::CS, "RTDOSE"),
+                (tags::SERIES_DESCRIPTION, VR::LO, "RTDOSE series"),
             ],
         );
         assert_eq!(instance_title(&obj).label, "RTDOSE series");
@@ -353,11 +321,11 @@ mod tests {
         let obj = object(
             "1.2.840.10008.5.1.4.1.1.66.1",
             &[
-                (TAG_MODALITY, VR::CS, "REG"),
-                (TAG_CONTENT_LABEL, VR::CS, "REG_CT_MR"),
-                (TAG_CONTENT_DESCRIPTION, VR::LO, "CT to MR fusion"),
-                (TAG_CONTENT_DATE, VR::DA, "20240503"),
-                (TAG_CONTENT_TIME, VR::TM, "0930"),
+                (tags::MODALITY, VR::CS, "REG"),
+                (tags::CONTENT_LABEL, VR::CS, "REG_CT_MR"),
+                (tags::CONTENT_DESCRIPTION, VR::LO, "CT to MR fusion"),
+                (tags::CONTENT_DATE, VR::DA, "20240503"),
+                (tags::CONTENT_TIME, VR::TM, "0930"),
             ],
         );
         let title = instance_title(&obj);
@@ -373,21 +341,21 @@ mod tests {
         let mut obj = object(
             "1.2.840.10008.5.1.4.1.1.66.4",
             &[
-                (TAG_MODALITY, VR::CS, "SEG"),
-                (TAG_CONTENT_DATE, VR::DA, "20240503"),
+                (tags::MODALITY, VR::CS, "SEG"),
+                (tags::CONTENT_DATE, VR::DA, "20240503"),
             ],
         );
         let segment = |label: &str| {
             let mut item = InMemDicomObject::new_empty();
             item.put(DataElement::new(
-                TAG_SEGMENT_LABEL,
+                tags::SEGMENT_LABEL,
                 VR::LO,
                 PrimitiveValue::from(label),
             ));
             item
         };
         obj.put(DataElement::new(
-            TAG_SEGMENT_SEQ,
+            tags::SEGMENT_SEQUENCE,
             VR::SQ,
             DicomValue::Sequence(DataSetSequence::from(vec![
                 segment("Liver"),
@@ -403,7 +371,7 @@ mod tests {
     fn a_missing_identifier_degrades_to_modality_plus_uid_tail() {
         let obj = object(
             "1.2.840.10008.5.1.4.1.1.481.3",
-            &[(TAG_MODALITY, VR::CS, "RTSTRUCT")],
+            &[(tags::MODALITY, VR::CS, "RTSTRUCT")],
         );
         let title = instance_title(&obj);
         assert_eq!(title.label, "RTSTRUCT …98765432");

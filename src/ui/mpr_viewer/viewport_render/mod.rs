@@ -4,7 +4,7 @@ use super::{
     MprViewer, dose_layer, field_layer, image_grid_layer,
     types::{GeometryTool, HoveredVertex, PaneDirtyFlags, Plane},
 };
-use crate::model::frame_to_color_image;
+use crate::model::{VolumeGeometry, frame_to_color_image};
 
 mod cells;
 mod input;
@@ -196,7 +196,7 @@ pub(super) fn render_viewport_cells(
     viewer: &mut MprViewer,
     ui: &mut egui::Ui,
     vol_dims: Option<(usize, usize, usize)>,
-    spacing: (f32, f32, f32),
+    geom: &VolumeGeometry,
     vp_rects: [Rect; 3],
     vp_visible: [bool; 3],
 ) -> (PaneDirtyFlags, Option<usize>, Option<HoveredVertex>, bool) {
@@ -224,7 +224,7 @@ pub(super) fn render_viewport_cells(
         let painter = ui.painter().with_clip_rect(rect);
 
         let plane_transform =
-            cells::draw_viewport_image(&painter, rect, tex_id, vol_dims, spacing, plane, viewer);
+            cells::draw_viewport_image(&painter, rect, tex_id, vol_dims, geom, plane, viewer);
 
         // Dose wash, as its own screen-resolution layer over the slice.
         dose_layer::update_and_draw_dose_layer(
@@ -249,7 +249,7 @@ pub(super) fn render_viewport_cells(
             viewer,
             plane,
             vol_dims,
-            spacing,
+            geom,
             plane_transform,
         );
         if let Some(d) = hover_result.structure {
@@ -291,7 +291,7 @@ pub(super) fn render_viewport_cells(
             && let Some(pos) = ui.ctx().pointer_hover_pos()
             && rect.contains(pos)
             && let Some(probe) =
-                input::probe_at_screen_pos(viewer, plane, pos, vol_dims, spacing, plane_transform)
+                input::probe_at_screen_pos(viewer, plane, pos, vol_dims, geom, plane_transform)
             && probe.inside
         {
             let modality = viewer.volume.as_ref().and_then(|v| v.modality.as_deref());
@@ -306,14 +306,7 @@ pub(super) fn render_viewport_cells(
 
         // ── Marker dots ────────────────────────────────────────────────────────
         let marker_hover = ui.ctx().pointer_hover_pos().filter(|p| rect.contains(*p));
-        cells::draw_markers(
-            &painter,
-            viewer,
-            plane,
-            spacing,
-            plane_transform,
-            marker_hover,
-        );
+        cells::draw_markers(&painter, viewer, plane, geom, plane_transform, marker_hover);
 
         // ── Geometry items (distance, angle) and rubber-band preview ──────────
         // Populated during rendering so drag-start can reuse it without a
@@ -372,7 +365,7 @@ pub(super) fn render_viewport_cells(
             viewer,
             rect,
             plane,
-            spacing,
+            geom,
             plane_transform,
             &mut dirty,
         ) {
@@ -383,7 +376,7 @@ pub(super) fn render_viewport_cells(
                 rect,
                 plane,
                 vol_dims,
-                spacing,
+                geom,
                 plane_transform,
                 &mut dirty,
             );
@@ -402,7 +395,7 @@ pub(super) fn render_viewport_cells(
             viewer,
             plane,
             vol_dims,
-            spacing,
+            geom,
             plane_transform,
         );
 
@@ -412,7 +405,7 @@ pub(super) fn render_viewport_cells(
             viewer,
             plane,
             vol_dims,
-            spacing,
+            geom,
             plane_transform,
         );
     }

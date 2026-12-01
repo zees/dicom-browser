@@ -12,11 +12,12 @@
 //!   frame. The app asks for this in a second scan, once the first has shown it
 //!   is needed.
 
+use crate::app::spawn::{WorkerCtx, spawn_stream};
 use crate::app::types::TabId;
 use std::collections::HashMap;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
-use dicom_core::{Tag, value::Value as DicomValue};
+use dicom_core::Tag;
 use dicom_object::mem::InMemDicomObject;
 use log::{debug, info, warn};
 
@@ -28,23 +29,10 @@ use crate::app::deformable_reg::{series_outside, split_items};
 use crate::app::for_graph::read_item_matrix;
 use crate::app::reg_worker::build_reference_maps;
 use crate::app::types::TaskResult;
+use crate::dicomhelper::read::{prim_str, sequence_items};
+use crate::dicomhelper::stop_tags;
 use crate::model::matrix4::is_identity;
-
-const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
-const TAG_SERIES_DATE: Tag = Tag(0x0008, 0x0021);
-const TAG_CONTENT_DATE: Tag = Tag(0x0008, 0x0023);
-const TAG_SERIES_TIME: Tag = Tag(0x0008, 0x0031);
-const TAG_CONTENT_TIME: Tag = Tag(0x0008, 0x0033);
-const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
-const TAG_REFERENCED_IMAGE_SEQ: Tag = Tag(0x0008, 0x1140);
-const TAG_REFERENCED_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
-const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
-/// First tag past the frame of reference: a header read for it stops here.
-const TAG_AFTER_FRAME_OF_REFERENCE: Tag = Tag(0x0020, 0x0053);
-const TAG_DEFORMABLE_REGISTRATION_SEQ: Tag = Tag(0x0064, 0x0002);
-const TAG_SOURCE_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0064, 0x0003);
-const TAG_CONTENT_LABEL: Tag = Tag(0x0070, 0x0080);
-const TAG_REGISTRATION_SEQ: Tag = Tag(0x0070, 0x0308);
+use dicom_dictionary_std::tags;
 
 const SOP_REG_RIGID: &str = "1.2.840.10008.5.1.4.1.1.66.1";
 const SOP_REG_DEFORMABLE: &str = "1.2.840.10008.5.1.4.1.1.66.3";
@@ -69,15 +57,15 @@ pub(in crate::app) struct RegistrationScanRequest {
     pub frame_series: Vec<SeriesRef>,
     pub cancel: QueryCancel,
     pub cache: PreviewCache,
-    pub tx: mpsc::Sender<TaskResult>,
-    pub ctx: egui::Context,
+    pub wctx: WorkerCtx,
 }
 
 /// Run one scan on its own thread and report a single
 /// `SeriesOverviewRegistrations`. A cancelled scan reports nothing: only a
 /// fresh run cancels, and that run has replaced the state it would land in.
 pub(in crate::app) fn run_registration_scan(req: RegistrationScanRequest) {
-    std::thread::spawn(move || {
+    let wctx = req.wctx.clone();
+    spawn_stream("registration-scan", wctx, move |_| {
         let RegistrationScanRequest {
             backend,
             tab_id,
@@ -88,8 +76,7 @@ pub(in crate::app) fn run_registration_scan(req: RegistrationScanRequest) {
             frame_series,
             cancel,
             cache,
-            tx,
-            ctx,
+            wctx,
         } = req;
         let mut batch = RegistrationBatch::default();
 
@@ -122,12 +109,13 @@ pub(in crate::app) fn run_registration_scan(req: RegistrationScanRequest) {
                     let entry = match cached.get(sop) {
                         Some(entry) => entry.clone(),
                         None => {
-                            let obj = match backend.get_instance_object(
+                            let target = crate::backend::InstanceRef::new(
                                 &s.study_uid,
                                 &s.series_uid,
                                 sop,
                                 &inst.sop_class_uid,
-                            ) {
+                            );
+                            let obj = match backend.get_object(&target) {
                                 Ok(o) => o,
                                 Err(e) => {
                                     warn!("[series_overview] REG {sop}: retrieval failed: {e}");
@@ -199,16 +187,11 @@ pub(in crate::app) fn run_registration_scan(req: RegistrationScanRequest) {
             batch.frames.len(),
             batch.failures.len()
         );
-        if tx
-            .send(TaskResult::SeriesOverviewRegistrations {
-                tab_id,
-                generation,
-                batch,
-            })
-            .is_ok()
-        {
-            ctx.request_repaint();
-        }
+        wctx.send(TaskResult::SeriesOverviewRegistrations {
+            tab_id,
+            generation,
+            batch,
+        });
     });
 }
 
@@ -224,10 +207,10 @@ fn read_series_frame(backend: &dyn DicomBackend, s: &SeriesRef) -> Result<String
             &s.series_uid,
             &first.sop_instance_uid,
             &first.sop_class_uid,
-            TAG_AFTER_FRAME_OF_REFERENCE,
+            stop_tags::AFTER_FRAME_OF_REFERENCE,
         )
         .map_err(|e| format!("retrieval failed: {e}"))?;
-    Ok(prim_str(&obj, TAG_FRAME_OF_REFERENCE_UID))
+    Ok(prim_str(&obj, tags::FRAME_OF_REFERENCE_UID))
 }
 
 /// Reduce a REG instance to its fixed and moving sides.
@@ -242,17 +225,17 @@ pub(in crate::app) fn parse_registration(
     sop_uid: &str,
     sop_class_uid: &str,
 ) -> Result<ParsedRegistration, String> {
-    let class = match prim_str(obj, TAG_SOP_CLASS_UID) {
+    let class = match prim_str(obj, tags::SOP_CLASS_UID) {
         c if c.is_empty() => sop_class_uid.to_owned(),
         c => c,
     };
     let (sop_to_series, _) = build_reference_maps(obj, study_uid);
-    let own_frame = prim_str(obj, TAG_FRAME_OF_REFERENCE_UID);
+    let own_frame = prim_str(obj, tags::FRAME_OF_REFERENCE_UID);
 
     // Trust the SOP class; an unknown one is judged by which sequence it has.
     let deformable = class == SOP_REG_DEFORMABLE
         || (class != SOP_REG_RIGID
-            && !sequence_items(obj, TAG_DEFORMABLE_REGISTRATION_SEQ).is_empty());
+            && !sequence_items(obj, tags::DEFORMABLE_REGISTRATION_SEQUENCE).is_empty());
     let (kind, (fixed, moving)) = if deformable {
         (
             RegKind::Deformable,
@@ -282,16 +265,16 @@ pub(in crate::app) fn parse_registration(
         return Err("both sides name the same image set".to_owned());
     }
 
-    let label = match prim_str(obj, TAG_CONTENT_LABEL) {
-        l if l.is_empty() => prim_str(obj, TAG_SERIES_DESCRIPTION),
+    let label = match prim_str(obj, tags::CONTENT_LABEL) {
+        l if l.is_empty() => prim_str(obj, tags::SERIES_DESCRIPTION),
         l => l,
     };
-    let (date, time) = match prim_str(obj, TAG_CONTENT_DATE) {
+    let (date, time) = match prim_str(obj, tags::CONTENT_DATE) {
         d if d.is_empty() => (
-            prim_str(obj, TAG_SERIES_DATE),
-            prim_str(obj, TAG_SERIES_TIME),
+            prim_str(obj, tags::SERIES_DATE),
+            prim_str(obj, tags::SERIES_TIME),
         ),
-        d => (d, prim_str(obj, TAG_CONTENT_TIME)),
+        d => (d, prim_str(obj, tags::CONTENT_TIME)),
     };
 
     Ok(ParsedRegistration {
@@ -317,15 +300,15 @@ fn rigid_sides(
     own_frame: &str,
     sop_to_series: &HashMap<String, String>,
 ) -> Result<(RegSide, RegSide), String> {
-    let items = sequence_items(obj, TAG_REGISTRATION_SEQ);
+    let items = sequence_items(obj, tags::REGISTRATION_SEQUENCE);
     let [a, b] = items else {
         return Err(format!(
             "{} Registration Sequence item(s); only a two-sided registration is linked",
             items.len()
         ));
     };
-    let mut side_a = side_of(a, TAG_FRAME_OF_REFERENCE_UID, sop_to_series);
-    let mut side_b = side_of(b, TAG_FRAME_OF_REFERENCE_UID, sop_to_series);
+    let mut side_a = side_of(a, tags::FRAME_OF_REFERENCE_UID, sop_to_series);
+    let mut side_b = side_of(b, tags::FRAME_OF_REFERENCE_UID, sop_to_series);
     side_a.matrix = read_item_matrix(a);
     side_b.matrix = read_item_matrix(b);
     let identity = |s: &RegSide| s.matrix.is_some_and(|m| is_identity(&m));
@@ -362,12 +345,12 @@ fn deformable_sides(
     let items = split_items(obj, own_frame)?;
     let moving = side_of(
         items.source,
-        TAG_SOURCE_FRAME_OF_REFERENCE_UID,
+        tags::SOURCE_FRAME_OF_REFERENCE_UID,
         sop_to_series,
     );
     let fixed = items
         .registered
-        .map(|it| side_of(it, TAG_SOURCE_FRAME_OF_REFERENCE_UID, sop_to_series));
+        .map(|it| side_of(it, tags::SOURCE_FRAME_OF_REFERENCE_UID, sop_to_series));
     let fixed = match fixed {
         Some(f) if !f.series_uids.is_empty() => f,
         f => {
@@ -394,8 +377,8 @@ fn side_of(
     sop_to_series: &HashMap<String, String>,
 ) -> RegSide {
     let mut series_uids: Vec<String> = Vec::new();
-    for r in sequence_items(item, TAG_REFERENCED_IMAGE_SEQ) {
-        let sop = prim_str(r, TAG_REFERENCED_SOP_INSTANCE_UID);
+    for r in sequence_items(item, tags::REFERENCED_IMAGE_SEQUENCE) {
+        let sop = prim_str(r, tags::REFERENCED_SOP_INSTANCE_UID);
         match sop_to_series.get(&sop) {
             Some(series) if !series_uids.contains(series) => series_uids.push(series.clone()),
             Some(_) => {}
@@ -412,27 +395,11 @@ fn side_of(
     }
 }
 
-fn sequence_items(item: &InMemDicomObject, tag: Tag) -> &[InMemDicomObject] {
-    match item.element(tag).map(|e| e.value()) {
-        Ok(DicomValue::Sequence(seq)) => seq.items(),
-        _ => &[],
-    }
-}
-
-fn prim_str(item: &InMemDicomObject, tag: Tag) -> String {
-    item.element(tag)
-        .ok()
-        .and_then(|e| match e.value() {
-            DicomValue::Primitive(pv) => Some(pv.to_str().trim().to_owned()),
-            _ => None,
-        })
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use dicom_core::value::DataSetSequence;
+    use dicom_core::value::Value as DicomValue;
     use dicom_core::{DataElement, PrimitiveValue, VR};
 
     const IDENTITY: &str = "1\\0\\0\\0\\0\\1\\0\\0\\0\\0\\1\\0\\0\\0\\0\\1";
@@ -452,17 +419,17 @@ mod tests {
 
     fn image_ref(sop: &str) -> InMemDicomObject {
         let mut r = InMemDicomObject::new_empty();
-        put_str(&mut r, TAG_REFERENCED_SOP_INSTANCE_UID, VR::UI, sop);
+        put_str(&mut r, tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, sop);
         r
     }
 
     /// A Referenced Series Sequence item naming `series` with `sops`.
     fn ref_series(series: &str, sops: &[&str]) -> InMemDicomObject {
         let mut s = InMemDicomObject::new_empty();
-        put_str(&mut s, Tag(0x0020, 0x000E), VR::UI, series);
+        put_str(&mut s, tags::SERIES_INSTANCE_UID, VR::UI, series);
         put_seq(
             &mut s,
-            Tag(0x0008, 0x114A),
+            tags::REFERENCED_INSTANCE_SEQUENCE,
             sops.iter().map(|sop| image_ref(sop)).collect(),
         );
         s
@@ -470,34 +437,44 @@ mod tests {
 
     fn rigid_item(frame: &str, sops: &[&str], matrix: Option<&str>) -> InMemDicomObject {
         let mut it = InMemDicomObject::new_empty();
-        put_str(&mut it, TAG_FRAME_OF_REFERENCE_UID, VR::UI, frame);
+        put_str(&mut it, tags::FRAME_OF_REFERENCE_UID, VR::UI, frame);
         if !sops.is_empty() {
             put_seq(
                 &mut it,
-                TAG_REFERENCED_IMAGE_SEQ,
+                tags::REFERENCED_IMAGE_SEQUENCE,
                 sops.iter().map(|sop| image_ref(sop)).collect(),
             );
         }
         if let Some(m) = matrix {
             let mut mat = InMemDicomObject::new_empty();
-            put_str(&mut mat, Tag(0x3006, 0x00C6), VR::DS, m);
+            put_str(
+                &mut mat,
+                tags::FRAME_OF_REFERENCE_TRANSFORMATION_MATRIX,
+                VR::DS,
+                m,
+            );
             let mut mat_reg = InMemDicomObject::new_empty();
-            put_str(&mut mat_reg, Tag(0x0070, 0x030C), VR::CS, "RIGID");
-            put_seq(&mut mat_reg, Tag(0x0070, 0x030A), vec![mat]);
-            put_seq(&mut it, Tag(0x0070, 0x0309), vec![mat_reg]);
+            put_str(
+                &mut mat_reg,
+                tags::FRAME_OF_REFERENCE_TRANSFORMATION_MATRIX_TYPE,
+                VR::CS,
+                "RIGID",
+            );
+            put_seq(&mut mat_reg, tags::MATRIX_SEQUENCE, vec![mat]);
+            put_seq(&mut it, tags::MATRIX_REGISTRATION_SEQUENCE, vec![mat_reg]);
         }
         it
     }
 
     fn reg_object(class: &str, own_frame: &str) -> InMemDicomObject {
         let mut obj = InMemDicomObject::new_empty();
-        put_str(&mut obj, TAG_SOP_CLASS_UID, VR::UI, class);
-        put_str(&mut obj, TAG_FRAME_OF_REFERENCE_UID, VR::UI, own_frame);
-        put_str(&mut obj, TAG_CONTENT_LABEL, VR::CS, "CT_MR");
-        put_str(&mut obj, TAG_CONTENT_DATE, VR::DA, "20260312");
+        put_str(&mut obj, tags::SOP_CLASS_UID, VR::UI, class);
+        put_str(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, own_frame);
+        put_str(&mut obj, tags::CONTENT_LABEL, VR::CS, "CT_MR");
+        put_str(&mut obj, tags::CONTENT_DATE, VR::DA, "20260312");
         put_seq(
             &mut obj,
-            Tag(0x0008, 0x1115),
+            tags::REFERENCED_SERIES_SEQUENCE,
             vec![ref_series("CT", &["ct1"]), ref_series("MR", &["mr1"])],
         );
         obj
@@ -512,7 +489,7 @@ mod tests {
         let mut obj = reg_object(SOP_REG_RIGID, "FOR-CT");
         put_seq(
             &mut obj,
-            TAG_REGISTRATION_SEQ,
+            tags::REGISTRATION_SEQUENCE,
             vec![
                 rigid_item("FOR-MR", &["mr1"], Some(SHIFTED)),
                 rigid_item("FOR-CT", &["ct1"], Some(IDENTITY)),
@@ -534,7 +511,7 @@ mod tests {
         let mut obj = reg_object(SOP_REG_RIGID, "FOR-CT");
         put_seq(
             &mut obj,
-            TAG_REGISTRATION_SEQ,
+            tags::REGISTRATION_SEQUENCE,
             vec![
                 rigid_item("FOR-CT", &[], Some(IDENTITY)),
                 rigid_item("FOR-MR", &["mr1"], Some(SHIFTED)),
@@ -551,7 +528,7 @@ mod tests {
         let mut obj = reg_object(SOP_REG_RIGID, "FOR-MR");
         put_seq(
             &mut obj,
-            TAG_REGISTRATION_SEQ,
+            tags::REGISTRATION_SEQUENCE,
             vec![
                 rigid_item("FOR-CT", &["ct1"], None),
                 rigid_item("FOR-MR", &["mr1"], None),
@@ -567,7 +544,7 @@ mod tests {
         let mut obj = reg_object(SOP_REG_RIGID, "FOR-CT");
         put_seq(
             &mut obj,
-            TAG_REGISTRATION_SEQ,
+            tags::REGISTRATION_SEQUENCE,
             vec![
                 rigid_item("FOR-CT", &["ct1"], Some(IDENTITY)),
                 rigid_item("FOR-MR", &["mr1"], Some(SHIFTED)),
@@ -584,16 +561,20 @@ mod tests {
         let mut moving = InMemDicomObject::new_empty();
         put_str(
             &mut moving,
-            TAG_SOURCE_FRAME_OF_REFERENCE_UID,
+            tags::SOURCE_FRAME_OF_REFERENCE_UID,
             VR::UI,
             "FOR-MR",
         );
         put_seq(
             &mut moving,
-            TAG_REFERENCED_IMAGE_SEQ,
+            tags::REFERENCED_IMAGE_SEQUENCE,
             vec![image_ref("mr1")],
         );
-        put_seq(&mut obj, TAG_DEFORMABLE_REGISTRATION_SEQ, vec![moving]);
+        put_seq(
+            &mut obj,
+            tags::DEFORMABLE_REGISTRATION_SEQUENCE,
+            vec![moving],
+        );
 
         let p = parse(&obj).unwrap();
         assert_eq!(p.kind, RegKind::Deformable);
@@ -612,7 +593,7 @@ mod tests {
         let mut obj = reg_object(SOP_REG_DEFORMABLE, "FOR-CT");
         put_seq(
             &mut obj,
-            TAG_DEFORMABLE_REGISTRATION_SEQ,
+            tags::DEFORMABLE_REGISTRATION_SEQUENCE,
             vec![
                 source_item("FOR-CT", &["mr1"], 0.0),
                 registered_item("FOR-CT", &["ct1"]),

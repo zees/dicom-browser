@@ -360,6 +360,29 @@ impl SearchMarks {
 // Tree actions (signalled back to the caller for lazy loading)
 // ---------------------------------------------------------------------------
 
+/// What [`TreeAction::ViewRtDose`] opens: an RT bundle's doses with its plan
+/// and structure set.
+pub struct RtDoseView {
+    pub pi: usize,
+    /// Anchor RT Dose instance (bundle lookup + tab identity). This is
+    /// the first dose of `initial_dose_sop_uids`, or the bundle's first
+    /// dose when that list is empty.
+    pub dose: crate::backend::InstanceRef,
+    /// SOP UIDs of the doses to load initially (single dose, or an
+    /// auto-summable set of disjoint PLAN tiles). Empty when the bundle's
+    /// PLAN doses overlap — then nothing is loaded and the dose selection
+    /// dialog opens for the user to decide.
+    pub initial_dose_sop_uids: Vec<String>,
+    /// Referenced RT Plan (from the same bundle), if present.
+    pub plan: Option<crate::backend::InstanceRef>,
+    /// Referenced RT Structure Set (from the same bundle), if present.
+    pub rtstruct: Option<crate::backend::InstanceRef>,
+    /// Where the archive keeps the RT Images the sweep listed. The tab
+    /// resolves its plan's DRR references against it once the plan has
+    /// loaded (plan-57 §7), for the MLC pane.
+    pub rt_image_locations: std::sync::Arc<crate::model::RtImageLocations>,
+}
+
 pub enum TreeAction {
     /// User double-clicked an instance – open attribute viewer.
     InstanceActivated(usize, usize, usize, usize),
@@ -442,62 +465,26 @@ pub enum TreeAction {
     /// User clicked "View" on a bundle whose primary component is an RTSTRUCT.
     ViewRtStructureSetFromBundle {
         pi: usize,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        rtstruct: crate::backend::InstanceRef,
     },
     /// User clicked "View" on a bundle whose primary component is an RT Plan.
     ViewRtPlan {
         pi: usize,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
-        rtstruct_study_uid: Option<String>,
-        rtstruct_series_uid: Option<String>,
-        rtstruct_sop_uid: Option<String>,
-        rtstruct_sop_class_uid: Option<String>,
+        plan: crate::backend::InstanceRef,
+        /// Referenced RT Structure Set (from the same bundle), if present.
+        rtstruct: Option<crate::backend::InstanceRef>,
         /// Where the archive keeps the RT Images the sweep listed. The tab
         /// resolves its plan's DRR references against it once the plan has
         /// loaded (plan-57 §7), for the MLC pane.
         rt_image_locations: std::sync::Arc<crate::model::RtImageLocations>,
     },
     /// User clicked "View" on a bundle whose primary component is an RT Dose.
-    ViewRtDose {
-        pi: usize,
-        /// Anchor RT Dose instance UIDs (bundle lookup + tab identity). This is
-        /// the first dose of `initial_dose_sop_uids`, or the bundle's first
-        /// dose when that list is empty.
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
-        /// SOP UIDs of the doses to load initially (single dose, or an
-        /// auto-summable set of disjoint PLAN tiles). Empty when the bundle's
-        /// PLAN doses overlap — then nothing is loaded and the dose selection
-        /// dialog opens for the user to decide.
-        initial_dose_sop_uids: Vec<String>,
-        /// Referenced RT Plan (from the same bundle), if present.
-        rtplan_study_uid: Option<String>,
-        rtplan_series_uid: Option<String>,
-        rtplan_sop_uid: Option<String>,
-        rtplan_sop_class_uid: Option<String>,
-        /// Referenced RT Structure Set (from the same bundle), if present.
-        rtstruct_study_uid: Option<String>,
-        rtstruct_series_uid: Option<String>,
-        rtstruct_sop_uid: Option<String>,
-        rtstruct_sop_class_uid: Option<String>,
-        /// Where the archive keeps the RT Images the sweep listed. The tab
-        /// resolves its plan's DRR references against it once the plan has
-        /// loaded (plan-57 §7), for the MLC pane.
-        rt_image_locations: std::sync::Arc<crate::model::RtImageLocations>,
-    },
+    ViewRtDose(RtDoseView),
     /// User clicked "View" on a dose-baseline bundle (plan-73): its KOS, and
     /// the bundle's doses looked up by its key, the primary dose.
     ViewBaselineBundle {
         pi: usize,
-        kos: crate::backend::RetrieveRef,
+        kos: crate::backend::InstanceRef,
         /// The bundle's key: its primary dose's SOP Instance UID.
         primary_dose_sop_uid: String,
         /// The dose to show first — the primary one, or the one whose node in
@@ -517,10 +504,7 @@ pub enum TreeAction {
     /// (the instance may not be present in the in-memory patient tree).
     OpenInstanceAttributesByUid {
         pi: usize,
-        study_uid: String,
-        series_uid: String,
-        sop_uid: String,
-        sop_class_uid: String,
+        instance: crate::backend::InstanceRef,
         /// Modality string used to label the new tab (e.g. "RTPLAN").
         modality: String,
     },
@@ -576,6 +560,18 @@ pub enum TreeAction {
     /// Ctrl/Shift-click: open the selection tab with exactly those checked
     /// (plan-67 §7). The picks are read from the browser tab.
     OpenMultiSelection,
+    /// User chose "Select with references…" on an instance (filesystem
+    /// backend only): open the selection tab on the instance plus the
+    /// transitive closure of its outgoing references (plan-78).
+    SelectWithReferences {
+        pi: usize,
+        si: usize,
+        ri: usize,
+        ii: usize,
+    },
+    /// User chose "Select (n) with references…": the same, seeded with the
+    /// instances picked by Ctrl/Shift-click.
+    SelectPickedWithReferences,
     /// User chose "Create Zip file…" on any hierarchy level.
     /// `si`/`ri`/`ii` are `None` for levels above the chosen scope.
     CreateZip {
@@ -1308,6 +1304,18 @@ pub fn instance_menu(
             actions.push(TreeAction::OpenMultiSelection);
             ui.close();
         }
+        if has_ref_backend
+            && ui
+                .button(format!("Select ({picked}) with references…"))
+                .on_hover_text(
+                    "Pick these instances and everything they reference (plan, \
+                     structure set, images, …), then send, zip or modify them together.",
+                )
+                .clicked()
+        {
+            actions.push(TreeAction::SelectPickedWithReferences);
+            ui.close();
+        }
         ui.separator();
     }
     // "View Registration" only for (Deformable) Spatial Registration Storage.
@@ -1397,6 +1405,19 @@ pub fn instance_menu(
         ui.close();
     }
     ui.separator();
+    // Needs the local reference index, like Delete tree.
+    if has_ref_backend
+        && ui
+            .button("Select with references…")
+            .on_hover_text(
+                "Pick this instance and everything it references (plan, structure \
+                 set, images, …), then send, zip or modify them together.",
+            )
+            .clicked()
+    {
+        actions.push(TreeAction::SelectWithReferences { pi, si, ri, ii });
+        ui.close();
+    }
     if ui.button("Trans-Move…").clicked() {
         actions.push(TreeAction::OpenTransMove {
             pi,

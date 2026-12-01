@@ -214,6 +214,7 @@ fn looks_like_vr(bytes: &[u8]) -> bool {
 mod tests {
     use super::*;
     use dicom_core::{DataElement, VR};
+    use dicom_dictionary_std::tags;
     use dicom_transfer_syntax_registry::TransferSyntaxIndex;
     use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 
@@ -228,9 +229,9 @@ mod tests {
     /// A bare data set, as a dump without a file meta group writes it.
     fn bare_dataset(ts_uid: &str) -> Vec<u8> {
         let obj = InMemDicomObject::from_element_iter([
-            DataElement::new(Tag(0x0008, 0x0016), VR::UI, "1.2.840.10008.5.1.4.1.1.2"),
-            DataElement::new(Tag(0x0008, 0x0018), VR::UI, "1.2.3.4"),
-            DataElement::new(Tag(0x0010, 0x0020), VR::LO, "PAT001"),
+            DataElement::new(tags::SOP_CLASS_UID, VR::UI, "1.2.840.10008.5.1.4.1.1.2"),
+            DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, "1.2.3.4"),
+            DataElement::new(tags::PATIENT_ID, VR::LO, "PAT001"),
         ]);
         let ts = TransferSyntaxRegistry.get(ts_uid).unwrap();
         let mut out = Vec::new();
@@ -248,7 +249,7 @@ mod tests {
             let obj = open_lenient(&path).expect("headerless data set");
             assert_eq!(obj.meta().transfer_syntax(), ts);
             assert_eq!(
-                obj.element(Tag(0x0010, 0x0020)).unwrap().to_str().unwrap(),
+                obj.element(tags::PATIENT_ID).unwrap().to_str().unwrap(),
                 "PAT001"
             );
             let _ = std::fs::remove_dir_all(path.parent().unwrap());

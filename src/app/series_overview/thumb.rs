@@ -16,6 +16,7 @@ use log::debug;
 
 use crate::app::frame_decode::{raw_frame_from_decoded, rescale_from_header, window_from_header};
 use crate::model::{ThumbImage, compute_auto_window};
+use dicom_dictionary_std::tags;
 
 /// A rendered thumbnail, in both forms it is needed in: PNG for the cache,
 /// RGBA for the texture the UI uploads. Encoding once and decoding again to
@@ -37,7 +38,7 @@ pub fn render_thumbnail(obj: &DefaultDicomObject, max_px: u32) -> Result<Rendere
     // Pick the middle frame of a multi-frame object — the same "middle of the
     // data" rule the series-level instance choice uses.
     let n_frames = obj
-        .element_opt(dicom_core::Tag(0x0028, 0x0008))
+        .element_opt(tags::NUMBER_OF_FRAMES)
         .ok()
         .flatten()
         .and_then(|e| e.to_str().ok())
@@ -59,7 +60,7 @@ pub fn render_thumbnail(obj: &DefaultDicomObject, max_px: u32) -> Result<Rendere
     let (wc, ww) = window_from_header(obj).unwrap_or_else(|| compute_auto_window(&frame));
 
     let aspect = obj
-        .element_opt(dicom_core::Tag(0x0028, 0x0030))
+        .element_opt(tags::PIXEL_SPACING)
         .ok()
         .flatten()
         .and_then(|e| e.strings().ok())

@@ -3,17 +3,17 @@
 //! to the native one. Overlays stay on the reference grid; the alternate volume
 //! is resliced onto it through `to_ref_inv`.
 //!
-//! Two sources fill `alt_bases`:
+//! Two sources fill `BaseImageState::sets`:
 //!
 //! * **KOS** tabs build every set eagerly; they arrive `Ready`.
 //! * **RT bundle** tabs list the image sets of the Patient Overview's
 //!   registration tree that holds the bundle's CT. These are `on_demand`: one
 //!   loads only when selected, and at most one alternate volume is kept per
 //!   tab. The viewer cannot spawn workers, so a selection records
-//!   `pending_base_load` and the app drains it after `show`.
+//!   `BaseImageState::pending_load` and the app drains it after `show`.
 //!
 //! Sets are addressed by series UID across list rebuilds; only the selection
-//! (`selected_base`) is an index into `alt_bases`, and it is re-derived from
+//! (`selected`) is an index into `sets`, and it is re-derived from
 //! the series UID whenever the list changes.
 
 use std::sync::Arc;
@@ -79,7 +79,7 @@ pub enum BundleImageSetsStatus {
     NoOverview,
     /// The overview is still reading series or registrations.
     Scanning,
-    /// The overview's registrations have been read; `alt_bases` holds the
+    /// The overview's registrations have been read; the image sets hold the
     /// result (possibly empty: no registrations for this image set).
     Listed,
 }
@@ -95,13 +95,65 @@ pub struct BundleImageSets {
 /// `(study UID, series UID)` of a set to load.
 pub type BaseSetLoadRequest = (String, String);
 
+/// An [`MprViewer`]'s alternate background image sets and its selection.
+#[derive(Default)]
+pub(super) struct BaseImageState {
+    /// Other referenced image sets that can be swapped into the background.
+    /// The native (canvas) volume is `selected == 0`; alternates are indexed
+    /// `1..=sets.len()`.
+    pub(super) sets: Vec<BaseImageSet>,
+    /// 0 = native `MprViewer::volume`; `k` = `sets[k-1]`.
+    pub(super) selected: usize,
+    /// An on-demand set the app should start loading (drained after `show`).
+    pending_load: Option<BaseSetLoadRequest>,
+    /// Series UID of the set to show as soon as it has loaded.
+    select_pending: Option<String>,
+    /// Workspace-restored selection, held until the candidate list holds it.
+    pending_selection: Option<String>,
+    /// Set on RT bundle tabs: the Patient Overview that lists their
+    /// registered image sets (plan-52). `None` on every other tab.
+    pub(super) bundle: Option<BundleImageSets>,
+    /// Native window/level of the MPR views and of the MLC view's image,
+    /// saved when switching to an alternate so they can be restored on return.
+    native_wl: Option<((f64, f64), (f64, f64))>,
+}
+
 impl MprViewer {
+    /// Mark this tab as an RT bundle tab fed by the Patient Overview of
+    /// browser tab `browser_id`. A tab already marked keeps its link.
+    pub fn attach_bundle_image_sets(&mut self, browser_id: u64) {
+        if self.bases.bundle.is_none() {
+            self.bases.bundle = Some(BundleImageSets {
+                browser_id,
+                status: BundleImageSetsStatus::NoOverview,
+            });
+        }
+    }
+
+    /// The Patient Overview link of an RT bundle tab; `None` on other tabs.
+    pub fn bundle_image_sets(&self) -> Option<BundleImageSets> {
+        self.bases.bundle
+    }
+
+    /// Set what the Images pane says about the candidate list. No-op on a
+    /// tab that is not a bundle tab.
+    pub fn set_bundle_image_sets_status(&mut self, status: BundleImageSetsStatus) {
+        if let Some(b) = self.bases.bundle.as_mut() {
+            b.status = status;
+        }
+    }
+
+    /// Whether any alternate image set is listed.
+    pub fn has_alt_base_sets(&self) -> bool {
+        !self.bases.sets.is_empty()
+    }
+
     /// Attach the alternate background image sets for this tab (KOS). Resets
     /// the selection to the native volume.
     pub fn set_alt_base_sets(&mut self, sets: Vec<BaseImageSet>) {
-        self.alt_bases = sets;
-        self.selected_base = 0;
-        self.base_select_pending = None;
+        self.bases.sets = sets;
+        self.bases.selected = 0;
+        self.bases.select_pending = None;
     }
 
     /// Replace an RT bundle tab's candidate list (plan-52). Keeps the load
@@ -109,8 +161,8 @@ impl MprViewer {
     /// the displayed set has gone, the view falls back to the native volume.
     pub fn update_bundle_image_sets(&mut self, sets: Vec<BaseImageSet>) {
         let displayed = self.displayed_base_series().map(str::to_owned);
-        let mut old: Vec<BaseImageSet> = std::mem::take(&mut self.alt_bases);
-        self.alt_bases = sets
+        let mut old: Vec<BaseImageSet> = std::mem::take(&mut self.bases.sets);
+        self.bases.sets = sets
             .into_iter()
             .map(|mut set| {
                 if let Some(i) = old.iter().position(|o| o.series_uid == set.series_uid) {
@@ -125,41 +177,41 @@ impl MprViewer {
 
         let still_shown = displayed
             .and_then(|uid| self.base_index_of(&uid))
-            .filter(|&idx| self.alt_bases[idx - 1].placeable());
+            .filter(|&idx| self.bases.sets[idx - 1].placeable());
         match still_shown {
-            Some(idx) => self.selected_base = idx,
+            Some(idx) => self.bases.selected = idx,
             None => {
-                self.selected_base = 0;
+                self.bases.selected = 0;
                 self.restore_native_wl();
             }
         }
-        if let Some(uid) = self.base_select_pending.clone()
+        if let Some(uid) = self.bases.select_pending.clone()
             && self.base_index_of(&uid).is_none()
         {
-            self.base_select_pending = None;
+            self.bases.select_pending = None;
         }
         // Workspace restore: select the saved set once it is listed.
-        if let Some(uid) = self.pending_base_selection.clone()
+        if let Some(uid) = self.bases.pending_selection.clone()
             && let Some(idx) = self.base_index_of(&uid)
         {
-            self.pending_base_selection = None;
+            self.bases.pending_selection = None;
             self.select_base(idx);
         }
         self.invalidate_viewports();
     }
 
     /// Switch the background to base index `idx` (0 = native volume, `k` =
-    /// `alt_bases[k-1]`). Overlays and the reference grid are unchanged; only
+    /// `sets[k-1]`). Overlays and the reference grid are unchanged; only
     /// the background pixels and window/level swap. Unplaceable sets are
     /// ignored. An on-demand set that is not loaded starts loading, and the view
     /// stays where it is until it is ready.
     pub fn select_base(&mut self, idx: usize) {
         if idx == 0 {
-            self.base_select_pending = None;
+            self.bases.select_pending = None;
             self.switch_base(0);
             return;
         }
-        let Some(alt) = self.alt_bases.get_mut(idx - 1) else {
+        let Some(alt) = self.bases.sets.get_mut(idx - 1) else {
             return;
         };
         if !alt.placeable() {
@@ -167,21 +219,21 @@ impl MprViewer {
         }
         match alt.state {
             BaseSetState::Ready { .. } => {
-                self.base_select_pending = None;
+                self.bases.select_pending = None;
                 self.switch_base(idx);
                 self.drop_other_on_demand(idx);
             }
             BaseSetState::Loading => {
-                self.base_select_pending = Some(alt.series_uid.clone());
+                self.bases.select_pending = Some(alt.series_uid.clone());
             }
             BaseSetState::NotLoaded | BaseSetState::Failed(_) => {
                 alt.state = BaseSetState::Loading;
                 let uid = alt.series_uid.clone();
-                self.pending_base_load = Some((alt.study_uid.clone(), uid.clone()));
-                self.base_select_pending = Some(uid.clone());
+                self.bases.pending_load = Some((alt.study_uid.clone(), uid.clone()));
+                self.bases.select_pending = Some(uid.clone());
                 // At most one load in flight: an earlier one's result is
                 // dropped when it finds its entry no longer `Loading`.
-                for (i, other) in self.alt_bases.iter_mut().enumerate() {
+                for (i, other) in self.bases.sets.iter_mut().enumerate() {
                     if i + 1 != idx && matches!(other.state, BaseSetState::Loading) {
                         other.state = BaseSetState::NotLoaded;
                     }
@@ -192,7 +244,7 @@ impl MprViewer {
 
     /// The set the app should start loading, if a selection asked for one.
     pub fn take_pending_base_load(&mut self) -> Option<BaseSetLoadRequest> {
-        self.pending_base_load.take()
+        self.bases.pending_load.take()
     }
 
     /// A load worker finished. Applied only while the set is still listed and
@@ -205,16 +257,16 @@ impl MprViewer {
         result: Result<LoadedBaseSet, String>,
     ) -> Option<Result<(), String>> {
         let idx = self.base_index_of(series_uid)?;
-        let set = &mut self.alt_bases[idx - 1];
+        let set = &mut self.bases.sets[idx - 1];
         if !matches!(set.state, BaseSetState::Loading) {
             return None;
         }
-        let wanted = self.base_select_pending.as_deref() == Some(series_uid);
+        let wanted = self.bases.select_pending.as_deref() == Some(series_uid);
         match result {
             Err(e) => {
                 set.state = BaseSetState::Failed(e.clone());
                 if wanted {
-                    self.base_select_pending = None;
+                    self.bases.select_pending = None;
                 }
                 Some(Err(e))
             }
@@ -226,12 +278,12 @@ impl MprViewer {
                     ww: loaded.ww,
                 };
                 if wanted {
-                    self.base_select_pending = None;
+                    self.bases.select_pending = None;
                     self.switch_base(idx);
                     self.drop_other_on_demand(idx);
-                } else if self.selected_base != 0 && self.selected_base != idx {
+                } else if self.bases.selected != 0 && self.bases.selected != idx {
                     // Another alternate is on screen: keep only that one.
-                    self.alt_bases[idx - 1].state = BaseSetState::NotLoaded;
+                    self.bases.sets[idx - 1].state = BaseSetState::NotLoaded;
                 } else {
                     // Native on screen: keep the newest load, ready to switch to.
                     self.drop_other_on_demand(idx);
@@ -243,7 +295,7 @@ impl MprViewer {
 
     /// Series UID of the set waiting to be shown once it has loaded.
     pub fn base_select_pending(&self) -> Option<&str> {
-        self.base_select_pending.as_deref()
+        self.bases.select_pending.as_deref()
     }
 
     /// Select a workspace-saved set, or hold it until the candidate list
@@ -254,31 +306,32 @@ impl MprViewer {
             .and_then(|uid| self.base_index_of(uid))
         {
             Some(idx) => {
-                self.pending_base_selection = None;
+                self.bases.pending_selection = None;
                 self.select_base(idx);
             }
-            None => self.pending_base_selection = series_uid,
+            None => self.bases.pending_selection = series_uid,
         }
     }
 
     /// Series UID of the alternate on screen, `None` for the native volume.
     pub fn displayed_base_series(&self) -> Option<&str> {
-        (self.selected_base > 0)
-            .then(|| self.alt_bases.get(self.selected_base - 1))
+        (self.bases.selected > 0)
+            .then(|| self.bases.sets.get(self.bases.selected - 1))
             .flatten()
             .map(|b| b.series_uid.as_str())
     }
 
     /// The alternate on screen, `None` for the native volume.
     pub(super) fn displayed_base(&self) -> Option<&BaseImageSet> {
-        (self.selected_base > 0)
-            .then(|| self.alt_bases.get(self.selected_base - 1))
+        (self.bases.selected > 0)
+            .then(|| self.bases.sets.get(self.bases.selected - 1))
             .flatten()
     }
 
     /// Base index (1-based) of the set with this series UID.
     fn base_index_of(&self, series_uid: &str) -> Option<usize> {
-        self.alt_bases
+        self.bases
+            .sets
             .iter()
             .position(|b| !b.series_uid.is_empty() && b.series_uid == series_uid)
             .map(|i| i + 1)
@@ -287,19 +340,19 @@ impl MprViewer {
     /// Put base `idx` on screen and swap window/level. `idx` must be native or
     /// a `Ready` set.
     fn switch_base(&mut self, idx: usize) {
-        if idx == self.selected_base {
+        if idx == self.bases.selected {
             return;
         }
         if idx == 0 {
             self.restore_native_wl();
         } else {
-            let BaseSetState::Ready { wc, ww, .. } = self.alt_bases[idx - 1].state else {
+            let BaseSetState::Ready { wc, ww, .. } = self.bases.sets[idx - 1].state else {
                 return;
             };
             // Save the (possibly user-adjusted) native W/L of the MPR views and
             // of the MLC view's image before leaving it.
-            if self.selected_base == 0 {
-                self.native_wl = Some((
+            if self.bases.selected == 0 {
+                self.bases.native_wl = Some((
                     (self.window_center, self.window_width),
                     (self.bev_state.window_center, self.bev_state.window_width),
                 ));
@@ -309,12 +362,12 @@ impl MprViewer {
             self.bev_state.window_center = wc;
             self.bev_state.window_width = ww;
         }
-        self.selected_base = idx;
+        self.bases.selected = idx;
         self.invalidate_viewports();
     }
 
     fn restore_native_wl(&mut self) {
-        if let Some(((wc, ww), (bev_wc, bev_ww))) = self.native_wl.take() {
+        if let Some(((wc, ww), (bev_wc, bev_ww))) = self.bases.native_wl.take() {
             self.window_center = wc;
             self.window_width = ww;
             self.bev_state.window_center = bev_wc;
@@ -338,7 +391,7 @@ impl MprViewer {
 
     /// Keep at most one on-demand alternate in memory: the one at `keep`.
     fn drop_other_on_demand(&mut self, keep: usize) {
-        for (i, set) in self.alt_bases.iter_mut().enumerate() {
+        for (i, set) in self.bases.sets.iter_mut().enumerate() {
             if i + 1 != keep && set.on_demand && matches!(set.state, BaseSetState::Ready { .. }) {
                 set.state = BaseSetState::NotLoaded;
             }
@@ -377,15 +430,13 @@ mod tests {
 
     fn loaded(wc: f64) -> Result<LoadedBaseSet, String> {
         Ok(LoadedBaseSet {
-            volume: ImageVolume {
-                data: ndarray::Array3::zeros((1, 1, 1)),
-                spacing: (1.0, 1.0, 1.0),
-                origin: [0.0; 3],
-                iop: None,
-                modality: Some("MR".to_owned()),
-                slice_source: None,
-                mr: None,
-            },
+            volume: ImageVolume::uniform(
+                ndarray::Array3::zeros((1, 1, 1)),
+                (1.0, 1.0, 1.0),
+                [0.0; 3],
+                None,
+                Some("MR".to_owned()),
+            ),
             iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             wc,
             ww: 100.0,
@@ -401,14 +452,14 @@ mod tests {
     }
 
     fn is_ready(v: &MprViewer, i: usize) -> bool {
-        matches!(v.alt_bases[i].state, BaseSetState::Ready { .. })
+        matches!(v.bases.sets[i].state, BaseSetState::Ready { .. })
     }
 
     #[test]
     fn selecting_an_unloaded_set_loads_it_and_switches_when_ready() {
         let mut v = viewer(&["mr", "cbct"]);
         v.select_base(1);
-        assert_eq!(v.selected_base, 0, "the view waits for the volume");
+        assert_eq!(v.bases.selected, 0, "the view waits for the volume");
         assert_eq!(
             v.take_pending_base_load(),
             Some(("ST".to_owned(), "mr".to_owned()))
@@ -416,7 +467,7 @@ mod tests {
         assert!(v.take_pending_base_load().is_none(), "drained once");
 
         assert_eq!(v.apply_base_set_loaded("mr", loaded(7.0)), Some(Ok(())));
-        assert_eq!(v.selected_base, 1);
+        assert_eq!(v.bases.selected, 1);
         assert_eq!(v.window_center, 7.0);
         assert_eq!(
             v.bev_state.window_center, 7.0,
@@ -437,9 +488,9 @@ mod tests {
         v.select_base(1);
         v.apply_base_set_loaded("mr", loaded(7.0));
         v.select_base(2);
-        assert_eq!(v.selected_base, 1, "the MR stays up while the CBCT loads");
+        assert_eq!(v.bases.selected, 1, "the MR stays up while the CBCT loads");
         v.apply_base_set_loaded("cbct", loaded(9.0));
-        assert_eq!(v.selected_base, 2);
+        assert_eq!(v.bases.selected, 2);
         assert!(!is_ready(&v, 0), "the MR was dropped");
         assert_eq!(v.window_center, 9.0);
         v.select_base(0);
@@ -453,7 +504,7 @@ mod tests {
         v.select_base(2); // the MR load is abandoned
         assert!(v.apply_base_set_loaded("mr", loaded(7.0)).is_none());
         assert!(v.apply_base_set_loaded("gone", loaded(7.0)).is_none());
-        assert_eq!(v.selected_base, 0);
+        assert_eq!(v.bases.selected, 0);
     }
 
     #[test]
@@ -464,9 +515,9 @@ mod tests {
             v.apply_base_set_loaded("mr", Err("no pixels".to_owned())),
             Some(Err("no pixels".to_owned()))
         );
-        assert_eq!(v.selected_base, 0);
+        assert_eq!(v.bases.selected, 0);
         assert!(v.base_select_pending().is_none());
-        assert!(matches!(v.alt_bases[0].state, BaseSetState::Failed(_)));
+        assert!(matches!(v.bases.sets[0].state, BaseSetState::Failed(_)));
     }
 
     #[test]
@@ -476,13 +527,13 @@ mod tests {
         v.apply_base_set_loaded("cbct", loaded(9.0));
         // A new set arrives in front; the CBCT moves to index 3.
         v.update_bundle_image_sets(vec![set("pet"), set("mr"), set("cbct")]);
-        assert_eq!(v.selected_base, 3);
+        assert_eq!(v.bases.selected, 3);
         assert!(is_ready(&v, 2));
         assert_eq!(v.window_center, 9.0);
 
         // The CBCT vanishes: back to native, with its W/L.
         v.update_bundle_image_sets(vec![set("mr")]);
-        assert_eq!(v.selected_base, 0);
+        assert_eq!(v.bases.selected, 0);
         assert_eq!(v.window_center, 40.0);
     }
 
@@ -494,7 +545,7 @@ mod tests {
         v.update_bundle_image_sets(vec![s]);
         v.select_base(1);
         assert!(v.take_pending_base_load().is_none());
-        assert_eq!(v.selected_base, 0);
+        assert_eq!(v.bases.selected, 0);
     }
 
     #[test]

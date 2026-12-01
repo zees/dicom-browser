@@ -499,14 +499,7 @@ fn dose_menu(
         DoseEncoding::ParametricMap => ("Open Parametric Map attributes", "RT"),
     };
     if ui.button(label).clicked() {
-        actions.push(open_attributes(
-            &dose.study_uid,
-            &dose.series_uid,
-            &dose.sop_uid,
-            &dose.sop_class_uid,
-            modality,
-            pi,
-        ));
+        actions.push(open_attributes(dose.into(), modality, pi));
         ui.close();
     }
 }
@@ -593,14 +586,7 @@ fn plan_menu(
         ui.close();
     }
     if ui.button("Open RT Plan attributes").clicked() {
-        actions.push(open_attributes(
-            &plan.study_uid,
-            &plan.series_uid,
-            &plan.sop_uid,
-            &plan.sop_class_uid,
-            "RTPLAN",
-            pi,
-        ));
+        actions.push(open_attributes(plan.into(), "RTPLAN", pi));
         ui.close();
     }
 }
@@ -910,22 +896,12 @@ fn structures_menu(ui: &mut Ui, ss: &RtStructInfo, cx: &TreeCx<'_>, actions: &mu
     if ui.button("View structure set").clicked() {
         actions.push(TreeAction::ViewRtStructureSetFromBundle {
             pi,
-            study_uid: ss.study_uid.clone(),
-            series_uid: ss.series_uid.clone(),
-            sop_uid: ss.sop_uid.clone(),
-            sop_class_uid: ss.sop_class_uid.clone(),
+            rtstruct: ss.into(),
         });
         ui.close();
     }
     if ui.button("Open RT Structure Set attributes").clicked() {
-        actions.push(open_attributes(
-            &ss.study_uid,
-            &ss.series_uid,
-            &ss.sop_uid,
-            &ss.sop_class_uid,
-            "RTSTRUCT",
-            pi,
-        ));
+        actions.push(open_attributes(ss.into(), "RTSTRUCT", pi));
         ui.close();
     }
 }

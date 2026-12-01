@@ -350,24 +350,25 @@ mod tests {
     use super::*;
     use crate::dicomhelper::dicom_edit::AttrPath;
     use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+    use dicom_dictionary_std::tags;
     use dicom_object::InMemDicomObject;
 
     const TS: &str = "1.2.840.10008.1.2.1";
-    const PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
-    const TRAILER: Tag = Tag(0xFFFA, 0xFFFA);
+    const PIXEL_DATA: Tag = tags::PIXEL_DATA;
+    const TRAILER: Tag = tags::DIGITAL_SIGNATURES_SEQUENCE;
 
     /// A Part-10 file with a small header, a value over the cut limit, and a
     /// small element after it.
     fn file_with_large_value(big: usize) -> Vec<u8> {
         let obj = InMemDicomObject::from_element_iter([
-            DataElement::new(Tag(0x0010, 0x0020), VR::LO, "PAT001"),
+            DataElement::new(tags::PATIENT_ID, VR::LO, "PAT001"),
             DataElement::new(PIXEL_DATA, VR::OB, PrimitiveValue::from(vec![7u8; big])),
             DataElement::new(
                 TRAILER,
                 VR::SQ,
                 dicom_core::value::Value::from(dicom_core::value::DataSetSequence::from(vec![
                     InMemDicomObject::from_element_iter([DataElement::new(
-                        Tag(0x0008, 0x0100),
+                        tags::CODE_VALUE,
                         VR::SH,
                         "CODE",
                     )]),
@@ -411,7 +412,7 @@ mod tests {
             Some(&full[pixel.end..])
         );
         let code = layout
-            .span(&AttrPath::element(&[(TRAILER, 0)], Tag(0x0008, 0x0100)))
+            .span(&AttrPath::element(&[(TRAILER, 0)], tags::CODE_VALUE))
             .unwrap();
         assert_eq!(
             raw.bytes.slice(code.offset + code.header_len..code.end),

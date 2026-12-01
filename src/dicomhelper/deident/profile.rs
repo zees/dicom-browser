@@ -380,6 +380,7 @@ fn parse_row(line: &str) -> Result<ProfileRow, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dicom_dictionary_std::tags;
 
     fn tag_of(row: &ProfileRow) -> Option<Tag> {
         row.pattern.exact()
@@ -428,28 +429,30 @@ mod tests {
         let table = ProfileTable::shipped();
         let basic = ProfileOptions::default();
 
-        let name = table.row(Tag(0x0010, 0x0010)).expect("PatientName");
+        let name = table.row(tags::PATIENT_NAME).expect("PatientName");
         assert_eq!(name.keyword, "PatientName");
         assert_eq!(name.basic_code, "Z");
         assert_eq!(name.action(&basic), Action::Zero);
 
-        let id = table.row(Tag(0x0010, 0x0020)).expect("PatientID");
+        let id = table.row(tags::PATIENT_ID).expect("PatientID");
         assert_eq!(id.keyword, "PatientID");
         assert_eq!(id.basic_code, "Z/D");
         assert_eq!(id.action(&basic), Action::Dummy);
 
-        let study = table.row(Tag(0x0020, 0x000D)).expect("StudyInstanceUID");
+        let study = table
+            .row(tags::STUDY_INSTANCE_UID)
+            .expect("StudyInstanceUID");
         assert_eq!(study.keyword, "StudyInstanceUID");
         assert_eq!(study.action(&basic), Action::NewUid);
 
-        let inst = table.row(Tag(0x0008, 0x0080)).expect("InstitutionName");
+        let inst = table.row(tags::INSTITUTION_NAME).expect("InstitutionName");
         assert_eq!(inst.keyword, "InstitutionName");
         assert_eq!(inst.basic_code, "X/Z/D");
         assert_eq!(inst.action(&basic), Action::Dummy);
 
         // PatientSex is zeroed by the Basic Profile and kept under
         // Retain Patient Characteristics.
-        let sex = table.row(Tag(0x0010, 0x0040)).expect("PatientSex");
+        let sex = table.row(tags::PATIENT_SEX).expect("PatientSex");
         assert_eq!(sex.action(&basic), Action::Zero);
         let chars = ProfileOptions {
             retain_patient_characteristics: true,
@@ -546,7 +549,7 @@ mod tests {
         }
         // RTPlanLabel is Type 1 with a `C` in the Clean Desc. column: it must
         // still be replaced with a dummy, never removed.
-        let label = table.row(Tag(0x300A, 0x0002)).expect("RTPlanLabel");
+        let label = table.row(tags::RT_PLAN_LABEL).expect("RTPlanLabel");
         assert_eq!(label.action(&clean), Action::Dummy);
     }
 
@@ -563,7 +566,7 @@ mod tests {
             retain_longitudinal_full_dates: true,
             ..Default::default()
         };
-        let study_date = table.row(Tag(0x0008, 0x0020)).expect("StudyDate");
+        let study_date = table.row(tags::STUDY_DATE).expect("StudyDate");
         assert_eq!(study_date.action(&ProfileOptions::default()), Action::Zero);
         assert_eq!(study_date.action(&modified), Action::Keep);
         assert_eq!(study_date.action(&full), Action::Keep);

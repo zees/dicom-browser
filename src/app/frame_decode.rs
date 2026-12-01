@@ -7,16 +7,11 @@
 //! `model` deliberately carries no DICOM dependency, which is why this sits in
 //! the app layer next to its callers.
 
-use dicom_core::Tag;
 use dicom_object::DefaultDicomObject;
 use dicom_pixeldata::DecodedPixelData;
 
 use crate::model::RawFrame;
-
-const TAG_WINDOW_CENTER: Tag = Tag(0x0028, 0x1050);
-const TAG_WINDOW_WIDTH: Tag = Tag(0x0028, 0x1051);
-const TAG_RESCALE_INTERCEPT: Tag = Tag(0x0028, 0x1052);
-const TAG_RESCALE_SLOPE: Tag = Tag(0x0028, 0x1053);
+use dicom_dictionary_std::tags;
 
 /// WindowCenter/WindowWidth from the header, when both are present and the
 /// width is usable. `None` asks the caller to fall back to
@@ -28,7 +23,7 @@ pub(super) fn window_from_header(obj: &DefaultDicomObject) -> Option<(f64, f64)>
             .flatten()
             .and_then(|e| e.to_float64().ok())
     };
-    match (f(TAG_WINDOW_CENTER), f(TAG_WINDOW_WIDTH)) {
+    match (f(tags::WINDOW_CENTER), f(tags::WINDOW_WIDTH)) {
         (Some(c), Some(w)) if w > 0.0 => Some((c, w)),
         _ => None,
     }
@@ -43,7 +38,7 @@ pub(super) fn rescale_from_header(obj: &DefaultDicomObject) -> (f64, f64) {
             .and_then(|e| e.to_float64().ok())
             .unwrap_or(default)
     };
-    (f(TAG_RESCALE_SLOPE, 1.0), f(TAG_RESCALE_INTERCEPT, 0.0))
+    (f(tags::RESCALE_SLOPE, 1.0), f(tags::RESCALE_INTERCEPT, 0.0))
 }
 
 /// Convert one frame of already-decoded pixel data into a [`RawFrame`].

@@ -8,46 +8,45 @@
 //! YES`, the `PHANTOM^…` patient name and the series descriptions; the
 //! manufacturer is `IHERO`, never a brand.
 
-mod codes;
+pub(super) mod codes;
 mod rtdose;
 mod rtplan;
-mod rtstruct;
-mod seg;
+pub(super) mod rtstruct;
+pub(super) mod seg;
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
-use dicom_core::value::{DataSetSequence, Value as DicomValue};
-use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
-use dicom_object::{DefaultDicomObject, FileMetaTableBuilder, InMemDicomObject};
+use dicom_core::{PrimitiveValue, VR};
+use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use log::{info, warn};
 use phantom::glam::DVec3;
 use phantom::{CtRenderer, Grid, RenderError, Volume, render_labels};
 use sha2::{Digest, Sha256};
 
-use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
-use crate::backend::{BackendError, DicomBackend};
-use crate::backend::{StoreItem, StoreOutcome, StoreShardError};
+// The element helpers moved to `dicom_export`; re-exported so the RT
+// writers here and `rtstruct_to_seg` keep their paths.
+use super::dicom_export::{ExportItem, ObjectSet, deliver, derive_uid};
+pub(crate) use super::dicom_export::{code, ds, finish, put, put_seq, sop_ref, strs, text};
+use crate::backend::DicomBackend;
 use crate::config::StoreLayout;
 use crate::dicomhelper::store_layout::{PathParts, relative_dirs};
-use crate::dicomhelper::write::write_atomic;
 use crate::model::phantom::{PhantomExportSettings, PhantomRecipe, StructureSetProfile};
-use crate::ui::phantom_tab::{ExportDestination, ExportEvent, PhantomExportRequest};
+use crate::ui::phantom_tab::{ExportEvent, PhantomExportRequest};
+use dicom_dictionary_std::tags;
 
 pub(super) const CT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
-const SEGMENTATION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.66.4";
+pub(crate) const SEGMENTATION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.66.4";
 const RT_STRUCTURE_SET_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.3";
 const RT_PLAN_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.5";
 const RT_DOSE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.2";
-const EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
 
 /// Folder layout of a folder or zip export: the one the filesystem store and
 /// the zip export use, so all three look alike.
 const OUTPUT_LAYOUT: StoreLayout = StoreLayout::PatientStudySeries;
 
 /// Manufacturer written to every instance: not a brand (plan-58 §7.2).
-const MANUFACTURER: &str = "IHERO";
+pub(crate) const MANUFACTURER: &str = "IHERO";
 const MODEL_NAME: &str = "Phantom";
 
 /// Shares of the progress bar: rendering, then deriving SEG/RTSTRUCT, then
@@ -61,84 +60,6 @@ const SEG_SERIES_NUMBER: u32 = 2;
 const RTSTRUCT_SERIES_NUMBER: u32 = 3;
 const RTPLAN_SERIES_NUMBER: u32 = 4;
 const RTDOSE_SERIES_NUMBER: u32 = 5;
-
-const TAG_SPECIFIC_CHARACTER_SET: Tag = Tag(0x0008, 0x0005);
-const TAG_IMAGE_TYPE: Tag = Tag(0x0008, 0x0008);
-const TAG_INSTANCE_CREATION_DATE: Tag = Tag(0x0008, 0x0012);
-const TAG_INSTANCE_CREATION_TIME: Tag = Tag(0x0008, 0x0013);
-const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
-const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
-const TAG_SYNTHETIC_DATA: Tag = Tag(0x0008, 0x001C);
-const TAG_STUDY_DATE: Tag = Tag(0x0008, 0x0020);
-const TAG_SERIES_DATE: Tag = Tag(0x0008, 0x0021);
-const TAG_ACQUISITION_DATE: Tag = Tag(0x0008, 0x0022);
-const TAG_CONTENT_DATE: Tag = Tag(0x0008, 0x0023);
-const TAG_STUDY_TIME: Tag = Tag(0x0008, 0x0030);
-const TAG_SERIES_TIME: Tag = Tag(0x0008, 0x0031);
-const TAG_ACQUISITION_TIME: Tag = Tag(0x0008, 0x0032);
-const TAG_CONTENT_TIME: Tag = Tag(0x0008, 0x0033);
-const TAG_ACCESSION_NUMBER: Tag = Tag(0x0008, 0x0050);
-const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
-const TAG_MANUFACTURER: Tag = Tag(0x0008, 0x0070);
-const TAG_REFERRING_PHYSICIAN_NAME: Tag = Tag(0x0008, 0x0090);
-const TAG_STUDY_DESCRIPTION: Tag = Tag(0x0008, 0x1030);
-const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
-const TAG_MANUFACTURER_MODEL_NAME: Tag = Tag(0x0008, 0x1090);
-const TAG_PATIENT_NAME: Tag = Tag(0x0010, 0x0010);
-const TAG_PATIENT_ID: Tag = Tag(0x0010, 0x0020);
-const TAG_PATIENT_BIRTH_DATE: Tag = Tag(0x0010, 0x0030);
-const TAG_PATIENT_SEX: Tag = Tag(0x0010, 0x0040);
-const TAG_QUALITY_CONTROL_SUBJECT: Tag = Tag(0x0010, 0x0200);
-const TAG_CONTENT_QUALIFICATION: Tag = Tag(0x0018, 0x9004);
-const TAG_BODY_PART_EXAMINED: Tag = Tag(0x0018, 0x0015);
-const TAG_SLICE_THICKNESS: Tag = Tag(0x0018, 0x0050);
-const TAG_KVP: Tag = Tag(0x0018, 0x0060);
-const TAG_SPACING_BETWEEN_SLICES: Tag = Tag(0x0018, 0x0088);
-const TAG_DATA_COLLECTION_DIAMETER: Tag = Tag(0x0018, 0x0090);
-const TAG_SOFTWARE_VERSIONS: Tag = Tag(0x0018, 0x1020);
-const TAG_RECONSTRUCTION_DIAMETER: Tag = Tag(0x0018, 0x1100);
-const TAG_GANTRY_DETECTOR_TILT: Tag = Tag(0x0018, 0x1120);
-const TAG_TABLE_HEIGHT: Tag = Tag(0x0018, 0x1130);
-const TAG_ROTATION_DIRECTION: Tag = Tag(0x0018, 0x1140);
-const TAG_EXPOSURE_TIME: Tag = Tag(0x0018, 0x1150);
-const TAG_XRAY_TUBE_CURRENT: Tag = Tag(0x0018, 0x1151);
-const TAG_EXPOSURE: Tag = Tag(0x0018, 0x1152);
-const TAG_CONVOLUTION_KERNEL: Tag = Tag(0x0018, 0x1210);
-const TAG_PATIENT_POSITION: Tag = Tag(0x0018, 0x5100);
-const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
-const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
-const TAG_STUDY_ID: Tag = Tag(0x0020, 0x0010);
-const TAG_SERIES_NUMBER: Tag = Tag(0x0020, 0x0011);
-const TAG_ACQUISITION_NUMBER: Tag = Tag(0x0020, 0x0012);
-const TAG_INSTANCE_NUMBER: Tag = Tag(0x0020, 0x0013);
-const TAG_IMAGE_POSITION_PATIENT: Tag = Tag(0x0020, 0x0032);
-const TAG_IMAGE_ORIENTATION_PATIENT: Tag = Tag(0x0020, 0x0037);
-const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
-const TAG_POSITION_REFERENCE_INDICATOR: Tag = Tag(0x0020, 0x1040);
-const TAG_SLICE_LOCATION: Tag = Tag(0x0020, 0x1041);
-const TAG_IMAGE_COMMENTS: Tag = Tag(0x0020, 0x4000);
-const TAG_SAMPLES_PER_PIXEL: Tag = Tag(0x0028, 0x0002);
-const TAG_PHOTOMETRIC_INTERPRETATION: Tag = Tag(0x0028, 0x0004);
-const TAG_ROWS: Tag = Tag(0x0028, 0x0010);
-const TAG_COLUMNS: Tag = Tag(0x0028, 0x0011);
-const TAG_PIXEL_SPACING: Tag = Tag(0x0028, 0x0030);
-const TAG_BITS_ALLOCATED: Tag = Tag(0x0028, 0x0100);
-const TAG_BITS_STORED: Tag = Tag(0x0028, 0x0101);
-const TAG_HIGH_BIT: Tag = Tag(0x0028, 0x0102);
-const TAG_PIXEL_REPRESENTATION: Tag = Tag(0x0028, 0x0103);
-const TAG_WINDOW_CENTER: Tag = Tag(0x0028, 0x1050);
-const TAG_WINDOW_WIDTH: Tag = Tag(0x0028, 0x1051);
-const TAG_RESCALE_INTERCEPT: Tag = Tag(0x0028, 0x1052);
-const TAG_RESCALE_SLOPE: Tag = Tag(0x0028, 0x1053);
-const TAG_RESCALE_TYPE: Tag = Tag(0x0028, 0x1054);
-const TAG_WINDOW_EXPLANATION: Tag = Tag(0x0028, 0x1055);
-const TAG_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
-
-const TAG_REFERENCED_SOP_CLASS_UID: Tag = Tag(0x0008, 0x1150);
-const TAG_REFERENCED_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x1155);
-const TAG_CODE_VALUE: Tag = Tag(0x0008, 0x0100);
-const TAG_CODING_SCHEME_DESIGNATOR: Tag = Tag(0x0008, 0x0102);
-const TAG_CODE_MEANING: Tag = Tag(0x0008, 0x0104);
 
 /// The UIDs of one export: `2.25.` + the first 128 bits of
 /// `sha256(key ‖ role ‖ index)`, the scheme `dicomhelper::deident::uids`
@@ -226,93 +147,9 @@ impl ExportUids {
     }
 }
 
-fn derive_uid(key: &[u8; 32], role: &str, index: u64) -> String {
-    let h = Sha256::new()
-        .chain_update(key)
-        .chain_update(role)
-        .chain_update(index.to_be_bytes())
-        .finalize();
-    let mut n = [0u8; 16];
-    n.copy_from_slice(&h[..16]);
-    format!("2.25.{}", u128::from_be_bytes(n))
-}
-
-/// A DS value: the shortest decimal that round-trips, cut to the 16
-/// characters the VR allows.
-fn ds(v: f64) -> String {
-    let v = if v == 0.0 { 0.0 } else { v }; // no "-0"
-    let s = format!("{v}");
-    if s.len() <= 16 {
-        return s;
-    }
-    (0..=10)
-        .rev()
-        .map(|d| format!("{v:.d$}"))
-        .find(|s| s.len() <= 16)
-        .unwrap_or_else(|| format!("{v:.0}"))
-}
-
 /// A grid's slice thickness, e.g. "5 mm", for series descriptions.
 fn grid_label(g: &Grid) -> String {
     format!("{} mm", ds(g.slab_thickness_mm))
-}
-
-fn text(v: &str) -> PrimitiveValue {
-    PrimitiveValue::from(v.to_owned())
-}
-
-fn strs(values: impl IntoIterator<Item = String>) -> PrimitiveValue {
-    PrimitiveValue::Strs(values.into_iter().collect())
-}
-
-fn put(obj: &mut InMemDicomObject, tag: Tag, vr: VR, value: PrimitiveValue) {
-    obj.put(DataElement::new(tag, vr, value));
-}
-
-fn put_seq(obj: &mut InMemDicomObject, tag: Tag, items: Vec<InMemDicomObject>) {
-    obj.put(DataElement::new(
-        tag,
-        VR::SQ,
-        DicomValue::Sequence(DataSetSequence::from(items)),
-    ));
-}
-
-/// A code sequence item: value, scheme, meaning.
-fn code(value: &str, scheme: &str, meaning: &str) -> InMemDicomObject {
-    let mut item = InMemDicomObject::new_empty();
-    put(&mut item, TAG_CODE_VALUE, VR::SH, text(value));
-    put(
-        &mut item,
-        TAG_CODING_SCHEME_DESIGNATOR,
-        VR::SH,
-        text(scheme),
-    );
-    put(&mut item, TAG_CODE_MEANING, VR::LO, text(meaning));
-    item
-}
-
-/// A Referenced SOP Class / Instance UID pair.
-fn sop_ref(class: &str, instance: &str) -> InMemDicomObject {
-    let mut item = InMemDicomObject::new_empty();
-    put(&mut item, TAG_REFERENCED_SOP_CLASS_UID, VR::UI, text(class));
-    put(
-        &mut item,
-        TAG_REFERENCED_SOP_INSTANCE_UID,
-        VR::UI,
-        text(instance),
-    );
-    item
-}
-
-/// Wrap a data set in its file meta group.
-fn finish(obj: InMemDicomObject, sop_class: &str, sop_uid: &str) -> DefaultDicomObject {
-    let meta = FileMetaTableBuilder::new()
-        .media_storage_sop_class_uid(sop_class)
-        .media_storage_sop_instance_uid(sop_uid)
-        .transfer_syntax(EXPLICIT_VR_LE)
-        .build()
-        .expect("complete file meta");
-    obj.with_exact_meta(meta)
 }
 
 /// What every instance of one export shares: patient, study, dates,
@@ -412,64 +249,74 @@ impl<'a> Header<'a> {
     ) -> InMemDicomObject {
         let mut obj = InMemDicomObject::new_empty();
         let o = &mut obj;
-        put(o, TAG_SPECIFIC_CHARACTER_SET, VR::CS, text("ISO_IR 192"));
-        put(o, TAG_INSTANCE_CREATION_DATE, VR::DA, text(&self.date));
-        put(o, TAG_INSTANCE_CREATION_TIME, VR::TM, text(&self.time));
-        put(o, TAG_SOP_CLASS_UID, VR::UI, text(sop_class));
-        put(o, TAG_SOP_INSTANCE_UID, VR::UI, text(sop_uid));
-        put(o, TAG_SYNTHETIC_DATA, VR::CS, text("YES"));
-        for tag in [TAG_STUDY_DATE, TAG_SERIES_DATE, TAG_CONTENT_DATE] {
+        put(o, tags::SPECIFIC_CHARACTER_SET, VR::CS, text("ISO_IR 192"));
+        put(o, tags::INSTANCE_CREATION_DATE, VR::DA, text(&self.date));
+        put(o, tags::INSTANCE_CREATION_TIME, VR::TM, text(&self.time));
+        put(o, tags::SOP_CLASS_UID, VR::UI, text(sop_class));
+        put(o, tags::SOP_INSTANCE_UID, VR::UI, text(sop_uid));
+        put(o, tags::SYNTHETIC_DATA, VR::CS, text("YES"));
+        for tag in [tags::STUDY_DATE, tags::SERIES_DATE, tags::CONTENT_DATE] {
             put(o, tag, VR::DA, text(&self.date));
         }
-        for tag in [TAG_STUDY_TIME, TAG_SERIES_TIME, TAG_CONTENT_TIME] {
+        for tag in [tags::STUDY_TIME, tags::SERIES_TIME, tags::CONTENT_TIME] {
             put(o, tag, VR::TM, text(&self.time));
         }
-        put(o, TAG_ACCESSION_NUMBER, VR::SH, text(""));
-        put(o, TAG_MODALITY, VR::CS, text(modality));
-        put(o, TAG_MANUFACTURER, VR::LO, text(MANUFACTURER));
-        put(o, TAG_REFERRING_PHYSICIAN_NAME, VR::PN, text(""));
+        put(o, tags::ACCESSION_NUMBER, VR::SH, text(""));
+        put(o, tags::MODALITY, VR::CS, text(modality));
+        put(o, tags::MANUFACTURER, VR::LO, text(MANUFACTURER));
+        put(o, tags::REFERRING_PHYSICIAN_NAME, VR::PN, text(""));
         put(
             o,
-            TAG_STUDY_DESCRIPTION,
+            tags::STUDY_DESCRIPTION,
             VR::LO,
             text(self.study_description()),
         );
-        put(o, TAG_SERIES_DESCRIPTION, VR::LO, text(series_description));
-        put(o, TAG_MANUFACTURER_MODEL_NAME, VR::LO, text(MODEL_NAME));
         put(
             o,
-            TAG_PATIENT_NAME,
+            tags::SERIES_DESCRIPTION,
+            VR::LO,
+            text(series_description),
+        );
+        put(o, tags::MANUFACTURER_MODEL_NAME, VR::LO, text(MODEL_NAME));
+        put(
+            o,
+            tags::PATIENT_NAME,
             VR::PN,
             text(&self.settings.patient_name),
         );
-        put(o, TAG_PATIENT_ID, VR::LO, text(&self.settings.patient_id));
-        put(o, TAG_PATIENT_BIRTH_DATE, VR::DA, text(""));
-        put(o, TAG_PATIENT_SEX, VR::CS, text(&self.settings.patient_sex));
+        put(o, tags::PATIENT_ID, VR::LO, text(&self.settings.patient_id));
+        put(o, tags::PATIENT_BIRTH_DATE, VR::DA, text(""));
+        put(
+            o,
+            tags::PATIENT_SEX,
+            VR::CS,
+            text(&self.settings.patient_sex),
+        );
         if self.qc_subject {
-            put(o, TAG_QUALITY_CONTROL_SUBJECT, VR::CS, text("YES"));
-            put(o, TAG_CONTENT_QUALIFICATION, VR::CS, text("RESEARCH"));
+            put(o, tags::QUALITY_CONTROL_SUBJECT, VR::CS, text("YES"));
+            put(o, tags::CONTENT_QUALIFICATION, VR::CS, text("RESEARCH"));
         }
         put(
             o,
-            TAG_SOFTWARE_VERSIONS,
+            tags::SOFTWARE_VERSIONS,
             VR::LO,
             strs([
                 format!("dicom-browser {}", env!("CARGO_PKG_VERSION")),
                 self.model_version.clone(),
             ]),
         );
-        put(o, TAG_STUDY_INSTANCE_UID, VR::UI, text(&self.uids.study));
-        put(o, TAG_SERIES_INSTANCE_UID, VR::UI, text(series_uid));
-        put(o, TAG_STUDY_ID, VR::SH, text("1"));
+        put(o, tags::STUDY_INSTANCE_UID, VR::UI, text(&self.uids.study));
+        put(o, tags::SERIES_INSTANCE_UID, VR::UI, text(series_uid));
+        put(o, tags::STUDY_ID, VR::SH, text("1"));
         put(
             o,
-            TAG_SERIES_NUMBER,
+            tags::SERIES_NUMBER,
             VR::IS,
             text(&series_number.to_string()),
         );
         put(
             o,
-            TAG_IMAGE_COMMENTS,
+            tags::IMAGE_COMMENTS,
             VR::LT,
             text(&match (&self.name, self.geometric) {
                 (Some(name), true) => format!(
@@ -494,11 +341,11 @@ impl<'a> Header<'a> {
     pub fn put_frame_of_reference(&self, obj: &mut InMemDicomObject) {
         put(
             obj,
-            TAG_FRAME_OF_REFERENCE_UID,
+            tags::FRAME_OF_REFERENCE_UID,
             VR::UI,
             text(&self.uids.frame_of_reference),
         );
-        put(obj, TAG_POSITION_REFERENCE_INDICATOR, VR::LO, text(""));
+        put(obj, tags::POSITION_REFERENCE_INDICATOR, VR::LO, text(""));
     }
 
     /// Whether ROIs with holes get `CLOSEDPLANAR_XOR` contours.
@@ -594,34 +441,34 @@ impl<'a> CtSeries<'a> {
         let o = &mut obj;
         self.header.put_frame_of_reference(o);
         let (date, time) = self.header.date_time();
-        put(o, TAG_ACQUISITION_DATE, VR::DA, text(date));
-        put(o, TAG_ACQUISITION_TIME, VR::TM, text(time));
+        put(o, tags::ACQUISITION_DATE, VR::DA, text(date));
+        put(o, tags::ACQUISITION_TIME, VR::TM, text(time));
         put(
             o,
-            TAG_IMAGE_TYPE,
+            tags::IMAGE_TYPE,
             VR::CS,
             strs(["ORIGINAL", "PRIMARY", "AXIAL"].map(String::from)),
         );
         if let Some(part) = self.body_part {
-            put(o, TAG_BODY_PART_EXAMINED, VR::CS, text(part));
+            put(o, tags::BODY_PART_EXAMINED, VR::CS, text(part));
         }
         put(
             o,
-            TAG_SLICE_THICKNESS,
+            tags::SLICE_THICKNESS,
             VR::DS,
             text(&ds(g.slab_thickness_mm)),
         );
-        put(o, TAG_KVP, VR::DS, text("120"));
+        put(o, tags::KVP, VR::DS, text("120"));
         put(
             o,
-            TAG_SPACING_BETWEEN_SLICES,
+            tags::SPACING_BETWEEN_SLICES,
             VR::DS,
             text(&ds(g.spacing[2])),
         );
-        put(o, TAG_DATA_COLLECTION_DIAMETER, VR::DS, text("500"));
+        put(o, tags::DATA_COLLECTION_DIAMETER, VR::DS, text("500"));
         put(
             o,
-            TAG_RECONSTRUCTION_DIAMETER,
+            tags::RECONSTRUCTION_DIAMETER,
             VR::DS,
             text(&ds(g.nx() as f64 * g.spacing[0])),
         );
@@ -630,48 +477,58 @@ impl<'a> CtSeries<'a> {
         // correct for it shear a stack that is not sheared (§7.4).
         put(
             o,
-            TAG_GANTRY_DETECTOR_TILT,
+            tags::GANTRY_DETECTOR_TILT,
             VR::DS,
             text(&ds(self.header.settings.gantry_tilt())),
         );
-        put(o, TAG_TABLE_HEIGHT, VR::DS, text("150"));
-        put(o, TAG_ROTATION_DIRECTION, VR::CS, text("CW"));
-        put(o, TAG_EXPOSURE_TIME, VR::IS, text("1000"));
-        put(o, TAG_XRAY_TUBE_CURRENT, VR::IS, text("300"));
-        put(o, TAG_EXPOSURE, VR::IS, text("300"));
-        put(o, TAG_CONVOLUTION_KERNEL, VR::SH, text(self.kernel));
-        put(o, TAG_PATIENT_POSITION, VR::CS, text("HFS"));
-        put(o, TAG_ACQUISITION_NUMBER, VR::IS, text("1"));
-        put(o, TAG_INSTANCE_NUMBER, VR::IS, text(&(k + 1).to_string()));
+        put(o, tags::TABLE_HEIGHT, VR::DS, text("150"));
+        put(o, tags::ROTATION_DIRECTION, VR::CS, text("CW"));
+        put(o, tags::EXPOSURE_TIME, VR::IS, text("1000"));
+        put(o, tags::X_RAY_TUBE_CURRENT, VR::IS, text("300"));
+        put(o, tags::EXPOSURE, VR::IS, text("300"));
+        put(o, tags::CONVOLUTION_KERNEL, VR::SH, text(self.kernel));
+        put(o, tags::PATIENT_POSITION, VR::CS, text("HFS"));
+        put(o, tags::ACQUISITION_NUMBER, VR::IS, text("1"));
+        put(o, tags::INSTANCE_NUMBER, VR::IS, text(&(k + 1).to_string()));
 
         // Image plane.
         put(
             o,
-            TAG_IMAGE_POSITION_PATIENT,
+            tags::IMAGE_POSITION_PATIENT,
             VR::DS,
             strs(ipp.to_array().map(ds)),
         );
         put(
             o,
-            TAG_IMAGE_ORIENTATION_PATIENT,
+            tags::IMAGE_ORIENTATION_PATIENT,
             VR::DS,
             strs([row.x, row.y, row.z, col.x, col.y, col.z].map(ds)),
         );
-        put(o, TAG_SLICE_LOCATION, VR::DS, text(&ds(ipp.dot(normal))));
+        put(o, tags::SLICE_LOCATION, VR::DS, text(&ds(ipp.dot(normal))));
 
         // Image pixel and CT image.
-        put(o, TAG_SAMPLES_PER_PIXEL, VR::US, PrimitiveValue::from(1u16));
         put(
             o,
-            TAG_PHOTOMETRIC_INTERPRETATION,
+            tags::SAMPLES_PER_PIXEL,
+            VR::US,
+            PrimitiveValue::from(1u16),
+        );
+        put(
+            o,
+            tags::PHOTOMETRIC_INTERPRETATION,
             VR::CS,
             text("MONOCHROME2"),
         );
-        put(o, TAG_ROWS, VR::US, PrimitiveValue::from(g.ny() as u16));
-        put(o, TAG_COLUMNS, VR::US, PrimitiveValue::from(g.nx() as u16));
+        put(o, tags::ROWS, VR::US, PrimitiveValue::from(g.ny() as u16));
         put(
             o,
-            TAG_PIXEL_SPACING,
+            tags::COLUMNS,
+            VR::US,
+            PrimitiveValue::from(g.nx() as u16),
+        );
+        put(
+            o,
+            tags::PIXEL_SPACING,
             VR::DS,
             strs([ds(g.spacing[1]), ds(g.spacing[0])]),
         );
@@ -680,49 +537,49 @@ impl<'a> CtSeries<'a> {
         } else {
             (12u16, "-1024")
         };
-        put(o, TAG_BITS_ALLOCATED, VR::US, PrimitiveValue::from(16u16));
+        put(o, tags::BITS_ALLOCATED, VR::US, PrimitiveValue::from(16u16));
         put(
             o,
-            TAG_BITS_STORED,
+            tags::BITS_STORED,
             VR::US,
             PrimitiveValue::from(bits_stored),
         );
         put(
             o,
-            TAG_HIGH_BIT,
+            tags::HIGH_BIT,
             VR::US,
             PrimitiveValue::from(bits_stored - 1),
         );
         put(
             o,
-            TAG_PIXEL_REPRESENTATION,
+            tags::PIXEL_REPRESENTATION,
             VR::US,
             PrimitiveValue::from(u16::from(signed)),
         );
         put(
             o,
-            TAG_WINDOW_CENTER,
+            tags::WINDOW_CENTER,
             VR::DS,
             strs(self.windows.iter().map(|w| ds(w.0))),
         );
         put(
             o,
-            TAG_WINDOW_WIDTH,
+            tags::WINDOW_WIDTH,
             VR::DS,
             strs(self.windows.iter().map(|w| ds(w.1))),
         );
-        put(o, TAG_RESCALE_INTERCEPT, VR::DS, text(intercept));
-        put(o, TAG_RESCALE_SLOPE, VR::DS, text("1"));
-        put(o, TAG_RESCALE_TYPE, VR::LO, text("HU"));
+        put(o, tags::RESCALE_INTERCEPT, VR::DS, text(intercept));
+        put(o, tags::RESCALE_SLOPE, VR::DS, text("1"));
+        put(o, tags::RESCALE_TYPE, VR::LO, text("HU"));
         put(
             o,
-            TAG_WINDOW_EXPLANATION,
+            tags::WINDOW_CENTER_WIDTH_EXPLANATION,
             VR::LO,
             strs(self.windows.iter().map(|w| w.2.to_owned())),
         );
         put(
             o,
-            TAG_PIXEL_DATA,
+            tags::PIXEL_DATA,
             VR::OW,
             PrimitiveValue::U16(pixels.into()),
         );
@@ -746,18 +603,33 @@ pub(super) struct ExportSet<'a> {
     pub extras: Vec<Extra>,
 }
 
-impl ExportSet<'_> {
-    pub fn len(&self) -> usize {
+impl ObjectSet for ExportSet<'_> {
+    fn len(&self) -> usize {
         self.ct.len() + self.extras.len()
     }
 
-    /// Folder names, file name and object of item `n`.
-    fn item(&self, n: usize, ct_dirs: &[String]) -> (Vec<String>, String, DefaultDicomObject) {
-        if n < self.ct.len() {
-            (ct_dirs.to_vec(), slice_file_name(n), self.ct.slice(n))
-        } else {
-            let e = &self.extras[n - self.ct.len()];
-            (e.dirs.clone(), e.file_name.clone(), e.object.clone())
+    fn sop_class(&self, n: usize) -> &str {
+        match n.checked_sub(self.ct.len()) {
+            None => CT_IMAGE_STORAGE,
+            Some(e) => self.extras[e].sop_class,
+        }
+    }
+
+    fn item(&self, n: usize) -> ExportItem {
+        match n.checked_sub(self.ct.len()) {
+            None => ExportItem {
+                dirs: self.ct.dirs(),
+                file_name: slice_file_name(n),
+                object: self.ct.slice(n),
+            },
+            Some(e) => {
+                let e = &self.extras[e];
+                ExportItem {
+                    dirs: e.dirs.clone(),
+                    file_name: e.file_name.clone(),
+                    object: e.object.clone(),
+                }
+            }
         }
     }
 }
@@ -768,7 +640,7 @@ fn slice_file_name(k: usize) -> String {
 
 /// Render the request's recipe and write it to its destination, reporting
 /// to the phantom tab. `connection` is the active connection and its address,
-/// for [`ExportDestination::ActiveConnection`].
+/// for [`crate::ui::export_job::ExportDestination::ActiveConnection`].
 pub(super) fn run_export(
     req: PhantomExportRequest,
     connection: Option<(Arc<dyn DicomBackend>, String)>,
@@ -891,18 +763,14 @@ pub(super) fn run_export(
         let f = written_from + (1.0 - written_from) * done as f32 / set.len() as f32;
         progress("Writing", f);
     };
-    let result = match &destination {
-        ExportDestination::Folder(root) => write_files(&set, root, &cancel, on_write)
-            .map(|files| (files.len(), 0, root.display().to_string())),
-        ExportDestination::Zip(path) => {
-            write_zip(&set, path, &cancel, on_write).map(|n| (n, 0, path.display().to_string()))
-        }
-        ExportDestination::ActiveConnection => match &connection {
-            Some((be, address)) => store_set(&set, be.as_ref(), &cancel, on_write)
-                .map(|(ok, failed)| (ok, failed, address.clone())),
-            None => Err("no browser tab is connected".to_owned()),
-        },
-    };
+    let result = deliver(
+        &set,
+        &destination,
+        connection.as_ref(),
+        "phantom",
+        &cancel,
+        on_write,
+    );
     match result {
         Ok((written, failed, location)) => {
             info!(
@@ -924,139 +792,20 @@ pub(super) fn run_export(
     }
 }
 
-/// Write every object under `root` in the store layout. Returns the files
-/// written, CT slices first.
-fn write_files(
-    set: &ExportSet,
-    root: &Path,
-    cancel: &AtomicBool,
-    on_write: impl Fn(usize),
-) -> Result<Vec<PathBuf>, String> {
-    let ct_dirs = set.ct.dirs();
-    let mut written = Vec::with_capacity(set.len());
-    for n in 0..set.len() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".to_owned());
-        }
-        let (dirs, file_name, object) = set.item(n, &ct_dirs);
-        let dir = dirs.iter().fold(root.to_path_buf(), |p, d| p.join(d));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-        let path = dir.join(file_name);
-        write_atomic(&object, &path)?;
-        written.push(path);
-        on_write(n + 1);
-    }
-    Ok(written)
-}
-
-/// Stage the files in a temp folder in the store layout, then zip them.
-fn write_zip(
-    set: &ExportSet,
-    dest: &Path,
-    cancel: &AtomicBool,
-    on_write: impl Fn(usize),
-) -> Result<usize, String> {
-    let stage =
-        std::env::temp_dir().join(format!("dicom-browser-phantom-{}", uuid::Uuid::new_v4()));
-    let result = write_files(set, &stage, cancel, on_write).and_then(|files| {
-        let entries: Vec<ZipEntry> = files
-            .iter()
-            .map(|path| ZipEntry {
-                archive_path: path
-                    .strip_prefix(&stage)
-                    .unwrap_or(path)
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/"),
-                source: path.clone(),
-            })
-            .collect();
-        let n = entries.len();
-        let (tx, rx) = std::sync::mpsc::channel();
-        run_zip(entries, dest.to_owned(), tx, || {});
-        // `run_zip` is synchronous: every message is waiting.
-        while let Ok(msg) = rx.try_recv() {
-            if let ZipResult::Error(e) = msg {
-                return Err(format!("writing {}: {e}", dest.display()));
-            }
-        }
-        Ok(n)
-    });
-    let _ = std::fs::remove_dir_all(&stage);
-    result
-}
-
-/// Store every object into `backend`: the CT in shards of the backend's
-/// preferred size (one association per shard on DIMSE), then each extra
-/// object on its own (a shard holds one SOP class). Returns
-/// `(stored, failed)`.
-fn store_set(
-    set: &ExportSet,
-    backend: &dyn DicomBackend,
-    cancel: &AtomicBool,
-    on_write: impl Fn(usize),
-) -> Result<(usize, usize), String> {
-    let chunk = backend.store_chunk_size().max(1);
-    let n_ct = set.ct.len();
-    // (first item, end, SOP class) per shard.
-    let mut shards: Vec<(usize, usize, &str)> = (0..n_ct)
-        .step_by(chunk)
-        .map(|start| (start, (start + chunk).min(n_ct), CT_IMAGE_STORAGE))
-        .collect();
-    for (i, e) in set.extras.iter().enumerate() {
-        shards.push((n_ct + i, n_ct + i + 1, e.sop_class));
-    }
-
-    let ct_dirs = Vec::new();
-    let (mut stored, mut failed) = (0usize, 0usize);
-    let mut first_error: Option<String> = None;
-    for (start, end, sop_class) in shards {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".to_owned());
-        }
-        let mut items = (start..end).map(|n| StoreItem {
-            number: (n + 1).to_string(),
-            object: Ok(set.item(n, &ct_dirs).2),
-        });
-        let mut reported = 0usize;
-        let result = backend.store_shard(
-            sop_class,
-            &[EXPLICIT_VR_LE.to_owned()],
-            &mut items,
-            &mut |o: StoreOutcome| {
-                reported += 1;
-                match o.error {
-                    None => stored += 1,
-                    Some(e) => {
-                        failed += 1;
-                        first_error.get_or_insert(e);
-                    }
-                }
-                on_write(start + reported);
-            },
-        );
-        if let Err(e) = result {
-            let e = match e {
-                StoreShardError::Retryable(e) | StoreShardError::Fatal(BackendError(e)) => e,
-            };
-            failed += end - start - reported;
-            first_error.get_or_insert(e);
-        }
-    }
-    if stored == 0 && failed > 0 {
-        return Err(first_error.unwrap_or_else(|| "store failed".to_owned()));
-    }
-    Ok((stored, failed))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dicom_core::Tag;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
+
+    use dicom_dictionary_std::tags;
+
     use crate::backend::filesystem::FilesystemBackend;
     use crate::backend::watch::WatchableRoot;
     use crate::config::FileSystemConfig;
     use crate::model::SliceOrigin;
+    use crate::ui::export_job::ExportDestination;
     use phantom::glam::DMat3;
     use phantom::{CtOutput, CtParams, Grid, Phantom, PhantomParams, roi_masks};
 
@@ -1142,7 +891,7 @@ mod tests {
                 v.origin
             );
         }
-        let (dz, dy, dx) = v.spacing;
+        let (dz, dy, dx) = v.geometry.uniform_spacing().expect("uniform stack");
         assert!((dz as f64 - g.spacing[2]).abs() < 1e-4, "dz {dz}");
         assert!((dy as f64 - g.spacing[1]).abs() < 1e-4, "dy {dy}");
         assert!((dx as f64 - g.spacing[0]).abs() < 1e-4, "dx {dx}");
@@ -1244,17 +993,17 @@ mod tests {
                 .trim()
                 .to_owned()
         };
-        assert_eq!(text(TAG_SYNTHETIC_DATA), "YES");
-        assert_eq!(text(TAG_IMAGE_TYPE), "ORIGINAL\\PRIMARY\\AXIAL");
-        assert_eq!(text(TAG_MANUFACTURER), "IHERO");
-        assert_eq!(text(TAG_PATIENT_NAME), "PHANTOM^SEED_3");
-        assert_eq!(text(TAG_PATIENT_ID), "PH-3");
-        assert_eq!(text(TAG_CONVOLUTION_KERNEL), "STANDARD");
-        assert_eq!(text(TAG_PATIENT_POSITION), "HFS");
-        assert_eq!(text(TAG_RESCALE_INTERCEPT), "-1024");
-        assert_eq!(text(TAG_STUDY_DATE), "20261015");
-        assert!(text(TAG_SOP_INSTANCE_UID).starts_with("2.25."));
-        assert!(text(TAG_SOP_INSTANCE_UID).len() <= 64);
+        assert_eq!(text(tags::SYNTHETIC_DATA), "YES");
+        assert_eq!(text(tags::IMAGE_TYPE), "ORIGINAL\\PRIMARY\\AXIAL");
+        assert_eq!(text(tags::MANUFACTURER), "IHERO");
+        assert_eq!(text(tags::PATIENT_NAME), "PHANTOM^SEED_3");
+        assert_eq!(text(tags::PATIENT_ID), "PH-3");
+        assert_eq!(text(tags::CONVOLUTION_KERNEL), "STANDARD");
+        assert_eq!(text(tags::PATIENT_POSITION), "HFS");
+        assert_eq!(text(tags::RESCALE_INTERCEPT), "-1024");
+        assert_eq!(text(tags::STUDY_DATE), "20261015");
+        assert!(text(tags::SOP_INSTANCE_UID).starts_with("2.25."));
+        assert!(text(tags::SOP_INSTANCE_UID).len() <= 64);
     }
 
     /// A name goes into the study and series descriptions and the image
@@ -1284,12 +1033,12 @@ mod tests {
                     .to_owned()
             };
             (
-                text(&slice, TAG_STUDY_DESCRIPTION),
-                text(&slice, TAG_SERIES_DESCRIPTION),
-                text(&seg, TAG_SERIES_DESCRIPTION),
-                text(&rts, TAG_SERIES_DESCRIPTION),
-                text(&slice, TAG_IMAGE_COMMENTS),
-                text(&slice, TAG_SOP_INSTANCE_UID),
+                text(&slice, tags::STUDY_DESCRIPTION),
+                text(&slice, tags::SERIES_DESCRIPTION),
+                text(&seg, tags::SERIES_DESCRIPTION),
+                text(&rts, tags::SERIES_DESCRIPTION),
+                text(&slice, tags::IMAGE_COMMENTS),
+                text(&slice, tags::SOP_INSTANCE_UID),
             )
         };
         let a = texts(&recipe);
@@ -1404,7 +1153,7 @@ mod tests {
         let ct = CtSeries::new(&out.hu, &header, &recipe);
         let seg = reread(&seg::build(&header, &ct, &masks, &out.structures).object);
 
-        let parsed = super::super::seg_worker::parse_seg_instance(&seg).unwrap();
+        let parsed = crate::dicomhelper::rt::seg::parse_seg_instance(&seg).unwrap();
         assert_eq!(parsed.source_series_uids[0].series_uid, header.uids.series);
         let segments = super::super::seg_worker::materialize_segments(
             parsed.segments,
@@ -1457,6 +1206,47 @@ mod tests {
         }
     }
 
+    /// SHA-256 of `obj` as written to a file.
+    fn file_hash(obj: &DefaultDicomObject) -> String {
+        let path = std::env::temp_dir().join(format!("dcmb-phantom-{}.dcm", uuid::Uuid::new_v4()));
+        obj.write_to_file(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        hex::encode(Sha256::digest(&bytes))
+    }
+
+    /// Plan-75 §3.3: the SEG writer is shared with the RTSTRUCT → SEG
+    /// conversion; the phantom's SEG stays byte for byte what it was before
+    /// the split (fixed recipe, deterministic UIDs, fixed date).
+    #[test]
+    fn phantom_seg_is_unchanged_by_the_writer_split() {
+        let (recipe, out) = render(coarse);
+        let settings = settings();
+        let (header, masks) = derived(&out, &recipe, &settings);
+        let ct = CtSeries::new(&out.hu, &header, &recipe);
+        let mut seg = seg::build(&header, &ct, &masks, &out.structures).object;
+        pin_software_version(&mut seg);
+        assert_eq!(file_hash(&seg), GOLDEN_SEG_SHA256);
+    }
+
+    /// Software Versions (0018,1020) names the crate version, which changes
+    /// with every release; the golden hash was taken at 26.11.0. Pinning it
+    /// keeps the test about the writer, not the version number.
+    fn pin_software_version(obj: &mut DefaultDicomObject) {
+        let mut versions: Vec<String> = obj
+            .element(tags::SOFTWARE_VERSIONS)
+            .expect("the SEG names its software versions")
+            .to_multi_str()
+            .expect("LO values")
+            .to_vec();
+        assert!(versions[0].starts_with("dicom-browser "), "{versions:?}");
+        versions[0] = "dicom-browser 26.11.0".to_owned();
+        put(obj, tags::SOFTWARE_VERSIONS, VR::LO, strs(versions));
+    }
+
+    const GOLDEN_SEG_SHA256: &str =
+        "08cfe3e5341d80bca96a53fe345bd9d6cd4e1f2739d9a8656550330e5446a9c3";
+
     #[test]
     fn rtstruct_round_trips_through_the_viewer_parser() {
         use crate::model::structures::ContourGeometricType;
@@ -1471,7 +1261,8 @@ mod tests {
                 .object,
         );
 
-        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        let structures =
+            crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(&rts);
         assert_eq!(structures.len(), masks.len());
         let g = &out.hu.grid;
         for (s, m) in structures.iter().zip(&masks) {
@@ -1527,23 +1318,32 @@ mod tests {
                 .to_owned()
         };
         let mut seen = std::collections::HashMap::new();
-        let observations = rts.element(Tag(0x3006, 0x0080)).unwrap().items().unwrap();
+        let observations = rts
+            .element(tags::RTROI_OBSERVATIONS_SEQUENCE)
+            .unwrap()
+            .items()
+            .unwrap();
         assert_eq!(observations.len(), masks.len());
         for o in observations {
-            let roi: u16 = value(o, Tag(0x3006, 0x0084)).parse().unwrap();
+            let roi: u16 = value(o, tags::REFERENCED_ROI_NUMBER).parse().unwrap();
             let key = out.structures[roi as usize - 1].key.clone();
-            let category = one(o, Tag(0x0062, 0x0003));
-            let id = one(o, Tag(0x3006, 0x0086));
+            let category = one(o, tags::SEGMENTED_PROPERTY_CATEGORY_CODE_SEQUENCE);
+            let id = one(o, tags::RTROI_IDENTIFICATION_CODE_SEQUENCE);
             let side = id
-                .element(Tag(0x0062, 0x0011))
+                .element(tags::SEGMENTED_PROPERTY_TYPE_MODIFIER_CODE_SEQUENCE)
                 .ok()
-                .map(|_| value(&one(&id, Tag(0x0062, 0x0011)), TAG_CODE_VALUE));
+                .map(|_| {
+                    value(
+                        &one(&id, tags::SEGMENTED_PROPERTY_TYPE_MODIFIER_CODE_SEQUENCE),
+                        tags::CODE_VALUE,
+                    )
+                });
             seen.insert(
                 key,
                 (
-                    value(&category, TAG_CODE_VALUE),
-                    value(&id, TAG_CODING_SCHEME_DESIGNATOR),
-                    value(&id, TAG_CODE_VALUE),
+                    value(&category, tags::CODE_VALUE),
+                    value(&id, tags::CODING_SCHEME_DESIGNATOR),
+                    value(&id, tags::CODE_VALUE),
                     side,
                 ),
             );
@@ -1611,8 +1411,8 @@ mod tests {
             let items = item.element(tag).unwrap().items().unwrap();
             assert_eq!(items.len(), 1, "{tag}");
             (
-                value(&items[0], TAG_CODING_SCHEME_DESIGNATOR),
-                value(&items[0], TAG_CODE_VALUE),
+                value(&items[0], tags::CODING_SCHEME_DESIGNATOR),
+                value(&items[0], tags::CODE_VALUE),
             )
         };
         let c = |scheme: &str, v: &str| (scheme.to_owned(), v.to_owned());
@@ -1623,34 +1423,62 @@ mod tests {
                 .unwrap()
                 .object,
         );
-        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        let structures =
+            crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(&rts);
         for name in ["GTV1", "GTV2"] {
             let s = structures.iter().find(|s| s.name == name).expect(name);
             assert_eq!(s.interpreted_type, "GTV", "{name}");
         }
         let edema = structures.iter().find(|s| s.name == "Edema").unwrap();
         assert_eq!(edema.interpreted_type, "ORGAN");
-        let observations = rts.element(Tag(0x3006, 0x0080)).unwrap().items().unwrap();
+        let observations = rts
+            .element(tags::RTROI_OBSERVATIONS_SEQUENCE)
+            .unwrap()
+            .items()
+            .unwrap();
         let mut targets = 0;
         for o in observations {
-            let roi: u16 = value(o, Tag(0x3006, 0x0084)).parse().unwrap();
+            let roi: u16 = value(o, tags::REFERENCED_ROI_NUMBER).parse().unwrap();
             let info = &out.structures[roi as usize - 1];
             if info.target {
                 targets += 1;
-                assert_eq!(value(o, Tag(0x3006, 0x00A4)), "GTV");
+                assert_eq!(value(o, tags::RTROI_INTERPRETED_TYPE), "GTV");
                 // A plan prescribes 1 Gy to each (plan-61 §7.5).
                 assert_eq!(crate::model::phantom::target_dose_gy(info), Some(1.0));
-                assert_eq!(code_of(o, Tag(0x0062, 0x0003)), c("DCM", "130041"));
-                assert_eq!(code_of(o, Tag(0x3006, 0x0086)), c("SCT", "228791009"));
-                assert_eq!(code_of(o, Tag(0x3010, 0x0064)), c("DCM", "130041"));
-                assert_eq!(code_of(o, Tag(0x3010, 0x0065)), c("SCT", "228791009"));
+                assert_eq!(
+                    code_of(o, tags::SEGMENTED_PROPERTY_CATEGORY_CODE_SEQUENCE),
+                    c("DCM", "130041")
+                );
+                assert_eq!(
+                    code_of(o, tags::RTROI_IDENTIFICATION_CODE_SEQUENCE),
+                    c("SCT", "228791009")
+                );
+                assert_eq!(
+                    code_of(o, tags::THERAPEUTIC_ROLE_CATEGORY_CODE_SEQUENCE),
+                    c("DCM", "130041")
+                );
+                assert_eq!(
+                    code_of(o, tags::THERAPEUTIC_ROLE_TYPE_CODE_SEQUENCE),
+                    c("SCT", "228791009")
+                );
             } else {
-                assert!(o.element(Tag(0x3010, 0x0064)).is_err(), "{}", info.key);
+                assert!(
+                    o.element(tags::THERAPEUTIC_ROLE_CATEGORY_CODE_SEQUENCE)
+                        .is_err(),
+                    "{}",
+                    info.key
+                );
                 assert_eq!(crate::model::phantom::target_dose_gy(info), None);
                 if info.key == "edema" {
-                    assert_eq!(value(o, Tag(0x3006, 0x00A4)), "ORGAN");
-                    assert_eq!(code_of(o, Tag(0x0062, 0x0003)), c("SCT", "49755003"));
-                    assert_eq!(code_of(o, Tag(0x3006, 0x0086)), c("SCT", "79654002"));
+                    assert_eq!(value(o, tags::RTROI_INTERPRETED_TYPE), "ORGAN");
+                    assert_eq!(
+                        code_of(o, tags::SEGMENTED_PROPERTY_CATEGORY_CODE_SEQUENCE),
+                        c("SCT", "49755003")
+                    );
+                    assert_eq!(
+                        code_of(o, tags::RTROI_IDENTIFICATION_CODE_SEQUENCE),
+                        c("SCT", "79654002")
+                    );
                 }
             }
         }
@@ -1658,20 +1486,33 @@ mod tests {
 
         // SEG.
         let seg = reread(&seg::build(&header, &ct, &masks, &out.structures).object);
-        let segments = seg.element(Tag(0x0062, 0x0002)).unwrap().items().unwrap();
+        let segments = seg
+            .element(tags::SEGMENT_SEQUENCE)
+            .unwrap()
+            .items()
+            .unwrap();
         let by_label = |label: &str| {
             segments
                 .iter()
-                .find(|s| value(s, Tag(0x0062, 0x0005)) == label)
+                .find(|s| value(s, tags::SEGMENT_LABEL) == label)
                 .unwrap_or_else(|| panic!("no segment {label}"))
         };
         for label in ["GTV1", "GTV2"] {
             let s = by_label(label);
-            assert_eq!(code_of(s, Tag(0x0062, 0x0003)), c("SCT", "49755003"));
-            assert_eq!(code_of(s, Tag(0x0062, 0x000F)), c("SCT", "14799000"));
+            assert_eq!(
+                code_of(s, tags::SEGMENTED_PROPERTY_CATEGORY_CODE_SEQUENCE),
+                c("SCT", "49755003")
+            );
+            assert_eq!(
+                code_of(s, tags::SEGMENTED_PROPERTY_TYPE_CODE_SEQUENCE),
+                c("SCT", "14799000")
+            );
         }
         let s = by_label("Edema");
-        assert_eq!(code_of(s, Tag(0x0062, 0x000F)), c("SCT", "79654002"));
+        assert_eq!(
+            code_of(s, tags::SEGMENTED_PROPERTY_TYPE_CODE_SEQUENCE),
+            c("SCT", "79654002")
+        );
     }
 
     /// How long deriving SEG and RTSTRUCT takes on a full-size head CT.
@@ -1727,15 +1568,19 @@ mod tests {
                 .unwrap()
                 .object,
         );
-        let items = rts.element(Tag(0x3006, 0x004C)).unwrap().items().unwrap();
+        let items = rts
+            .element(tags::SOURCE_SERIES_INFORMATION_SEQUENCE)
+            .unwrap()
+            .items()
+            .unwrap();
         assert_eq!(items.len(), 1);
         for tag in [
-            TAG_MODALITY,
-            TAG_SERIES_DATE,
-            TAG_SERIES_TIME,
-            TAG_SERIES_DESCRIPTION,
-            TAG_SERIES_NUMBER,
-            TAG_SERIES_INSTANCE_UID,
+            tags::MODALITY,
+            tags::SERIES_DATE,
+            tags::SERIES_TIME,
+            tags::SERIES_DESCRIPTION,
+            tags::SERIES_NUMBER,
+            tags::SERIES_INSTANCE_UID,
         ] {
             let of = |obj: &InMemDicomObject| {
                 obj.element(tag)
@@ -1789,8 +1634,12 @@ mod tests {
 
         // Encoding: SPPC per ROI, no image reference on any contour, every
         // CT image still referenced at the top, Source Series Information.
-        let sppc_tag = Tag(0x3006, 0x004A);
-        let roi_contours = rts.element(Tag(0x3006, 0x0039)).unwrap().items().unwrap();
+        let sppc_tag = tags::SOURCE_PIXEL_PLANES_CHARACTERISTICS_SEQUENCE;
+        let roi_contours = rts
+            .element(tags::ROI_CONTOUR_SEQUENCE)
+            .unwrap()
+            .items()
+            .unwrap();
         let num = |item: &InMemDicomObject, tag: Tag| -> Vec<f64> {
             let v = item.element(tag).unwrap().to_str().unwrap();
             v.split('\\').map(|s| s.trim().parse().unwrap()).collect()
@@ -1799,28 +1648,34 @@ mod tests {
             let sppc = item.element(sppc_tag).unwrap().items().unwrap();
             assert_eq!(sppc.len(), 1);
             let p = &sppc[0];
-            assert_eq!(num(p, TAG_PIXEL_SPACING), [2.0, 2.0]);
-            assert_eq!(num(p, TAG_SPACING_BETWEEN_SLICES), [2.0]);
+            assert_eq!(num(p, tags::PIXEL_SPACING), [2.0, 2.0]);
+            assert_eq!(num(p, tags::SPACING_BETWEEN_SLICES), [2.0]);
             assert_eq!(
-                num(p, TAG_IMAGE_ORIENTATION_PATIENT),
+                num(p, tags::IMAGE_ORIENTATION_PATIENT),
                 [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
             );
-            let ipp = num(p, TAG_IMAGE_POSITION_PATIENT);
+            let ipp = num(p, tags::IMAGE_POSITION_PATIENT);
             assert!((DVec3::from_slice(&ipp) - internal.origin).length() < 1e-6);
-            assert_eq!(num(p, Tag(0x0028, 0x0008)), [internal.nz() as f64]);
-            assert_eq!(num(p, TAG_ROWS), [internal.ny() as f64]);
-            assert_eq!(num(p, TAG_COLUMNS), [internal.nx() as f64]);
-            if let Ok(contours) = item.element(Tag(0x3006, 0x0040)) {
+            assert_eq!(num(p, tags::NUMBER_OF_FRAMES), [internal.nz() as f64]);
+            assert_eq!(num(p, tags::ROWS), [internal.ny() as f64]);
+            assert_eq!(num(p, tags::COLUMNS), [internal.nx() as f64]);
+            if let Ok(contours) = item.element(tags::CONTOUR_SEQUENCE) {
                 for c in contours.items().unwrap() {
-                    assert!(c.element(Tag(0x3006, 0x0016)).is_err(), "image reference");
+                    assert!(
+                        c.element(tags::CONTOUR_IMAGE_SEQUENCE).is_err(),
+                        "image reference"
+                    );
                 }
             }
         }
-        let parsed = super::super::rtstruct_worker::parse_rtstruct(&rts);
+        let parsed = crate::dicomhelper::rt::structure_set::parse_rtstruct(&rts);
         assert_eq!(parsed.referenced_images.len(), ct.len());
-        assert!(rts.element(Tag(0x3006, 0x004C)).is_ok());
         assert!(
-            rts.element(TAG_SERIES_DESCRIPTION)
+            rts.element(tags::SOURCE_SERIES_INFORMATION_SEQUENCE)
+                .is_ok()
+        );
+        assert!(
+            rts.element(tags::SERIES_DESCRIPTION)
                 .unwrap()
                 .to_str()
                 .unwrap()
@@ -1828,7 +1683,8 @@ mod tests {
         );
 
         // Geometry: through the viewer's parser, on the internal grid.
-        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        let structures =
+            crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(&rts);
         assert_eq!(structures.len(), masks.len());
         for (s, m) in structures.iter().zip(&masks) {
             assert_eq!(s.name, out.structures[m.id as usize - 1].name);
@@ -1891,20 +1747,35 @@ mod tests {
                 .parse()
                 .unwrap()
         };
-        let ss_rois = rts.element(Tag(0x3006, 0x0020)).unwrap().items().unwrap();
+        let ss_rois = rts
+            .element(tags::STRUCTURE_SET_ROI_SEQUENCE)
+            .unwrap()
+            .items()
+            .unwrap();
         assert_eq!(ss_rois.len(), rois);
         assert!(
             ss_rois
                 .iter()
-                .any(|i| number(i, Tag(0x3006, 0x0022)) == brain.id)
+                .any(|i| number(i, tags::ROI_NUMBER) == brain.id)
         );
-        let observations = rts.element(Tag(0x3006, 0x0080)).unwrap().items().unwrap();
+        let observations = rts
+            .element(tags::RTROI_OBSERVATIONS_SEQUENCE)
+            .unwrap()
+            .items()
+            .unwrap();
         assert_eq!(observations.len(), rois);
-        let roi_contours = rts.element(Tag(0x3006, 0x0039)).unwrap().items().unwrap();
+        let roi_contours = rts
+            .element(tags::ROI_CONTOUR_SEQUENCE)
+            .unwrap()
+            .items()
+            .unwrap();
         assert_eq!(roi_contours.len(), rois);
         for item in roi_contours {
-            let has_contours = item.element(Tag(0x3006, 0x0040)).is_ok();
-            assert_eq!(has_contours, number(item, Tag(0x3006, 0x0084)) != brain.id);
+            let has_contours = item.element(tags::CONTOUR_SEQUENCE).is_ok();
+            assert_eq!(
+                has_contours,
+                number(item, tags::REFERENCED_ROI_NUMBER) != brain.id
+            );
         }
     }
 
@@ -1950,11 +1821,11 @@ mod tests {
                 .trim()
                 .to_owned()
         };
-        assert_eq!(text(&slice, TAG_GANTRY_DETECTOR_TILT), "0");
+        assert_eq!(text(&slice, tags::GANTRY_DETECTOR_TILT), "0");
         assert!(
-            text(&slice, TAG_SERIES_DESCRIPTION).ends_with("CT 4 mm tilt 15°/-5°/10°"),
+            text(&slice, tags::SERIES_DESCRIPTION).ends_with("CT 4 mm tilt 15°/-5°/10°"),
             "{}",
-            text(&slice, TAG_SERIES_DESCRIPTION)
+            text(&slice, tags::SERIES_DESCRIPTION)
         );
 
         // BRTO: contours in the oblique image planes, per voxel.
@@ -1963,8 +1834,9 @@ mod tests {
                 .unwrap()
                 .object,
         );
-        assert!(text(&rts, TAG_SERIES_DESCRIPTION).ends_with("RTSS BRTO 4 mm tilt 15°/-5°/10°"));
-        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        assert!(text(&rts, tags::SERIES_DESCRIPTION).ends_with("RTSS BRTO 4 mm tilt 15°/-5°/10°"));
+        let structures =
+            crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(&rts);
         assert_eq!(structures.len(), masks.len());
         for (s, m) in structures.iter().zip(&masks) {
             assert_contours_match(s, m, &grid);
@@ -1984,18 +1856,23 @@ mod tests {
             .unwrap()
             .object,
         );
-        assert!(text(&rts, TAG_SERIES_DESCRIPTION).ends_with("RTSS HDSS 4 mm"));
-        let roi_contours = rts.element(Tag(0x3006, 0x0039)).unwrap().items().unwrap();
+        assert!(text(&rts, tags::SERIES_DESCRIPTION).ends_with("RTSS HDSS 4 mm"));
+        let roi_contours = rts
+            .element(tags::ROI_CONTOUR_SEQUENCE)
+            .unwrap()
+            .items()
+            .unwrap();
         let sppc = roi_contours[0]
-            .element(Tag(0x3006, 0x004A))
+            .element(tags::SOURCE_PIXEL_PLANES_CHARACTERISTICS_SEQUENCE)
             .unwrap()
             .items()
             .unwrap();
         assert_eq!(
-            text(&sppc[0], TAG_IMAGE_ORIENTATION_PATIENT),
+            text(&sppc[0], tags::IMAGE_ORIENTATION_PATIENT),
             "1\\0\\0\\0\\1\\0"
         );
-        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        let structures =
+            crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(&rts);
         for (s, m) in structures.iter().zip(&internal_masks) {
             assert_contours_match(s, m, &internal);
         }
@@ -2040,7 +1917,7 @@ mod tests {
         let mut previous: Option<DVec3> = None;
         for k in 0..ct.len() {
             let slice = reread(&ct.slice(k));
-            let ipp = DVec3::from_slice(&num(&slice, TAG_IMAGE_POSITION_PATIENT));
+            let ipp = DVec3::from_slice(&num(&slice, tags::IMAGE_POSITION_PATIENT));
             let want = grid.voxel_to_world(DVec3::new(0.0, 0.0, k as f64));
             assert!((ipp - want).length() < 1e-3, "slice {k}: {ipp} vs {want}");
             if let Some(p) = previous {
@@ -2052,20 +1929,20 @@ mod tests {
                 );
             }
             previous = Some(ipp);
-            let iop = num(&slice, TAG_IMAGE_ORIENTATION_PATIENT);
+            let iop = num(&slice, tags::IMAGE_ORIENTATION_PATIENT);
             let want = [1.0, 0.0, 0.0, 0.0, tilt.cos(), tilt.sin()];
             assert!(
                 iop.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6),
                 "{iop:?}"
             );
-            assert_eq!(num(&slice, TAG_GANTRY_DETECTOR_TILT), [20.0]);
-            assert_eq!(num(&slice, TAG_SLICE_THICKNESS), [4.0]);
-            let between = num(&slice, TAG_SPACING_BETWEEN_SLICES)[0];
+            assert_eq!(num(&slice, tags::GANTRY_DETECTOR_TILT), [20.0]);
+            assert_eq!(num(&slice, tags::SLICE_THICKNESS), [4.0]);
+            let between = num(&slice, tags::SPACING_BETWEEN_SLICES)[0];
             assert!((between - 4.0 * tilt.cos()).abs() < 1e-6);
-            let location = num(&slice, TAG_SLICE_LOCATION)[0];
+            let location = num(&slice, tags::SLICE_LOCATION)[0];
             assert!((location - ipp.dot(grid.direction.z_axis)).abs() < 1e-3);
             if k == 7 {
-                let v = slice.element(TAG_PIXEL_DATA).unwrap().to_bytes().unwrap();
+                let v = slice.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap();
                 let (i, j) = (30usize, 24usize);
                 let at = 2 * (j * grid.nx() + i);
                 let raw = u16::from_le_bytes([v[at], v[at + 1]]) as i32 - 1024;
@@ -2084,7 +1961,8 @@ mod tests {
                 .unwrap()
                 .object,
         );
-        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        let structures =
+            crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(&rts);
         assert_eq!(structures.len(), masks.len());
         for (s, m) in structures.iter().zip(&masks) {
             assert_contours_match(s, m, &grid);
@@ -2139,17 +2017,20 @@ mod tests {
                 .map(|e| e.to_str().unwrap().trim().to_owned())
                 .unwrap_or_default()
         };
-        assert_eq!(text(&slice, TAG_QUALITY_CONTROL_SUBJECT), "YES");
-        assert_eq!(text(&slice, TAG_CONTENT_QUALIFICATION), "RESEARCH");
-        assert_eq!(text(&slice, TAG_SYNTHETIC_DATA), "YES");
-        assert_eq!(text(&slice, TAG_PATIENT_NAME), "PHANTOM^GEOMETRIC");
-        assert_eq!(text(&slice, TAG_PATIENT_SEX), "O");
-        assert!(slice.element(TAG_BODY_PART_EXAMINED).is_err());
-        assert_eq!(text(&slice, TAG_CONVOLUTION_KERNEL), "NONE");
-        assert_eq!(text(&slice, TAG_WINDOW_EXPLANATION), "PHANTOM");
-        assert_eq!(text(&slice, TAG_STUDY_DESCRIPTION), "Geometric phantom");
-        assert!(text(&slice, TAG_SERIES_DESCRIPTION).starts_with("Geometric phantom CT 4 mm"));
-        assert!(text(&slice, TAG_SOFTWARE_VERSIONS).contains("geometry v1"));
+        assert_eq!(text(&slice, tags::QUALITY_CONTROL_SUBJECT), "YES");
+        assert_eq!(text(&slice, tags::CONTENT_QUALIFICATION), "RESEARCH");
+        assert_eq!(text(&slice, tags::SYNTHETIC_DATA), "YES");
+        assert_eq!(text(&slice, tags::PATIENT_NAME), "PHANTOM^GEOMETRIC");
+        assert_eq!(text(&slice, tags::PATIENT_SEX), "O");
+        assert!(slice.element(tags::BODY_PART_EXAMINED).is_err());
+        assert_eq!(text(&slice, tags::CONVOLUTION_KERNEL), "NONE");
+        assert_eq!(
+            text(&slice, tags::WINDOW_CENTER_WIDTH_EXPLANATION),
+            "PHANTOM"
+        );
+        assert_eq!(text(&slice, tags::STUDY_DESCRIPTION), "Geometric phantom");
+        assert!(text(&slice, tags::SERIES_DESCRIPTION).starts_with("Geometric phantom CT 4 mm"));
+        assert!(text(&slice, tags::SOFTWARE_VERSIONS).contains("geometry v1"));
 
         let masks = phantom.roi_masks(&out.labels);
         assert_eq!(masks.len(), 5);
@@ -2159,17 +2040,27 @@ mod tests {
 
         // SEG: whole masks, physical object / phantom.
         let seg = reread(&seg::build(&header, &ct, &masks, &out.structures).object);
-        let segments = seg.element(Tag(0x0062, 0x0002)).unwrap().items().unwrap();
+        let segments = seg
+            .element(tags::SEGMENT_SEQUENCE)
+            .unwrap()
+            .items()
+            .unwrap();
         assert_eq!(segments.len(), 5);
         for s in segments {
             let code = |tag: Tag| {
                 let item = &s.element(tag).unwrap().items().unwrap()[0];
-                text(item, TAG_CODE_VALUE)
+                text(item, tags::CODE_VALUE)
             };
-            assert_eq!(code(Tag(0x0062, 0x0003)), "260787004");
-            assert_eq!(code(Tag(0x0062, 0x000F)), "706342009");
+            assert_eq!(
+                code(tags::SEGMENTED_PROPERTY_CATEGORY_CODE_SEQUENCE),
+                "260787004"
+            );
+            assert_eq!(
+                code(tags::SEGMENTED_PROPERTY_TYPE_CODE_SEQUENCE),
+                "706342009"
+            );
         }
-        let parsed = super::super::seg_worker::parse_seg_instance(&seg).unwrap();
+        let parsed = crate::dicomhelper::rt::seg::parse_seg_instance(&seg).unwrap();
         let segments = super::super::seg_worker::materialize_segments(
             parsed.segments,
             [0.0; 3],
@@ -2188,12 +2079,17 @@ mod tests {
                 .unwrap()
                 .object,
         );
-        assert_eq!(text(&rts, TAG_QUALITY_CONTROL_SUBJECT), "YES");
-        let source = &rts.element(Tag(0x3006, 0x004C)).unwrap().items().unwrap()[0];
-        for tag in [TAG_SERIES_INSTANCE_UID, TAG_SERIES_DESCRIPTION] {
+        assert_eq!(text(&rts, tags::QUALITY_CONTROL_SUBJECT), "YES");
+        let source = &rts
+            .element(tags::SOURCE_SERIES_INFORMATION_SEQUENCE)
+            .unwrap()
+            .items()
+            .unwrap()[0];
+        for tag in [tags::SERIES_INSTANCE_UID, tags::SERIES_DESCRIPTION] {
             assert_eq!(text(source, tag), text(&slice, tag));
         }
-        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        let structures =
+            crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(&rts);
         assert_eq!(structures.len(), 5);
         for (s, m) in structures.iter().zip(&masks) {
             assert_contours_match(s, m, &out.hu.grid);
@@ -2213,9 +2109,9 @@ mod tests {
             now(),
         );
         let slice = CtSeries::new(&out.hu, &header, &cranial).slice(0);
-        assert!(slice.element(TAG_QUALITY_CONTROL_SUBJECT).is_err());
-        assert_eq!(text(&slice, TAG_BODY_PART_EXAMINED), "HEAD");
-        assert_eq!(text(&slice, TAG_WINDOW_CENTER), "40\\400");
+        assert!(slice.element(tags::QUALITY_CONTROL_SUBJECT).is_err());
+        assert_eq!(text(&slice, tags::BODY_PART_EXAMINED), "HEAD");
+        assert_eq!(text(&slice, tags::WINDOW_CENTER), "40\\400");
     }
 
     /// Plan-61 X5 (§7.5; virtual-ct's `test_rtdose_export`): the *Overlaps*
@@ -2226,7 +2122,7 @@ mod tests {
     /// slice centres; plan, structure set and dose form one RT bundle.
     #[test]
     fn rt_plan_and_dose_round_trip() {
-        use crate::backend::RetrieveRef;
+        use crate::backend::InstanceRef;
         use crate::model::phantom::{ExportGrid, GridPreset};
         use phantom::glam::Vec3;
 
@@ -2270,7 +2166,7 @@ mod tests {
         let dose = reread(&rtdose::build(&header, &internal, pixels, "4 mm").object);
 
         // ROI types: body EXTERNAL, shapes with a dose PTV, the rest ORGAN.
-        let rois = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        let rois = crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(&rts);
         let types: Vec<(&str, &str)> = rois
             .iter()
             .map(|s| (s.name.as_str(), s.interpreted_type.as_str()))
@@ -2287,10 +2183,10 @@ mod tests {
         );
 
         // The plan: no beams, one Dose Reference per PTV with its dose.
-        let parsed = super::super::rtplan_worker::parse_rtplan(&plan).expect("a plan");
+        let parsed = crate::dicomhelper::rt::plan::parse_rtplan(&plan).expect("a plan");
         assert!(parsed.beams.is_empty());
         let overview =
-            super::super::rtplan_worker::parse_dose_reference_overview(&plan).expect("references");
+            crate::dicomhelper::rt::plan::parse_dose_reference_overview(&plan).expect("references");
         assert_eq!(overview.plan_label, rtplan::PLAN_LABEL);
         let refs: Vec<(i32, Option<i32>, Option<f32>)> = overview
             .references
@@ -2326,7 +2222,7 @@ mod tests {
 
         // The dose through the viewer's decoder: the internal grid, and at
         // every voxel centre the last target's dose there.
-        let (decoded, comment) = super::super::dose_worker::decode_dose_object(&dose).unwrap();
+        let (decoded, comment) = crate::dicomhelper::rt::dose::decode_dose_object(&dose).unwrap();
         assert!(comment.ends_with("RTDOSE 4 mm"), "{comment}");
         let v = &decoded.volume;
         assert_eq!(v.data.dim(), (internal.nz(), internal.ny(), internal.nx()));
@@ -2381,7 +2277,8 @@ mod tests {
                 &phantom.bounds(),
             )
             .1;
-        let (dz, z0) = (v.spacing.0 as f64, v.origin[2] as f64);
+        let dz = v.geometry.uniform_step_mm().expect("uniform stack") as f64;
+        let z0 = v.origin[2] as f64;
         for k in 0..ct_grid.nz() {
             let z = ct_grid.voxel_to_world(DVec3::new(0.0, 0.0, k as f64)).z;
             let frame = (z - z0) / dz;
@@ -2392,7 +2289,7 @@ mod tests {
         // One RT bundle: plan → structure set, dose → plan.
         let uids = &header.uids;
         let at_ref = |series: &str, sop: &str, class: &str| {
-            RetrieveRef::new(&uids.study, series, sop, class)
+            InstanceRef::new(&uids.study, series, sop, class)
         };
         let plan_info = super::super::rt_bundle_worker::plan_info(
             &at_ref(&uids.rtplan_series, &uids.rtplan_sop, RT_PLAN_STORAGE),
@@ -2461,7 +2358,7 @@ mod tests {
                 .iter()
                 .map(|f| {
                     let obj = dicom_object::open_file(f).unwrap();
-                    obj.element(TAG_MODALITY)
+                    obj.element(tags::MODALITY)
                         .unwrap()
                         .to_str()
                         .unwrap()
@@ -2510,7 +2407,8 @@ mod tests {
                 .unwrap()
                 .object,
         );
-        let structures = super::super::rtstruct_worker::structures_from_rtstruct_standalone(&rts);
+        let structures =
+            crate::dicomhelper::rt::structure_set::structures_from_rtstruct_standalone(&rts);
         let all_of = |name: &str, kind: ContourGeometricType| {
             let s = structures.iter().find(|s| s.name == name).unwrap();
             let cg = s.contour_geometry().unwrap();
@@ -2741,7 +2639,7 @@ mod tests {
         let written = rx.try_iter().find_map(|e| match e {
             ExportEvent::Done { written, .. } => Some(written),
             ExportEvent::Failed(e) => panic!("{e}"),
-            ExportEvent::Progress { .. } => None,
+            ExportEvent::Progress { .. } | ExportEvent::Notice(_) => None,
         });
 
         let bounds = recipe.build().bounds();
@@ -2755,10 +2653,10 @@ mod tests {
                 let v = obj.element(tag).unwrap().to_str().unwrap();
                 v.split('\\').map(|s| s.trim().parse().unwrap()).collect()
             };
-            assert_eq!(num(TAG_ROWS), [512.0]);
-            assert_eq!(num(TAG_SLICE_THICKNESS), [5.0]);
-            assert_eq!(num(TAG_SPACING_BETWEEN_SLICES), [5.0]);
-            let z = num(TAG_IMAGE_POSITION_PATIENT)[2];
+            assert_eq!(num(tags::ROWS), [512.0]);
+            assert_eq!(num(tags::SLICE_THICKNESS), [5.0]);
+            assert_eq!(num(tags::SPACING_BETWEEN_SLICES), [5.0]);
+            let z = num(tags::IMAGE_POSITION_PATIENT)[2];
             let plane = (z - internal.origin.z) / internal.spacing[2];
             assert!((plane - plane.round()).abs() < 1e-3, "z {z} off the planes");
             zs.push(z);
