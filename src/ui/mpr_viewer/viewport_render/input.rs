@@ -353,6 +353,9 @@ pub(super) struct VoxelProbe {
     pub(super) patient_mm: [f32; 3],
     /// Volume sample at that voxel (Hounsfield units for CT).
     pub(super) value: f32,
+    /// The acquired colour of that voxel, for a colour volume (`value` is then
+    /// its luminance).
+    pub(super) rgb: Option<[u8; 3]>,
     /// Dose from the first visible dose overlay at the voxel centre, if one
     /// covers it.
     pub(super) dose_gy: Option<f32>,
@@ -452,6 +455,7 @@ pub(super) fn probe_at_screen_pos(
     Some(VoxelProbe {
         patient_mm: voxel_mm,
         value,
+        rgb: volume.color_at(zi, yi, xi),
         dose_gy,
         point_mm,
         point_dose_gy,

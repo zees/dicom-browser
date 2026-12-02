@@ -403,22 +403,11 @@ impl DicomBrowserApp {
                     let mut combined: Vec<_> =
                         frames.into_iter().zip(order).zip(sop_uids).collect();
                     combined.sort_by(|((fa, oa), _), ((fb, ob), _)| {
-                        use crate::model::RawFrame;
-                        let ta = match fa {
-                            RawFrame::Gray {
-                                image_position: Some(p),
-                                ..
-                            } => Some(p[0] * normal[0] + p[1] * normal[1] + p[2] * normal[2]),
-                            _ => None,
+                        let along = |f: &RawFrame| {
+                            f.image_position()
+                                .map(|p| p[0] * normal[0] + p[1] * normal[1] + p[2] * normal[2])
                         };
-                        let tb = match fb {
-                            RawFrame::Gray {
-                                image_position: Some(p),
-                                ..
-                            } => Some(p[0] * normal[0] + p[1] * normal[1] + p[2] * normal[2]),
-                            _ => None,
-                        };
-                        match (ta, tb) {
+                        match (along(fa), along(fb)) {
                             (Some(a), Some(b)) => a.partial_cmp(&b).unwrap_or_else(|| oa.cmp(ob)),
                             _ => oa.cmp(ob),
                         }
@@ -427,19 +416,12 @@ impl DicomBrowserApp {
                         combined.iter().map(|(_, s)| s.clone()).collect();
                     let sorted: Vec<_> = combined.into_iter().map(|((f, _), _)| f).collect();
                     let total = sorted.len();
+                    // `build` returns `None` for these; say why instead of
+                    // leaving the tab on its spinner forever.
+                    let rejection = unbuildable_reason(&sorted);
                     // Extract origin IPP from the first spatially-sorted frame so the
                     // primary volume's patient-coordinate math works for the REG overlay.
-                    let origin = sorted.first().and_then(|f| {
-                        if let crate::model::RawFrame::Gray {
-                            image_position: Some(p),
-                            ..
-                        } = f
-                        {
-                            Some(*p)
-                        } else {
-                            None
-                        }
-                    });
+                    let origin = sorted.first().and_then(RawFrame::image_position);
                     // Report progress at most ~50 times to avoid flooding the channel.
                     let step = (total / 50).max(1);
                     let w_prog = w.clone();
@@ -489,6 +471,12 @@ impl DicomBrowserApp {
                         );
                         w.send(TaskResult::MprVolumeReady { tab_id, volume });
                         w.send(TaskResult::MprSliceSopUids { tab_id, sop_uids });
+                    } else {
+                        let error = rejection.unwrap_or_else(|| {
+                            "Could not build an MPR volume from this series".to_owned()
+                        });
+                        log::warn!("[mpr] tab {tab_id}: {error}");
+                        w.send(TaskResult::SeriesViewerError { tab_id, error });
                     }
                 });
                 *loading = true; // stays loading until MprVolumeReady arrives
@@ -496,6 +484,32 @@ impl DicomBrowserApp {
             }
         }
     }
+}
+
+/// Why [`ImageVolume::build`] would reject `frames`, worded for the user, or
+/// `None` if it has no up-front objection. Mirrors `build`'s pre-validation.
+fn unbuildable_reason(frames: &[RawFrame]) -> Option<String> {
+    let Some(first) = frames.first() else {
+        return Some("The series has no decodable image frames".to_owned());
+    };
+    if frames.iter().any(|f| f.is_rgb() != first.is_rgb()) {
+        return Some(
+            "This series mixes colour (RGB) and grayscale images, which cannot form one \
+             volume. Open the instance's attributes to view its frames."
+                .to_owned(),
+        );
+    }
+    let (rows, cols) = first.dims();
+    frames
+        .iter()
+        .position(|f| f.dims() != (rows, cols))
+        .map(|i| {
+            let (r, c) = frames[i].dims();
+            format!(
+                "Frame {i} is {r}×{c} but frame 0 is {rows}×{cols} — an MPR volume needs \
+                 every frame to have the same size"
+            )
+        })
 }
 
 /// Wording for the viewer's banner when a series arrived with holes in it.

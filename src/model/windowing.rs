@@ -31,9 +31,9 @@ pub fn frame_to_color_image(frame: &RawFrame, wc: f64, ww: f64) -> ColorImage {
             wc,
             ww,
         ),
-        RawFrame::Rgb { rgba, rows, cols } => {
-            ColorImage::from_rgba_unmultiplied([*cols as usize, *rows as usize], rgba)
-        }
+        RawFrame::Rgb {
+            rgba, rows, cols, ..
+        } => ColorImage::from_rgba_unmultiplied([*cols as usize, *rows as usize], rgba),
     }
 }
 

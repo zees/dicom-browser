@@ -284,8 +284,9 @@ impl RawInstance {
     }
 
     /// Map an unmapped file and scan whatever is not scanned yet. Runs on a
-    /// worker. On failure the instance comes back unchanged with the reason.
-    pub fn prepare(self) -> Result<Self, (Self, String)> {
+    /// worker. On failure the instance comes back unchanged with the reason
+    /// (boxed: the instance is large).
+    pub fn prepare(self) -> Result<Self, Box<(Self, String)>> {
         let this = match self.bytes {
             RawBytes::Unmapped(path) => match map_file(&path) {
                 Ok(map) => Self {
@@ -295,13 +296,13 @@ impl RawInstance {
                 },
                 Err(e) => {
                     let msg = format!("Could not read {}: {e}", path.display());
-                    return Err((
+                    return Err(Box::new((
                         Self {
                             bytes: RawBytes::Unmapped(path),
                             ..self
                         },
                         msg,
-                    ));
+                    )));
                 }
             },
             RawBytes::Full(_) => return Ok(self.into_kept()),
@@ -468,7 +469,7 @@ mod tests {
         assert!(raw.layout.as_ref().unwrap().error.is_none());
 
         let missing = RawInstance::file(dir.join("gone.dcm"), RawOrigin::File, TS);
-        let (back, msg) = missing.prepare().unwrap_err();
+        let (back, msg) = *missing.prepare().unwrap_err();
         assert!(matches!(back.bytes, RawBytes::Unmapped(_)));
         assert!(msg.contains("gone.dcm"), "{msg}");
         drop(raw);

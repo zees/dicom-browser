@@ -358,6 +358,11 @@ pub(super) const SELECTED_TEXT_COLOR: Color32 = Color32::from_rgb(20, 20, 20);
 /// the selection highlight (this still wins over `color`). Otherwise, when
 /// `color` is `Some`, it is used instead of the theme text colour — used for
 /// per-VR value colouring; other call sites pass `None`.
+///
+/// The label is not text-selectable: a selectable label senses click-and-drag
+/// and would swallow clicks/double-clicks meant for the table cell beneath it
+/// (the table has its own cell selection and copy). It still senses hover, so
+/// tooltips attached to the returned response work.
 pub(super) fn highlighted_label(
     ui: &mut egui::Ui,
     text: &str,
@@ -374,7 +379,7 @@ pub(super) fn highlighted_label(
         } else if let Some(c) = color {
             rt = rt.color(c);
         }
-        return ui.label(rt);
+        return ui.add(egui::Label::new(rt).selectable(false));
     }
 
     let style = ui.style();
@@ -420,7 +425,7 @@ pub(super) fn highlighted_label(
         job.append(&text[cursor..], 0.0, normal_fmt.clone());
     }
 
-    ui.label(job)
+    ui.add(egui::Label::new(job).selectable(false))
 }
 
 /// Returns `true` if any searchable text in `node` contains `query` (lower-cased).

@@ -295,10 +295,10 @@ pub(super) fn show_active_tab_content(
                 use crate::ui::phantom_tab::PhantomRequest;
                 match viewer.show_inline(ui) {
                     Some(PhantomRequest::Preview(recipe)) => {
-                        actions.push(TabAction::PhantomPreview(Box::new(recipe)));
+                        actions.push(TabAction::PhantomPreview(recipe));
                     }
                     Some(PhantomRequest::Export(request)) => {
-                        actions.push(TabAction::PhantomExport(Box::new(request)));
+                        actions.push(TabAction::PhantomExport(request));
                     }
                     None => {}
                 }

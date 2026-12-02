@@ -427,9 +427,8 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
             .to_vec();
 
         let frame = if photometric.contains("RGB") || photometric.contains("YBR") {
-            RawFrame::Rgb {
-                rgba: raw
-                    .chunks(3)
+            RawFrame::rgb(
+                raw.chunks(3)
                     .flat_map(|px| {
                         let (r, g, b) = if px.len() >= 3 {
                             (px[0], px[1], px[2])
@@ -441,7 +440,7 @@ fn decode_reg_instance(obj: DefaultDicomObject) -> Result<RegInstanceResult, Str
                     .collect(),
                 rows,
                 cols,
-            }
+            )
         } else {
             RawFrame::Gray {
                 bytes: raw,

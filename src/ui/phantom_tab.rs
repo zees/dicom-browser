@@ -29,9 +29,9 @@ const DEFAULT_NOISE_HU: f32 = 4.0;
 /// What the form asks the app to do.
 pub enum PhantomRequest {
     /// Render the recipe into a new MPR tab.
-    Preview(PhantomRecipe),
+    Preview(Box<PhantomRecipe>),
     /// Render the recipe and write it as a DICOM CT series.
-    Export(PhantomExportRequest),
+    Export(Box<PhantomExportRequest>),
 }
 
 use super::export_job::DestinationKind;
@@ -221,7 +221,7 @@ impl PhantomTab {
                     .on_hover_text("Render the phantom and open it in a new viewer tab")
                     .clicked()
                 {
-                    request = Some(PhantomRequest::Preview(self.recipe.clone()));
+                    request = Some(PhantomRequest::Preview(Box::new(self.recipe.clone())));
                 }
                 // The outcome of *Tools → Phantom Definition → Load/Save Recipe…*.
                 match &self.status {
@@ -887,7 +887,9 @@ impl PhantomTab {
                 .clicked()
                 && let Some(destination) = self.pick_destination()
             {
-                request = Some(PhantomRequest::Export(self.start_export(destination)));
+                request = Some(PhantomRequest::Export(Box::new(
+                    self.start_export(destination),
+                )));
             }
             if running && ui.button("Cancel").clicked() {
                 self.export_cancel.store(true, Ordering::Relaxed);
