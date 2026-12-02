@@ -68,6 +68,10 @@ pub(super) fn extract_slice_image(
             interpolate,
             ov,
         )
+    } else if let Some(image) = color_slice_image(vol, cursor, plane, interpolate) {
+        // A colour volume shows its acquired colours. W/L does not apply: the
+        // pixels are a rendered picture, not measurements.
+        image
     } else {
         match plane {
             Plane::Axial => {
@@ -90,6 +94,30 @@ pub(super) fn extract_slice_image(
             }
         }
     }
+}
+
+/// The plane's slice of a colour volume, on the same raster as the grayscale
+/// one; `None` for a grayscale volume.
+fn color_slice_image(
+    vol: &ImageVolume,
+    cursor: Cursor3D,
+    plane: Plane,
+    interpolate: bool,
+) -> Option<egui::ColorImage> {
+    let slice = match plane {
+        Plane::Axial => vol.color_axial_slice(cursor.axial_index())?.to_owned(),
+        Plane::Coronal => vol.color_coronal_reformat(cursor.coronal_index(), interpolate)?,
+        Plane::Sagittal => vol.color_sagittal_reformat(cursor.sagittal_index(), interpolate)?,
+    };
+    let (rows, cols) = (slice.shape()[0], slice.shape()[1]);
+    Some(egui::ColorImage {
+        size: [cols, rows],
+        source_size: egui::vec2(cols as f32, rows as f32),
+        pixels: slice
+            .iter()
+            .map(|&[r, g, b]| egui::Color32::from_rgb(r, g, b))
+            .collect(),
+    })
 }
 
 /// Maps an output pixel `(row, col)` of a plane's slice image to patient mm:

@@ -553,7 +553,7 @@ fn decode_pixel_frame_from_obj(
         } else {
             vec![128u8; (rows * cols * 4) as usize]
         };
-        RawFrame::Rgb { rgba, rows, cols }
+        RawFrame::rgb(rgba, rows, cols)
     } else {
         RawFrame::Gray {
             bytes: raw,

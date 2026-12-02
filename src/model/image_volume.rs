@@ -61,6 +61,14 @@ pub struct ImageVolume {
     /// slice axis is non-uniform: shown to the user, since a verification tool
     /// must surface such inconsistencies.
     pub spacing_notice: Option<String>,
+    /// The acquired colour of every voxel, same `[nz, ny, nx]` layout as
+    /// `data`, for a volume built from RGB frames (a fusion screenshot stack,
+    /// say). `data` then holds the luminance, so everything that computes on
+    /// voxel values (DVH, 3D, probes) keeps working; the 2-D slices are drawn
+    /// from this instead. `None` for a grayscale volume and for every derived
+    /// one ([`Self::with_data`], [`Self::uniform_resampled`]) — whose values no
+    /// longer match these colours.
+    pub color: Option<Array3<[u8; 3]>>,
 }
 
 /// What occupies one Z slice of an [`ImageVolume`] built from a slice stack.
@@ -95,10 +103,11 @@ impl ImageVolume {
     // Construction
     // -----------------------------------------------------------------------
 
-    /// Build a volume from a sorted slice of `RawFrame::Gray` frames.
+    /// Build a volume from a sorted slice of frames, all `Gray` or all `Rgb`.
     ///
-    /// Returns `None` if `frames` is empty or contains non-Gray frames
-    /// (RGB series cannot be reconstructed into an MPR volume).
+    /// Returns `None` if `frames` is empty, mixes grayscale and colour frames,
+    /// or the frames differ in size. A colour stack fills [`Self::color`] and
+    /// stores its luminance in `data`.
     ///
     /// `spacing_mm` — `(slice_thickness, row_spacing, col_spacing)` in mm,
     /// defaulting to `(1.0, 1.0, 1.0)` when the caller has no metadata.
@@ -127,18 +136,13 @@ impl ImageVolume {
         let (rows, cols) = frames[0].dims();
         let slice_len = rows as usize * cols as usize;
 
-        // Pre-validate: all frames must be Gray with consistent dimensions.
-        for frame in frames {
-            match frame {
-                RawFrame::Gray {
-                    rows: fr, cols: fc, ..
-                } => {
-                    if *fr != rows || *fc != cols {
-                        return None;
-                    }
-                }
-                RawFrame::Rgb { .. } => return None,
-            }
+        // Pre-validate: one kind of frame, all of the same size.
+        let is_color = frames[0].is_rgb();
+        if frames
+            .iter()
+            .any(|f| f.dims() != (rows, cols) || f.is_rgb() != is_color)
+        {
+            return None;
         }
 
         let header_dz = spacing_mm.map(|s| s.0);
@@ -222,25 +226,31 @@ impl ImageVolume {
             .as_slice_mut()
             .expect("freshly allocated Array3 is contiguous");
 
-        flat.par_chunks_mut(slice_len)
-            .zip(slots.par_iter())
-            .for_each(|(dst_flat, slot)| {
-                let Some(frame) = slot.map(|i| &frames[i]) else {
-                    // Nothing was acquired here — hold the space open.
-                    if gap_value != 0.0 {
-                        dst_flat.fill(gap_value);
-                    }
-                    return;
-                };
-                if let RawFrame::Gray {
+        // A gap's colour is black ([0, 0, 0], the zeroed default).
+        let mut color =
+            is_color.then(|| Array3::<[u8; 3]>::default([nz, rows as usize, cols as usize]));
+
+        // Fill one Z slot: its luminance/HU slice and, for a colour volume,
+        // its colour slice.
+        let fill = |dst_flat: &mut [f32],
+                    color_flat: Option<&mut [[u8; 3]]>,
+                    slot: &Option<usize>| {
+            let Some(frame) = slot.map(|i| &frames[i]) else {
+                // Nothing was acquired here — hold the space open.
+                if gap_value != 0.0 {
+                    dst_flat.fill(gap_value);
+                }
+                return;
+            };
+            match frame {
+                RawFrame::Gray {
                     bytes,
                     bits_allocated,
                     pixel_repr,
                     rescale_slope: slope,
                     rescale_intercept: intercept,
                     ..
-                } = frame
-                {
+                } => {
                     let dst = ndarray::ArrayViewMut2::from_shape(
                         (rows as usize, cols as usize),
                         dst_flat,
@@ -248,11 +258,40 @@ impl ImageVolume {
                     .expect("slice length matches frame dims");
                     decode_into_slice(bytes, *bits_allocated, *pixel_repr, *slope, *intercept, dst);
                 }
-                // Counts decoded frames, not slots, so callers that sized their
-                // progress bar by `frames.len()` still finish at 100%.
-                let done = counter.fetch_add(1, Ordering::Relaxed) + 1;
-                on_progress(done);
-            });
+                RawFrame::Rgb { rgba, .. } => {
+                    if let Some(color_flat) = color_flat {
+                        for ((px, luma), rgb) in rgba
+                            .chunks_exact(4)
+                            .zip(dst_flat.iter_mut())
+                            .zip(color_flat.iter_mut())
+                        {
+                            *rgb = [px[0], px[1], px[2]];
+                            *luma = luminance(*rgb);
+                        }
+                    }
+                }
+            }
+            // Counts decoded frames, not slots, so callers that sized their
+            // progress bar by `frames.len()` still finish at 100%.
+            let done = counter.fetch_add(1, Ordering::Relaxed) + 1;
+            on_progress(done);
+        };
+        match color.as_mut() {
+            None => flat
+                .par_chunks_mut(slice_len)
+                .zip(slots.par_iter())
+                .for_each(|(dst, slot)| fill(dst, None, slot)),
+            Some(color) => flat
+                .par_chunks_mut(slice_len)
+                .zip(
+                    color
+                        .as_slice_mut()
+                        .expect("freshly allocated Array3 is contiguous")
+                        .par_chunks_mut(slice_len),
+                )
+                .zip(slots.par_iter())
+                .for_each(|((dst, color), slot)| fill(dst, Some(color), slot)),
+        }
 
         Some(Self {
             data,
@@ -269,6 +308,7 @@ impl ImageVolume {
             mr: None,
             slot_ipp_offsets_mm,
             spacing_notice,
+            color,
         })
     }
 
@@ -310,11 +350,13 @@ impl ImageVolume {
             mr: None,
             slot_ipp_offsets_mm: None,
             spacing_notice: None,
+            color: None,
         }
     }
 
     /// The same volume with other voxel values (same shape, same geometry and
-    /// acquisition metadata).
+    /// acquisition metadata). Any colour is dropped: it shows the acquired
+    /// pixels, which the new values (a defaced copy, say) no longer are.
     pub fn with_data(&self, data: Array3<f32>) -> Self {
         debug_assert_eq!(data.shape(), self.data.shape());
         Self {
@@ -327,6 +369,7 @@ impl ImageVolume {
             mr: self.mr,
             slot_ipp_offsets_mm: self.slot_ipp_offsets_mm.clone(),
             spacing_notice: self.spacing_notice.clone(),
+            color: None,
         }
     }
 
@@ -461,6 +504,10 @@ impl ImageVolume {
                 .data
                 .multi_slice_mut((s![from_z, .., ..], s![z, .., ..]));
             dst.assign(&src);
+            if let Some(color) = &mut self.color {
+                let (src, mut dst) = color.multi_slice_mut((s![from_z, .., ..], s![z, .., ..]));
+                dst.assign(&src);
+            }
             if let Some(slots) = &mut self.slice_source {
                 slots[z] = SliceOrigin::Copied(source);
             }
@@ -531,28 +578,93 @@ impl ImageVolume {
 
     /// Lay a `[nz, n]` plane out on the display raster.
     fn reformat(&self, plane: ArrayView2<'_, f32>, interpolate: bool) -> Array2<f32> {
-        let geom = &self.geometry;
-        let raster = geom.reformat_raster();
-        if geom.is_uniform() {
-            return plane.to_owned();
-        }
-        let n = plane.shape()[1];
-        let mut out = Array2::<f32>::zeros([raster.rows, n]);
-        for (k, mut row) in out.outer_iter_mut().enumerate() {
-            let b = geom.raster_row_source(&raster, k, interpolate);
-            let lo = plane.row(b.lo);
-            if b.weight == 0.0 {
-                row.assign(&lo);
-            } else {
-                let hi = plane.row(b.hi);
-                ndarray::Zip::from(&mut row)
-                    .and(&lo)
-                    .and(&hi)
-                    .for_each(|o, &a, &c| *o = a + (c - a) * b.weight);
-            }
-        }
-        out
+        reformat_on_raster(&self.geometry, plane, interpolate, |a, c, w| {
+            a + (c - a) * w
+        })
     }
+
+    // -----------------------------------------------------------------------
+    // Colour slices (RGB volumes only)
+    // -----------------------------------------------------------------------
+
+    /// The colour of axial slice `z`, shape `[rows, cols]`; `None` for a
+    /// grayscale volume.
+    pub fn color_axial_slice(&self, z: usize) -> Option<ArrayView2<'_, [u8; 3]>> {
+        let color = self.color.as_ref()?;
+        let z = z.min(self.n_slices().saturating_sub(1));
+        Some(color.slice(s![z, .., ..]))
+    }
+
+    /// Colour counterpart of [`Self::coronal_reformat`].
+    pub fn color_coronal_reformat(&self, y: usize, interpolate: bool) -> Option<Array2<[u8; 3]>> {
+        let color = self.color.as_ref()?;
+        let y = y.min(self.rows().saturating_sub(1));
+        Some(reformat_on_raster(
+            &self.geometry,
+            color.slice(s![.., y, ..]),
+            interpolate,
+            lerp_rgb,
+        ))
+    }
+
+    /// Colour counterpart of [`Self::sagittal_reformat`].
+    pub fn color_sagittal_reformat(&self, x: usize, interpolate: bool) -> Option<Array2<[u8; 3]>> {
+        let color = self.color.as_ref()?;
+        let x = x.min(self.cols().saturating_sub(1));
+        Some(reformat_on_raster(
+            &self.geometry,
+            color.slice(s![.., .., x]),
+            interpolate,
+            lerp_rgb,
+        ))
+    }
+
+    /// The acquired colour at voxel `[z, y, x]`, for a colour volume.
+    pub fn color_at(&self, z: usize, y: usize, x: usize) -> Option<[u8; 3]> {
+        self.color.as_ref()?.get([z, y, x]).copied()
+    }
+}
+
+/// Lay a `[nz, n]` plane out on `geom`'s display raster
+/// ([`VolumeGeometry::reformat_raster`]): a copy on a uniform axis; on a
+/// non-uniform one each raster row is the slot covering it, or a blend of the
+/// two slots around it (`lerp(lo, hi, weight)`) when `interpolate` is set.
+fn reformat_on_raster<T: Copy + Default>(
+    geom: &VolumeGeometry,
+    plane: ArrayView2<'_, T>,
+    interpolate: bool,
+    lerp: impl Fn(T, T, f32) -> T,
+) -> Array2<T> {
+    if geom.is_uniform() {
+        return plane.to_owned();
+    }
+    let raster = geom.reformat_raster();
+    let n = plane.shape()[1];
+    let mut out = Array2::<T>::default([raster.rows, n]);
+    for (k, mut row) in out.outer_iter_mut().enumerate() {
+        let b = geom.raster_row_source(&raster, k, interpolate);
+        let lo = plane.row(b.lo);
+        if b.weight == 0.0 {
+            row.assign(&lo);
+        } else {
+            let hi = plane.row(b.hi);
+            ndarray::Zip::from(&mut row)
+                .and(&lo)
+                .and(&hi)
+                .for_each(|o, &a, &c| *o = lerp(a, c, b.weight));
+        }
+    }
+    out
+}
+
+fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
+}
+
+/// Rec. 601 luma of an 8-bit RGB pixel, 0–255 — what a colour volume stores
+/// as its voxel value.
+fn luminance([r, g, b]: [u8; 3]) -> f32 {
+    0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32
 }
 
 // ---------------------------------------------------------------------------
@@ -937,5 +1049,85 @@ mod tests {
                 .uniform_resampled()
                 .is_none()
         );
+    }
+
+    /// One 1x2 colour slice at `z` mm: pixel 0 is `rgb`, pixel 1 its inverse.
+    fn rgb_frame(z: f32, rgb: [u8; 3]) -> RawFrame {
+        let inv = rgb.map(|c| 255 - c);
+        let mut f = RawFrame::rgb(
+            vec![rgb[0], rgb[1], rgb[2], 255, inv[0], inv[1], inv[2], 255],
+            1,
+            2,
+        );
+        f.set_geometry(Some([0.0, 0.0, z]), Some(AXIAL), Some((1.0, 1.0)));
+        f
+    }
+
+    #[test]
+    fn a_colour_stack_keeps_its_colours_and_stores_luminance() {
+        let frames = [
+            rgb_frame(0.0, [255, 0, 0]),
+            rgb_frame(1.0, [0, 255, 0]),
+            rgb_frame(2.0, [0, 0, 255]),
+        ];
+        let v = ImageVolume::build(&frames, None, None, Some(AXIAL), Some("OT".into()), |_| {})
+            .expect("a colour stack builds");
+        assert_eq!(v.data.shape(), [3, 1, 2]);
+        assert_eq!(v.color_at(0, 0, 0), Some([255, 0, 0]));
+        assert_eq!(v.color_at(1, 0, 1), Some([255, 0, 255]));
+        assert_eq!(v.color_at(2, 0, 0), Some([0, 0, 255]));
+        assert!((v.data[[0, 0, 0]] - 0.299 * 255.0).abs() < 1e-3);
+        assert!((v.data[[1, 0, 0]] - 0.587 * 255.0).abs() < 1e-3);
+        // Reformats carry the colour along the slice axis.
+        let coronal = v.color_coronal_reformat(0, false).expect("colour");
+        assert_eq!(coronal.shape(), [3, 2]);
+        assert_eq!(coronal[[1, 0]], [0, 255, 0]);
+        let sagittal = v.color_sagittal_reformat(1, false).expect("colour");
+        assert_eq!(sagittal[[2, 0]], [255, 255, 0]);
+        // A derived volume has other values, so it drops the colour.
+        assert!(v.with_data(v.data.clone()).color.is_none());
+    }
+
+    #[test]
+    fn a_colour_gap_is_black_and_a_filled_one_copies_the_colour_below() {
+        let frames = [
+            rgb_frame(0.0, [10, 20, 30]),
+            rgb_frame(1.0, [40, 50, 60]),
+            rgb_frame(3.0, [70, 80, 90]),
+        ];
+        let mut v =
+            ImageVolume::build(&frames, None, None, Some(AXIAL), None, |_| {}).expect("build");
+        assert_eq!(v.n_slices(), 4);
+        assert_eq!(v.color_at(2, 0, 0), Some([0, 0, 0]));
+        assert_eq!(v.fill_single_slice_gaps(), 1);
+        assert_eq!(v.color_at(2, 0, 0), Some([40, 50, 60]));
+    }
+
+    #[test]
+    fn colour_and_grayscale_frames_do_not_mix() {
+        // A 1x2 grey frame, the same size as `rgb_frame`'s.
+        let mut gray = frame(1.0, 7);
+        if let RawFrame::Gray { bytes, cols, .. } = &mut gray {
+            *bytes = vec![7, 0, 8, 0];
+            *cols = 2;
+        }
+        let frames = [rgb_frame(0.0, [1, 2, 3]), gray];
+        assert!(ImageVolume::build(&frames, None, None, Some(AXIAL), None, |_| {}).is_none());
+    }
+
+    #[test]
+    fn a_grayscale_volume_has_no_colour_slices() {
+        let v = ImageVolume::build(
+            &[frame(0.0, 1), frame(1.0, 2)],
+            None,
+            None,
+            Some(AXIAL),
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert!(v.color_axial_slice(0).is_none());
+        assert!(v.color_coronal_reformat(0, true).is_none());
+        assert!(v.color_at(0, 0, 0).is_none());
     }
 }

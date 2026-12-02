@@ -30,11 +30,33 @@ pub enum RawFrame {
         /// per-stack property when a series is not geometrically homogeneous.
         pixel_spacing_mm: Option<(f32, f32)>,
     },
-    /// Pre-rendered RGBA — used for colour photometric interpretations.
-    Rgb { rgba: Vec<u8>, rows: u32, cols: u32 },
+    /// Pre-rendered RGBA — used for colour photometric interpretations. The
+    /// geometry fields mean the same as on [`RawFrame::Gray`]: a colour stack
+    /// (a fusion screenshot series, say) can be a volume too.
+    Rgb {
+        rgba: Vec<u8>,
+        rows: u32,
+        cols: u32,
+        image_position: Option<[f32; 3]>,
+        image_orientation: Option<[f32; 6]>,
+        pixel_spacing_mm: Option<(f32, f32)>,
+    },
 }
 
 impl RawFrame {
+    /// A colour frame with no geometry yet — the caller stamps it (see
+    /// [`Self::set_geometry`]).
+    pub fn rgb(rgba: Vec<u8>, rows: u32, cols: u32) -> Self {
+        RawFrame::Rgb {
+            rgba,
+            rows,
+            cols,
+            image_position: None,
+            image_orientation: None,
+            pixel_spacing_mm: None,
+        }
+    }
+
     pub fn dims(&self) -> (u32, u32) {
         match self {
             RawFrame::Gray { rows, cols, .. } => (*rows, *cols),
@@ -42,12 +64,41 @@ impl RawFrame {
         }
     }
 
-    /// ImagePositionPatient, or `None` for a colour frame or one whose
-    /// instance carried no (0020,0032).
+    pub fn is_rgb(&self) -> bool {
+        matches!(self, RawFrame::Rgb { .. })
+    }
+
+    /// Stamp the patient-space geometry, whichever the variant.
+    pub fn set_geometry(
+        &mut self,
+        ipp: Option<[f32; 3]>,
+        iop: Option<[f32; 6]>,
+        spacing: Option<(f32, f32)>,
+    ) {
+        let (RawFrame::Gray {
+            image_position,
+            image_orientation,
+            pixel_spacing_mm,
+            ..
+        }
+        | RawFrame::Rgb {
+            image_position,
+            image_orientation,
+            pixel_spacing_mm,
+            ..
+        }) = self;
+        *image_position = ipp;
+        *image_orientation = iop;
+        *pixel_spacing_mm = spacing;
+    }
+
+    /// ImagePositionPatient, or `None` when the instance carried no
+    /// (0020,0032).
     pub fn image_position(&self) -> Option<[f32; 3]> {
         match self {
-            RawFrame::Gray { image_position, .. } => *image_position,
-            RawFrame::Rgb { .. } => None,
+            RawFrame::Gray { image_position, .. } | RawFrame::Rgb { image_position, .. } => {
+                *image_position
+            }
         }
     }
 
@@ -56,8 +107,10 @@ impl RawFrame {
         match self {
             RawFrame::Gray {
                 image_orientation, ..
+            }
+            | RawFrame::Rgb {
+                image_orientation, ..
             } => *image_orientation,
-            RawFrame::Rgb { .. } => None,
         }
     }
 
@@ -116,8 +169,10 @@ impl RawFrame {
         match self {
             RawFrame::Gray {
                 pixel_spacing_mm, ..
+            }
+            | RawFrame::Rgb {
+                pixel_spacing_mm, ..
             } => *pixel_spacing_mm,
-            RawFrame::Rgb { .. } => None,
         }
     }
 }

@@ -124,35 +124,48 @@ pub(super) fn decode_instance(obj: DefaultDicomObject) -> Result<InstanceResult,
         let c = v.get(1)?.trim().parse::<f32>().ok()?;
         Some((r, c))
     });
+    // A multi-frame object (enhanced CT/MR, multi-frame secondary capture)
+    // keeps its geometry in the functional groups instead — per frame, since
+    // every frame has its own position. The top-level attributes, where an
+    // object has them, win field by field.
+    let fg = crate::dicomhelper::seg_geometry::functional_group_frames(&obj, frames.len());
+    let (top_iop, top_spacing) = (iop, pixel_spacing_mm);
+    let fg_first = fg.first().copied().unwrap_or_default();
+    // The instance-level values (staged for the viewer before the build).
+    let iop = top_iop.or(fg_first.iop);
+    let pixel_spacing_mm = top_spacing.or(fg_first.pixel_spacing);
     let (row_spacing, col_spacing) = pixel_spacing_mm.unwrap_or((1.0, 1.0));
 
-    // Stamp every Gray frame with this instance's patient-space geometry. A
-    // series is not guaranteed to be geometrically homogeneous (see the doc on
+    // Stamp every frame with its patient-space geometry. A series is not
+    // guaranteed to be geometrically homogeneous (see the doc on
     // `RawFrame::Gray::image_orientation`), so each frame has to carry its own.
-    for frame in &mut frames {
-        if let RawFrame::Gray {
-            image_position,
-            image_orientation,
-            pixel_spacing_mm: frame_spacing,
-            ..
-        } = frame
-        {
-            *image_position = ipp;
-            *image_orientation = iop;
-            *frame_spacing = pixel_spacing_mm;
-        }
+    // A top-level IPP is one position for the whole instance; with several
+    // frames it says nothing about where frames 2..n lie, so per-frame
+    // positions come first.
+    for (frame, g) in frames.iter_mut().zip(&fg) {
+        frame.set_geometry(
+            g.ipp.or(ipp),
+            top_iop.or(g.iop),
+            top_spacing.or(g.pixel_spacing),
+        );
     }
 
     // Prefer SpacingBetweenSlices (0018,0088) over SliceThickness (0018,0050).
     // Only the magnitude counts: the stack is sorted along the normal, and
     // some scanners (Philips) write a negative spacing for a descending
     // acquisition — taken as is, it mirrors the volume.
+    let fg_slice_hint =
+        crate::dicomhelper::read::sequence_items(&obj, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE)
+            .first()
+            .and_then(crate::dicomhelper::seg_geometry::pixel_measures)
+            .and_then(|(_, _, dz)| dz);
     let slice_thickness = obj
         .element_opt(tags::SLICE_THICKNESS)
         .ok()
         .flatten()
         .and_then(|e| e.to_float64().ok())
         .map(|v| v as f32)
+        .or(fg_slice_hint)
         .unwrap_or(1.0);
     let dz = obj
         .element_opt(tags::SPACING_BETWEEN_SLICES)

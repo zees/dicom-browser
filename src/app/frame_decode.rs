@@ -94,7 +94,7 @@ pub(super) fn raw_frame_from_decoded(
         } else {
             vec![128u8; (rows * cols * 4) as usize]
         };
-        Ok(RawFrame::Rgb { rgba, rows, cols })
+        Ok(RawFrame::rgb(rgba, rows, cols))
     } else {
         Ok(RawFrame::Gray {
             bytes: raw,

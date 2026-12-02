@@ -152,11 +152,7 @@ mod tests {
     }
 
     fn frame(id: u64) -> InboxFrame {
-        let frame = RawFrame::Rgb {
-            rgba: Vec::new(),
-            rows: 0,
-            cols: 0,
-        };
+        let frame = RawFrame::rgb(Vec::new(), 0, 0);
         (TabId::for_test(id), 0, 0, frame, String::new())
     }
 

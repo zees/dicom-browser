@@ -308,10 +308,11 @@ pub(super) fn draw_value_tooltip(
             "{:.2}/{:.2}/{:.2}",
             probe.point_mm[0], probe.point_mm[1], probe.point_mm[2]
         ),
-        if native_only {
-            format!("{value_label} (native): {:.0}", probe.value)
-        } else {
-            format!("{value_label}: {:.0}", probe.value)
+        match (probe.rgb, native_only) {
+            (Some([r, g, b]), false) => format!("RGB: {r} {g} {b}"),
+            (Some([r, g, b]), true) => format!("RGB (native): {r} {g} {b}"),
+            (None, true) => format!("{value_label} (native): {:.0}", probe.value),
+            (None, false) => format!("{value_label}: {:.0}", probe.value),
         },
     ];
     if let Some(dose) = probe.point_dose_gy {
