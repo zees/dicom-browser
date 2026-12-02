@@ -10,6 +10,7 @@ pub mod dicomhelper;
 mod instance_cache;
 mod instance_ref_from;
 mod logging;
+mod markdown_pdf;
 pub mod model;
 mod os_identity;
 mod preview_cache;

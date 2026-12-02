@@ -1011,7 +1011,7 @@ impl RunReport {
             .as_ref()
             .map(|a| a.operator.as_str())
             .unwrap_or("");
-        super::report_pdf::markdown_to_pdf(
+        crate::markdown_pdf::markdown_to_pdf(
             &self.markdown(with_destination),
             &format!("De-identification run report — {}", self.started),
             author,

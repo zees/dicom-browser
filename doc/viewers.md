@@ -11,6 +11,9 @@ Opens automatically when you open a **Structured Report (SR)** instance — by d
 **What it shows:**
 
 - The report **title** (from the root concept name).
+- A header with the patient (name, ID, birth date, sex), the study (date,
+  description, accession number), the content date and, for a verified
+  report, who verified it and when — each only when the SR carries it.
 - Status flags — **Completion** and **Verification**.
 - A hierarchical, collapsible view of the report content:
   - CONTAINER nodes become sections you can expand/collapse.
@@ -19,7 +22,7 @@ Opens automatically when you open a **Structured Report (SR)** instance — by d
   - IMAGE / COMPOSITE / WAVEFORM nodes show their referenced SOP UIDs.
   - Concept modifiers are shown indented.
 
-**Export — Save as Markdown:** the **Save as Markdown** button writes the report to a `.md` file (default name `sr_report.md`), preserving the heading hierarchy, status flags, and nested content as Markdown headings, lists, and block quotes.
+**Export — Save as…:** the **Save as…** button writes the report as a **PDF** or a **Markdown** file; pick the type in the save dialog (the file name's extension decides). The default name is the report title. Both carry the same content — the header, the status flags, the heading hierarchy and the nested content (long texts as quotes with their line breaks). The PDF is A4 with the report title and the patient in every page's footer. It is set in an embedded Helvetica-compatible font covering Western European text; other characters (Greek, Cyrillic, CJK, …) print as `?` — use Markdown for those reports. A message next to the button says where the file went, or why it could not be written.
 
 > To inspect the underlying DICOM attributes of an SR instead of the rendered report, use **View DICOM attributes** from the instance context menu.
 
