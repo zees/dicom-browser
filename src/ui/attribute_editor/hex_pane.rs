@@ -26,7 +26,7 @@ use crate::dicomhelper::raw_bytes::{RawInstance, RawOrigin};
 use crate::dicomhelper::raw_layout::{Part, RawLayout};
 use crate::ui::hex_grid::{self, HexGrid, HexGridState, Selection};
 
-type Prepared = Result<RawInstance, (RawInstance, String)>;
+type Prepared = Result<RawInstance, Box<(RawInstance, String)>>;
 
 const WARN: Color32 = Color32::from_rgb(220, 150, 60);
 const ERROR: Color32 = Color32::from_rgb(200, 60, 60);
@@ -160,7 +160,7 @@ impl HexPaneState {
         };
         self.source = match rx.try_recv() {
             Ok(Ok(raw)) => Source::Ready(Arc::new(raw)),
-            Ok(Err((_, msg))) => Source::Failed(msg),
+            Ok(Err(failed)) => Source::Failed(failed.1),
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
                 Source::Failed("Reading the bytes failed unexpectedly.".to_owned())
