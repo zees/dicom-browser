@@ -102,13 +102,24 @@ impl NewDestEditor {
 
 /// Which of the two jobs this dialog is doing. `Send` is the configurable
 /// Trans-Move: pick a transport and a target, then press Send. `Download`
-/// (plan-42) is started by the tree before the dialog opens — the target is
-/// already chosen and the transport is fixed — so it shows the target read-only
-/// and nothing to press but Cancel.
+/// (plan-42) is started before the dialog opens — the target is already
+/// chosen and the transport is fixed — so it shows the target read-only and
+/// nothing to press but Cancel. A drag-and-drop copy between the panes of the
+/// split Tree View (plan-81) is the same kind of job, onto a connection
+/// instead of a folder.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DialogMode {
     Send,
     Download,
+}
+
+/// The fixed target of a [`DialogMode::Download`] job, shown read-only.
+#[derive(Clone)]
+enum StartedTarget {
+    /// "Download…" into a folder picked beforehand.
+    Folder(std::path::PathBuf),
+    /// A drop onto the other pane: that pane's connection, by name.
+    Connection(String),
 }
 
 pub struct TransMoveDialog {
@@ -117,8 +128,8 @@ pub struct TransMoveDialog {
     /// Whether this is a configurable Send or a running Download.
     mode: DialogMode,
 
-    /// Download destination, shown read-only in `DialogMode::Download`.
-    download_dir: Option<std::path::PathBuf>,
+    /// Destination, shown read-only in `DialogMode::Download`.
+    started_target: Option<StartedTarget>,
 
     /// What to transfer (set when the dialog is opened).
     spec: Option<TransMoveSpec>,
@@ -163,7 +174,7 @@ impl Default for TransMoveDialog {
         Self {
             open: false,
             mode: DialogMode::Send,
-            download_dir: None,
+            started_target: None,
             spec: None,
             source: None,
             target_editing: String::new(),
@@ -184,15 +195,29 @@ impl Default for TransMoveDialog {
 }
 
 impl TransMoveDialog {
+    /// A transfer is in flight. The dialog holds one transfer at a time, so
+    /// nothing may open it for another until this one is done (plan-81 §7).
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
     /// Open (or re-open) the dialog for a new scope. Resets all progress state.
+    ///
+    /// Refused — `false`, and the running transfer brought to the front —
+    /// while a transfer runs: resetting would orphan it.
+    #[must_use]
     pub fn open_for(
         &mut self,
         spec: TransMoveSpec,
         source: TransMoveSource,
         history_first: Option<&str>,
-    ) {
+    ) -> bool {
+        if self.running {
+            self.open = true;
+            return false;
+        }
         self.mode = DialogMode::Send;
-        self.download_dir = None;
+        self.started_target = None;
         self.spec = Some(spec);
         self.source = Some(source);
         self.log.clear();
@@ -210,19 +235,48 @@ impl TransMoveDialog {
             self.target_editing = addr.to_owned();
         }
         self.open = true;
+        true
     }
 
     /// Open the dialog as a download progress view. Unlike [`open_for`] the
     /// transfer is started by the caller straight afterwards (via
     /// `mark_running`), so this never produces a `TransMoveRequest`.
+    /// Refused like [`open_for`] while a transfer runs.
+    #[must_use]
     pub fn open_for_download(
         &mut self,
         spec: TransMoveSpec,
         source: TransMoveSource,
         dir: std::path::PathBuf,
-    ) {
+    ) -> bool {
+        self.open_started(spec, source, StartedTarget::Folder(dir))
+    }
+
+    /// Open the dialog as the progress view of a drag-and-drop copy onto the
+    /// connection named `target` (plan-81 §7); otherwise like
+    /// [`open_for_download`](Self::open_for_download).
+    #[must_use]
+    pub fn open_for_copy(
+        &mut self,
+        spec: TransMoveSpec,
+        source: TransMoveSource,
+        target: String,
+    ) -> bool {
+        self.open_started(spec, source, StartedTarget::Connection(target))
+    }
+
+    fn open_started(
+        &mut self,
+        spec: TransMoveSpec,
+        source: TransMoveSource,
+        target: StartedTarget,
+    ) -> bool {
+        if self.running {
+            self.open = true;
+            return false;
+        }
         self.mode = DialogMode::Download;
-        self.download_dir = Some(dir);
+        self.started_target = Some(target);
         self.spec = Some(spec);
         self.source = Some(source);
         self.log.clear();
@@ -236,6 +290,7 @@ impl TransMoveDialog {
         self.total_errors = 0;
         self.rx = None;
         self.open = true;
+        true
     }
 
     /// Draw the dialog window. Returns `Some(request)` when the user presses Send.
@@ -268,7 +323,11 @@ impl TransMoveDialog {
         // The title is also an egui Window's id by default, so it must be
         // pinned explicitly now that the title varies — otherwise size and
         // position reset between the two modes.
-        let title = if is_download { "Download" } else { "Send" };
+        let title = match &self.started_target {
+            _ if !is_download => "Send",
+            Some(StartedTarget::Connection(_)) => "Copy",
+            _ => "Download",
+        };
         let mut still_open = self.open;
         egui::Window::new(title)
             .id(egui::Id::unique("trans_move_window"))
@@ -335,17 +394,25 @@ impl TransMoveDialog {
 
                 // ── Target picker ─────────────────────────────────────────
                 if is_download {
-                    // Already chosen in the folder picker — shown, not edited.
+                    // Already chosen (folder picker, or the pane dropped on) —
+                    // shown, not edited.
                     ui.horizontal(|ui| {
                         ui.label("Target:");
-                        let dir = self.download_dir.clone().unwrap_or_default();
-                        ui.label(
-                            RichText::new(dir.to_string_lossy().into_owned())
-                                .monospace()
-                                .small(),
-                        );
-                        if ui.small_button("Open folder").clicked() {
-                            let _ = crate::reveal::open_folder(&dir);
+                        match self.started_target.clone() {
+                            Some(StartedTarget::Folder(dir)) => {
+                                ui.label(
+                                    RichText::new(dir.to_string_lossy().into_owned())
+                                        .monospace()
+                                        .small(),
+                                );
+                                if ui.small_button("Open folder").clicked() {
+                                    let _ = crate::reveal::open_folder(&dir);
+                                }
+                            }
+                            Some(StartedTarget::Connection(name)) => {
+                                ui.label(RichText::new(name).strong());
+                            }
+                            None => {}
                         }
                     });
                 } else if self.push_enabled {
@@ -542,13 +609,20 @@ impl TransMoveDialog {
                     }
 
                     if self.running {
-                        if ui.button("Cancel").clicked() {
+                        if ui.button("Cancel transfer").clicked() {
                             self.cancel.store(true, Ordering::Relaxed);
                             self.log.push((false, "Cancelling…".to_owned()));
                         }
                         ui.add(egui::Spinner::new().size(16.0));
                     }
                 });
+                if self.running {
+                    ui.label(
+                        RichText::new("Closing this window cancels the transfer.")
+                            .small()
+                            .weak(),
+                    );
+                }
 
                 ui.add_space(6.0);
 

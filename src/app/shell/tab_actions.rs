@@ -462,13 +462,15 @@ impl DicomBrowserApp {
                         .first()
                         .map(|c| c.address().to_owned());
                     self.status = format!("Opening Trans-Move for {}", selection.label);
-                    self.trans_move_dialog.open_for(
+                    if !self.trans_move_dialog.open_for(
                         spec,
                         crate::backend::trans_move::TransMoveSource::Backend(
                             std::sync::Arc::clone(backend),
                         ),
                         first_addr.as_deref(),
-                    );
+                    ) {
+                        self.status = super::super::trans_move::TRANSFER_BUSY.to_owned();
+                    }
                     ctx.request_repaint();
                 } else {
                     self.status = format!(
@@ -493,8 +495,12 @@ impl DicomBrowserApp {
                             .first()
                             .map(|c| c.address().to_owned());
                         self.status = format!("Opening Send dialog for {}", label);
-                        self.trans_move_dialog
-                            .open_for(spec, source, first_addr.as_deref());
+                        if !self
+                            .trans_move_dialog
+                            .open_for(spec, source, first_addr.as_deref())
+                        {
+                            self.status = super::super::trans_move::TRANSFER_BUSY.to_owned();
+                        }
                         debug!("[TAB] Send requested for local file: {}", path.display(),);
                     }
                     Err(error) => {

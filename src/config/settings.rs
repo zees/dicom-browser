@@ -190,6 +190,11 @@ pub struct AppSettings {
     /// exposed in the settings UI; purely the picker's starting point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_dir: Option<std::path::PathBuf>,
+    /// Ask before a drag-and-drop copy into a *folder* connection (plan-81
+    /// §5.3). Turned off by the confirmation's "Don't ask again for folder
+    /// targets"; a remote target always asks.
+    #[serde(default = "default_confirm_folder_drops")]
+    pub confirm_folder_drops: bool,
     /// Last-used DICOM Trace live-capture settings (plan-65 §6.4). Not in
     /// the settings UI; the capture toolbar remembers them.
     #[serde(default)]
@@ -352,6 +357,10 @@ fn default_review_attribute_saves() -> bool {
     true
 }
 
+fn default_confirm_folder_drops() -> bool {
+    true
+}
+
 fn default_archive_tree_cache_mb() -> u64 {
     crate::archive_tree_cache::DEFAULT_MAX_BYTES / (1024 * 1024)
 }
@@ -408,6 +417,7 @@ impl Default for AppSettings {
             instance_cache_dir: None,
             download_store_layout: StoreLayout::default(),
             download_dir: None,
+            confirm_folder_drops: default_confirm_folder_drops(),
             trace_live: TraceLiveSettings::default(),
         }
     }
@@ -437,6 +447,18 @@ impl AppSettings {
         s.download_dir = Some(dir.to_path_buf());
         if let Err(e) = s.save() {
             log::warn!("could not remember download folder: {e}");
+        }
+    }
+
+    /// Stop asking before drag-and-drop copies into folder connections.
+    pub fn stop_confirming_folder_drops() {
+        let mut s = Self::load_or_default();
+        if !s.confirm_folder_drops {
+            return;
+        }
+        s.confirm_folder_drops = false;
+        if let Err(e) = s.save() {
+            log::warn!("could not save the drop confirmation setting: {e}");
         }
     }
 

@@ -134,6 +134,14 @@ pub(super) enum TaskResult {
         /// Entries were lost, so no per-scope claim can be trusted.
         truncated: bool,
     },
+    /// A drag-and-drop copy between the split Tree View's panes finished
+    /// (plan-81 §6): refresh the target tab by the studies it touched.
+    DropCopied {
+        target_browser_id: u64,
+        scopes: Vec<crate::backend::watch::ChangedScope>,
+        done: usize,
+        errors: usize,
+    },
     /// This archive's stored patient/study snapshot, read off disk at connect
     /// (plan-46 §4.3).
     ///

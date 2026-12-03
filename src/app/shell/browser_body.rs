@@ -210,6 +210,12 @@ impl DicomBrowserApp {
             }
         };
         let split = panes.len() == 2;
+        // A drop waiting for confirmation, first: its Enter / Esc must not
+        // reach the tree's shortcuts below.
+        self.show_pending_drop(ui.ctx());
+        let dragging = egui::DragAndDrop::has_payload_of_type::<
+            super::super::tree_drop::TreeDragPayload,
+        >(ui.ctx());
 
         // 1) The trees, painted first (underneath).
         let mut tree_actions: Vec<(u64, Vec<tree_view::TreeAction>)> = Vec::new();
@@ -239,9 +245,17 @@ impl DicomBrowserApp {
             );
         }
 
+        // Drop zones (plan-81 §5.2): only a split has a pane to drop on.
+        if split {
+            let zones: Vec<(usize, egui::Rect)> =
+                panes.iter().map(|&(bi, rect, _)| (bi, rect)).collect();
+            self.show_tree_drop_zones(ui, &zones);
+        }
+
         // 2) The Structure View drawer, on top of the focused pane. Its
-        // baseline reaches the panel edge only when the pane does.
-        if self.show_structure_view {
+        // baseline reaches the panel edge only when the pane does. Hidden
+        // during a drag: being an Area, it would swallow the drop.
+        if self.show_structure_view && !dragging {
             let clip_right = if focused_rect.right() >= area_rect.right() - 0.5 {
                 outer_clip.right()
             } else {
@@ -395,7 +409,10 @@ impl DicomBrowserApp {
             // The tree's scrollbar belongs at the visible right edge of the
             // tree: the drawer's left edge while the Structure View is open
             // over this pane, the pane's edge otherwise.
-            let tree_right = if self.show_structure_view && bi == self.active_browser {
+            let dragging = egui::DragAndDrop::has_payload_of_type::<
+                super::super::tree_drop::TreeDragPayload,
+            >(ui.ctx());
+            let tree_right = if self.show_structure_view && !dragging && bi == self.active_browser {
                 area_rect.right() - structure_view_overlay_width(ui.ctx(), area_rect)
             } else {
                 area_rect.right()
@@ -885,6 +902,9 @@ impl DicomBrowserApp {
 
         let open_attribute_files = self.open_attribute_files();
         let has_fhir_backend = self.fhir_config_of(bi).is_some();
+        // Rows are drag sources only while there is another pane to drop on
+        // (plan-81 §4): a single pane keeps drag-to-scroll on its rows.
+        let draggable = self.tree_split.is_some();
         let tab = &mut self.browser_tabs[bi];
         let has_ref_backend = tab.reference_backend.is_some();
         let has_delete_backend = tab.delete_backend.is_some();
@@ -912,6 +932,7 @@ impl DicomBrowserApp {
                 has_ref_backend,
                 has_delete_backend,
                 has_fhir_backend,
+                draggable,
             )
         })
         .inner

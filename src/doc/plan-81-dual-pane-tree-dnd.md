@@ -35,7 +35,25 @@ are folded in (B = was blocking, S = should-change).
 `config/mod.rs`. Deviation from §3.3: overview card actions still bring the
 origin tab to the front (as before), but via the non-persisting
 `focus_browser_tab` rather than a temporary `with_browser` swap — a swap would
-have changed what single-pane users see. Phases 2–3 open.
+have changed what single-pane users see.
+
+Phase 2 (drag-and-drop copy) implemented — `app/tree_drop.rs` (payload,
+refusal table, confirmation, relay, §6 refresh), `trans_move_spec_of` in
+`app/trans_move.rs`, `drag_source` in `ui/tree_view.rs`, dialog guards in
+`ui/trans_move_dialog.rs`. Deviations:
+
+- Rows are drag sources **only while split** (no pane to drop on otherwise),
+  so a single pane keeps drag-to-scroll on its rows.
+- No `partial` flag on the payload: the address bar's filter narrows which
+  *patients* are listed, never a listed patient's studies, so a patient drag
+  copies every study the archive returned for that patient.
+- The `known` rule (§5.1) lives in `trans_move_spec_of`, so *Send…* and
+  *Download…* get it too — they had the same partial-snapshot bug.
+- The refusal reason is shown on the floating drag label (the pane outline is
+  red); nested folders refuse in both directions.
+- *Don't ask again for folder targets* can be undone in Settings → Downloads.
+
+Phase 3 open.
 
 ## 1. What exists
 

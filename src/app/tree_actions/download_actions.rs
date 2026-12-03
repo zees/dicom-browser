@@ -33,6 +33,14 @@ impl DicomBrowserApp {
             return;
         };
 
+        // Before the picker: a folder picked for a download that cannot start
+        // is a question asked for nothing.
+        if self.trans_move_dialog.is_running() {
+            self.trans_move_dialog.open = true;
+            self.status = super::super::trans_move::TRANSFER_BUSY.to_owned();
+            return;
+        }
+
         // The native picker blocks the frame while it is open, as everywhere
         // else in the app (Create Zip, Anonymize, Extract Data).
         let mut dialog = rfd::FileDialog::new().set_title("Download to folder");

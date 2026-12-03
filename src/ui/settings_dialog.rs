@@ -128,6 +128,8 @@ pub struct SettingsDialog {
     timeline_density: Density,
     /// Folder layout used by the tree's "Download…" action (plan-42).
     download_store_layout: StoreLayout,
+    /// Ask before a drag-and-drop copy into a folder connection (plan-81).
+    confirm_folder_drops: bool,
     cfind_charset: CFindCharacterSet,
     /// Last valid parsed value; `query_checkin_text` is the editable buffer.
     query_checkin_secs: u64,
@@ -221,6 +223,7 @@ impl Default for SettingsDialog {
             series_overview_view: OverviewViewMode::default(),
             timeline_density: Density::default(),
             download_store_layout: StoreLayout::default(),
+            confirm_folder_drops: true,
             cfind_charset: CFindCharacterSet::default(),
             query_checkin_secs: 10,
             query_checkin_text: "10".to_owned(),
@@ -259,6 +262,7 @@ impl SettingsDialog {
         self.series_overview_view = s.series_overview_view;
         self.timeline_density = s.timeline_density;
         self.download_store_layout = s.download_store_layout;
+        self.confirm_folder_drops = s.confirm_folder_drops;
         self.log_level = s.log_level;
         self.image_interpolation = s.image_interpolation;
         self.dose_interpolation = s.dose_interpolation;
@@ -566,6 +570,21 @@ impl SettingsDialog {
                          also a saved connection.",
                     );
                 if self.download_store_layout != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
+
+                ui.label("Drag and drop:");
+                if ui
+                    .checkbox(
+                        &mut self.confirm_folder_drops,
+                        "Ask before copying into a folder connection",
+                    )
+                    .on_hover_text(
+                        "Dropping data onto the other pane of the split Tree View asks                          first. Copies onto a remote archive always ask.",
+                    )
+                    .changed()
+                {
                     self.dirty = true;
                 }
                 ui.end_row();
@@ -1645,6 +1664,10 @@ The next connect to each archive queries it in full.",
 
     pub fn applied_download_store_layout(&self) -> StoreLayout {
         self.download_store_layout
+    }
+
+    pub fn applied_confirm_folder_drops(&self) -> bool {
+        self.confirm_folder_drops
     }
 
     pub fn applied_tab_bar_position(&self) -> TabBarPosition {

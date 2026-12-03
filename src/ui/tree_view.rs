@@ -635,6 +635,14 @@ pub enum TreeAction {
         study_uid: Option<String>,
         series_uid: Option<String>,
     },
+    /// A row started to be dragged (plan-81 §4): the caller builds the drag
+    /// payload from this position in the same frame, while it is still valid.
+    DragStarted {
+        pi: usize,
+        si: Option<usize>,
+        ri: Option<usize>,
+        ii: Option<usize>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -907,6 +915,25 @@ fn row_menu_button(
 ///
 /// Also used by the Series Overview cards, which offer the same two routes onto
 /// the same `series_menu` body.
+/// Make a row's label a drag source when `draggable` (the split Tree View,
+/// plan-81 §4). A press that does not move past egui's drag threshold stays a
+/// click, so selecting, double-clicking and the context menu work as before.
+fn drag_source(
+    resp: egui::Response,
+    draggable: bool,
+    actions: &mut Vec<TreeAction>,
+    (pi, si, ri, ii): (usize, Option<usize>, Option<usize>, Option<usize>),
+) -> egui::Response {
+    if !draggable {
+        return resp;
+    }
+    let resp = resp.interact(Sense::drag());
+    if resp.drag_started() {
+        actions.push(TreeAction::DragStarted { pi, si, ri, ii });
+    }
+    resp
+}
+
 pub(crate) fn wire_row_menu(
     label_resp: &egui::Response,
     menu_resp: &egui::Response,
@@ -1641,6 +1668,7 @@ pub fn show_tree(
     has_ref_backend: bool,
     has_delete_backend: bool,
     has_fhir_backend: bool,
+    draggable: bool,
 ) -> Vec<TreeAction> {
     let reload = ReloadState {
         loading_patients,
@@ -1736,6 +1764,7 @@ pub fn show_tree(
                             .on_hover_text("Reloading this patient…");
                     }
                     let resp = ui.selectable_label(patient_selected, &patient_label);
+                    let resp = drag_source(resp, draggable, &mut actions, (pi, None, None, None));
                     if patient_selected && state.scroll_to_selection != PendingScroll::None {
                         resp.scroll_to_me(state.scroll_to_selection.align());
                         state.scroll_to_selection = PendingScroll::None;
@@ -1814,6 +1843,12 @@ pub fn show_tree(
                                     .on_hover_text(CHANGED_HINT);
                             }
                             let resp = ui.selectable_label(study_selected, &study_label);
+                            let resp = drag_source(
+                                resp,
+                                draggable,
+                                &mut actions,
+                                (pi, Some(si), None, None),
+                            );
                             if study_selected && state.scroll_to_selection != PendingScroll::None {
                                 resp.scroll_to_me(state.scroll_to_selection.align());
                                 state.scroll_to_selection = PendingScroll::None;
@@ -1980,6 +2015,12 @@ pub fn show_tree(
                                             .on_hover_text(CHANGED_HINT);
                                     }
                                     let resp = ui.selectable_label(ser_selected, &series_label);
+                                    let resp = drag_source(
+                                        resp,
+                                        draggable,
+                                        &mut actions,
+                                        (pi, Some(si), Some(ri), None),
+                                    );
                                     if ser_selected
                                         && state.scroll_to_selection != PendingScroll::None
                                     {
@@ -2143,6 +2184,12 @@ pub fn show_tree(
                                                 let resp = ui.selectable_label(
                                                     inst_highlighted,
                                                     &inst_label,
+                                                );
+                                                let resp = drag_source(
+                                                    resp,
+                                                    draggable,
+                                                    &mut actions,
+                                                    (pi, Some(si), Some(ri), Some(ii)),
                                                 );
                                                 let menu_resp = row_menu_button(
                                                     ui,

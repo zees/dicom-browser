@@ -161,7 +161,7 @@ impl DicomBrowserApp {
     /// patient* has data the tree does not show; the tab badge says something is
     /// new that cannot be pointed at from here — an unloaded patient, or a feed
     /// that lost entries and can no longer make a per-patient claim.
-    pub(super) fn on_changes_polled(
+    pub(in crate::app) fn on_changes_polled(
         &mut self,
         browser_ids: &[u64],
         scopes: &[crate::backend::watch::ChangedScope],

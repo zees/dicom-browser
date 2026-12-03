@@ -58,6 +58,7 @@ mod trace_worker;
 mod trans_move;
 mod trans_move_worker;
 mod tree_actions;
+mod tree_drop;
 mod tree_split;
 pub(crate) mod tree_update;
 mod types;
@@ -102,6 +103,12 @@ pub struct DicomBrowserApp {
     // Orientation and divider position of the split; kept while it is closed
     // so reopening it restores them.
     tree_split_layout: crate::config::TreeSplitLayout,
+    // A drag-and-drop copy waiting for its confirmation (plan-81 §5.3).
+    pending_drop: Option<tree_drop::PendingDrop>,
+    // The drop verdict for the (source, target) tab pair under the pointer,
+    // with whether a transfer was running: computed once per hover, since it
+    // canonicalises folder paths.
+    drop_hover: Option<(u64, u64, bool, tree_drop::DropVerdict)>,
 
     // Panel visibility (toggled via View menu)
     show_browser: bool,
@@ -400,6 +407,8 @@ impl DicomBrowserApp {
             next_browser_id,
             tree_split,
             tree_split_layout,
+            pending_drop: None,
+            drop_hover: None,
             show_browser,
             show_structure_view,
             show_viewer: preload_file.is_some(),
