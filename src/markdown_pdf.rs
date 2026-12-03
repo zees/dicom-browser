@@ -1,18 +1,24 @@
-//! The run report as a PDF — what the Strict preset leaves behind as evidence.
+//! Markdown rendered as an A4 PDF, for the documents the app writes itself:
+//! the de-identification run report (what the Strict preset leaves behind as
+//! evidence) and the SR viewer's export.
 //!
-//! The PDF is rendered from the report's own Markdown ([`RunReport::to_markdown`])
-//! so the two can never say different things. Only the subset that report
-//! writes is understood: `#` / `##` / `###` headings, `- ` bullets, nested lists
-//! (two spaces per level, set a little smaller), paragraphs, pipe tables (with
-//! `<br>` inside cells), `---` rules, and `**bold**` / `` `code` `` markers,
-//! which are dropped.
+//! Each PDF is rendered from the document's own Markdown
+//! ([`RunReport::to_markdown`], [`SrDocument::to_markdown`]) so the two can
+//! never say different things. Only the subset those writers produce is
+//! understood: `#` … `######` headings (4–6 set like `###`), `- ` bullets,
+//! nested lists (two spaces per level, set a little smaller), `>` quotes (on
+//! their own or inside a list item, line breaks kept), paragraphs, pipe tables
+//! (with `<br>` inside cells), `---` rules, and `**bold**` / `` `code` ``
+//! markers, which are dropped. A backslash before one of ``* ` _ < > # |``
+//! makes it literal.
 //!
 //! Text is set in WinAnsi encoding in a Helvetica-compatible font that is
 //! embedded in the file (see [`embed_font`]), so it looks the same in every
 //! viewer. Characters outside that encoding are replaced (an arrow by `->`,
 //! anything else by `?`).
 //!
-//! [`RunReport::to_markdown`]: super::RunReport::to_markdown
+//! [`RunReport::to_markdown`]: crate::dicomhelper::deident::report::RunReport::to_markdown
+//! [`SrDocument::to_markdown`]: crate::ui::sr_viewer::SrDocument::to_markdown
 
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
 
@@ -26,6 +32,7 @@ const BODY: f32 = 9.5;
 const TABLE: f32 = 8.0;
 const TREE: f32 = 8.5;
 const TREE_INDENT: f32 = 12.0;
+const QUOTE_INDENT: f32 = 10.0;
 const H1: f32 = 16.0;
 const H2: f32 = 12.5;
 const H3: f32 = 10.5;
@@ -54,22 +61,39 @@ enum Block {
     Heading(u8, String),
     Paragraph(String),
     Bullet(String),
-    /// A list with nested items: `(depth, text)`, depth 0 at the top.
-    Tree(Vec<(u8, String)>),
+    /// A list with nested items or quotes, depth 0 at the top.
+    Tree(Vec<TreeLine>),
+    /// A `>` quote outside any list: its lines, breaks kept.
+    Quote(Vec<String>),
     Table(Vec<Vec<String>>),
     Rule,
 }
+
+#[derive(Debug, PartialEq)]
+enum TreeLine {
+    /// A `- ` item at `depth`.
+    Item(u8, String),
+    /// A quote inside the item at `depth`: its lines, breaks kept.
+    Quote(u8, Vec<String>),
+}
+
+/// Characters a backslash makes literal: what a writer escapes in values.
+pub(crate) const ESCAPABLE: &str = "*`_<>#|";
 
 fn parse(markdown: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut paragraph: Vec<&str> = Vec::new();
     let mut table: Vec<Vec<String>> = Vec::new();
-    let mut list: Vec<(u8, String)> = Vec::new();
+    let mut list: Vec<TreeLine> = Vec::new();
+    let mut quote: Vec<String> = Vec::new();
 
-    // A flat list stays bullets; one with nested items is a tree.
-    let flush_list = |list: &mut Vec<(u8, String)>, blocks: &mut Vec<Block>| {
-        if list.iter().all(|(depth, _)| *depth == 0) {
-            blocks.extend(list.drain(..).map(|(_, text)| Block::Bullet(text)));
+    // A flat list stays bullets; one with nested items or quotes is a tree.
+    let flush_list = |list: &mut Vec<TreeLine>, blocks: &mut Vec<Block>| {
+        if list.iter().all(|line| matches!(line, TreeLine::Item(0, _))) {
+            blocks.extend(list.drain(..).map(|line| match line {
+                TreeLine::Item(_, text) => Block::Bullet(text),
+                TreeLine::Quote(..) => unreachable!("only depth-0 items here"),
+            }));
         } else {
             blocks.push(Block::Tree(std::mem::take(list)));
         }
@@ -85,18 +109,43 @@ fn parse(markdown: &str) -> Vec<Block> {
             blocks.push(Block::Table(std::mem::take(table)));
         }
     };
+    let flush_quote = |quote: &mut Vec<String>, blocks: &mut Vec<Block>| {
+        if !quote.is_empty() {
+            blocks.push(Block::Quote(std::mem::take(quote)));
+        }
+    };
 
     for raw in markdown.lines() {
         let line = raw.trim_end();
         let unindented = line.trim_start();
+        let indent = line.len() - unindented.len();
         if let Some(text) = unindented.strip_prefix("- ") {
             flush_paragraph(&mut paragraph, &mut blocks);
             flush_table(&mut table, &mut blocks);
-            let depth = (line.len() - unindented.len()) / 2;
-            list.push((depth.min(u8::MAX as usize) as u8, inline(text)));
+            flush_quote(&mut quote, &mut blocks);
+            let depth = (indent / 2).min(u8::MAX as usize) as u8;
+            list.push(TreeLine::Item(depth, inline(text)));
+            continue;
+        }
+        if let Some(rest) = unindented.strip_prefix('>') {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            flush_table(&mut table, &mut blocks);
+            let text = inline(rest.strip_prefix(' ').unwrap_or(rest));
+            // Indented under a list item, the quote belongs to that item.
+            if indent >= 2 && !list.is_empty() {
+                let depth = (indent / 2 - 1).min(u8::MAX as usize) as u8;
+                match list.last_mut() {
+                    Some(TreeLine::Quote(d, lines)) if *d == depth => lines.push(text),
+                    _ => list.push(TreeLine::Quote(depth, vec![text])),
+                }
+            } else {
+                flush_list(&mut list, &mut blocks);
+                quote.push(text);
+            }
             continue;
         }
         flush_list(&mut list, &mut blocks);
+        flush_quote(&mut quote, &mut blocks);
         if line.starts_with('|') {
             flush_paragraph(&mut paragraph, &mut blocks);
             let cells: Vec<String> = line
@@ -114,17 +163,12 @@ fn parse(markdown: &str) -> Vec<Block> {
             continue;
         }
         flush_table(&mut table, &mut blocks);
+        let hashes = line.bytes().take_while(|b| *b == b'#').count();
         if line.trim().is_empty() {
             flush_paragraph(&mut paragraph, &mut blocks);
-        } else if let Some(text) = line.strip_prefix("### ") {
+        } else if (1..=6).contains(&hashes) && line[hashes..].starts_with(' ') {
             flush_paragraph(&mut paragraph, &mut blocks);
-            blocks.push(Block::Heading(3, inline(text)));
-        } else if let Some(text) = line.strip_prefix("## ") {
-            flush_paragraph(&mut paragraph, &mut blocks);
-            blocks.push(Block::Heading(2, inline(text)));
-        } else if let Some(text) = line.strip_prefix("# ") {
-            flush_paragraph(&mut paragraph, &mut blocks);
-            blocks.push(Block::Heading(1, inline(text)));
+            blocks.push(Block::Heading(hashes as u8, inline(&line[hashes + 1..])));
         } else if line.trim() == "---" {
             flush_paragraph(&mut paragraph, &mut blocks);
             blocks.push(Block::Rule);
@@ -135,14 +179,35 @@ fn parse(markdown: &str) -> Vec<Block> {
     flush_paragraph(&mut paragraph, &mut blocks);
     flush_table(&mut table, &mut blocks);
     flush_list(&mut list, &mut blocks);
+    flush_quote(&mut quote, &mut blocks);
     blocks
 }
 
-/// Drop the inline markers; `<br>` becomes a line break.
+/// Drop the `**` / `` ` `` markers, turn `<br>` into a line break and a
+/// backslash-escaped [`ESCAPABLE`] character into the character itself.
 fn inline(text: &str) -> String {
-    text.replace("**", "")
-        .replace('`', "")
-        .replace("<br>", "\n")
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if c == '\\'
+            && let Some(next) = rest[1..].chars().next()
+            && ESCAPABLE.contains(next)
+        {
+            out.push(next);
+            rest = &rest[1 + next.len_utf8()..];
+        } else if let Some(after) = rest.strip_prefix("**") {
+            rest = after;
+        } else if c == '`' {
+            rest = &rest[1..];
+        } else if let Some(after) = rest.strip_prefix("<br>") {
+            out.push('\n');
+            rest = after;
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -250,16 +315,30 @@ impl Layout {
             }
             Block::Tree(items) => {
                 let leading = TREE * 1.3;
-                for (depth, text) in items {
-                    let x = MARGIN + 4.0 + f32::from(*depth) * TREE_INDENT;
-                    self.ensure(leading);
-                    let top = self.y;
-                    self.y -= leading;
-                    self.text(x, false, TREE, "\u{2022}");
-                    self.y = top;
-                    self.lines(x + 8.0, PAGE_W - MARGIN - x - 8.0, false, TREE, text);
+                // An item's text sits 8 pt right of its bullet.
+                let text_x = |depth: u8| MARGIN + 4.0 + f32::from(depth) * TREE_INDENT + 8.0;
+                for item in items {
+                    match item {
+                        TreeLine::Item(depth, text) => {
+                            let x = text_x(*depth);
+                            self.ensure(leading);
+                            let top = self.y;
+                            self.y -= leading;
+                            self.text(x - 8.0, false, TREE, "\u{2022}");
+                            self.y = top;
+                            self.lines(x, PAGE_W - MARGIN - x, false, TREE, text);
+                        }
+                        TreeLine::Quote(depth, lines) => {
+                            self.quote(text_x(*depth), TREE, lines);
+                            self.y -= 1.5;
+                        }
+                    }
                     self.y -= 0.5;
                 }
+                self.y -= 4.0;
+            }
+            Block::Quote(lines) => {
+                self.quote(MARGIN, BODY, lines);
                 self.y -= 4.0;
             }
             Block::Rule => {
@@ -274,6 +353,31 @@ impl Layout {
                 self.y -= 4.0;
             }
             Block::Table(rows) => self.table(rows),
+        }
+    }
+
+    /// Quoted lines at `x`, indented past a rule on their left. Each source
+    /// line starts a new line; long ones wrap. The rule is drawn a line at a
+    /// time so it follows the quote across a page break.
+    fn quote(&mut self, x: f32, size: f32, lines: &[String]) {
+        let leading = size * 1.3;
+        let width = PAGE_W - MARGIN - x - QUOTE_INDENT;
+        for line in lines {
+            for piece in wrap(line, width, false, size) {
+                self.ensure(leading);
+                let top = self.y;
+                self.y -= leading;
+                self.text(x + QUOTE_INDENT, false, size, &piece);
+                // From just below this baseline up to just below the previous
+                // one, so consecutive segments meet.
+                let rule_x = x + 2.0;
+                self.ops.push(Op::Line {
+                    x1: rule_x,
+                    y1: self.y - 0.3 * size,
+                    x2: rule_x,
+                    y2: top - 0.3 * size,
+                });
+            }
         }
     }
 
@@ -698,15 +802,65 @@ mod tests {
                 Block::Bullet("a".into()),
                 Block::Bullet("b".into()),
                 Block::Tree(vec![
-                    (0, "Patient: X".into()),
-                    (1, "Study: 1.2".into()),
-                    (2, "Series: 1.2.3".into()),
-                    (3, "1.2.3.4".into()),
+                    TreeLine::Item(0, "Patient: X".into()),
+                    TreeLine::Item(1, "Study: 1.2".into()),
+                    TreeLine::Item(2, "Series: 1.2.3".into()),
+                    TreeLine::Item(3, "1.2.3.4".into()),
                 ]),
                 Block::Paragraph("End.".into()),
             ]
         );
         assert!(markdown_to_pdf(md, "Report", "").starts_with(b"%PDF-"));
+    }
+
+    /// Headings go down to six levels; `#hashtag` and seven hashes are text.
+    #[test]
+    fn parses_deep_headings() {
+        let md = "#### Four\n\n###### Six\n\n####### Seven\n\n#tag\n";
+        assert_eq!(
+            parse(md),
+            vec![
+                Block::Heading(4, "Four".into()),
+                Block::Heading(6, "Six".into()),
+                Block::Paragraph("####### Seven".into()),
+                Block::Paragraph("#tag".into()),
+            ]
+        );
+    }
+
+    /// A quote indented under a list item belongs to that item, keeps its
+    /// line breaks (an empty `>` line too) and does not end the list; one at
+    /// the margin stands on its own.
+    #[test]
+    fn parses_quotes_in_and_outside_lists() {
+        let md = "- **Findings**:\n  > line one  \n  >\n  > line two\n  - child\n    > deep\n- next\n\n\
+                  > alone\n> again\n\nEnd.\n";
+        assert_eq!(
+            parse(md),
+            vec![
+                Block::Tree(vec![
+                    TreeLine::Item(0, "Findings:".into()),
+                    TreeLine::Quote(0, vec!["line one".into(), "".into(), "line two".into()]),
+                    TreeLine::Item(1, "child".into()),
+                    TreeLine::Quote(1, vec!["deep".into()]),
+                    TreeLine::Item(0, "next".into()),
+                ]),
+                Block::Quote(vec!["alone".into(), "again".into()]),
+                Block::Paragraph("End.".into()),
+            ]
+        );
+        assert!(markdown_to_pdf(md, "Report", "").starts_with(b"%PDF-"));
+    }
+
+    /// Escaped characters are literal; a backslash before anything else
+    /// (a Windows path) stays.
+    #[test]
+    fn inline_unescapes_and_drops_markers() {
+        assert_eq!(inline(r"**a** `b` 2 \* 3 \`c\` x\_y"), "a b 2 * 3 `c` x_y");
+        assert_eq!(inline(r"\<br> and <br>"), "<br> and \n");
+        assert_eq!(inline(r"C:\dev\out \\srv\share"), r"C:\dev\out \\srv\share");
+        assert_eq!(inline(r"trailing \"), r"trailing \");
+        assert_eq!(inline(r"\# not a heading"), "# not a heading");
     }
 
     #[test]

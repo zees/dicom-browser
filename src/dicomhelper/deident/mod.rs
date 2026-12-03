@@ -49,7 +49,6 @@ pub mod private;
 pub mod profile;
 pub mod report;
 pub mod report_dicom;
-pub mod report_pdf;
 pub mod rules;
 pub mod strict;
 pub mod uids;

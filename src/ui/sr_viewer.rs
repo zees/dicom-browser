@@ -48,6 +48,11 @@ pub struct SrNode {
 #[derive(Debug, Clone, Default)]
 pub struct SrDocument {
     pub title: String,
+    /// Who and what the report is about, for display and export:
+    /// `(label, value)`, only the attributes that are present.
+    pub header: Vec<(&'static str, String)>,
+    /// The patient as one line (`Name (ID)`), for the PDF footer.
+    pub patient_line: String,
     pub completion_flag: String,
     pub verification_flag: String,
     pub nodes: Vec<SrNode>,
@@ -57,23 +62,45 @@ impl SrDocument {
     pub fn to_markdown(&self) -> String {
         let mut out = String::new();
         if !self.title.is_empty() {
-            out.push_str(&format!("# {}\n\n", self.title));
+            out.push_str(&format!("# {}\n\n", md_escape(&self.title)));
         }
-        let mut meta = Vec::new();
-        if !self.completion_flag.is_empty() {
-            meta.push(format!("Completion: {}", self.completion_flag));
+        let flags = [
+            ("Completion", &self.completion_flag),
+            ("Verification", &self.verification_flag),
+        ];
+        let header: Vec<(&str, &String)> = self
+            .header
+            .iter()
+            .map(|(label, value)| (*label, value))
+            .chain(flags.into_iter().filter(|(_, v)| !v.is_empty()))
+            .collect();
+        for (label, value) in &header {
+            out.push_str(&format!("- **{label}:** {}\n", md_escape(value)));
         }
-        if !self.verification_flag.is_empty() {
-            meta.push(format!("Verification: {}", self.verification_flag));
-        }
-        if !meta.is_empty() {
-            out.push_str(&format!("*{}*\n\n", meta.join(" | ")));
+        if !header.is_empty() {
+            out.push('\n');
         }
         out.push_str("---\n\n");
         for node in &self.nodes {
             node_to_markdown(node, 0, 0, &mut out);
         }
         out
+    }
+
+    /// The report as an A4 PDF, rendered from [`Self::to_markdown`]. Every
+    /// page's footer names the report and the patient.
+    pub fn to_pdf(&self) -> Vec<u8> {
+        let title = if self.title.is_empty() {
+            "Structured Report"
+        } else {
+            self.title.as_str()
+        };
+        let footer = if self.patient_line.is_empty() {
+            title.to_owned()
+        } else {
+            format!("{title} — {}", self.patient_line)
+        };
+        crate::markdown_pdf::markdown_to_pdf(&self.to_markdown(), &footer, "")
     }
 }
 
@@ -85,6 +112,8 @@ impl SrDocument {
 pub struct SrViewer {
     pub document: Option<SrDocument>,
     pub error: Option<String>,
+    /// The outcome of the last *Save as…*: where it went, or why it failed.
+    save_status: Option<Result<String, String>>,
 }
 
 impl SrViewer {
@@ -102,7 +131,7 @@ impl SrViewer {
         }
     }
 
-    pub fn show(&self, ui: &mut egui::Ui) {
+    pub fn show(&mut self, ui: &mut egui::Ui) {
         if let Some(err) = &self.error {
             ui.centered_and_justified(|ui| {
                 ui.label(
@@ -125,9 +154,24 @@ impl SrViewer {
             return;
         };
 
+        let save_status = &mut self.save_status;
         ui.horizontal(|ui| {
-            if ui.button("Save as Markdown").clicked() {
-                save_as_markdown(doc);
+            if ui
+                .button("Save as…")
+                .on_hover_text("Save the report as a PDF or Markdown file")
+                .clicked()
+                && let Some(outcome) = save_as(doc)
+            {
+                *save_status = Some(outcome);
+            }
+            match save_status {
+                Some(Ok(msg)) => {
+                    ui.label(RichText::new(msg.as_str()).weak());
+                }
+                Some(Err(msg)) => {
+                    ui.label(RichText::new(msg.as_str()).color(Color32::from_rgb(200, 80, 80)));
+                }
+                None => {}
             }
         });
         ui.separator();
@@ -140,6 +184,20 @@ impl SrViewer {
                 // Title
                 if !doc.title.is_empty() {
                     ui.heading(&doc.title);
+                    ui.add_space(4.0);
+                }
+
+                if !doc.header.is_empty() {
+                    egui::Grid::new("sr_header_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 2.0])
+                        .show(ui, |ui| {
+                            for (label, value) in &doc.header {
+                                ui.label(RichText::new(*label).small().color(Color32::GRAY));
+                                ui.label(RichText::new(value.as_str()).small());
+                                ui.end_row();
+                            }
+                        });
                     ui.add_space(4.0);
                 }
 
@@ -278,35 +336,51 @@ fn node_to_markdown(node: &SrNode, container_depth: usize, bullet_indent: usize,
     } else {
         node.concept_name.as_str()
     };
+    let label = md_escape(label);
     let indent = "  ".repeat(bullet_indent);
 
     match node.value_type.as_str() {
         "CONTAINER" => {
+            // A list above ends before the heading.
+            if out.ends_with('\n') && !out.ends_with("\n\n") {
+                out.push('\n');
+            }
             let hashes = "#".repeat((container_depth + 2).min(6));
-            out.push_str(&format!("{} {}\n\n", hashes, label));
+            out.push_str(&format!("{hashes} {label}\n\n"));
             for child in &node.children {
                 node_to_markdown(child, container_depth + 1, 0, out);
             }
         }
         "IMAGE" | "COMPOSITE" | "WAVEFORM" | "UIDREF" => {
             if !node.value.is_empty() {
-                out.push_str(&format!("{}- **{}**: `{}`\n", indent, label, node.value));
+                // A code span takes no escapes; a backtick would end it.
+                let value = node.value.replace('`', "'");
+                out.push_str(&format!("{indent}- **{label}**: `{value}`\n"));
             } else {
-                out.push_str(&format!("{}- **{}**\n", indent, label));
+                out.push_str(&format!("{indent}- **{label}**\n"));
             }
         }
         "TEXT" if node.value.contains('\n') || node.value.len() > 120 => {
-            out.push_str(&format!("{}- **{}**:\n\n", indent, label));
+            // A quote inside the list item, one line per line of the text;
+            // the two trailing spaces keep the break in Markdown viewers.
+            out.push_str(&format!("{indent}- **{label}**:\n"));
             for line in node.value.lines() {
-                out.push_str(&format!("{}  > {}\n", indent, line));
+                let line = line.trim_end();
+                if line.is_empty() {
+                    out.push_str(&format!("{indent}  >\n"));
+                } else {
+                    out.push_str(&format!("{indent}  > {}  \n", md_escape(line)));
+                }
             }
-            out.push('\n');
         }
         _ => {
             if !node.value.is_empty() {
-                out.push_str(&format!("{}- **{}**: {}\n", indent, label, node.value));
+                out.push_str(&format!(
+                    "{indent}- **{label}**: {}\n",
+                    md_escape(&node.value)
+                ));
             } else {
-                out.push_str(&format!("{}- **{}**\n", indent, label));
+                out.push_str(&format!("{indent}- **{label}**\n"));
             }
         }
     }
@@ -318,15 +392,45 @@ fn node_to_markdown(node: &SrNode, container_depth: usize, bullet_indent: usize,
     }
 }
 
-fn save_as_markdown(doc: &SrDocument) {
-    let Some(path) = rfd::FileDialog::new()
-        .set_file_name("sr_report.md")
+/// Escape what Markdown (and [`crate::markdown_pdf`]) would read as markup
+/// in a value: emphasis and code markers, HTML brackets, and the characters
+/// that start a heading or a table.
+fn md_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if crate::markdown_pdf::ESCAPABLE.contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Ask where to save `doc` and write it there: as a PDF when the chosen name
+/// ends in `.pdf`, as Markdown otherwise. `None` when the dialog was
+/// cancelled, else what to tell the user.
+fn save_as(doc: &SrDocument) -> Option<Result<String, String>> {
+    let stem = crate::dicomhelper::store_layout::sanitize_or(&doc.title, "sr_report");
+    let path = rfd::FileDialog::new()
+        .set_file_name(format!("{stem}.pdf"))
+        .add_filter("PDF", &["pdf"])
         .add_filter("Markdown", &["md"])
-        .save_file()
-    else {
-        return;
+        .save_file()?;
+    let is_pdf = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
+    let bytes = if is_pdf {
+        doc.to_pdf()
+    } else {
+        doc.to_markdown().into_bytes()
     };
-    let _ = std::fs::write(path, doc.to_markdown());
+    Some(match std::fs::write(&path, bytes) {
+        Ok(()) => Ok(format!("Saved to {}", path.display())),
+        Err(e) => {
+            log::warn!("SR export to {} failed: {e}", path.display());
+            Err(format!("Could not save {}: {e}", path.display()))
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -369,12 +473,85 @@ fn parse_sr_document(obj: &DefaultDicomObject) -> Result<SrDocument, String> {
         })
         .unwrap_or_default();
 
+    let (header, patient_line) = parse_header(obj);
+
     Ok(SrDocument {
         title,
+        header,
+        patient_line,
         completion_flag,
         verification_flag,
         nodes,
     })
+}
+
+/// Who and what the report is about: patient, study, content date and the
+/// verifying observer, each only when present. Also the patient as one line.
+fn parse_header(obj: &InMemDicomObject) -> (Vec<(&'static str, String)>, String) {
+    use crate::dicomhelper::datetime::format_dicom_datetime;
+    use crate::dicomhelper::read::{prim_str, sequence_items, str_at};
+    use crate::ui::tree_view::format_person_name;
+
+    let mut header = Vec::new();
+    let name = str_at(obj, tags::PATIENT_NAME).map(|pn| format_person_name(&pn));
+    let id = str_at(obj, tags::PATIENT_ID);
+    if let Some(name) = &name {
+        header.push(("Patient", name.clone()));
+    }
+    if let Some(id) = &id {
+        header.push(("Patient ID", id.clone()));
+    }
+    let birth = format_dicom_datetime(&prim_str(obj, tags::PATIENT_BIRTH_DATE), "");
+    if !birth.is_empty() {
+        header.push(("Birth date", birth));
+    }
+    if let Some(sex) = str_at(obj, tags::PATIENT_SEX) {
+        header.push(("Sex", sex));
+    }
+    let study_date = format_dicom_datetime(&prim_str(obj, tags::STUDY_DATE), "");
+    let study = [study_date, prim_str(obj, tags::STUDY_DESCRIPTION)]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" — ");
+    if !study.is_empty() {
+        header.push(("Study", study));
+    }
+    if let Some(accession) = str_at(obj, tags::ACCESSION_NUMBER) {
+        header.push(("Accession", accession));
+    }
+    let content = format_dicom_datetime(
+        &prim_str(obj, tags::CONTENT_DATE),
+        &prim_str(obj, tags::CONTENT_TIME),
+    );
+    if !content.is_empty() {
+        header.push(("Content date", content));
+    }
+    // The first verifier, with when they verified (DT: date, then time).
+    if let Some(observer) = sequence_items(obj, tags::VERIFYING_OBSERVER_SEQUENCE).first() {
+        let who = str_at(observer, tags::VERIFYING_OBSERVER_NAME)
+            .map(|pn| format_person_name(&pn))
+            .unwrap_or_default();
+        let dt = prim_str(observer, tags::VERIFICATION_DATE_TIME);
+        let cut = dt.char_indices().nth(8).map_or(dt.len(), |(i, _)| i);
+        let (date, time) = dt.split_at(cut);
+        let when = format_dicom_datetime(date, time);
+        let verified = [who, when]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !verified.is_empty() {
+            header.push(("Verified by", verified));
+        }
+    }
+
+    let patient_line = match (name, id) {
+        (Some(name), Some(id)) => format!("{name} ({id})"),
+        (Some(only), None) | (None, Some(only)) => only,
+        (None, None) => String::new(),
+    };
+    (header, patient_line)
 }
 
 fn parse_content_sequence(items: &[InMemDicomObject]) -> Vec<SrNode> {
@@ -539,7 +716,92 @@ fn get_content_children(item: &InMemDicomObject) -> Vec<SrNode> {
 
 #[cfg(test)]
 mod tests {
-    use super::format_sop_ref;
+    use super::{SrDocument, SrNode, format_sop_ref};
+
+    fn node(value_type: &str, name: &str, value: &str, children: Vec<SrNode>) -> SrNode {
+        SrNode {
+            concept_name: name.into(),
+            value_type: value_type.into(),
+            relationship: String::new(),
+            value: value.into(),
+            children,
+        }
+    }
+
+    fn sample() -> SrDocument {
+        SrDocument {
+            title: "Imaging Report".into(),
+            header: vec![
+                ("Patient", "Doe, Jane".into()),
+                ("Patient ID", "P_1".into()),
+            ],
+            patient_line: "Doe, Jane (P_1)".into(),
+            completion_flag: "COMPLETE".into(),
+            verification_flag: String::new(),
+            nodes: vec![node(
+                "CONTAINER",
+                "Findings",
+                "",
+                vec![
+                    node("TEXT", "Impression", "Lesion *A* > 5 mm", vec![]),
+                    node(
+                        "TEXT",
+                        "Details",
+                        "# first line\n\n| second line",
+                        vec![node("CODE", "Site", "Liver", vec![])],
+                    ),
+                    node("UIDREF", "Ref", "1.2`3", vec![]),
+                    node(
+                        "CONTAINER",
+                        "Sub",
+                        "",
+                        vec![node("CONTAINER", "Deep", "", vec![])],
+                    ),
+                ],
+            )],
+        }
+    }
+
+    /// The header comes first, values are escaped, a long text is a quote
+    /// inside its list item with its children after it, and nested
+    /// containers go down the heading levels.
+    #[test]
+    fn markdown_has_header_escapes_and_quotes() {
+        let md = sample().to_markdown();
+        let expected = "# Imaging Report\n\n\
+            - **Patient:** Doe, Jane\n\
+            - **Patient ID:** P\\_1\n\
+            - **Completion:** COMPLETE\n\n\
+            ---\n\n\
+            ## Findings\n\n\
+            - **Impression**: Lesion \\*A\\* \\> 5 mm\n\
+            - **Details**:\n  \
+              > \\# first line  \n  \
+              >\n  \
+              > \\| second line  \n  \
+              - **Site**: Liver\n\
+            - **Ref**: `1.2'3`\n\n\
+            ### Sub\n\n\
+            #### Deep\n\n";
+        assert_eq!(md, expected);
+    }
+
+    #[test]
+    fn pdf_renders_from_the_markdown() {
+        let pdf = sample().to_pdf();
+        assert!(pdf.starts_with(b"%PDF-"));
+        // The footer names the report and the patient. It holds a non-ASCII
+        // byte (WinAnsi 0x97 is —), so the PDF carries it as a hex string.
+        let footer: String = b"Imaging Report \x97 Doe, Jane (P_1)"
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let text = String::from_utf8_lossy(&pdf).to_lowercase();
+        assert!(text.contains(&format!("<{footer}>")), "footer missing");
+        // Escapes are resolved, not printed.
+        let line: &[u8] = b"Impression: Lesion *A* > 5 mm";
+        assert!(pdf.windows(line.len()).any(|w| w == line));
+    }
 
     #[test]
     fn sop_ref_includes_class_uid_and_name() {
