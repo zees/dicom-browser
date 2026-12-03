@@ -2,7 +2,7 @@ use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, FontId, Pos2, Rect, Sense, Vec2};
 
 use crate::app::browser_tab::BrowserTab;
-use crate::config::PaneSide;
+use crate::config::{PaneSide, SplitOrientation};
 use crate::ui::tab_strip::{
     CLOSE_SIZE, Orientation, PAD_LEFT, PAD_RIGHT, TAB_HEIGHT, TAB_MAX_WIDTH, TAB_MIN_WIDTH,
     TEXT_CLOSE_GAP, TabPalette, draw_baseline, paint_tab_shape, tab_palette,
@@ -29,6 +29,7 @@ pub(in crate::app) fn show_browser_tab_strip(
     active: usize,
     pane: PaneSide,
     split: bool,
+    orientation: SplitOrientation,
 ) -> Vec<BrowserTabAction> {
     let mut actions = Vec::new();
     let pal = tab_palette(ui);
@@ -39,6 +40,7 @@ pub(in crate::app) fn show_browser_tab_strip(
         closable: in_pane > 1,
         movable: in_pane > 1,
         split,
+        orientation,
     };
 
     ui.add_space(4.0);
@@ -78,6 +80,8 @@ struct TabFlags {
     closable: bool,
     movable: bool,
     split: bool,
+    /// Names the panes: left/right side by side, top/bottom stacked.
+    orientation: SplitOrientation,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -193,10 +197,11 @@ fn draw_one_browser_tab(
         actions.push(BrowserTabAction::Select(i));
     }
     body_resp.context_menu(|ui| {
-        let other = match (flags.split, tab.pane) {
-            (false, _) => "Move to right pane (split view)",
-            (true, PaneSide::Left) => "Move to right pane",
-            (true, PaneSide::Right) => "Move to left pane",
+        let target = tab.pane.other().name(flags.orientation);
+        let other = if flags.split {
+            format!("Move to {target} pane")
+        } else {
+            format!("Move to {target} pane (split view)")
         };
         if ui
             .add_enabled(flags.movable, egui::Button::new(other))

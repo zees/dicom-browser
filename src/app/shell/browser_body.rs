@@ -402,7 +402,14 @@ impl DicomBrowserApp {
         split: bool,
     ) -> (Vec<tree_view::TreeAction>, Vec<BrowserTabAction>) {
         let mut actions = Vec::new();
-        let tab_actions = show_browser_tab_strip(ui, &self.browser_tabs, bi, pane, split);
+        let tab_actions = show_browser_tab_strip(
+            ui,
+            &self.browser_tabs,
+            bi,
+            pane,
+            split,
+            self.tree_split_layout.orientation,
+        );
         if self.browser_tabs[bi].connection.is_none() {
             self.show_browser_tab_picker(ui, bi);
         } else {
@@ -729,14 +736,20 @@ impl DicomBrowserApp {
                     self.refresh_tab_from_backend(bi);
                 }
                 let split = self.tree_split.is_some();
+                let orientation = self.tree_split_layout.orientation;
                 if ui
                     .selectable_label(split, " ◫ ")
                     .on_hover_text(if split {
-                        "Close the split view (Ctrl+Shift+D).\n\nThe right pane's tabs move \
-                         back into the left one; nothing is disconnected."
+                        format!(
+                            "Close the split view (Ctrl+Shift+D).\n\nThe {} pane's tabs move \
+                             back into the {} one; nothing is disconnected.",
+                            PaneSide::Right.name(orientation),
+                            PaneSide::Left.name(orientation),
+                        )
                     } else {
                         "Split the Tree View (Ctrl+Shift+D): a second tree, on its own \
                          connection, beside this one."
+                            .to_owned()
                     })
                     .clicked()
                 {
