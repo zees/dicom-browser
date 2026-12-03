@@ -483,27 +483,49 @@ impl DicomBrowserApp {
     /// Open a new blank browser tab (shows the connection picker) and make it
     /// the active one.
     pub(super) fn new_browser_tab(&mut self) {
-        let id = self.next_browser_id;
-        self.next_browser_id += 1;
-        self.browser_tabs.push(super::BrowserTab::new(id));
-        self.active_browser = self.browser_tabs.len() - 1;
-        self.sync_address_bar_to_active_tab();
+        let pane = self.focused_pane();
+        self.new_browser_tab_in(pane);
+    }
+
+    /// Open a new blank browser tab in `pane` of the split Tree View (the
+    /// pane's own `[+]`) and focus it.
+    pub(super) fn new_browser_tab_in(&mut self, pane: crate::config::PaneSide) {
+        let id = self.take_browser_id();
+        let idx = self.push_browser_tab_in(super::BrowserTab::new(id), pane);
+        self.focus_browser_tab(idx);
         self.persist_address_history();
     }
 
-    /// Close a browser tab, shutting its backend down. The last remaining tab
-    /// cannot be closed.
+    /// Close a browser tab, shutting its backend down. A pane's last tab — the
+    /// last tab, while the Tree View is not split — cannot be closed, and the
+    /// tab that takes over is the next one *of the same pane*, so closing never
+    /// moves focus to the other pane (plan-81 §3.1).
     pub(super) fn close_browser_tab(&mut self, idx: usize) {
-        if self.browser_tabs.len() <= 1 || idx >= self.browser_tabs.len() {
+        if idx >= self.browser_tabs.len() {
             return;
         }
+        let pane = self.browser_tabs[idx].pane;
+        if super::tree_split::pane_tabs(&self.browser_tabs, pane).len() <= 1 {
+            return;
+        }
+        let closed = self.browser_tabs[idx].id;
+        let active = self.browser().id;
+        let successor = super::tree_split::pane_successor(&self.browser_tabs, idx)
+            .map(|i| self.browser_tabs[i].id);
         self.browser_tabs[idx].shutdown();
         self.browser_tabs.remove(idx);
-        if idx < self.active_browser {
-            self.active_browser -= 1;
-        } else if self.active_browser >= self.browser_tabs.len() {
-            self.active_browser = self.browser_tabs.len() - 1;
+        if let Some(split) = self.tree_split.as_mut()
+            && split.other_active == closed
+            && let Some(next) = successor
+        {
+            split.other_active = next;
         }
+        let keep = if closed == active {
+            successor
+        } else {
+            Some(active)
+        };
+        self.active_browser = keep.and_then(|id| self.browser_idx_by_id(id)).unwrap_or(0);
         self.sync_address_bar_to_active_tab();
         self.persist_address_history();
     }
@@ -512,13 +534,12 @@ impl DicomBrowserApp {
         if idx >= self.browser_tabs.len() || idx == self.active_browser {
             return;
         }
-        self.active_browser = idx;
-        self.sync_address_bar_to_active_tab();
+        self.focus_browser_tab(idx);
         self.persist_address_history();
     }
 
     /// The global address bar always shows the active tab's connection.
-    fn sync_address_bar_to_active_tab(&mut self) {
+    pub(super) fn sync_address_bar_to_active_tab(&mut self) {
         let addr = self.browser().address.clone();
         self.address_bar.current = addr.clone();
         self.address_bar.editing = addr;
@@ -589,19 +610,15 @@ impl DicomBrowserApp {
             .iter()
             .position(|c| c.address() == self.address_bar.current);
         // Open browser tabs, skipping blank tabs and ephemeral addresses
-        // (zip temp dirs, single files).
-        cfg.open_tabs = Vec::new();
-        cfg.active_tab = None;
-        for (i, tab) in self.browser_tabs.iter().enumerate() {
-            let addr = tab.address.trim();
-            if addr.is_empty() || !should_persist_in_server_history(addr) {
-                continue;
-            }
-            if i == self.active_browser {
-                cfg.active_tab = Some(cfg.open_tabs.len());
-            }
-            cfg.open_tabs.push(addr.to_owned());
-        }
+        // (zip temp dirs, single files), with their panes.
+        super::tree_split::write_session_tabs(
+            &mut cfg,
+            &self.browser_tabs,
+            self.active_browser,
+            self.tree_split,
+            self.tree_split_layout,
+            should_persist_in_server_history,
+        );
         cfg.send_destinations = self.send_destinations.clone();
         let _ = cfg.save();
     }

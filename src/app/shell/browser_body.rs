@@ -3,6 +3,8 @@ use egui::{Color32, RichText};
 use crate::ui::structure_view::{self, QueryAttributesSearch};
 use crate::ui::tree_view;
 
+use crate::config::{PaneSide, SplitOrientation};
+
 use super::super::DicomBrowserApp;
 use super::super::navigation::TreeNav;
 use super::super::search::search_match_targets;
@@ -10,6 +12,7 @@ use super::super::tabs::{
     BrowserTabAction, StructureTabAction, show_browser_tab_strip, show_loading_spinner,
     show_structure_tab_strip,
 };
+use super::super::tree_split::{self, split_rects};
 use super::super::types::TabContent;
 
 /// The user's answer to the "still querying — keep waiting?" check-in.
@@ -26,6 +29,36 @@ const STRUCTURE_VIEW_MIN: f32 = 190.0;
 /// The drawer width is user-controlled via its drag handle and persisted
 /// across sessions in egui's data store under this id.
 const STRUCTURE_VIEW_WIDTH_KEY: &str = "structure_view_overlay_width";
+
+/// A pane's clip rect: the pane itself, widened to the Tree View's own clip
+/// on the sides where the pane meets the Tree View's edge. The Tree View's clip
+/// reaches past its content margin, out to the panel edge, so the outer tab
+/// strips' baselines still run edge to edge; between the panes they stop at
+/// the divider instead of painting across the other pane.
+fn pane_clip(rect: egui::Rect, area: egui::Rect, outer: egui::Rect) -> egui::Rect {
+    const EPS: f32 = 0.5;
+    let left = if rect.left() <= area.left() + EPS {
+        outer.left()
+    } else {
+        rect.left()
+    };
+    let right = if rect.right() >= area.right() - EPS {
+        outer.right()
+    } else {
+        rect.right()
+    };
+    let top = if rect.top() <= area.top() + EPS {
+        outer.top()
+    } else {
+        rect.top()
+    };
+    let bottom = if rect.bottom() >= area.bottom() - EPS {
+        outer.bottom()
+    } else {
+        rect.bottom()
+    };
+    egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom)).intersect(outer)
+}
 
 fn structure_view_max_width(area_rect: egui::Rect) -> f32 {
     (area_rect.width() / 2.0).max(STRUCTURE_VIEW_MIN)
@@ -133,62 +166,257 @@ impl DicomBrowserApp {
         }
     }
 
-    /// The whole Tree View area: the patient/study tree (plus its tab strip and
-    /// connection picker), with the Structure View floating on top of its right
-    /// side as an opaque drawer.
+    /// The whole Tree View area: one browser pane, or two while the Tree View
+    /// is split (plan-81), with the Structure View floating on top of the
+    /// focused pane's right side as an opaque drawer.
     ///
-    /// The tree is drawn first (its header across the full width, its scroll
-    /// area ending at the drawer's left edge so the scrollbar stays visible);
-    /// the Structure View is then painted *on top* of it in a separate overlay
-    /// layer, so the tree is simply hidden where the two overlap — instead of the two
-    /// sets of text rendering over each other. The overlay is capped at half the
-    /// Tree View width; that cap depends only on the current Tree View width, so
-    /// there is no cross-panel feedback loop.
+    /// Each tree is drawn first (its header across the pane, its scroll area
+    /// ending at the drawer's left edge so the scrollbar stays visible); the
+    /// Structure View is then painted *on top* of it in a separate overlay
+    /// layer, so the tree is simply hidden where the two overlap — instead of
+    /// the two sets of text rendering over each other. The overlay is capped at
+    /// half the pane's width; that cap depends only on the current pane width,
+    /// so there is no cross-panel feedback loop.
+    ///
+    /// Nothing a pane produces is applied while the panes are drawn: tab-strip
+    /// actions run first, then each pane's tree actions with that pane's tab
+    /// active ([`with_browser`](DicomBrowserApp::with_browser)) — never by
+    /// moving focus, because `show_tree` raises some actions (lazy loads) with
+    /// no input at all (plan-81 §3.2).
     pub(super) fn show_tree_view_area(&mut self, ui: &mut egui::Ui) {
         // Snapshot the full Tree View content rect before any content advances
-        // the cursor; the overlay is positioned against it.
+        // the cursor; panes and the overlay are positioned against it.
         let area_rect = ui.max_rect();
+        let outer_clip = ui.clip_rect();
 
-        // 1) The tree itself, at full width, painted first (underneath).
-        let tab_actions = show_browser_tab_strip(ui, &self.browser_tabs, self.active_browser);
-        for action in tab_actions {
+        // The tab each pane shows, its rect and its side.
+        let panes: Vec<(usize, egui::Rect, PaneSide)> = match self.other_pane_tab() {
+            None => vec![(self.active_browser, area_rect, PaneSide::Left)],
+            Some(other) => {
+                let (first, second, divider) = split_rects(area_rect, self.tree_split_layout);
+                let (left, right) = if self.focused_pane() == PaneSide::Left {
+                    (self.active_browser, other)
+                } else {
+                    (other, self.active_browser)
+                };
+                self.show_split_divider(ui, area_rect, divider);
+                // Before drawing, so the press that focuses a pane is already
+                // acted on by the focused pane (its row menus, its header).
+                self.focus_pane_on_press(ui, &[(first, left), (second, right)]);
+                vec![
+                    (left, first, PaneSide::Left),
+                    (right, second, PaneSide::Right),
+                ]
+            }
+        };
+        let split = panes.len() == 2;
+
+        // 1) The trees, painted first (underneath).
+        let mut tree_actions: Vec<(u64, Vec<tree_view::TreeAction>)> = Vec::new();
+        let mut tab_actions: Vec<(PaneSide, BrowserTabAction)> = Vec::new();
+        for &(bi, rect, pane) in &panes {
+            let mut pane_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min))
+                    .id_salt(("tree_pane", pane)),
+            );
+            pane_ui.set_clip_rect(pane_clip(rect, area_rect, outer_clip));
+            let (actions, strip) = self.show_browser_pane(&mut pane_ui, bi, rect, pane, split);
+            tree_actions.push((self.browser_tabs[bi].id, actions));
+            tab_actions.extend(strip.into_iter().map(|a| (pane, a)));
+        }
+        let focused_rect = panes
+            .iter()
+            .find(|(bi, ..)| *bi == self.active_browser)
+            .map_or(area_rect, |p| p.1);
+        if split {
+            ui.painter().rect_stroke(
+                focused_rect.shrink(0.5),
+                2.0,
+                egui::Stroke::new(1.5, ui.visuals().selection.bg_fill),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        // 2) The Structure View drawer, on top of the focused pane. Its
+        // baseline reaches the panel edge only when the pane does.
+        if self.show_structure_view {
+            let clip_right = if focused_rect.right() >= area_rect.right() - 0.5 {
+                outer_clip.right()
+            } else {
+                focused_rect.right()
+            };
+            self.show_structure_view_overlay(ui, focused_rect, clip_right);
+        }
+
+        // 3) Apply: tab strips first, then the tree actions, by tab id — a tab
+        // closed by its strip takes its actions with it.
+        for (pane, action) in tab_actions {
             match action {
                 BrowserTabAction::Select(i) => self.activate_browser_tab(i),
                 BrowserTabAction::Close(i) => self.close_browser_tab(i),
-                BrowserTabAction::NewTab => self.new_browser_tab(),
+                BrowserTabAction::NewTab => self.new_browser_tab_in(pane),
+                BrowserTabAction::MoveToOtherPane(i) => self.move_browser_tab_to_other_pane(i),
             }
         }
-        if self.browser().connection.is_none() {
-            self.show_browser_tab_picker(ui);
+        for (id, actions) in tree_actions {
+            if actions.is_empty() {
+                continue;
+            }
+            if let Some(bi) = self.browser_idx_by_id(id) {
+                self.with_browser(bi, |app| app.handle_tree_actions(actions, ui));
+            }
+        }
+    }
+
+    /// The View menu's split entries (plan-81 §2): the durable route to the
+    /// split, besides the ◫ button and the tab context menu.
+    pub(super) fn show_split_view_menu(&mut self, ui: &mut egui::Ui) {
+        let mut split = self.tree_split.is_some();
+        if ui
+            .checkbox(&mut split, "Split Tree View")
+            .on_hover_text("Two trees, each on its own connection (Ctrl+Shift+D)")
+            .changed()
+        {
+            self.set_tree_split(split);
+        }
+        ui.add_enabled_ui(split, |ui| {
+            ui.menu_button("Split orientation", |ui| {
+                let mut orientation = self.tree_split_layout.orientation;
+                ui.radio_value(
+                    &mut orientation,
+                    SplitOrientation::SideBySide,
+                    "Side by side",
+                );
+                ui.radio_value(&mut orientation, SplitOrientation::Stacked, "Stacked");
+                if orientation != self.tree_split_layout.orientation {
+                    self.tree_split_layout.orientation = orientation;
+                    self.persist_address_history();
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    /// Focus the pane a pointer press lands in (plan-81 §3.2) — only when the
+    /// press is on the pane itself: a press on a popup, a context menu or the
+    /// Structure View drawer (all egui Areas, which the panel is not) that
+    /// overlaps a pane does not focus it.
+    fn focus_pane_on_press(&mut self, ui: &egui::Ui, panes: &[(egui::Rect, usize)]) {
+        let pressed_at = ui.input(|i| {
+            if i.pointer.any_pressed() {
+                i.pointer.press_origin()
+            } else {
+                None
+            }
+        });
+        let Some(pos) = pressed_at else {
+            return;
+        };
+        let layer = ui.ctx().layer_id_at(pos);
+        if layer.is_some_and(|l| l != ui.layer_id()) {
+            return;
+        }
+        if let Some(&(_, bi)) = panes.iter().find(|(rect, _)| rect.contains(pos)) {
+            self.focus_browser_tab(bi);
+        }
+    }
+
+    /// The draggable divider between the two panes. The position is persisted
+    /// when the drag ends, not on every frame of it.
+    fn show_split_divider(
+        &mut self,
+        ui: &mut egui::Ui,
+        area_rect: egui::Rect,
+        divider: egui::Rect,
+    ) {
+        let resp = ui.interact(
+            divider,
+            ui.scope_id().with("tree_split_divider"),
+            egui::Sense::drag(),
+        );
+        let side_by_side = self.tree_split_layout.orientation == SplitOrientation::SideBySide;
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(if side_by_side {
+                egui::CursorIcon::ResizeHorizontal
+            } else {
+                egui::CursorIcon::ResizeVertical
+            });
+        }
+        if resp.dragged()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let fraction = if side_by_side {
+                (pos.x - area_rect.left() - tree_split::DIVIDER / 2.0)
+                    / (area_rect.width() - tree_split::DIVIDER)
+            } else {
+                (pos.y - area_rect.top() - tree_split::DIVIDER / 2.0)
+                    / (area_rect.height() - tree_split::DIVIDER)
+            };
+            self.tree_split_layout.fraction = fraction;
+            self.tree_split_layout.fraction = self.tree_split_layout.clamped_fraction();
+        }
+        if resp.drag_stopped() {
+            self.persist_address_history();
+        }
+        let stroke = if resp.dragged() {
+            ui.style().visuals.widgets.active.fg_stroke
+        } else if resp.hovered() {
+            ui.style().visuals.widgets.hovered.fg_stroke
+        } else {
+            ui.style().visuals.widgets.noninteractive.bg_stroke
+        };
+        let c = divider.center();
+        if side_by_side {
+            ui.painter().vline(c.x, divider.y_range(), stroke);
+        } else {
+            ui.painter().hline(divider.x_range(), c.y, stroke);
+        }
+    }
+
+    /// One browser pane: its tab strip, then the connection picker or the
+    /// tree of tab `bi`, plus the tree's keyboard shortcuts while the pointer
+    /// is over the pane. Returns the tree actions and tab-strip actions for
+    /// the caller to apply (see [`show_tree_view_area`](Self::show_tree_view_area)).
+    fn show_browser_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        bi: usize,
+        area_rect: egui::Rect,
+        pane: PaneSide,
+        split: bool,
+    ) -> (Vec<tree_view::TreeAction>, Vec<BrowserTabAction>) {
+        let mut actions = Vec::new();
+        let tab_actions = show_browser_tab_strip(ui, &self.browser_tabs, bi, pane, split);
+        if self.browser_tabs[bi].connection.is_none() {
+            self.show_browser_tab_picker(ui, bi);
         } else {
             // The tree's scrollbar belongs at the visible right edge of the
-            // tree: the drawer's left edge while the Structure View is open,
-            // the Tree↔Viewer splitter otherwise.
-            let tree_right = if self.show_structure_view {
+            // tree: the drawer's left edge while the Structure View is open
+            // over this pane, the pane's edge otherwise.
+            let tree_right = if self.show_structure_view && bi == self.active_browser {
                 area_rect.right() - structure_view_overlay_width(ui.ctx(), area_rect)
             } else {
                 area_rect.right()
             };
-            self.show_browser_body(ui, tree_right);
+            actions = self.show_browser_body(ui, bi, tree_right);
 
             // Ctrl+F opens the Search panel for the currently selected tree
             // node (patient / study / series / instance scope). Scoped to when
-            // the pointer is over the Tree View area so it doesn't collide with
-            // the attribute editor's own Ctrl+F in the viewer panel.
+            // the pointer is over the pane so it doesn't collide with the
+            // attribute editor's own Ctrl+F in the viewer panel.
             if ui.rect_contains_pointer(area_rect)
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
             {
-                let sel = self.browser().selection.clone();
+                let sel = self.browser_tabs[bi].selection.clone();
                 if let Some(pi) = sel.patient_idx {
-                    self.handle_tree_actions(
-                        vec![tree_view::TreeAction::OpenSearch {
-                            pi,
-                            si: sel.study_idx,
-                            ri: sel.series_idx,
-                            ii: sel.instance_idx,
-                        }],
-                        ui,
-                    );
+                    actions.push(tree_view::TreeAction::OpenSearch {
+                        pi,
+                        si: sel.study_idx,
+                        ri: sel.series_idx,
+                        ii: sel.instance_idx,
+                    });
                 }
             }
 
@@ -204,18 +432,18 @@ impl DicomBrowserApp {
                     )
                 });
                 if full {
-                    self.refresh_tab_from_backend(self.active_browser);
+                    self.refresh_tab_from_backend(bi);
                 } else if scoped {
-                    let sel = self.browser().selection.clone();
+                    let sel = self.browser_tabs[bi].selection.clone();
                     match (sel.patient_idx, sel.study_idx) {
                         // A series or instance selection reloads its study:
                         // that is the smallest scope the archive can be asked
                         // about as a whole.
                         (Some(pi), Some(si)) => {
-                            self.start_study_reload(self.active_browser, pi, si);
+                            self.start_study_reload(bi, pi, si);
                         }
                         (Some(pi), None) => {
-                            self.start_patient_reload(self.active_browser, pi);
+                            self.start_patient_reload(bi, pi);
                         }
                         _ => {
                             self.status = "Select a patient or study in the tree to reload it, \
@@ -229,7 +457,7 @@ impl DicomBrowserApp {
             // F3 / Shift+F3 step the selection through the search matches once a
             // search has run. Scoped to the hovered Tree View area, like Ctrl+F,
             // so it doesn't collide with the attribute editor's own F3.
-            if self.browser().search_marks.active && ui.rect_contains_pointer(area_rect) {
+            if self.browser_tabs[bi].search_marks.active && ui.rect_contains_pointer(area_rect) {
                 let (next, prev) = ui.input_mut(|i| {
                     (
                         i.consume_key(egui::Modifiers::NONE, egui::Key::F3),
@@ -237,7 +465,7 @@ impl DicomBrowserApp {
                     )
                 });
                 if next || prev {
-                    self.goto_search_match(self.active_browser, prev);
+                    self.goto_search_match(bi, prev);
                 }
             }
 
@@ -262,43 +490,44 @@ impl DicomBrowserApp {
                     (nav, enter)
                 });
                 if let Some(nav) = nav {
-                    self.navigate_tree(self.active_browser, nav);
+                    self.navigate_tree(bi, nav);
                 }
                 if enter {
                     // Enter behaves like a double-click on the selected node:
                     // activate an instance, or fold/unfold a patient/study/series.
-                    let sel = self.browser().selection.clone();
+                    let sel = self.browser_tabs[bi].selection.clone();
                     if let (Some(pi), Some(si), Some(ri), Some(ii)) = (
                         sel.patient_idx,
                         sel.study_idx,
                         sel.series_idx,
                         sel.instance_idx,
                     ) {
-                        self.handle_tree_actions(
-                            vec![tree_view::TreeAction::InstanceActivated(pi, si, ri, ii)],
-                            ui,
-                        );
+                        actions.push(tree_view::TreeAction::InstanceActivated(pi, si, ri, ii));
                     } else if sel.patient_idx.is_some() {
-                        self.toggle_tree_selection(self.active_browser);
+                        self.toggle_tree_selection(bi);
                     }
                 }
             }
         }
-
-        // 2) The Structure View drawer, on top.
-        if self.show_structure_view {
-            self.show_structure_view_overlay(ui, area_rect);
-        }
+        (actions, tab_actions)
     }
 
     /// Draw the Structure View as an opaque overlay covering the right side of
-    /// `area_rect` (the Tree View), with a draggable left edge to resize it.
+    /// `area_rect` (the focused pane of the Tree View), with a draggable left
+    /// edge to resize it.
     ///
     /// Its content starts flush with the top of `area_rect`, so its tab strip
     /// draws at the same height as the browser strip it covers and as the
     /// Viewer's patient strip next door — the three baselines then read as one
-    /// horizontal line across the window.
-    fn show_structure_view_overlay(&mut self, ui: &mut egui::Ui, area_rect: egui::Rect) {
+    /// horizontal line across the window. `parent_right` is how far right that
+    /// baseline may run: the panel edge for the rightmost pane, the pane's own
+    /// edge otherwise.
+    fn show_structure_view_overlay(
+        &mut self,
+        ui: &mut egui::Ui,
+        area_rect: egui::Rect,
+        parent_right: f32,
+    ) {
         const MARGIN_X: i8 = 8;
         // No top margin: the drawer's tab strip has to start at the very top of
         // the Tree View content rect, which is where the browser strip (and, in
@@ -310,7 +539,6 @@ impl DicomBrowserApp {
         // the panel edge, so the browser strip's baseline runs edge to edge. The
         // drawer's baseline is extended to the same right edge below, otherwise
         // the shared line would break a margin's width short of the Viewer.
-        let parent_right = ui.clip_rect().right();
 
         let max_width = structure_view_max_width(area_rect);
         let mut width = structure_view_overlay_width(ui.ctx(), area_rect);
@@ -455,12 +683,20 @@ impl DicomBrowserApp {
             }
         }
     }
-    /// Browser panel body for a connected tab: header, load progress,
-    /// empty-state hints and the patient/study tree.
+
+    /// Browser panel body for connected tab `bi` — any pane's, focused or not:
+    /// header, load progress, empty-state hints and the patient/study tree.
+    /// Reads nothing of the focused tab (plan-81 §3.2). Returns the tree's
+    /// actions for the caller to dispatch against `bi`.
     ///
     /// `tree_right` is the x the tree's scroll area ends at (its scrollbar's
     /// position).
-    pub(super) fn show_browser_body(&mut self, ui: &mut egui::Ui, tree_right: f32) {
+    pub(super) fn show_browser_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        bi: usize,
+        tree_right: f32,
+    ) -> Vec<tree_view::TreeAction> {
         ui.horizontal(|ui| {
             ui.heading("Patients");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -473,11 +709,25 @@ impl DicomBrowserApp {
                     )
                     .clicked()
                 {
-                    self.refresh_tab_from_backend(self.active_browser);
+                    self.refresh_tab_from_backend(bi);
+                }
+                let split = self.tree_split.is_some();
+                if ui
+                    .selectable_label(split, " ◫ ")
+                    .on_hover_text(if split {
+                        "Close the split view (Ctrl+Shift+D).\n\nThe right pane's tabs move \
+                         back into the left one; nothing is disconnected."
+                    } else {
+                        "Split the Tree View (Ctrl+Shift+D): a second tree, on its own \
+                         connection, beside this one."
+                    })
+                    .clicked()
+                {
+                    self.set_tree_split(!split);
                 }
                 // The folder changed underneath us and the index has already
                 // been reconciled; only the tree is behind (plan-35 4.4).
-                if self.browser().folder_changed {
+                if self.browser_tabs[bi].folder_changed {
                     ui.label(
                         egui::RichText::new("●").color(egui::Color32::from_rgb(0xE8, 0xA3, 0x3D)),
                     )
@@ -488,10 +738,10 @@ impl DicomBrowserApp {
                     );
                 }
                 if ui.small_button(" + ").on_hover_text("Unfold all").clicked() {
-                    for v in &mut self.browser_mut().tree_state.patients_open {
+                    for v in &mut self.browser_tabs[bi].tree_state.patients_open {
                         *v = true;
                     }
-                    for row in &mut self.browser_mut().tree_state.studies_open {
+                    for row in &mut self.browser_tabs[bi].tree_state.studies_open {
                         for v in row {
                             *v = true;
                         }
@@ -502,7 +752,7 @@ impl DicomBrowserApp {
                     .on_hover_text("Collapse all")
                     .clicked()
                 {
-                    for v in &mut self.browser_mut().tree_state.patients_open {
+                    for v in &mut self.browser_tabs[bi].tree_state.patients_open {
                         *v = false;
                     }
                 }
@@ -510,8 +760,8 @@ impl DicomBrowserApp {
         });
         ui.separator();
 
-        if self.browser().loading_patients {
-            match self.browser().patients_load_progress {
+        if self.browser_tabs[bi].loading_patients {
+            match self.browser_tabs[bi].patients_load_progress {
                 Some((processed, total, parsed)) if total > 0 => {
                     let progress = processed as f32 / total as f32;
                     ui.add(
@@ -530,7 +780,7 @@ impl DicomBrowserApp {
                 }
                 _ => show_loading_spinner(ui, "Querying patients…"),
             }
-            self.show_query_checkin_banner(ui);
+            self.show_query_checkin_banner(ui, bi);
             ui.ctx().request_repaint();
         }
 
@@ -542,9 +792,9 @@ impl DicomBrowserApp {
             fetched_at,
             complete,
             failure,
-        } = &self.browser().browse_hint
+        } = &self.browser_tabs[bi].browse_hint
         {
-            let updating = self.browser().loading_patients;
+            let updating = self.browser_tabs[bi].loading_patients;
             let line = cached_view_line(*fetched_at, *complete, updating, failure.is_some());
             if let Some(err) = failure {
                 ui.label(
@@ -570,9 +820,9 @@ impl DicomBrowserApp {
 
         // A stopped query keeps the patients it had found (plan-45), so say
         // the list is partial above them.
-        if !self.browser().loading_patients
-            && !self.browser().patients.is_empty()
-            && let crate::app::types::BrowseHint::Stopped(secs) = &self.browser().browse_hint
+        if !self.browser_tabs[bi].loading_patients
+            && !self.browser_tabs[bi].patients.is_empty()
+            && let crate::app::types::BrowseHint::Stopped(secs) = &self.browser_tabs[bi].browse_hint
         {
             ui.label(
                 RichText::new(format!(
@@ -586,8 +836,8 @@ impl DicomBrowserApp {
         // Empty-state hint: connected without querying, or the last
         // query timed out. Both ask the user to search.
         let mut show_last_known = false;
-        if !self.browser().loading_patients && self.browser().patients.is_empty() {
-            match &self.browser().browse_hint {
+        if !self.browser_tabs[bi].loading_patients && self.browser_tabs[bi].patients.is_empty() {
+            match &self.browser_tabs[bi].browse_hint {
                 crate::app::types::BrowseHint::Available(msg) => {
                     ui.add_space(8.0);
                     ui.label(RichText::new(format!("✓ Archive is available ({msg}).")).strong());
@@ -630,53 +880,50 @@ impl DicomBrowserApp {
             }
         }
         if show_last_known {
-            self.show_last_known_view(self.active_browser);
+            self.show_last_known_view(bi);
         }
 
         let open_attribute_files = self.open_attribute_files();
-        let has_fhir_backend = self.active_fhir_config().is_some();
-        let tab = self.browser_mut();
+        let has_fhir_backend = self.fhir_config_of(bi).is_some();
+        let tab = &mut self.browser_tabs[bi];
         let has_ref_backend = tab.reference_backend.is_some();
         let has_delete_backend = tab.delete_backend.is_some();
         // Salt the tree's egui state (scroll position, collapsing
         // headers) per browser tab so tabs don't share it.
         let tab_id = tab.id;
-        let actions = ui
-            .push_id(("browser_tab", tab_id), |ui| {
-                ui.set_max_width((tree_right - ui.max_rect().left()).max(0.0));
-                tree_view::show_tree(
-                    ui,
-                    &tab.patients,
-                    &mut tab.tree_state,
-                    &mut tab.selection,
-                    &mut tab.multi_selection,
-                    &open_attribute_files,
-                    &tab.search_marks,
-                    &tree_view::ChangeMarks {
-                        patients: &tab.changed_patients,
-                        studies: &tab.changed_studies,
-                        series: &tab.changed_series,
-                        reloading: &tab.reloading_patients,
-                    },
-                    tab.loading_patients,
-                    &tab.instance_refs,
-                    has_ref_backend,
-                    has_delete_backend,
-                    has_fhir_backend,
-                )
-            })
-            .inner;
-        self.handle_tree_actions(actions, ui);
+        ui.push_id(("browser_tab", tab_id), |ui| {
+            ui.set_max_width((tree_right - ui.max_rect().left()).max(0.0));
+            tree_view::show_tree(
+                ui,
+                &tab.patients,
+                &mut tab.tree_state,
+                &mut tab.selection,
+                &mut tab.multi_selection,
+                &open_attribute_files,
+                &tab.search_marks,
+                &tree_view::ChangeMarks {
+                    patients: &tab.changed_patients,
+                    studies: &tab.changed_studies,
+                    series: &tab.changed_series,
+                    reloading: &tab.reloading_patients,
+                },
+                tab.loading_patients,
+                &tab.instance_refs,
+                has_ref_backend,
+                has_delete_backend,
+                has_fhir_backend,
+            )
+        })
+        .inner
     }
 
-    /// "Still running — keep waiting?" prompt for the active tab's query.
+    /// "Still running — keep waiting?" prompt for tab `bi`'s query.
     ///
     /// Raised by the check-in watchdog in `task_handler` once the configured
     /// interval passes. The worker thread is *not* touched while this is up, so
     /// every answer but "Stop" costs nothing: the query has been making progress
     /// (or not) the whole time and simply carries on.
-    fn show_query_checkin_banner(&mut self, ui: &mut egui::Ui) {
-        let bi = self.active_browser;
+    fn show_query_checkin_banner(&mut self, ui: &mut egui::Ui, bi: usize) {
         let Some(checkin) = self.browser_tabs[bi].query_checkin.as_ref() else {
             return;
         };
@@ -752,15 +999,18 @@ impl DicomBrowserApp {
         }
     }
 
-    /// Body of a blank browser tab (no connection yet): pick one of the saved
-    /// connections, or type an address into the global address bar.
-    pub(super) fn show_browser_tab_picker(&mut self, ui: &mut egui::Ui) {
+    /// Body of blank browser tab `bi` (no connection yet): pick one of the
+    /// saved connections, or type an address into the global address bar.
+    ///
+    /// A pick connects *this* tab — not whichever is focused: in a split Tree
+    /// View the picker's popup can lie over the other pane (plan-81 §3.2).
+    pub(super) fn show_browser_tab_picker(&mut self, ui: &mut egui::Ui, bi: usize) {
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
             ui.label(RichText::new("Select a connection for this tab:").strong());
             ui.add_space(8.0);
             let mut picked: Option<String> = None;
-            egui::ComboBox::from_id_salt(("browser_tab_picker", self.browser().id))
+            egui::ComboBox::from_id_salt(("browser_tab_picker", self.browser_tabs[bi].id))
                 .width(320.0)
                 .selected_text("Choose a connection…")
                 .show_ui(ui, |ui| {
@@ -773,9 +1023,11 @@ impl DicomBrowserApp {
             ui.add_space(8.0);
             ui.label(RichText::new("…or type an address in the address bar above.").weak());
             if let Some(addr) = picked {
+                self.focus_browser_tab(bi);
                 self.address_bar.current = addr.clone();
-                self.address_bar.editing = addr;
-                self.connect_to_address();
+                self.address_bar.editing = addr.clone();
+                self.browser_tabs[bi].address = addr;
+                self.connect_tab(bi, true);
             }
         });
     }

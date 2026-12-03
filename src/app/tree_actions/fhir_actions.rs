@@ -7,7 +7,13 @@ impl DicomBrowserApp {
     /// Used both to gate the "Create Notification" menu item and to resolve the
     /// target server for the created subscription.
     pub(in crate::app) fn active_fhir_config(&self) -> Option<crate::config::FhirConfig> {
-        let tab = self.browser();
+        self.fhir_config_of(self.active_browser)
+    }
+
+    /// [`active_fhir_config`](Self::active_fhir_config) for browser tab `bi` —
+    /// for a pane of the split Tree View that is not focused (plan-81 §3.2).
+    pub(in crate::app) fn fhir_config_of(&self, bi: usize) -> Option<crate::config::FhirConfig> {
+        let tab = self.browser_tabs.get(bi)?;
         // Only when a backend is actually connected.
         tab.backend.as_ref()?;
         match tab.connection.as_ref() {

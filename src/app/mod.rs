@@ -58,6 +58,7 @@ mod trace_worker;
 mod trans_move;
 mod trans_move_worker;
 mod tree_actions;
+mod tree_split;
 pub(crate) mod tree_update;
 mod types;
 mod workspace_export;
@@ -95,6 +96,12 @@ pub struct DicomBrowserApp {
     active_browser: usize,
     // Next id handed to a new browser tab (monotonic, never reused).
     next_browser_id: u64,
+    // The split Tree View (plan-81): `Some` while two panes are shown. The
+    // focused pane is derived from `active_browser`, see `tree_split.rs`.
+    tree_split: Option<tree_split::TreeSplit>,
+    // Orientation and divider position of the split; kept while it is closed
+    // so reopening it restores them.
+    tree_split_layout: crate::config::TreeSplitLayout,
 
     // Panel visibility (toggled via View menu)
     show_browser: bool,
@@ -348,24 +355,10 @@ impl DicomBrowserApp {
 
         // Restore the browser tabs open when the app last exited (legacy
         // configs are migrated to a single tab in Config::load_or_default).
-        let mut browser_tabs: Vec<BrowserTab> = cfg
-            .open_tabs
-            .iter()
-            .enumerate()
-            .map(|(i, addr)| {
-                let mut tab = BrowserTab::new(i as u64);
-                tab.address = addr.clone();
-                tab
-            })
-            .collect();
-        if browser_tabs.is_empty() {
-            browser_tabs.push(BrowserTab::new(0));
-        }
-        let active_browser = cfg
-            .active_tab
-            .unwrap_or(0)
-            .min(browser_tabs.len().saturating_sub(1));
+        // …with their panes of the split Tree View (plan-81).
+        let (mut browser_tabs, active_browser, tree_split) = tree_split::restore_session_tabs(&cfg);
         let next_browser_id = browser_tabs.len() as u64;
+        let tree_split_layout = cfg.tree_split.unwrap_or_default();
 
         // A CLI address overrides the active tab only (keeps deep-link
         // navigation semantics).
@@ -405,6 +398,8 @@ impl DicomBrowserApp {
             browser_tabs,
             active_browser,
             next_browser_id,
+            tree_split,
+            tree_split_layout,
             show_browser,
             show_structure_view,
             show_viewer: preload_file.is_some(),

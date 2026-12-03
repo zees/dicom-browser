@@ -195,6 +195,8 @@ impl DicomBrowserApp {
                 bt.shutdown();
             }
             self.browser_tabs.clear();
+            // The panes' tabs are gone with them (plan-81 §3.3).
+            self.tree_split = None;
         }
     }
 
@@ -223,9 +225,8 @@ impl DicomBrowserApp {
 
         // The app requires at least one browser tab.
         if self.browser_tabs.is_empty() {
-            let id = self.next_browser_id;
-            self.next_browser_id += 1;
-            self.browser_tabs.push(BrowserTab::new(id));
+            let id = self.take_browser_id();
+            self.push_browser_tab(BrowserTab::new(id));
         }
         if self.active_browser >= self.browser_tabs.len() {
             self.active_browser = 0;
@@ -323,8 +324,7 @@ impl DicomBrowserApp {
         // Always a fresh tab, never a reused one: the extraction directory is
         // unique per load, and this connection is deliberately not persisted to
         // the address history — it disappears with the temp directory.
-        let id = self.next_browser_id;
-        self.next_browser_id += 1;
+        let id = self.take_browser_id();
         let mut bt = BrowserTab::new(id);
         bt.address = address.clone();
         let built = crate::backend::recording_backend::build_recording_backend(conn.clone());
@@ -339,8 +339,7 @@ impl DicomBrowserApp {
         // Set after the backend so the extraction outlives it (mirrors the
         // ordering note in `task_handler/misc.rs::on_zip_extracted`).
         bt.backend_zip_guard = Some(guard);
-        self.browser_tabs.push(bt);
-        let idx = self.browser_tabs.len() - 1;
+        let idx = self.push_browser_tab(bt);
         self.active_browser = idx;
 
         self.address_bar.current = address.clone();
@@ -410,8 +409,7 @@ impl DicomBrowserApp {
         {
             return Attached::Reused;
         }
-        let id = self.next_browser_id;
-        self.next_browser_id += 1;
+        let id = self.take_browser_id();
         let mut bt = BrowserTab::new(id);
         bt.address = conn.address().to_owned();
         let built = crate::backend::recording_backend::build_recording_backend(conn.clone());
@@ -423,8 +421,7 @@ impl DicomBrowserApp {
         bt.instance_record = built.record;
         bt.backend = Some(built.backend);
         bt.connection = Some(conn);
-        self.browser_tabs.push(bt);
-        Attached::Created(self.browser_tabs.len() - 1)
+        Attached::Created(self.push_browser_tab(bt))
     }
 
     /// Resolve a connection address to its live backend, making that browser tab

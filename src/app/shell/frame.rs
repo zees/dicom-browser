@@ -53,7 +53,12 @@ impl DicomBrowserApp {
         // the fullscreen sync below so a switch is reflected the same frame.
         self.handle_viewer_tab_shortcuts(ui.ctx());
 
-        // Ctrl+1..9 switch the active browser tab (backend) in the tree view.
+        // Repair the split Tree View against whatever moved `active_browser`
+        // since last frame (plan-81 §3.1) — before anything reads it.
+        self.normalize_tree_split();
+
+        // Ctrl+1..9 switch the active browser tab (backend) in the tree view;
+        // Ctrl+Shift+D / F6 open the split / switch its pane.
         self.handle_browser_tab_shortcuts(ui.ctx());
 
         // ── Sync MPR fullscreen state from the active viewer ──────────────────
@@ -130,6 +135,8 @@ impl DicomBrowserApp {
                         ui.checkbox(&mut self.show_browser, "Browser");
                         ui.checkbox(&mut self.show_structure_view, "Structure View");
                         ui.checkbox(&mut self.show_viewer, "Viewer");
+                        ui.separator();
+                        self.show_split_view_menu(ui);
                     });
                     self.show_actions_menu(ui, &mut menu_tree_actions);
                     ui.menu_button("Tools", |ui| {

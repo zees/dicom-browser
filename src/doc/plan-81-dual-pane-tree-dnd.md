@@ -30,6 +30,13 @@ transports stay in the dialog; drag-and-drop is always the Direct transport.
 Reviewed by the `dicom-architect` agent before implementation; its findings
 are folded in (B = was blocking, S = should-change).
 
+**Status:** Phase 1 (split view) implemented — `app/tree_split.rs`,
+`shell/browser_body.rs`, `tabs/browser_tab_strip.rs`, persistence in
+`config/mod.rs`. Deviation from §3.3: overview card actions still bring the
+origin tab to the front (as before), but via the non-persisting
+`focus_browser_tab` rather than a temporary `with_browser` swap — a swap would
+have changed what single-pane users see. Phases 2–3 open.
+
 ## 1. What exists
 
 | Piece | Where | Use here |
@@ -373,6 +380,7 @@ connection data.
 ## 9. Manual test checklist
 
 Phase 1
+
 - View → Split Tree View with one tab: right pane shows the connection picker;
   picking a connection there connects *that* pane, even while the left pane is
   focused. With three tabs: the one after the focused tab moves right.
@@ -396,6 +404,7 @@ Phase 1
   tabs restored; focus on the pane that had it.
 
 Phase 2
+
 - Drag a series from a folder pane to a PACS pane: confirmation, Copy, progress,
   target study shows the series afterwards.
 - Drag a whole patient the PACS target does not have: after Done it appears
