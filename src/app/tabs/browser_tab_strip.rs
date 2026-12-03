@@ -2,6 +2,7 @@ use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, FontId, Pos2, Rect, Sense, Vec2};
 
 use crate::app::browser_tab::BrowserTab;
+use crate::config::{PaneSide, SplitOrientation};
 use crate::ui::tab_strip::{
     CLOSE_SIZE, Orientation, PAD_LEFT, PAD_RIGHT, TAB_HEIGHT, TAB_MAX_WIDTH, TAB_MIN_WIDTH,
     TEXT_CLOSE_GAP, TabPalette, draw_baseline, paint_tab_shape, tab_palette,
@@ -11,36 +12,50 @@ pub(in crate::app) enum BrowserTabAction {
     Select(usize),
     Close(usize),
     NewTab,
+    /// Move the tab to the other pane of the split Tree View (plan-81),
+    /// opening the split if it is closed.
+    MoveToOtherPane(usize),
 }
 
-/// Tab strip for the browser panel: one tab per open backend connection, plus
-/// a trailing `[+]` mini-tab that opens a new (blank) browser tab. The last
-/// remaining tab cannot be closed. Actions are returned for the caller to
-/// apply after the strip has been drawn (deferred-mutation convention).
+/// Tab strip for one pane of the browser panel: one tab per open backend
+/// connection in `pane`, plus a trailing `[+]` mini-tab that opens a new
+/// (blank) browser tab. A pane's last tab cannot be closed, nor moved away.
+/// Indices in the returned actions are global (into `tabs`). Actions are
+/// returned for the caller to apply after the strip has been drawn
+/// (deferred-mutation convention).
 pub(in crate::app) fn show_browser_tab_strip(
     ui: &mut egui::Ui,
     tabs: &[BrowserTab],
     active: usize,
+    pane: PaneSide,
+    split: bool,
+    orientation: SplitOrientation,
 ) -> Vec<BrowserTabAction> {
     let mut actions = Vec::new();
     let pal = tab_palette(ui);
     let font = FontId::proportional(13.0);
     let mut active_rect: Option<Rect> = None;
-    let closable = tabs.len() > 1;
+    let in_pane = tabs.iter().filter(|t| t.pane == pane).count();
+    let flags = TabFlags {
+        closable: in_pane > 1,
+        movable: in_pane > 1,
+        split,
+        orientation,
+    };
 
     ui.add_space(4.0);
     egui::ScrollArea::horizontal()
-        .id_salt("browser_tab_scroll")
+        .id_salt(("browser_tab_scroll", pane))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                for (i, tab) in tabs.iter().enumerate() {
+                for (i, tab) in tabs.iter().enumerate().filter(|(_, t)| t.pane == pane) {
                     let rect = draw_one_browser_tab(
                         ui,
                         i,
                         tab,
                         i == active,
-                        closable,
+                        flags,
                         &pal,
                         &font,
                         &mut actions,
@@ -59,17 +74,28 @@ pub(in crate::app) fn show_browser_tab_strip(
     actions
 }
 
+/// What a tab's controls allow, the same for every tab of one strip.
+#[derive(Clone, Copy)]
+struct TabFlags {
+    closable: bool,
+    movable: bool,
+    split: bool,
+    /// Names the panes: left/right side by side, top/bottom stacked.
+    orientation: SplitOrientation,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_one_browser_tab(
     ui: &mut egui::Ui,
     i: usize,
     tab: &BrowserTab,
     is_active: bool,
-    closable: bool,
+    flags: TabFlags,
     pal: &TabPalette,
     font: &FontId,
     actions: &mut Vec<BrowserTabAction>,
 ) -> Rect {
+    let closable = flags.closable;
     let loading = tab.is_loading();
     // TLS indicator: 🔒/🔓 next to the connection name; nothing for backends
     // where TLS does not apply (filesystem) or a not-yet-connected blank tab.
@@ -171,6 +197,20 @@ fn draw_one_browser_tab(
         actions.push(BrowserTabAction::Select(i));
     }
     body_resp.context_menu(|ui| {
+        let target = tab.pane.other().name(flags.orientation);
+        let other = if flags.split {
+            format!("Move to {target} pane")
+        } else {
+            format!("Move to {target} pane (split view)")
+        };
+        if ui
+            .add_enabled(flags.movable, egui::Button::new(other))
+            .on_disabled_hover_text("The last tab of a pane stays in it")
+            .clicked()
+        {
+            actions.push(BrowserTabAction::MoveToOtherPane(i));
+            ui.close();
+        }
         if ui
             .add_enabled(closable, egui::Button::new("Close tab"))
             .clicked()

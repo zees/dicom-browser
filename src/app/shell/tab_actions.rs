@@ -45,11 +45,35 @@ impl DicomBrowserApp {
         }
     }
 
-    /// Ctrl+1..9 jump directly to the Nth browser tab (backend) in the tree view.
-    /// Ctrl+9 always selects the last tab; out-of-range digits are ignored.
+    /// Tree View shortcuts that are not tied to the pointer's position:
+    ///
+    /// - Ctrl+Shift+D opens / closes the split Tree View (plan-81);
+    /// - F6 moves focus to the other pane while split;
+    /// - Ctrl+1..9 jump directly to the Nth browser tab (backend) of the
+    ///   focused pane. Ctrl+9 always selects the pane's last tab; out-of-range
+    ///   digits are ignored.
     pub(super) fn handle_browser_tab_shortcuts(&mut self, ctx: &egui::Context) {
-        let n = self.browser_tabs.len();
-        if !self.show_browser || n < 2 {
+        if !self.show_browser {
+            return;
+        }
+        let (toggle_split, other_pane) = ctx.input_mut(|i| {
+            (
+                i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::D,
+                ),
+                self.tree_split.is_some() && i.consume_key(egui::Modifiers::NONE, egui::Key::F6),
+            )
+        });
+        if toggle_split {
+            self.set_tree_split(self.tree_split.is_none());
+        } else if other_pane {
+            self.focus_other_pane();
+        }
+
+        let in_pane = super::super::tree_split::pane_tabs(&self.browser_tabs, self.focused_pane());
+        let n = in_pane.len();
+        if n < 2 {
             return;
         }
         const DIGITS: [egui::Key; 9] = [
@@ -70,8 +94,8 @@ impl DicomBrowserApp {
         });
         if let Some(digit) = pressed {
             // Digit 9 (index 8) maps to the last tab; others index directly.
-            let idx = if digit == 8 { n - 1 } else { digit };
-            if idx < n {
+            let pos = if digit == 8 { n - 1 } else { digit };
+            if let Some(&idx) = in_pane.get(pos) {
                 self.activate_browser_tab(idx);
             }
         }
@@ -438,13 +462,15 @@ impl DicomBrowserApp {
                         .first()
                         .map(|c| c.address().to_owned());
                     self.status = format!("Opening Trans-Move for {}", selection.label);
-                    self.trans_move_dialog.open_for(
+                    if !self.trans_move_dialog.open_for(
                         spec,
                         crate::backend::trans_move::TransMoveSource::Backend(
                             std::sync::Arc::clone(backend),
                         ),
                         first_addr.as_deref(),
-                    );
+                    ) {
+                        self.status = super::super::trans_move::TRANSFER_BUSY.to_owned();
+                    }
                     ctx.request_repaint();
                 } else {
                     self.status = format!(
@@ -469,8 +495,12 @@ impl DicomBrowserApp {
                             .first()
                             .map(|c| c.address().to_owned());
                         self.status = format!("Opening Send dialog for {}", label);
-                        self.trans_move_dialog
-                            .open_for(spec, source, first_addr.as_deref());
+                        if !self
+                            .trans_move_dialog
+                            .open_for(spec, source, first_addr.as_deref())
+                        {
+                            self.status = super::super::trans_move::TRANSFER_BUSY.to_owned();
+                        }
                         debug!("[TAB] Send requested for local file: {}", path.display(),);
                     }
                     Err(error) => {
@@ -769,11 +799,15 @@ impl DicomBrowserApp {
         // Card actions carry tree indices (`pi`/`si`/`ri`) that only
         // resolve against the browser tab this overview was opened
         // from — every `TreeAction` handler implicitly addresses
-        // `self.active_browser`, so make that the origin tab before
-        // dispatching, exactly as clicking that tab's row would.
-        if let Some(bi) = self.browser_idx_by_id(*browser_id) {
-            self.activate_browser_tab(bi);
-        }
+        // `self.active_browser`, so bring that origin tab to the front first
+        // (as clicking its row would; not persisted, it is a focus change).
+        // Without it the positions mean nothing: drop them rather than act
+        // on whichever tab happens to be active.
+        let Some(bi) = self.browser_idx_by_id(*browser_id) else {
+            self.status = "The browser tab this overview came from is closed.".to_owned();
+            return;
+        };
+        self.focus_browser_tab(bi);
         self.handle_tree_actions(actions, ui);
     }
 }

@@ -140,6 +140,12 @@ impl DicomBrowserApp {
                     scopes,
                     truncated,
                 } => self.on_changes_polled(&browser_ids, &scopes, truncated, ui.ctx()),
+                TaskResult::DropCopied {
+                    target_browser_id,
+                    scopes,
+                    done,
+                    errors,
+                } => self.on_drop_copied(target_browser_id, &scopes, done, errors, ui.ctx()),
                 TaskResult::CachedTreeLoaded {
                     browser_id,
                     query_gen,

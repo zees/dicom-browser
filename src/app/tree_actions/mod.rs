@@ -268,6 +268,9 @@ impl DicomBrowserApp {
                         series_uid.as_deref(),
                     );
                 }
+                TreeAction::DragStarted { pi, si, ri, ii } => {
+                    self.start_tree_drag(pi, si, ri, ii, ui.ctx());
+                }
             }
         }
     }
@@ -313,11 +316,13 @@ impl DicomBrowserApp {
                 .history
                 .first()
                 .map(|c| c.address().to_owned());
-            self.trans_move_dialog.open_for(
+            if !self.trans_move_dialog.open_for(
                 spec,
                 crate::backend::trans_move::TransMoveSource::Backend(Arc::clone(backend)),
                 first_addr.as_deref(),
-            );
+            ) {
+                self.status = super::trans_move::TRANSFER_BUSY.to_owned();
+            }
         } else {
             self.status = "No active backend to move from.".to_owned();
         }

@@ -26,6 +26,7 @@ impl DicomBrowserApp {
         s.disable_splash = self.settings_dialog.applied_disable_splash();
         s.tab_bar_position = self.settings_dialog.applied_tab_bar_position();
         s.download_store_layout = self.settings_dialog.applied_download_store_layout();
+        s.confirm_folder_drops = self.settings_dialog.applied_confirm_folder_drops();
         s.cfind_charset = self.settings_dialog.applied_cfind_charset();
         s.query_checkin_secs = self.settings_dialog.applied_query_checkin_secs();
         s.webhook_bind_port = self.settings_dialog.applied_webhook_bind_port();

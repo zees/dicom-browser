@@ -96,12 +96,61 @@ pub struct Config {
     /// order. Restored (and reconnected) on startup.
     #[serde(default)]
     pub open_tabs: Vec<String>,
-    /// Index into `open_tabs` of the active browser tab.
+    /// Index into `open_tabs` of the active browser tab (with a split Tree
+    /// View: the active tab of the focused pane).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_tab: Option<usize>,
+    /// The pane of each `open_tabs` entry, parallel to it (plan-81). Missing or
+    /// short ⇒ `Left`, so a config from before the split loads unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_tab_panes: Vec<PaneSide>,
+    /// Index into `open_tabs` of the non-focused pane's active tab (plan-81).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_active_tab: Option<usize>,
+    /// The split Tree View's layout; `None` = a single tree (plan-81).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_split: Option<TreeSplitLayout>,
     /// Named DICOM destinations shown in the Send dialog for push modes.
     #[serde(default)]
     pub send_destinations: Vec<SendDestination>,
+}
+
+/// The persisted part of a split Tree View (plan-81).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TreeSplitLayout {
+    #[serde(default)]
+    pub orientation: SplitOrientation,
+    /// Divider position as a fraction of the Tree View, first pane's share.
+    #[serde(default = "TreeSplitLayout::default_fraction")]
+    pub fraction: f32,
+}
+
+impl TreeSplitLayout {
+    pub const MIN_FRACTION: f32 = 0.2;
+    pub const MAX_FRACTION: f32 = 0.8;
+
+    fn default_fraction() -> f32 {
+        0.5
+    }
+
+    /// The fraction kept inside its usable range (a hand-edited or corrupt
+    /// config must not collapse a pane).
+    pub fn clamped_fraction(&self) -> f32 {
+        if self.fraction.is_finite() {
+            self.fraction.clamp(Self::MIN_FRACTION, Self::MAX_FRACTION)
+        } else {
+            Self::default_fraction()
+        }
+    }
+}
+
+impl Default for TreeSplitLayout {
+    fn default() -> Self {
+        Self {
+            orientation: SplitOrientation::default(),
+            fraction: Self::default_fraction(),
+        }
+    }
 }
 
 impl Config {

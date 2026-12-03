@@ -182,7 +182,7 @@ impl DicomBrowserApp {
                     self.status = "The browser tab this overview came from is closed.".to_owned();
                     return;
                 };
-                self.activate_browser_tab(bi);
+                self.focus_browser_tab(bi);
                 self.open_registration_view_by_uid(pi, reg);
             }
         }

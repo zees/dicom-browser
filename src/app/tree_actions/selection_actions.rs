@@ -298,11 +298,13 @@ impl DicomBrowserApp {
                     .history
                     .first()
                     .map(|c| c.address().to_owned());
-                self.trans_move_dialog.open_for(
+                if !self.trans_move_dialog.open_for(
                     spec,
                     TransMoveSource::Backend(backend),
                     first_addr.as_deref(),
-                );
+                ) {
+                    self.status = super::super::trans_move::TRANSFER_BUSY.to_owned();
+                }
             }
             SelectionRequest::CreateZip => {
                 let salt = crate::ui::create_zip_tab::SCOPE_TREE_SALT;

@@ -80,6 +80,28 @@ The Browser displays a four-level hierarchy loaded from the active backend.
 | **F5** | Reload the smallest scope around the selection — the selected patient, or the selected study when a study, series or instance is selected |
 | **Ctrl+F5** | Reload the whole tab, the same as the **⟳** button |
 
+### Split View
+
+The Tree View can show two trees at once, each on its own connection — for example a local folder beside a PACS.
+
+- Open it with **View → Split Tree View**, the **◫** button in the *Patients* header, or **Ctrl+Shift+D**. The browser tab after the current one moves to the new pane; with only one tab open, the new pane starts with the connection picker. Choose **Split orientation** in the View menu to place the panes **side by side** or **stacked**, and drag the line between them to resize them.
+- Each pane has its own tab strip and **+** button. Right-click a browser tab and choose **Move to right pane** / **Move to left pane** (**Move to bottom pane** / **Move to top pane** when stacked) to move it to the other pane. If the view isn't split yet, **Move to right pane (split view)** splits it. A pane's last tab can't be closed or moved away.
+- One pane is *focused* and shown with an outline. Click into a pane to focus it, or press **F6** to switch. The address bar, the **Actions** menu, **Ctrl+1…9** (which count the focused pane's tabs) and the Structure View drawer all follow the focused pane. Keyboard shortcuts in a tree (arrows, Enter, F5, Ctrl+F, F3) act on the pane under the mouse pointer.
+- Closing the split (same menu entry, button or shortcut) moves the second pane's tabs (right, or bottom when stacked) back into the first one. Nothing is disconnected.
+- The split, its layout and which tabs are in which pane are restored the next time the application starts.
+
+#### Copying by drag and drop
+
+While the view is split, drag a patient, study, series or instance from one pane and drop it anywhere on the other pane to **copy** it there, whatever the two connections are (folder, DIMSE or DICOMweb). The data keeps its own patient, study and series: it lands in the other archive under its own identity, not under the row you happen to drop it on. Nothing is ever deleted from the source.
+
+- If the instance you drag is one of your Ctrl/Shift-click picks, all the picks are copied.
+- While you drag, a label follows the pointer. The pane under it is outlined: in the accent colour when it accepts the drop, in red when it doesn't, with the reason on the label. A pane refuses when it is blank or not connected, shows the same archive as the source, is a folder inside the source folder (or the other way round), is a FHIR connection, or is a temporary extract of a zip file, and while another transfer is running.
+- On release, a small popup asks you to confirm: **Copy** (or Enter) starts it, **Cancel**, Esc or a click elsewhere drops it. For a folder target you can tick **Don't ask again for folder targets**; turn the question back on under **Settings → Downloads → Drag and drop**. A remote archive always asks.
+- Press **Esc** while dragging to cancel the drag.
+- The copy runs in the Copy window, with the same progress and log as Send. Closing that window cancels the transfer. One transfer runs at a time: Send, Download and further drops are refused until it is done.
+- A series or study that is still loading in the tree is copied whole: the archive is asked for its full list, not just the part shown so far.
+- Afterwards the target tree catches up by itself: a watched folder through its folder watcher, a DICOMweb server with a change feed through its feed, and any other archive is asked about the studies just copied. A folder that is not watched shows the **●** marker instead; press **⟳** to see the copies.
+
 ### Loading Indicators
 
 A small animated spinner appears next to a study or series node while its children are being fetched from the backend. The browser fetches lazily — series are loaded when a study is first expanded, and instances when a series is first expanded. A spinner on a **patient** row means that patient is being reloaded (see below).

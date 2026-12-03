@@ -4,6 +4,47 @@ use serde::{Deserialize, Serialize};
 // Shared enums
 // ---------------------------------------------------------------------------
 
+/// Which pane of the split Tree View a browser tab lives in (plan-81). Every
+/// tab is `Left` while the Tree View is not split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneSide {
+    #[default]
+    Left,
+    Right,
+}
+
+impl PaneSide {
+    pub fn other(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+
+    /// The pane's name as the user sees it: `Left` is the first pane — on
+    /// the left side by side, on top when stacked.
+    pub fn name(self, orientation: SplitOrientation) -> &'static str {
+        match (orientation, self) {
+            (SplitOrientation::SideBySide, Self::Left) => "left",
+            (SplitOrientation::SideBySide, Self::Right) => "right",
+            (SplitOrientation::Stacked, Self::Left) => "top",
+            (SplitOrientation::Stacked, Self::Right) => "bottom",
+        }
+    }
+}
+
+/// How the two panes of a split Tree View are arranged (plan-81).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitOrientation {
+    /// Left | Right.
+    #[default]
+    SideBySide,
+    /// Left on top, Right below — fits better while the Viewer is open.
+    Stacked,
+}
+
 /// Whether to use C-GET or C-MOVE to retrieve data from the remote SCP.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -539,5 +580,22 @@ impl InstanceEncoding {
             InstanceEncoding::Part10 => "application/dicom",
             InstanceEncoding::Json => "application/dicom+json",
         }
+    }
+}
+
+#[cfg(test)]
+mod pane_name_tests {
+    use super::{PaneSide, SplitOrientation};
+
+    /// A stacked split has no left or right pane: the menu entry that moves
+    /// a tab must say top / bottom there.
+    #[test]
+    fn panes_are_named_by_the_split_orientation() {
+        let side = SplitOrientation::SideBySide;
+        let stacked = SplitOrientation::Stacked;
+        assert_eq!(PaneSide::Left.name(side), "left");
+        assert_eq!(PaneSide::Right.name(side), "right");
+        assert_eq!(PaneSide::Left.name(stacked), "top");
+        assert_eq!(PaneSide::Right.name(stacked), "bottom");
     }
 }

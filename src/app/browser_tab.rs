@@ -86,6 +86,9 @@ pub(super) struct BrowserTab {
     /// Stable, monotonically-assigned id, never reused. Task results are routed
     /// by this id; it also salts per-tab egui widget state.
     pub id: u64,
+    /// The pane of the split Tree View this tab lives in (plan-81); `Left` for
+    /// every tab while the Tree View is not split.
+    pub pane: crate::config::PaneSide,
     /// Address of this tab's connection (empty for a fresh blank tab).
     pub address: String,
     /// Resolved connection; `None` only for a blank tab that has not been
@@ -223,6 +226,7 @@ impl BrowserTab {
         let tree_state = TreeViewState::from_patients(&patients);
         Self {
             id,
+            pane: crate::config::PaneSide::Left,
             address: String::new(),
             connection: None,
             backend: None,

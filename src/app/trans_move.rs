@@ -6,7 +6,7 @@ use crate::backend::trans_move::{
     TransMoveRequest, TransMoveSeries, TransMoveSource, TransMoveSpec, TransMoveStudy,
     TransMoveTransport,
 };
-use crate::backend::{DicomBackend, Instance, Series, Study, resolve_address};
+use crate::backend::{DicomBackend, Instance, LoadState, Series, Study, resolve_address};
 use crate::config::{AppSettings, Connection, FileSystemConfig, StoreLayout};
 use crate::ui::address_bar::should_persist_in_server_history;
 use dicom_object::open_file as dicom_open_file;
@@ -14,8 +14,14 @@ use dicom_object::open_file as dicom_open_file;
 use super::DicomBrowserApp;
 use super::types::{DiffSelection, DiffSource};
 
+/// Status line when a transfer is asked for while the dialog's one transfer
+/// slot is taken (plan-81 §7).
+pub(super) const TRANSFER_BUSY: &str =
+    "A transfer is running — wait for it to finish, or cancel it first.";
+
 impl DicomBrowserApp {
-    /// Build a `TransMoveSpec` from the tree selection indices.
+    /// Build a `TransMoveSpec` from the tree selection indices of the active
+    /// browser tab. See [`trans_move_spec_of`].
     pub(super) fn build_trans_move_spec(
         &self,
         pi: usize,
@@ -23,79 +29,7 @@ impl DicomBrowserApp {
         ri: Option<usize>,
         ii: Option<usize>,
     ) -> Option<TransMoveSpec> {
-        let backend = self.browser().backend.as_ref()?;
-        // Checked once for the whole scope: the indexing below stays in it.
-        if !self.browser().has_node(pi, si, ri, ii) {
-            return None;
-        }
-        let source_label = format!(
-            "{} — {}",
-            backend.name(),
-            self.build_scope_label(pi, si, ri, ii)?
-        );
-
-        let tab = self.browser();
-        let patient = tab.patient(pi)?;
-        // A node selects everything below it (`All`, carrying what is already
-        // loaded); only an instance node is a proper subset of its series.
-        let studies = match (si, ri, ii) {
-            // Single instance
-            (Some(si), Some(ri), Some(ii)) => {
-                let study = &patient.studies[si];
-                let series = &study.series[ri];
-                vec![TransMoveStudy {
-                    study_uid: study.study_instance_uid.clone(),
-                    series: StudySeries::Only(vec![TransMoveSeries {
-                        instances: SeriesInstances::Only(vec![instance_spec(
-                            &series.instances[ii],
-                        )]),
-                        ..whole_series_spec(series)
-                    }]),
-                }]
-            }
-            // Single series (instances may or may not be loaded)
-            (Some(si), Some(ri), None) => {
-                let study = &patient.studies[si];
-                vec![TransMoveStudy {
-                    study_uid: study.study_instance_uid.clone(),
-                    series: StudySeries::Only(vec![whole_series_spec(&study.series[ri])]),
-                }]
-            }
-            // Single study (series may or may not be loaded)
-            (Some(si), None, _) => vec![whole_study_spec(&patient.studies[si])],
-            // Patient — all studies
-            (None, _, _) => patient.studies.iter().map(whole_study_spec).collect(),
-        };
-
-        Some(TransMoveSpec {
-            studies,
-            source_label,
-        })
-    }
-
-    pub(super) fn build_scope_label(
-        &self,
-        pi: usize,
-        si: Option<usize>,
-        ri: Option<usize>,
-        ii: Option<usize>,
-    ) -> Option<String> {
-        let tab = self.browser();
-        Some(match (si, ri, ii) {
-            (Some(si), Some(ri), Some(ii)) => {
-                let inst = tab.instance(pi, si, ri, ii)?;
-                format!("Instance #{}", inst.instance_number)
-            }
-            (Some(si), Some(ri), None) => {
-                let s = tab.series(pi, si, ri)?;
-                format!("[{}] {}", s.modality, s.series_description)
-            }
-            (Some(si), None, _) => {
-                let study = tab.study(pi, si)?;
-                format!("Study {}", study.study_date)
-            }
-            _ => format!("Patient {}", tab.patient(pi)?.patient_name),
-        })
+        trans_move_spec_of(self.browser(), pi, si, ri, ii)
     }
 
     pub(super) fn build_trans_move_spec_for_selection(
@@ -227,11 +161,16 @@ impl DicomBrowserApp {
         let cfg = download_target_config(dir, self.download_store_layout);
         let target = crate::backend::build_backend(Connection::FileSystem(cfg)).backend;
 
+        if !self.trans_move_dialog.open_for_download(
+            spec.clone(),
+            source.clone(),
+            dir.to_path_buf(),
+        ) {
+            self.status = TRANSFER_BUSY.to_owned();
+            return;
+        }
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-
-        self.trans_move_dialog
-            .open_for_download(spec.clone(), source.clone(), dir.to_path_buf());
         self.trans_move_dialog.mark_running(rx, Arc::clone(&cancel));
 
         spawn_trans_move_worker(
@@ -275,6 +214,11 @@ impl DicomBrowserApp {
             }
         };
 
+        if self.trans_move_dialog.is_running() {
+            self.trans_move_dialog.open = true;
+            self.status = TRANSFER_BUSY.to_owned();
+            return;
+        }
         let mut dialog = rfd::FileDialog::new().set_title("Download to folder");
         if let Some(start) = AppSettings::load_or_default().download_start_dir() {
             dialog = dialog.set_directory(start);
@@ -309,6 +253,106 @@ fn spec_for_selection(selection: &DiffSelection, backend_name: &str) -> TransMov
     }
 }
 
+/// A `TransMoveSpec` for the tree node at `(pi, si, ri, ii)` of `tab` — the
+/// scope Send…, Download… and a drag-and-drop copy (plan-81) all use.
+///
+/// A node selects everything below it (`All`); only an instance node is a
+/// proper subset of its series. `All` carries the children the tree lists,
+/// and the worker copies a non-empty `known` list as it is, without asking the
+/// archive again — so a list is passed on only when it is complete: the node
+/// is `Loaded`, no top-level query is rebuilding the tab, and (filesystem) the
+/// study was not read while the scan was still filling the index. Otherwise
+/// `known` is empty and the worker queries the archive for the full list.
+pub(super) fn trans_move_spec_of(
+    tab: &super::browser_tab::BrowserTab,
+    pi: usize,
+    si: Option<usize>,
+    ri: Option<usize>,
+    ii: Option<usize>,
+) -> Option<TransMoveSpec> {
+    let backend = tab.backend.as_ref()?;
+    // Checked once for the whole scope: the indexing below stays in it.
+    if !tab.has_node(pi, si, ri, ii) {
+        return None;
+    }
+    let source_label = format!(
+        "{} — {}",
+        backend.name(),
+        scope_label_of(tab, pi, si, ri, ii)?
+    );
+
+    let patient = tab.patient(pi)?;
+    let trusted = |study: &Study| {
+        !tab.loading_patients && !tab.read_during_scan.contains(&study.study_instance_uid)
+    };
+    let studies = match (si, ri, ii) {
+        // Single instance
+        (Some(si), Some(ri), Some(ii)) => {
+            let study = &patient.studies[si];
+            let series = &study.series[ri];
+            vec![TransMoveStudy {
+                study_uid: study.study_instance_uid.clone(),
+                series: StudySeries::Only(vec![TransMoveSeries {
+                    instances: SeriesInstances::Only(vec![instance_spec(&series.instances[ii])]),
+                    ..whole_series_spec(series, false)
+                }]),
+            }]
+        }
+        // Single series (instances may or may not be loaded)
+        (Some(si), Some(ri), None) => {
+            let study = &patient.studies[si];
+            vec![TransMoveStudy {
+                study_uid: study.study_instance_uid.clone(),
+                series: StudySeries::Only(vec![whole_series_spec(
+                    &study.series[ri],
+                    trusted(study),
+                )]),
+            }]
+        }
+        // Single study (series may or may not be loaded)
+        (Some(si), None, _) => {
+            let study = &patient.studies[si];
+            vec![whole_study_spec(study, trusted(study))]
+        }
+        // Patient — the studies the tree lists
+        (None, _, _) => patient
+            .studies
+            .iter()
+            .map(|study| whole_study_spec(study, trusted(study)))
+            .collect(),
+    };
+
+    Some(TransMoveSpec {
+        studies,
+        source_label,
+    })
+}
+
+/// A short name for the tree node at `(pi, si, ri, ii)` of `tab`.
+pub(super) fn scope_label_of(
+    tab: &super::browser_tab::BrowserTab,
+    pi: usize,
+    si: Option<usize>,
+    ri: Option<usize>,
+    ii: Option<usize>,
+) -> Option<String> {
+    Some(match (si, ri, ii) {
+        (Some(si), Some(ri), Some(ii)) => {
+            let inst = tab.instance(pi, si, ri, ii)?;
+            format!("Instance #{}", inst.instance_number)
+        }
+        (Some(si), Some(ri), None) => {
+            let s = tab.series(pi, si, ri)?;
+            format!("[{}] {}", s.modality, s.series_description)
+        }
+        (Some(si), None, _) => {
+            let study = tab.study(pi, si)?;
+            format!("Study {}", study.study_date)
+        }
+        _ => format!("Patient {}", tab.patient(pi)?.patient_name),
+    })
+}
+
 fn instance_spec(i: &Instance) -> TransMoveInstance {
     TransMoveInstance {
         sop_uid: i.sop_instance_uid.clone(),
@@ -317,8 +361,9 @@ fn instance_spec(i: &Instance) -> TransMoveInstance {
     }
 }
 
-/// A whole series, carrying the instances the tree has already loaded.
-fn whole_series_spec(s: &Series) -> TransMoveSeries {
+/// A whole series, carrying the instances the tree has loaded when `trusted`
+/// and the series is `Loaded` (see [`trans_move_spec_of`]).
+fn whole_series_spec(s: &Series, trusted: bool) -> TransMoveSeries {
     TransMoveSeries {
         series_uid: s.series_instance_uid.clone(),
         series_label: format!(
@@ -327,17 +372,30 @@ fn whole_series_spec(s: &Series) -> TransMoveSeries {
         ),
         modality: s.modality.clone(),
         instances: SeriesInstances::All {
-            known: s.instances.iter().map(instance_spec).collect(),
+            known: if trusted && s.load_state == LoadState::Loaded {
+                s.instances.iter().map(instance_spec).collect()
+            } else {
+                Vec::new()
+            },
         },
     }
 }
 
-/// A whole study, carrying the series the tree has already loaded.
-fn whole_study_spec(study: &Study) -> TransMoveStudy {
+/// A whole study, carrying the series the tree has loaded when `trusted` and
+/// the study is `Loaded` (see [`trans_move_spec_of`]).
+fn whole_study_spec(study: &Study, trusted: bool) -> TransMoveStudy {
     TransMoveStudy {
         study_uid: study.study_instance_uid.clone(),
         series: StudySeries::All {
-            known: study.series.iter().map(whole_series_spec).collect(),
+            known: if trusted && study.load_state == LoadState::Loaded {
+                study
+                    .series
+                    .iter()
+                    .map(|s| whole_series_spec(s, trusted))
+                    .collect()
+            } else {
+                Vec::new()
+            },
         },
     }
 }
@@ -563,5 +621,142 @@ mod download_tests {
         assert_eq!(patients.len(), 1, "{files:?}");
 
         std::fs::remove_dir_all(&dest).ok();
+    }
+}
+
+#[cfg(test)]
+mod spec_tests {
+    //! The `known` rule of [`trans_move_spec_of`] (plan-81 §5.1): a list the
+    //! worker would copy as-is is passed on only when it is complete.
+    use super::trans_move_spec_of;
+    use crate::app::browser_tab::BrowserTab;
+    use crate::backend::filesystem::FilesystemBackend;
+    use crate::backend::trans_move::{SeriesInstances, StudySeries};
+    use crate::backend::{Instance, LoadState, Patient, Series, Study};
+    use crate::config::FileSystemConfig;
+    use std::sync::Arc;
+
+    fn instance(n: u32) -> Instance {
+        Instance {
+            sop_instance_uid: format!("1.2.3.{n}"),
+            sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_owned(),
+            instance_number: n.to_string(),
+            attributes: Vec::new(),
+        }
+    }
+
+    fn series(state: LoadState, n: u32) -> Series {
+        Series {
+            series_instance_uid: "1.2.5".to_owned(),
+            series_number: "1".to_owned(),
+            modality: "CT".to_owned(),
+            series_description: "AXIAL".to_owned(),
+            series_date: String::new(),
+            series_time: String::new(),
+            instances: (1..=n).map(instance).collect(),
+            attributes: Vec::new(),
+            number_of_series_related_instances: None,
+            load_state: state,
+        }
+    }
+
+    /// One patient, one study holding `series`, in a connected tab.
+    fn tab(study_state: LoadState, series: Series) -> BrowserTab {
+        let mut tab = BrowserTab::new(1);
+        let dir = std::env::temp_dir().join(format!("dcmb-spec-{}", uuid::Uuid::new_v4()));
+        tab.backend = Some(Arc::new(FilesystemBackend::new(
+            FileSystemConfig::new(dir.to_string_lossy().into_owned()),
+            dir.join("unused-cache.db"),
+        )));
+        tab.patients = vec![Patient {
+            patient_id: "PAT01".to_owned(),
+            patient_name: "DOE^JOHN".to_owned(),
+            birth_date: String::new(),
+            sex: String::new(),
+            studies: vec![Study {
+                study_instance_uid: "1.2.4".to_owned(),
+                study_date: "20240101".to_owned(),
+                study_description: "HEAD".to_owned(),
+                accession_number: String::new(),
+                series: vec![series],
+                attributes: Vec::new(),
+                load_state: study_state,
+            }],
+            attributes: Vec::new(),
+        }];
+        tab
+    }
+
+    fn series_known(tab: &BrowserTab) -> usize {
+        let spec = trans_move_spec_of(tab, 0, Some(0), Some(0), None).unwrap();
+        let StudySeries::Only(series) = &spec.studies[0].series else {
+            panic!("a series node is Only its series");
+        };
+        let SeriesInstances::All { known } = &series[0].instances else {
+            panic!("a series node is All its instances");
+        };
+        known.len()
+    }
+
+    fn study_known(tab: &BrowserTab) -> usize {
+        let spec = trans_move_spec_of(tab, 0, Some(0), None, None).unwrap();
+        let StudySeries::All { known } = &spec.studies[0].series else {
+            panic!("a study node is All its series");
+        };
+        known.len()
+    }
+
+    #[test]
+    fn a_loaded_series_passes_its_instances_on() {
+        assert_eq!(
+            series_known(&tab(LoadState::Loaded, series(LoadState::Loaded, 3))),
+            3
+        );
+    }
+
+    #[test]
+    fn a_series_still_loading_leaves_the_list_to_the_worker() {
+        let t = tab(LoadState::Loaded, series(LoadState::Loading, 2));
+        assert_eq!(series_known(&t), 0);
+    }
+
+    #[test]
+    fn a_study_still_loading_leaves_the_list_to_the_worker() {
+        assert_eq!(
+            study_known(&tab(LoadState::Loaded, series(LoadState::Loaded, 1))),
+            1
+        );
+        assert_eq!(
+            study_known(&tab(LoadState::Loading, series(LoadState::Loaded, 1))),
+            0
+        );
+    }
+
+    #[test]
+    fn nothing_is_trusted_while_the_tab_is_loading_or_the_scan_filling() {
+        let mut t = tab(LoadState::Loaded, series(LoadState::Loaded, 3));
+        t.loading_patients = true;
+        assert_eq!(series_known(&t), 0);
+        assert_eq!(study_known(&t), 0);
+
+        let mut t = tab(LoadState::Loaded, series(LoadState::Loaded, 3));
+        t.read_during_scan.insert("1.2.4".to_owned());
+        assert_eq!(series_known(&t), 0);
+        assert_eq!(study_known(&t), 0);
+    }
+
+    #[test]
+    fn an_instance_node_is_only_that_instance_whatever_the_load_state() {
+        let mut t = tab(LoadState::Loaded, series(LoadState::Loading, 3));
+        t.loading_patients = true;
+        let spec = trans_move_spec_of(&t, 0, Some(0), Some(0), Some(1)).unwrap();
+        let StudySeries::Only(series) = &spec.studies[0].series else {
+            panic!();
+        };
+        let SeriesInstances::Only(list) = &series[0].instances else {
+            panic!();
+        };
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].sop_uid, "1.2.3.2");
     }
 }
