@@ -1288,6 +1288,7 @@ impl ViewerTabInit {
             origin_address,
             group,
             source_changed: false,
+            load_error: None,
         }
     }
 }
@@ -1315,6 +1316,10 @@ pub(super) struct ViewerTab {
     /// the tab loaded it (plan-55 §7.3). The tab is not reloaded behind the
     /// user's back — that would discard its view state — but says so.
     pub source_changed: bool,
+    /// Why the tab's object could not be retrieved — shown in place of the
+    /// empty content, so a refused retrieval is not mistaken for an empty
+    /// object. `None` while loading and once loaded.
+    pub load_error: Option<String>,
 }
 
 #[derive(Clone)]

@@ -273,7 +273,7 @@ pub(super) fn parse_command_field_status(bytes: &[u8]) -> Result<(u16, u16, bool
 
 /// Error Comment (0000,0902) of a raw command PDV, trimmed; empty when the
 /// response carries none or the command does not decode.
-pub(super) fn parse_error_comment(bytes: &[u8]) -> String {
+fn parse_error_comment(bytes: &[u8]) -> String {
     decode_implicit_le(bytes)
         .ok()
         .and_then(|obj| {
@@ -282,6 +282,58 @@ pub(super) fn parse_error_comment(bytes: &[u8]) -> String {
                 .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
         })
         .unwrap_or_default()
+}
+
+/// Offending Element (0000,0901) of a raw command PDV, as `(gggg,eeee)` tags;
+/// empty when the response carries none.
+fn parse_offending_elements(bytes: &[u8]) -> Vec<Tag> {
+    let Ok(obj) = decode_implicit_le(bytes) else {
+        return Vec::new();
+    };
+    match obj
+        .element(tags::OFFENDING_ELEMENT)
+        .ok()
+        .and_then(|e| e.value().primitive())
+    {
+        Some(dicom_core::PrimitiveValue::Tags(t)) => t.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// What a Query/Retrieve failure status means (PS3.4 C.4).
+fn qr_status_meaning(status: u16) -> Option<&'static str> {
+    Some(match status {
+        0x0122 => "SOP class not supported",
+        0x0124 => "not authorized",
+        0xA700..=0xA7FF => "out of resources",
+        0xA801 => "move destination unknown",
+        0xA900..=0xA9FF => "identifier does not match SOP class",
+        0xAA00..=0xAAFF => "none of the requested frames found",
+        0xC000..=0xCFFF => "unable to process",
+        0xFE00 => "cancelled",
+        _ => return None,
+    })
+}
+
+/// The error for a DIMSE response with failure status `status`: the status
+/// with its meaning, then the archive's own explanation when it sent one —
+/// Error Comment (0000,0902) and Offending Element (0000,0901), the only
+/// place an SCP says *why* (a missing file, a refused key, …).
+pub(super) fn dimse_failure(op: &str, status: u16, cmd_bytes: &[u8]) -> BackendError {
+    let mut msg = format!("{op} failed: status 0x{status:04X}");
+    if let Some(meaning) = qr_status_meaning(status) {
+        msg.push_str(&format!(" ({meaning})"));
+    }
+    let comment = parse_error_comment(cmd_bytes);
+    if !comment.is_empty() {
+        msg.push_str(&format!(": {comment}"));
+    }
+    let offending = parse_offending_elements(cmd_bytes);
+    if !offending.is_empty() {
+        let list: Vec<String> = offending.iter().map(ToString::to_string).collect();
+        msg.push_str(&format!(" [offending element {}]", list.join(", ")));
+    }
+    BackendError(msg)
 }
 
 fn get_u16_raw(obj: &InMemDicomObject, tag: dicom_core::Tag) -> u16 {

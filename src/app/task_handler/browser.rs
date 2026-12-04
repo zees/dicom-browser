@@ -1207,6 +1207,7 @@ impl DicomBrowserApp {
         match result {
             Ok(obj) => {
                 if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id) {
+                    tab.load_error = None;
                     // The tab was opened with the modality as a placeholder label,
                     // since only the retrieved object carries the attributes that
                     // actually identify it.
@@ -1276,6 +1277,7 @@ impl DicomBrowserApp {
                         _ => {}
                     }
                     tab.label = "!".to_owned();
+                    tab.load_error = Some(format!("Could not retrieve the instance.\n\n{e}"));
                 }
                 self.status = format!("Could not retrieve instance object: {e}");
             }

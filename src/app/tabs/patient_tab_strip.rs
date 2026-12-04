@@ -327,6 +327,7 @@ mod tests {
             origin_address: String::new(),
             group,
             source_changed: false,
+            load_error: None,
             content: TabContent::FhirNotifications {
                 viewer: Box::new(
                     crate::ui::fhir_notifications_view::FhirNotificationsView::default(),
