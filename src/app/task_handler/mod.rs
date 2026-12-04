@@ -497,10 +497,17 @@ impl DicomBrowserApp {
                     self.on_delete_set_ready(delete_id, result)
                 }
                 TaskResult::ReferenceClosureReady {
-                    tab,
+                    target,
                     complete_image_series,
                     result,
-                } => self.on_reference_closure_ready(tab, complete_image_series, result),
+                } => match target {
+                    super::reference_selection_worker::ClosureTarget::SelectionTab(tab) => {
+                        self.on_reference_closure_ready(tab, complete_image_series, result)
+                    }
+                    super::reference_selection_worker::ClosureTarget::Drop(id) => {
+                        self.on_drop_closure_ready(id, complete_image_series, result)
+                    }
+                },
                 TaskResult::DeleteDone {
                     browser_id,
                     deleted,

@@ -108,7 +108,7 @@ pub struct DicomBrowserApp {
     // The drop verdict for the (source, target) tab pair under the pointer,
     // with whether a transfer was running: computed once per hover, since it
     // canonicalises folder paths.
-    drop_hover: Option<(u64, u64, bool, tree_drop::DropVerdict)>,
+    drop_hover: Option<tree_drop::DropHover>,
 
     // Panel visibility (toggled via View menu)
     show_browser: bool,

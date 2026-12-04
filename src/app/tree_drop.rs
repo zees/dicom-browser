@@ -8,25 +8,37 @@
 //! Patient / Study / Series identity. It is always a copy, always confirmed
 //! (except into a folder once the user said not to ask), and runs on the
 //! existing Trans-Move worker with both panes' live backends.
+//!
+//! Holding Shift at the drop copies the dragged instance (or picks) *and
+//! everything it references* (§5.4): the reference closure of *Select with
+//! references…* (plan-78), collected from the source folder's index while
+//! the confirmation is up.
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use egui::{Color32, RichText};
 
+use crate::backend::reference_closure::ResolvedClosure;
 use crate::backend::trans_move::{
     TransMoveSource, TransMoveSpec, TransMoveTransport, TransMoveUpdate,
 };
 use crate::backend::watch::ChangedScope;
 use crate::config::{AppSettings, Connection, WatchMode};
+use crate::ui::scope_tree::RowNote;
 
 use super::DicomBrowserApp;
 use super::browser_tab::BrowserTab;
-use super::search_results::picked_tree;
+use super::reference_selection_worker::{ClosureTarget, spawn_reference_closure};
+use super::search_results::{picked_tree, reference_tree};
 use super::spawn::spawn_stream;
 use super::trans_move::{TRANSFER_BUSY, scope_label_of, trans_move_spec_of};
 use super::trans_move_worker::spawn_trans_move_worker;
 use super::types::TaskResult;
+
+/// Id salt of the trees built for a Shift-drop's references.
+const REFS_TREE_SALT: &str = "tree_drag_refs";
 
 /// What is being dragged: built at drag start, carried by egui's
 /// `DragAndDrop` until the drop.
@@ -38,6 +50,9 @@ pub(super) struct TreeDragPayload {
     pub scopes: Vec<ChangedScope>,
     /// "NAME — Study 2024-01-01": the floating label and the confirmation.
     pub label: String,
+    /// SOP Instance UIDs a Shift-drop collects the references of (§5.4): the
+    /// dragged instance or the picks. Empty for a patient, study or series.
+    pub ref_seeds: Vec<String>,
 }
 
 /// A drop waiting for the user's confirmation (§5.3).
@@ -51,6 +66,60 @@ pub(super) struct PendingDrop {
     /// Set once the popup has been drawn: the press that ended the drag must
     /// not count as a click away from it.
     armed: bool,
+    /// A Shift-drop: the references being collected for it (§5.4).
+    refs: Option<DropRefs>,
+}
+
+/// The reference closure of a Shift-drop, as the confirmation shows it.
+pub(super) struct DropRefs {
+    /// Names this collection; a result for an older one is dropped.
+    id: u64,
+    complete_image_series: bool,
+    state: RefsState,
+}
+
+enum RefsState {
+    Collecting,
+    /// The closure as a copy of its own: what *Copy* sends.
+    Ready {
+        payload: Arc<TreeDragPayload>,
+        summary: String,
+        warnings: Vec<RowNote>,
+    },
+    Failed(String),
+}
+
+/// Ids for [`DropRefs`] collections.
+static NEXT_REFS_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Whether a drag is to take the references along (Shift held), and whether
+/// it can: only an instance or the picks name instances to start from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WithRefs {
+    No,
+    /// Shift held over an instance or picks drag.
+    Seeded,
+    /// Shift held over a patient, study or series drag.
+    Unseeded,
+}
+
+impl WithRefs {
+    fn of(shift: bool, payload: &TreeDragPayload) -> Self {
+        match (shift, payload.ref_seeds.is_empty()) {
+            (false, _) => Self::No,
+            (true, false) => Self::Seeded,
+            (true, true) => Self::Unseeded,
+        }
+    }
+}
+
+/// The verdict last computed for the hovered pane, with what it depends on.
+pub(super) struct DropHover {
+    source: u64,
+    target: u64,
+    running: bool,
+    refs: WithRefs,
+    verdict: DropVerdict,
 }
 
 /// What dropping onto a pane would do.
@@ -72,6 +141,8 @@ pub(super) struct DropEnd<'a> {
     pub connected: bool,
     /// A temporary extract of a zip / `.dwz`.
     pub zip: bool,
+    /// A local reference index to collect a Shift-drop's references from.
+    pub references: bool,
 }
 
 impl<'a> DropEnd<'a> {
@@ -81,15 +152,18 @@ impl<'a> DropEnd<'a> {
             connection: tab.connection.as_ref(),
             connected: tab.backend.is_some(),
             zip: tab.backend_zip_guard.is_some(),
+            references: tab.reference_backend.is_some(),
         }
     }
 }
 
-/// The refusal table of plan-81 §5.2, in order. `transfer_running`: the one
-/// transfer slot is taken (Phase 2 runs one transfer at a time).
+/// The refusal table of plan-81 §5.2 (and §5.4 for Shift), in order.
+/// `transfer_running`: the one transfer slot is taken (Phase 2 runs one
+/// transfer at a time).
 pub(super) fn drop_verdict(
     source: &DropEnd<'_>,
     target: &DropEnd<'_>,
+    refs: WithRefs,
     transfer_running: bool,
 ) -> DropVerdict {
     if source.id == target.id {
@@ -121,6 +195,18 @@ pub(super) fn drop_verdict(
         if crate::backend::watch::is_within_root(&src, &dst) {
             return DropVerdict::Refuse("The source folder is inside this folder");
         }
+    }
+    // Shift asks for more than the drag carries: refuse rather than quietly
+    // copy without the references.
+    match refs {
+        WithRefs::No => {}
+        WithRefs::Unseeded => {
+            return DropVerdict::Refuse("References: drag an instance or the picks");
+        }
+        WithRefs::Seeded if !source.references => {
+            return DropVerdict::Refuse("References need a folder source");
+        }
+        WithRefs::Seeded => {}
     }
     if transfer_running {
         return DropVerdict::Refuse("A transfer is running");
@@ -185,6 +271,71 @@ fn scopes_of(spec: &TransMoveSpec, patient_id: &str) -> Vec<ChangedScope> {
         .collect()
 }
 
+/// A Shift-drop's collected closure as a payload of its own: the copy spec
+/// of the same selection tree *Select with references…* shows (whole series
+/// where the closure holds all of one, single instances otherwise), plus the
+/// confirmation's summary line and warnings.
+fn refs_payload(
+    dragged: &TreeDragPayload,
+    closure: &ResolvedClosure,
+    source_name: &str,
+) -> (TreeDragPayload, String, Vec<RowNote>) {
+    let rt = reference_tree(closure, ("", ""), REFS_TREE_SALT);
+    let label = format!("{} + references", dragged.label);
+    let spec = rt
+        .tree
+        .to_trans_move_spec(format!("{source_name} — {label}"));
+    let scopes = scopes_of(&spec, rt.tree.patient_id());
+    let summary = format!(
+        "{} instance{} in {} series",
+        rt.instances,
+        if rt.instances == 1 { "" } else { "s" },
+        rt.series
+    );
+    let payload = TreeDragPayload {
+        browser_id: dragged.browser_id,
+        spec,
+        scopes,
+        label,
+        ref_seeds: Vec::new(),
+    };
+    (payload, summary, rt.warnings)
+}
+
+/// The references part of a Shift-drop's confirmation.
+fn show_refs_state(ui: &mut egui::Ui, state: &RefsState) {
+    match state {
+        RefsState::Collecting => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Collecting references…");
+            });
+        }
+        RefsState::Ready {
+            payload,
+            summary,
+            warnings,
+        } => {
+            let scope = payload.spec.scope_summary();
+            if scope.is_empty() {
+                ui.label(RichText::new(format!("({summary})")).weak());
+            } else {
+                ui.label(RichText::new(format!("({summary}: {scope})")).weak());
+            }
+            for w in warnings {
+                ui.label(RichText::new(format!("⚠ {}", w.text)).color(ui.visuals().warn_fg_color))
+                    .on_hover_text(&w.hover);
+            }
+        }
+        RefsState::Failed(e) => {
+            ui.label(
+                RichText::new(format!("Collecting the references failed: {e}"))
+                    .color(ui.visuals().error_fg_color),
+            );
+        }
+    }
+}
+
 impl DicomBrowserApp {
     /// A tree row started to be dragged (plan-81 §4). Runs inside the
     /// dragged pane's dispatch, so `self.browser()` is that pane's tab and the
@@ -223,7 +374,12 @@ impl DicomBrowserApp {
                         if n == 1 { "" } else { "s" }
                     );
                     let spec = tree.to_trans_move_spec(format!("{} — {label}", backend.name()));
-                    Some((spec, label, patient.patient_id.clone()))
+                    let seeds = picks
+                        .iter()
+                        .filter_map(|&(si, ri, ii)| tab.instance(ppi, si, ri, ii))
+                        .map(|inst| inst.sop_instance_uid.clone())
+                        .collect();
+                    Some((spec, label, patient.patient_id.clone(), seeds))
                 })
         } else {
             trans_move_spec_of(tab, pi, si, ri, ii).and_then(|spec| {
@@ -233,10 +389,17 @@ impl DicomBrowserApp {
                 } else {
                     format!("{patient_name} — {scope}")
                 };
-                Some((spec, label, patient.patient_id.clone()))
+                let seeds = match (si, ri, ii) {
+                    (Some(si), Some(ri), Some(ii)) => tab
+                        .instance(pi, si, ri, ii)
+                        .map(|inst| vec![inst.sop_instance_uid.clone()])
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                Some((spec, label, patient.patient_id.clone(), seeds))
             })
         };
-        let Some((spec, label, patient_id)) = built else {
+        let Some((spec, label, patient_id, ref_seeds)) = built else {
             return;
         };
         if spec.studies.is_empty() {
@@ -248,6 +411,7 @@ impl DicomBrowserApp {
             scopes: scopes_of(&spec, &patient_id),
             spec,
             label,
+            ref_seeds,
         };
         egui::DragAndDrop::set_payload(ctx, payload);
     }
@@ -263,10 +427,22 @@ impl DicomBrowserApp {
             self.drop_hover = None;
             return;
         };
-        let (pos, released) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.any_released()));
+        let (pos, released, shift) = ctx.input(|i| {
+            (
+                i.pointer.latest_pos(),
+                i.pointer.any_released(),
+                i.modifiers.shift,
+            )
+        });
         let Some(pos) = pos else {
             return;
         };
+        // Shift is read every frame, release included (§5.4): it can be
+        // pressed or let go mid-drag, and the label follows it.
+        let refs = WithRefs::of(shift, &payload);
+        let source_has_refs = self
+            .browser_idx_by_id(payload.browser_id)
+            .is_some_and(|i| self.browser_tabs[i].reference_backend.is_some());
         // Over a window or popup lying on the pane, the pane is not the target.
         let on_tree_layer = ctx.layer_id_at(pos).is_none_or(|l| l == ui.layer_id());
         let hovered = panes
@@ -274,7 +450,8 @@ impl DicomBrowserApp {
             .find(|(_, rect)| on_tree_layer && rect.contains(pos))
             .copied();
 
-        let verdict = hovered.map(|(bi, rect)| (bi, rect, self.cached_drop_verdict(&payload, bi)));
+        let verdict =
+            hovered.map(|(bi, rect)| (bi, rect, self.cached_drop_verdict(&payload, bi, refs)));
         match &verdict {
             Some((_, rect, DropVerdict::Accept)) => {
                 ui.painter().rect_stroke(
@@ -304,10 +481,27 @@ impl DicomBrowserApp {
             .fixed_pos(pos + egui::vec2(14.0, 14.0))
             .show(&ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.label(RichText::new(&payload.label).strong());
+                    if refs == WithRefs::Seeded {
+                        ui.label(RichText::new(format!("{} + references", payload.label)).strong());
+                    } else {
+                        ui.label(RichText::new(&payload.label).strong());
+                    }
                     match &verdict {
                         Some((bi, _, DropVerdict::Accept)) => {
-                            ui.label(format!("Copy to {}", self.browser_tabs[*bi].label()));
+                            let target = self.browser_tabs[*bi].label();
+                            if refs == WithRefs::Seeded {
+                                ui.label(format!("Copy with references to {target}"));
+                            } else {
+                                ui.label(format!("Copy to {target}"));
+                            }
+                            if refs == WithRefs::No
+                                && source_has_refs
+                                && !payload.ref_seeds.is_empty()
+                            {
+                                ui.label(
+                                    RichText::new("Hold Shift to include its references").weak(),
+                                );
+                            }
                         }
                         Some((_, _, DropVerdict::Refuse(reason))) => {
                             ui.label(RichText::new(*reason).color(ui.visuals().error_fg_color));
@@ -330,10 +524,17 @@ impl DicomBrowserApp {
         let target = &self.browser_tabs[bi];
         let folder_target = matches!(target.connection, Some(Connection::FileSystem(_)));
         let target_id = target.id;
-        if folder_target && !AppSettings::load_or_default().confirm_folder_drops {
+        // A Shift-drop always asks: what it copies is only known once the
+        // references are collected, and some may be missing (§5.4).
+        if refs == WithRefs::No
+            && folder_target
+            && !AppSettings::load_or_default().confirm_folder_drops
+        {
             self.start_drop_copy(&payload, target_id, &ctx);
             return;
         }
+        let drop_refs =
+            (refs == WithRefs::Seeded).then(|| self.collect_drop_references(&payload, true));
         self.pending_drop = Some(PendingDrop {
             payload,
             target_id,
@@ -341,31 +542,118 @@ impl DicomBrowserApp {
             folder_target,
             dont_ask: false,
             armed: false,
+            refs: drop_refs,
         });
     }
 
+    /// Start collecting the references of a Shift-drop's seeds from the
+    /// source tab's index. The result comes back to
+    /// [`Self::on_drop_closure_ready`] under the returned collection's id.
+    fn collect_drop_references(
+        &self,
+        payload: &TreeDragPayload,
+        complete_image_series: bool,
+    ) -> DropRefs {
+        let id = NEXT_REFS_ID.fetch_add(1, Ordering::Relaxed);
+        let references = self
+            .browser_idx_by_id(payload.browser_id)
+            .and_then(|i| self.browser_tabs[i].reference_backend.clone());
+        let state = match references {
+            Some(references) => {
+                spawn_reference_closure(
+                    references,
+                    payload.ref_seeds.clone(),
+                    complete_image_series,
+                    ClosureTarget::Drop(id),
+                    self.worker(),
+                );
+                RefsState::Collecting
+            }
+            None => RefsState::Failed("The source tab has no reference index".to_owned()),
+        };
+        DropRefs {
+            id,
+            complete_image_series,
+            state,
+        }
+    }
+
+    /// The references of a Shift-drop were collected: turn the closure into
+    /// the copy the confirmation's *Copy* starts. A result for a drop that
+    /// was cancelled, or for a *Complete image series* setting toggled away
+    /// from since, is dropped.
+    pub(super) fn on_drop_closure_ready(
+        &mut self,
+        id: u64,
+        complete_image_series: bool,
+        result: Result<ResolvedClosure, String>,
+    ) {
+        let Some(pending) = self.pending_drop.as_ref() else {
+            return;
+        };
+        let source_name = self
+            .browser_idx_by_id(pending.payload.browser_id)
+            .and_then(|i| self.browser_tabs[i].backend.as_ref())
+            .map(|b| b.name().to_string())
+            .unwrap_or_default();
+        let pending = self.pending_drop.as_mut().expect("checked above");
+        let payload = Arc::clone(&pending.payload);
+        let Some(refs) = pending
+            .refs
+            .as_mut()
+            .filter(|r| r.id == id && r.complete_image_series == complete_image_series)
+        else {
+            log::debug!("[APP] drop references: stale result dropped");
+            return;
+        };
+        refs.state = match result {
+            Ok(closure) => {
+                let (payload, summary, warnings) = refs_payload(&payload, &closure, &source_name);
+                RefsState::Ready {
+                    payload: Arc::new(payload),
+                    summary,
+                    warnings,
+                }
+            }
+            Err(e) => RefsState::Failed(e),
+        };
+    }
+
     /// [`drop_verdict`] for dropping `payload` onto tab `bi`, computed once
-    /// per (source, target) pair while it is hovered: the archive keys of
+    /// per (source, target, Shift) while it is hovered: the archive keys of
     /// filesystem connections canonicalise paths, which is disk access.
-    fn cached_drop_verdict(&mut self, payload: &TreeDragPayload, bi: usize) -> DropVerdict {
+    fn cached_drop_verdict(
+        &mut self,
+        payload: &TreeDragPayload,
+        bi: usize,
+        refs: WithRefs,
+    ) -> DropVerdict {
         let target_id = self.browser_tabs[bi].id;
         let running = self.trans_move_dialog.is_running();
-        if let Some((s, t, r, v)) = &self.drop_hover
-            && *s == payload.browser_id
-            && *t == target_id
-            && *r == running
+        if let Some(h) = &self.drop_hover
+            && h.source == payload.browser_id
+            && h.target == target_id
+            && h.running == running
+            && h.refs == refs
         {
-            return v.clone();
+            return h.verdict.clone();
         }
         let verdict = match self.browser_idx_by_id(payload.browser_id) {
             Some(si) => drop_verdict(
                 &DropEnd::of(&self.browser_tabs[si]),
                 &DropEnd::of(&self.browser_tabs[bi]),
+                refs,
                 running,
             ),
             None => DropVerdict::Refuse("The tab dragged from was closed"),
         };
-        self.drop_hover = Some((payload.browser_id, target_id, running, verdict.clone()));
+        self.drop_hover = Some(DropHover {
+            source: payload.browser_id,
+            target: target_id,
+            running,
+            refs,
+            verdict: verdict.clone(),
+        });
         verdict
     }
 
@@ -396,7 +684,14 @@ impl DicomBrowserApp {
 
         let mut copy = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         let mut cancel = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        // A Shift-drop copies its closure, and only once it is collected.
+        let can_copy = match &pending.refs {
+            None => true,
+            Some(r) => matches!(&r.state, RefsState::Ready { payload, .. }
+                if !payload.spec.studies.is_empty()),
+        };
         let scope = pending.payload.spec.scope_summary();
+        let mut recollect = None;
         let area = egui::Area::new(egui::Id::unique("tree_drop_confirm"))
             .order(egui::Order::Foreground)
             .fixed_pos(pending.pos)
@@ -404,9 +699,45 @@ impl DicomBrowserApp {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_max_width(420.0);
-                    ui.label(RichText::new(format!("Copy {}", pending.payload.label)).strong());
-                    if !scope.is_empty() {
-                        ui.label(RichText::new(format!("({scope})")).weak());
+                    match &mut pending.refs {
+                        None => {
+                            ui.label(
+                                RichText::new(format!("Copy {}", pending.payload.label)).strong(),
+                            );
+                            if !scope.is_empty() {
+                                ui.label(RichText::new(format!("({scope})")).weak());
+                            }
+                        }
+                        Some(refs) => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Copy {} and {} references",
+                                    pending.payload.label,
+                                    if pending.payload.ref_seeds.len() == 1 {
+                                        "its"
+                                    } else {
+                                        "their"
+                                    }
+                                ))
+                                .strong(),
+                            );
+                            show_refs_state(ui, &refs.state);
+                            let mut complete = refs.complete_image_series;
+                            let collecting = matches!(refs.state, RefsState::Collecting);
+                            if ui
+                                .add_enabled(
+                                    !collecting,
+                                    egui::Checkbox::new(&mut complete, "Complete image series"),
+                                )
+                                .on_hover_text(
+                                    "A referenced image brings its whole series along \
+                                     (as in Select with references).",
+                                )
+                                .changed()
+                            {
+                                recollect = Some(complete);
+                            }
+                        }
                     }
                     ui.label(format!("from {source} to {target}?"));
                     if pending.folder_target {
@@ -418,7 +749,13 @@ impl DicomBrowserApp {
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if ui.button(RichText::new("Copy").strong()).clicked() {
+                        if ui
+                            .add_enabled(
+                                can_copy,
+                                egui::Button::new(RichText::new("Copy").strong()),
+                            )
+                            .clicked()
+                        {
                             copy = true;
                         }
                         if ui.button("Cancel").clicked() {
@@ -441,14 +778,27 @@ impl DicomBrowserApp {
             });
         pending.armed = true;
 
-        if copy {
+        if copy && can_copy {
             let pending = self.pending_drop.take().expect("checked above");
             if pending.dont_ask {
                 AppSettings::stop_confirming_folder_drops();
             }
-            self.start_drop_copy(&pending.payload, pending.target_id, ctx);
+            let payload = match &pending.refs {
+                Some(DropRefs {
+                    state: RefsState::Ready { payload, .. },
+                    ..
+                }) => Arc::clone(payload),
+                _ => pending.payload,
+            };
+            self.start_drop_copy(&payload, pending.target_id, ctx);
         } else if cancel || clicked_away {
             self.pending_drop = None;
+        } else if let Some(complete) = recollect {
+            let payload = Arc::clone(&pending.payload);
+            let refs = self.collect_drop_references(&payload, complete);
+            if let Some(p) = self.pending_drop.as_mut() {
+                p.refs = Some(refs);
+            }
         }
     }
 
@@ -466,9 +816,11 @@ impl DicomBrowserApp {
             return;
         };
         let running = self.trans_move_dialog.is_running();
+        // The references, if any, are already collected into `payload`.
         match drop_verdict(
             &DropEnd::of(&self.browser_tabs[si]),
             &DropEnd::of(&self.browser_tabs[ti]),
+            WithRefs::No,
             running,
         ) {
             DropVerdict::Accept => {}
@@ -592,14 +944,83 @@ mod tests {
             connection,
             connected: connection.is_some(),
             zip: false,
+            // Folder connections carry the reference index.
+            references: matches!(connection, Some(Connection::FileSystem(_))),
         }
+    }
+
+    fn payload(ref_seeds: &[&str]) -> TreeDragPayload {
+        TreeDragPayload {
+            browser_id: 1,
+            spec: TransMoveSpec {
+                studies: Vec::new(),
+                source_label: String::new(),
+            },
+            scopes: Vec::new(),
+            label: "X".to_owned(),
+            ref_seeds: ref_seeds.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn shift_takes_references_only_with_seeds() {
+        let seeded = payload(&["1.2.3"]);
+        let unseeded = payload(&[]);
+        assert_eq!(WithRefs::of(false, &seeded), WithRefs::No);
+        assert_eq!(WithRefs::of(false, &unseeded), WithRefs::No);
+        assert_eq!(WithRefs::of(true, &seeded), WithRefs::Seeded);
+        assert_eq!(WithRefs::of(true, &unseeded), WithRefs::Unseeded);
+    }
+
+    #[test]
+    fn a_shift_drop_needs_seeds_and_a_folder_source() {
+        let folder = fs("/data/a");
+        let other = fs("/data/b");
+        let web = Connection::DicomWeb(DicomWebConfig::new("http://pacs.example/dicom-web"));
+        assert_eq!(
+            drop_verdict(
+                &end(1, Some(&folder)),
+                &end(2, Some(&web)),
+                WithRefs::Seeded,
+                false
+            ),
+            DropVerdict::Accept
+        );
+        assert_eq!(
+            drop_verdict(
+                &end(1, Some(&folder)),
+                &end(2, Some(&other)),
+                WithRefs::Unseeded,
+                false
+            ),
+            DropVerdict::Refuse("References: drag an instance or the picks")
+        );
+        assert_eq!(
+            drop_verdict(
+                &end(1, Some(&web)),
+                &end(2, Some(&folder)),
+                WithRefs::Seeded,
+                false
+            ),
+            DropVerdict::Refuse("References need a folder source")
+        );
+        // Without Shift, the same remote source copies as before.
+        assert_eq!(
+            drop_verdict(
+                &end(1, Some(&web)),
+                &end(2, Some(&folder)),
+                WithRefs::No,
+                false
+            ),
+            DropVerdict::Accept
+        );
     }
 
     #[test]
     fn a_pane_ignores_a_drag_from_itself() {
         let a = fs("/data/a");
         assert_eq!(
-            drop_verdict(&end(1, Some(&a)), &end(1, Some(&a)), false),
+            drop_verdict(&end(1, Some(&a)), &end(1, Some(&a)), WithRefs::No, false),
             DropVerdict::Ignore
         );
     }
@@ -609,13 +1030,13 @@ mod tests {
         let a = fs("/data/a");
         let b = fs("/data/b");
         assert_eq!(
-            drop_verdict(&end(1, Some(&a)), &end(2, None), false),
+            drop_verdict(&end(1, Some(&a)), &end(2, None), WithRefs::No, false),
             DropVerdict::Refuse("Connect this tab first")
         );
         let mut disconnected = end(2, Some(&b));
         disconnected.connected = false;
         assert_eq!(
-            drop_verdict(&end(1, Some(&a)), &disconnected, false),
+            drop_verdict(&end(1, Some(&a)), &disconnected, WithRefs::No, false),
             DropVerdict::Refuse("Connect this tab first")
         );
     }
@@ -625,13 +1046,13 @@ mod tests {
         let a = fs("/data/a");
         let a2 = fs("/data/a/");
         assert_eq!(
-            drop_verdict(&end(1, Some(&a)), &end(2, Some(&a2)), false),
+            drop_verdict(&end(1, Some(&a)), &end(2, Some(&a2)), WithRefs::No, false),
             DropVerdict::Refuse("Same archive")
         );
         let d1 = Connection::Dimse(DimseConfig::new("PACS@host:104"));
         let d2 = Connection::Dimse(DimseConfig::new("PACS@HOST:104"));
         assert_eq!(
-            drop_verdict(&end(1, Some(&d1)), &end(2, Some(&d2)), false),
+            drop_verdict(&end(1, Some(&d1)), &end(2, Some(&d2)), WithRefs::No, false),
             DropVerdict::Refuse("Same archive")
         );
     }
@@ -641,17 +1062,32 @@ mod tests {
         let outer = fs("/data/archive");
         let inner = fs("/data/archive/export");
         assert_eq!(
-            drop_verdict(&end(1, Some(&outer)), &end(2, Some(&inner)), false),
+            drop_verdict(
+                &end(1, Some(&outer)),
+                &end(2, Some(&inner)),
+                WithRefs::No,
+                false
+            ),
             DropVerdict::Refuse("Folder is inside the source folder")
         );
         assert_eq!(
-            drop_verdict(&end(1, Some(&inner)), &end(2, Some(&outer)), false),
+            drop_verdict(
+                &end(1, Some(&inner)),
+                &end(2, Some(&outer)),
+                WithRefs::No,
+                false
+            ),
             DropVerdict::Refuse("The source folder is inside this folder")
         );
         // A sibling whose name merely starts the same is not nested.
         let sibling = fs("/data/archive2");
         assert_eq!(
-            drop_verdict(&end(1, Some(&outer)), &end(2, Some(&sibling)), false),
+            drop_verdict(
+                &end(1, Some(&outer)),
+                &end(2, Some(&sibling)),
+                WithRefs::No,
+                false
+            ),
             DropVerdict::Accept
         );
     }
@@ -661,14 +1097,14 @@ mod tests {
         let a = fs("/data/a");
         let fhir = Connection::Fhir(FhirConfig::new("http://fhir.example/r4"));
         assert_eq!(
-            drop_verdict(&end(1, Some(&a)), &end(2, Some(&fhir)), false),
+            drop_verdict(&end(1, Some(&a)), &end(2, Some(&fhir)), WithRefs::No, false),
             DropVerdict::Refuse("This connection cannot receive DICOM")
         );
         let b = fs("/tmp/extract");
         let mut zip = end(2, Some(&b));
         zip.zip = true;
         assert_eq!(
-            drop_verdict(&end(1, Some(&a)), &zip, false),
+            drop_verdict(&end(1, Some(&a)), &zip, WithRefs::No, false),
             DropVerdict::Refuse("Read-only: a temporary extract")
         );
     }
@@ -678,11 +1114,11 @@ mod tests {
         let a = fs("/data/a");
         let web = Connection::DicomWeb(DicomWebConfig::new("http://pacs.example/dicom-web"));
         assert_eq!(
-            drop_verdict(&end(1, Some(&a)), &end(2, Some(&web)), false),
+            drop_verdict(&end(1, Some(&a)), &end(2, Some(&web)), WithRefs::No, false),
             DropVerdict::Accept
         );
         assert_eq!(
-            drop_verdict(&end(1, Some(&a)), &end(2, Some(&web)), true),
+            drop_verdict(&end(1, Some(&a)), &end(2, Some(&web)), WithRefs::No, true),
             DropVerdict::Refuse("A transfer is running")
         );
     }
