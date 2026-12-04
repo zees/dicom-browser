@@ -272,6 +272,7 @@ impl DicomBrowserApp {
                 BrowserTabAction::Close(i) => self.close_browser_tab(i),
                 BrowserTabAction::NewTab => self.new_browser_tab_in(pane),
                 BrowserTabAction::MoveToOtherPane(i) => self.move_browser_tab_to_other_pane(i),
+                BrowserTabAction::ToggleSplit => self.set_tree_split(self.tree_split.is_none()),
             }
         }
         for (id, actions) in tree_actions {
@@ -285,7 +286,7 @@ impl DicomBrowserApp {
     }
 
     /// The View menu's split entries (plan-81 §2): the durable route to the
-    /// split, besides the ◫ button and the tab context menu.
+    /// split, besides the tab strip's ◫ button and the tab context menu.
     pub(super) fn show_split_view_menu(&mut self, ui: &mut egui::Ui) {
         let mut split = self.tree_split.is_some();
         if ui
@@ -734,26 +735,6 @@ impl DicomBrowserApp {
                     .clicked()
                 {
                     self.refresh_tab_from_backend(bi);
-                }
-                let split = self.tree_split.is_some();
-                let orientation = self.tree_split_layout.orientation;
-                if ui
-                    .selectable_label(split, " ◫ ")
-                    .on_hover_text(if split {
-                        format!(
-                            "Close the split view (Ctrl+Shift+D).\n\nThe {} pane's tabs move \
-                             back into the {} one; nothing is disconnected.",
-                            PaneSide::Right.name(orientation),
-                            PaneSide::Left.name(orientation),
-                        )
-                    } else {
-                        "Split the Tree View (Ctrl+Shift+D): a second tree, on its own \
-                         connection, beside this one."
-                            .to_owned()
-                    })
-                    .clicked()
-                {
-                    self.set_tree_split(!split);
                 }
                 // The folder changed underneath us and the index has already
                 // been reconciled; only the tree is behind (plan-35 4.4).

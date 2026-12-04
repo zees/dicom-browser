@@ -15,6 +15,8 @@ pub(in crate::app) enum BrowserTabAction {
     /// Move the tab to the other pane of the split Tree View (plan-81),
     /// opening the split if it is closed.
     MoveToOtherPane(usize),
+    /// Open or close the split Tree View (plan-81).
+    ToggleSplit,
 }
 
 /// Tab strip for one pane of the browser panel: one tab per open backend
@@ -44,29 +46,38 @@ pub(in crate::app) fn show_browser_tab_strip(
     };
 
     ui.add_space(4.0);
-    egui::ScrollArea::horizontal()
-        .id_salt(("browser_tab_scroll", pane))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                for (i, tab) in tabs.iter().enumerate().filter(|(_, t)| t.pane == pane) {
-                    let rect = draw_one_browser_tab(
-                        ui,
-                        i,
-                        tab,
-                        i == active,
-                        flags,
-                        &pal,
-                        &font,
-                        &mut actions,
-                    );
-                    if i == active {
-                        active_rect = Some(rect);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        // The split toggle leads the first pane's strip (the left pane, or the
+        // top one when stacked), outside the scroll area so it never scrolls
+        // away. One toggle serves both panes.
+        if pane == PaneSide::Left {
+            draw_split_button(ui, flags, &pal, &mut actions);
+        }
+        egui::ScrollArea::horizontal()
+            .id_salt(("browser_tab_scroll", pane))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for (i, tab) in tabs.iter().enumerate().filter(|(_, t)| t.pane == pane) {
+                        let rect = draw_one_browser_tab(
+                            ui,
+                            i,
+                            tab,
+                            i == active,
+                            flags,
+                            &pal,
+                            &font,
+                            &mut actions,
+                        );
+                        if i == active {
+                            active_rect = Some(rect);
+                        }
                     }
-                }
-                draw_new_tab_button(ui, &pal, &mut actions);
+                    draw_new_tab_button(ui, &pal, &mut actions);
+                });
             });
-        });
+    });
 
     // The line along the content-facing edge, broken where the active tab
     // merges into the view.
@@ -97,11 +108,10 @@ fn draw_one_browser_tab(
 ) -> Rect {
     let closable = flags.closable;
     let loading = tab.is_loading();
-    // TLS indicator: 🔒/🔓 next to the connection name; nothing for backends
-    // where TLS does not apply (filesystem) or a not-yet-connected blank tab.
-    let label = match tab.connection.as_ref().and_then(|c| c.tls_enabled()) {
-        Some(true) => format!("🔒 {}", tab.label()),
-        Some(false) => format!("🔓 {}", tab.label()),
+    // Backend icon (DIMSE / DICOMweb / FHIR / file system) before the
+    // connection name; none for a not-yet-connected blank tab.
+    let label = match &tab.connection {
+        Some(conn) => format!("{} {}", conn.kind_icon(), tab.label()),
         None => tab.label(),
     };
 
@@ -221,6 +231,56 @@ fn draw_one_browser_tab(
     });
 
     rect
+}
+
+/// The leading `◫` toggle that opens / closes the split Tree View. Drawn as a
+/// plain icon button, not a tab shape, so it does not read as a tab; filled
+/// while the split is open.
+fn draw_split_button(
+    ui: &mut egui::Ui,
+    flags: TabFlags,
+    pal: &TabPalette,
+    actions: &mut Vec<BrowserTabAction>,
+) {
+    let size = Vec2::new(TAB_HEIGHT, TAB_HEIGHT);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let bg = if flags.split {
+        Some(ui.visuals().selection.bg_fill)
+    } else if resp.hovered() {
+        Some(ui.visuals().widgets.hovered.weak_bg_fill)
+    } else {
+        None
+    };
+    if let Some(bg) = bg {
+        ui.painter().rect_filled(rect.shrink(2.0), 4.0, bg);
+    }
+    let col = if flags.split || resp.hovered() {
+        pal.text_active
+    } else {
+        pal.text_inactive
+    };
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "◫",
+        FontId::proportional(15.0),
+        col,
+    );
+    let hover = if flags.split {
+        format!(
+            "Close the split view (Ctrl+Shift+D).\n\nThe {} pane's tabs move back into \
+             the {} one; nothing is disconnected.",
+            PaneSide::Right.name(flags.orientation),
+            PaneSide::Left.name(flags.orientation),
+        )
+    } else {
+        "Split the Tree View (Ctrl+Shift+D): a second tree, on its own connection, \
+         beside this one."
+            .to_owned()
+    };
+    if resp.on_hover_text(hover).clicked() {
+        actions.push(BrowserTabAction::ToggleSplit);
+    }
 }
 
 /// The trailing `[+]` mini-tab that opens a new browser tab.
