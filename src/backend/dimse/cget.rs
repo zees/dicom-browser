@@ -111,6 +111,22 @@ impl DimseBackend {
             assoc.acceptor_max_pdu_length(),
         );
 
+        // The archive can send the instance only under a storage context it
+        // accepted for its class. One it rejected (an acceptor that does not
+        // support the class) dooms the retrieval, and the archive's answer
+        // rarely says why — so note it, to explain the failure below.
+        let class_refused = !sop_class_uid.is_empty()
+            && !assoc
+                .presentation_contexts()
+                .iter()
+                .any(|pc| pc.abstract_syntax.trim_end_matches('\0') == sop_class_uid);
+        if class_refused {
+            warn!(
+                "C-GET: the archive rejected the storage presentation context for \
+                 {sop_class_uid}; it cannot send sop_instance={sop_uid}"
+            );
+        }
+
         // Find the presentation context for the C-GET service.
         let get_pc = assoc
             .presentation_contexts()
@@ -453,7 +469,19 @@ impl DimseBackend {
 
         // A refusal says why; only a silent completion is "nothing received".
         result.map(|obj| (obj, kept)).ok_or_else(|| {
-            failure.unwrap_or_else(|| BackendError("C-GET: no instance received".to_owned()))
+            let err =
+                failure.unwrap_or_else(|| BackendError("C-GET: no instance received".to_owned()));
+            if class_refused {
+                BackendError(format!(
+                    "{}. The archive did not accept a storage presentation context for \
+                     this instance's SOP class, {}, so it cannot send it by C-GET \
+                     (try C-MOVE, or enable the class on the archive).",
+                    err.0,
+                    sop_class_label(sop_class_uid)
+                ))
+            } else {
+                err
+            }
         })
     }
 
@@ -657,6 +685,15 @@ impl DimseBackend {
     }
 }
 
+/// `Name (uid)` for a standard SOP class, the bare UID otherwise.
+fn sop_class_label(uid: &str) -> String {
+    use dicom_core::dictionary::UidDictionary as _;
+    match dicom_dictionary_std::StandardSopClassDictionary.by_uid(uid) {
+        Some(entry) => format!("{} ({uid})", entry.name),
+        None => uid.to_owned(),
+    }
+}
+
 /// Propose `sop_class` for the C-STORE sub-operations of a C-GET, with an
 /// SCP/SCU Role Selection item claiming the SCP role (PS3.7 D.3.3.4).
 ///
@@ -855,15 +892,16 @@ mod tests {
     }
 
     /// An archive that answers the C-GET-RQ with a failure status and an
-    /// Error Comment, sending no sub-operation.
-    fn refusing_archive(status: u16, comment: &'static str) -> String {
+    /// Error Comment, sending no sub-operation. Unless `promiscuous`, it
+    /// rejects storage contexts for classes outside [`STORAGE_CLASSES`].
+    fn refusing_archive(status: u16, comment: &'static str, promiscuous: bool) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut opts = ServerAssociationOptions::new()
                 .accept_any()
-                .promiscuous(true)
+                .promiscuous(promiscuous)
                 .with_abstract_syntax(STUDY_ROOT_GET);
             for &sc in STORAGE_CLASSES {
                 opts = opts.with_abstract_syntax(sc);
@@ -907,18 +945,47 @@ mod tests {
     /// instance that silently never came.
     #[test]
     fn a_refused_instance_get_carries_the_archive_reason() {
-        let addr = refusing_archive(0xC000, "File not found on storage");
+        let addr = refusing_archive(0xC000, "File not found on storage", true);
         let err = backend_for(addr)
             .do_cget("1.2.3", "1.2.3.1", "1.2.3.4", CT_IMAGE, None, None)
             .expect_err("refused");
         assert!(err.0.contains("0xC000 (unable to process)"), "{err}");
         assert!(err.0.contains("File not found on storage"), "{err}");
+        assert!(!err.0.contains("did not accept"), "{err}");
+    }
+
+    /// An archive that rejects the instance's storage context cannot send it;
+    /// the error names the class, since the archive's own answer rarely does.
+    #[test]
+    fn a_rejected_storage_context_is_named_in_the_error() {
+        const VL_PHOTO: &str = "1.2.840.10008.5.1.4.1.1.77.1.4";
+        assert!(!STORAGE_CLASSES.contains(&VL_PHOTO));
+        let addr = refusing_archive(0xC000, "", false);
+        let err = backend_for(addr)
+            .do_cget("1.2.3", "1.2.3.1", "1.2.3.4", VL_PHOTO, None, None)
+            .expect_err("refused");
+        assert!(err.0.contains("did not accept"), "{err}");
+        assert!(err.0.contains("VL Photographic Image Storage"), "{err}");
+    }
+
+    /// The multi-frame Secondary Capture classes ride along on every C-GET,
+    /// so a SERIES-level retrieval can receive them.
+    #[test]
+    fn multi_frame_secondary_capture_is_proposed() {
+        for uid in [
+            "1.2.840.10008.5.1.4.1.1.7.1",
+            "1.2.840.10008.5.1.4.1.1.7.2",
+            "1.2.840.10008.5.1.4.1.1.7.3",
+            "1.2.840.10008.5.1.4.1.1.7.4",
+        ] {
+            assert!(STORAGE_CLASSES.contains(&uid), "{uid}");
+        }
     }
 
     /// The same at SERIES level: a refusal is an error, not an empty series.
     #[test]
     fn a_refused_series_get_is_an_error() {
-        let addr = refusing_archive(0xA702, "Out of space");
+        let addr = refusing_archive(0xA702, "Out of space", true);
         let mut received = 0;
         let err = backend_for(addr)
             .do_cget_series("1.2.3", "1.2.3.1", &mut |_| received += 1)
