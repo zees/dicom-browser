@@ -93,7 +93,7 @@ EXIT CODES:
     2  converted with warnings (dropped contours, skipped ROIs, generic codes)
     3  converted (and written), but not every instance was sent
 
-The report goes to stderr as text. A pixel is set when its centre lies inside
+The report goes to stdout as text; errors and the log go to stderr. A pixel is set when its centre lies inside
 the even-odd union of the closed contours on its slice; POINT and OPEN
 contours are skipped.
 ";
@@ -264,11 +264,17 @@ pub fn main(args: &[String]) -> i32 {
         Command::Run(a) => a,
     };
     init_stderr_logging(a.verbose);
-    run(&a, &mut std::io::stderr())
+    run(&a, &mut std::io::stdout(), &mut std::io::stderr())
 }
 
-/// Convert as `a` says, writing the text report to `out`: the exit code.
-pub(crate) fn run(a: &Rt2SegArgs, out: &mut dyn std::io::Write) -> i32 {
+/// Convert as `a` says: the text report goes to `out`, errors and
+/// per-instance send problems to `err` (the log, too, is on stderr).
+/// Returns the exit code.
+pub(crate) fn run(
+    a: &Rt2SegArgs,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> i32 {
     let result = convert(a);
     let (code, json) = match &result {
         Ok(Converted { conv, rle, paths }) => {
@@ -286,7 +292,7 @@ pub(crate) fn run(a: &Rt2SegArgs, out: &mut dyn std::io::Write) -> i32 {
                 let _ = writeln!(out, "written: {}", path.display());
             }
             let _ = out.flush();
-            let sent = send(a, conv, rle.as_deref(), out);
+            let sent = send(a, conv, rle.as_deref(), out, err);
             let code = if sent.iter().any(|s| s.status != SendStatus::Stored) {
                 EXIT_SEND_FAILED
             } else if conv.report.has_warnings() {
@@ -309,7 +315,7 @@ pub(crate) fn run(a: &Rt2SegArgs, out: &mut dyn std::io::Write) -> i32 {
             (code, json)
         }
         Err(e) => {
-            let _ = writeln!(out, "rt2seg: {e}");
+            let _ = writeln!(err, "rt2seg: {e}");
             (
                 EXIT_ERROR,
                 serde_json::json!({
@@ -323,7 +329,7 @@ pub(crate) fn run(a: &Rt2SegArgs, out: &mut dyn std::io::Write) -> i32 {
     if let Some(path) = &a.report {
         let text = serde_json::to_string_pretty(&json).unwrap_or_default();
         if let Err(e) = std::fs::write(path, text) {
-            let _ = writeln!(out, "rt2seg: writing the report {}: {e}", path.display());
+            let _ = writeln!(err, "rt2seg: writing the report {}: {e}", path.display());
             return EXIT_ERROR.max(code);
         }
     }
@@ -392,6 +398,7 @@ fn send(
     conv: &rt2seg::Conversion,
     rle: Option<&[dicom_object::DefaultDicomObject]>,
     out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
 ) -> Vec<Sent> {
     use crate::config::{Connection, DicomWebConfig, DimseConfig};
 
@@ -427,7 +434,7 @@ fn send(
                     .map(|()| encoding_name(encoded.is_some()));
                 if let (Err(e), true, true) = (&result, encoded.is_some(), fallback) {
                     let _ = writeln!(
-                        out,
+                        err,
                         "{label}: instance {} as RLE failed ({e}); sending it uncompressed",
                         inst.number
                     );
@@ -442,7 +449,7 @@ fn send(
                     }
                     Err(e) => {
                         failed = true;
-                        let _ = writeln!(out, "{label}: instance {} failed: {e}", inst.number);
+                        let _ = writeln!(err, "{label}: instance {} failed: {e}", inst.number);
                         (SendStatus::Failed, None, Some(e.0))
                     }
                 }
@@ -657,29 +664,44 @@ fn init_stderr_logging(verbose: bool) {
 }
 
 /// A release build is a Windows GUI program: started from a terminal it has
-/// no console, so its output would go nowhere. Attach to the parent's
-/// console unless a parent process already redirected stdio (how a gateway
-/// would call it); those handles work as they are.
+/// no console, so its output would go nowhere. When stdout or stderr has no
+/// handle, attach to the parent's console; a stream the parent already
+/// redirected (`> report.txt`, `2> log.txt`, a gateway's pipes) keeps its
+/// handle.
 #[cfg(windows)]
 fn attach_parent_console() {
     use std::ffi::c_void;
 
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
     const STD_ERROR_HANDLE: u32 = -12i32 as u32;
     const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn SetStdHandle(n_std_handle: u32, h_handle: *mut c_void) -> i32;
         fn AttachConsole(dw_process_id: u32) -> i32;
     }
 
-    // SAFETY: plain Win32 calls without pointers passed in; a null or
-    // invalid handle only means "no stderr", and AttachConsole failing
-    // (no parent console) leaves the process as it was.
+    let valid = |h: *mut c_void| !h.is_null() && h as isize != -1;
+    // SAFETY: plain Win32 calls; the only pointers passed are handles that
+    // GetStdHandle returned. AttachConsole failing (no parent console)
+    // leaves the process as it was.
     unsafe {
-        let handle = GetStdHandle(STD_ERROR_HANDLE);
-        if handle.is_null() || handle as isize == -1 {
-            AttachConsole(ATTACH_PARENT_PROCESS);
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        let err = GetStdHandle(STD_ERROR_HANDLE);
+        if valid(out) && valid(err) {
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+            // Attaching may point every std handle at the console: put the
+            // redirected ones back.
+            if valid(out) {
+                SetStdHandle(STD_OUTPUT_HANDLE, out);
+            }
+            if valid(err) {
+                SetStdHandle(STD_ERROR_HANDLE, err);
+            }
         }
     }
 }
@@ -829,10 +851,8 @@ mod tests {
             report: Some(report.clone()),
             ..Default::default()
         };
-        let mut text = Vec::new();
-        let code = run(&a, &mut text);
-        let text = String::from_utf8(text).unwrap();
-        assert!(code == EXIT_OK || code == EXIT_WARNINGS, "{text}");
+        let (code, text, err) = run_captured(&a);
+        assert!(code == EXIT_OK || code == EXIT_WARNINGS, "{text}{err}");
         assert!(output.is_file());
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
@@ -846,7 +866,8 @@ mod tests {
             json["images_ignored"], 1,
             "the RTSTRUCT is skipped, the .txt ignored"
         );
-        assert!(text.contains("written:"));
+        assert!(text.contains("written:"), "the report goes to stdout");
+        assert!(!err.contains("written:"));
 
         // An existing folder as the output: the SEG goes into it.
         let out_dir = dir.join("out");
@@ -858,7 +879,7 @@ mod tests {
             report: Some(report.clone()),
             ..Default::default()
         };
-        assert_ne!(run(&a_dir, &mut Vec::new()), EXIT_ERROR);
+        assert_ne!(run_captured(&a_dir).0, EXIT_ERROR);
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
         assert_eq!(json["outputs"].as_array().unwrap().len(), 1);
@@ -883,7 +904,7 @@ mod tests {
             report: Some(report.clone()),
             ..Default::default()
         };
-        assert_ne!(run(&a_split, &mut Vec::new()), EXIT_ERROR);
+        assert_ne!(run_captured(&a_split).0, EXIT_ERROR);
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
         let outputs = json["outputs"].as_array().unwrap();
@@ -902,13 +923,10 @@ mod tests {
             output: Some(output.clone()),
             ..a_split
         };
-        let mut text = Vec::new();
-        assert_eq!(run(&a_file, &mut text), EXIT_ERROR);
-        assert!(
-            String::from_utf8(text)
-                .unwrap()
-                .contains("must be a folder")
-        );
+        let (code, text, err) = run_captured(&a_file);
+        assert_eq!(code, EXIT_ERROR);
+        assert!(err.contains("must be a folder"), "errors go to stderr");
+        assert!(text.is_empty(), "{text}");
 
         // A missing output folder fails before any work.
         let a_missing = Rt2SegArgs {
@@ -917,9 +935,9 @@ mod tests {
             output: Some(dir.join("no").join("such").join("SEG.dcm")),
             ..Default::default()
         };
-        let mut text = Vec::new();
-        assert_eq!(run(&a_missing, &mut text), EXIT_ERROR);
-        assert!(String::from_utf8(text).unwrap().contains("does not exist"));
+        let (code, _, err) = run_captured(&a_missing);
+        assert_eq!(code, EXIT_ERROR);
+        assert!(err.contains("does not exist"), "{err}");
 
         // An unknown ROI: exit 1, nothing written, the error in the report.
         let missing = dir.join("none.dcm");
@@ -928,8 +946,7 @@ mod tests {
             rois: vec!["No such ROI".into()],
             ..a
         };
-        let mut text = Vec::new();
-        assert_eq!(run(&a, &mut text), EXIT_ERROR);
+        assert_eq!(run_captured(&a).0, EXIT_ERROR);
         assert!(!missing.exists());
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
@@ -985,6 +1002,17 @@ mod tests {
         (format!("http://{addr}/dicom-web"), rx)
     }
 
+    /// `run`, with stdout and stderr captured: (exit code, stdout, stderr).
+    fn run_captured(a: &Rt2SegArgs) -> (i32, String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(a, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
     fn read_json(path: &Path) -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
@@ -1008,10 +1036,8 @@ mod tests {
             report: Some(report.clone()),
             ..Default::default()
         };
-        let mut text = Vec::new();
-        let code = run(&a, &mut text);
-        let text = String::from_utf8(text).unwrap();
-        assert!(code == EXIT_OK || code == EXIT_WARNINGS, "{text}");
+        let (code, text, err) = run_captured(&a);
+        assert!(code == EXIT_OK || code == EXIT_WARNINGS, "{text}{err}");
         let json = read_json(&report);
         let n = json["seg_sop_instance_uids"].as_array().unwrap().len();
         assert!(n > 1);
@@ -1039,7 +1065,10 @@ mod tests {
             stow_rs: vec![url],
             ..a
         };
-        assert_eq!(run(&a, &mut Vec::new()), EXIT_SEND_FAILED);
+        let (code, text, err) = run_captured(&a);
+        assert_eq!(code, EXIT_SEND_FAILED);
+        assert!(err.contains("instance 1 failed"), "{err}");
+        assert!(text.contains(&format!("0 of {n} instance(s) stored")), "{text}");
         assert_eq!(
             rx.try_iter().count(),
             1,
@@ -1062,7 +1091,7 @@ mod tests {
             split: false,
             ..a
         };
-        assert_eq!(run(&a, &mut Vec::new()), EXIT_SEND_FAILED);
+        assert_eq!(run_captured(&a).0, EXIT_SEND_FAILED);
         let json = read_json(&report);
         assert!(json["segments"].as_u64().unwrap() > 1);
         assert_eq!(json["sent"][0]["status"], "failed");
@@ -1091,10 +1120,8 @@ mod tests {
             report: Some(report.clone()),
             ..Default::default()
         };
-        let mut text = Vec::new();
-        let code = run(&a, &mut text);
-        let text = String::from_utf8(text).unwrap();
-        assert!(code == EXIT_OK || code == EXIT_WARNINGS, "{text}");
+        let (code, text, err) = run_captured(&a);
+        assert!(code == EXIT_OK || code == EXIT_WARNINGS, "{text}{err}");
         assert!(text.contains("encoding: RLE Lossless"), "{text}");
         let json = read_json(&report);
         assert_eq!(json["encoding"], "rle");
@@ -1139,9 +1166,9 @@ mod tests {
             rle: true,
             ..Default::default()
         };
-        let mut text = Vec::new();
-        assert_eq!(run(&a, &mut text), EXIT_ERROR);
-        assert!(String::from_utf8(text).unwrap().contains("multiple of 8"));
+        let (code, _, err) = run_captured(&a);
+        assert_eq!(code, EXIT_ERROR);
+        assert!(err.contains("multiple of 8"), "{err}");
         assert!(!narrow.join("SEG.dcm").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1184,13 +1211,11 @@ mod tests {
             report: Some(dir.join("report.json")),
             ..Default::default()
         };
-        let mut text = Vec::new();
-        let code = run(&a, &mut text);
+        let (code, text, err) = run_captured(&a);
         let stored = std::fs::read_dir(&received).unwrap().count();
         scp.kill().ok();
         scp.wait().ok();
-        let text = String::from_utf8(text).unwrap();
-        assert!(code == EXIT_OK || code == EXIT_WARNINGS, "{text}");
+        assert!(code == EXIT_OK || code == EXIT_WARNINGS, "{text}{err}");
         let json = read_json(&dir.join("report.json"));
         assert_eq!(
             stored,
@@ -1219,11 +1244,9 @@ mod tests {
             report: Some(dir.join("report.json")),
             ..Default::default()
         };
-        let mut text = Vec::new();
-        let code = run(&a, &mut text);
-        let text = String::from_utf8(text).unwrap();
-        eprintln!("{text}");
-        assert!(code == EXIT_OK || code == EXIT_WARNINGS, "{text}");
+        let (code, text, err) = run_captured(&a);
+        eprintln!("{text}{err}");
+        assert!(code == EXIT_OK || code == EXIT_WARNINGS, "{text}{err}");
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap())
                 .unwrap();

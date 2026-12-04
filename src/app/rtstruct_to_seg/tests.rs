@@ -542,7 +542,12 @@ fn markers_and_empty_rois_are_skipped_and_the_rest_converts() {
     assert_eq!(r.rois[2].reason.as_deref(), Some("no contours"));
     assert_eq!(r.rois[3].contours.dropped, 1);
     assert!(r.has_warnings());
-    assert!(r.to_text().contains("SKIPPED"));
+    let text = r.to_text();
+    assert!(text.contains("SKIPPED"));
+    let last = text.lines().last().unwrap();
+    assert!(last.starts_with("warnings: 3 ROIs skipped; "), "{text}");
+    assert!(last.contains("1 ROI with dropped contours"), "{last}");
+    assert!(last.ends_with("; 1 ROI with generic codes (no mapping)"), "{last}");
     let json: serde_json::Value = serde_json::from_str(&serde_json::to_string(r).unwrap()).unwrap();
     assert_eq!(json["rois"][0]["status"], "converted");
     assert_eq!(json["rois"][4]["code_source"], "fallback");
@@ -597,6 +602,16 @@ fn rois_are_selected_by_name_or_number() {
         ]
     );
 
+    // Only PTV (coded by its interpreted type): nothing to warn about.
+    let o = Options {
+        rois: vec!["PTV".to_owned()],
+        ..Default::default()
+    };
+    let r = convert(&sample(), &grid(), 0, &o).unwrap().report;
+    assert!(!r.has_warnings());
+    assert!(r.warning_summary().is_empty());
+    assert!(!r.to_text().contains("warnings:"), "{}", r.to_text());
+
     let o = Options {
         rois: vec!["Liver".to_owned()],
         ..Default::default()
@@ -640,6 +655,10 @@ fn a_frame_of_reference_mismatch_is_refused_unless_ignored() {
     let conv = convert(&sample(), &grid, 0, &o).unwrap();
     assert!(conv.report.frame_of_reference_ignored);
     assert!(conv.report.has_warnings());
+    assert_eq!(
+        conv.report.warning_summary()[0],
+        "Frame of Reference mismatch ignored"
+    );
 }
 
 #[test]
