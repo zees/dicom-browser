@@ -104,6 +104,7 @@ impl DicomBrowserApp {
                 TaskResult::TraceBatch { tab_id, batch } => self.on_trace_batch(tab_id, *batch),
                 TaskResult::TraceLiveProbed(a) => self.on_trace_live_probed(a),
                 TaskResult::TraceStatus(text) => self.status = text,
+                TaskResult::UpdateChecked(result) => self.on_update_checked(result),
                 TaskResult::TraceLiveStarted { tab_id, warnings } => {
                     self.on_trace_live_started(tab_id, warnings)
                 }

@@ -208,6 +208,10 @@ impl DicomBrowserApp {
                         }
                     });
                     ui.menu_button("Help", |ui| {
+                        if ui.button("Check for updates…").clicked() {
+                            self.start_update_check();
+                            ui.close();
+                        }
                         if ui.button("About").clicked() {
                             self.show_about_dialog = true;
                             ui.close();
@@ -260,6 +264,8 @@ impl DicomBrowserApp {
                 });
             self.show_about_dialog = about_open;
         }
+
+        self.show_update_check_window(ui.ctx());
 
         self.render_workspace_dialogs(ui);
 

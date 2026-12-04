@@ -104,6 +104,8 @@ pub(super) enum TaskResult {
     },
     /// A trace export or *Send to* finished; the status-bar text.
     TraceStatus(String),
+    /// *Help → Check for updates…* finished.
+    UpdateChecked(Result<super::update_check::UpdateCheckOutcome, String>),
     ExternalOpenPaths {
         paths: Vec<std::path::PathBuf>,
         focus: bool,

@@ -62,6 +62,7 @@ mod tree_drop;
 mod tree_split;
 pub(crate) mod tree_update;
 mod types;
+mod update_check;
 mod workspace_export;
 mod workspace_ops;
 mod workspace_restore;
@@ -194,6 +195,8 @@ pub struct DicomBrowserApp {
 
     // About window visibility.
     show_about_dialog: bool,
+    /// *Help → Check for updates…*: `Some` while its window is open.
+    update_check: Option<update_check::UpdateCheck>,
 
     // Workspace save/load UI state.
     show_workspace_save: bool,
@@ -444,6 +447,7 @@ impl DicomBrowserApp {
             diff_base: None,
             pdf_session: std::sync::Arc::new(pdf_external::PdfSessionDir::new()),
             show_about_dialog: false,
+            update_check: None,
             show_workspace_save: false,
             workspace_save_name: String::new(),
             workspace_save_description: String::new(),
