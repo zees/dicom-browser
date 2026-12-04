@@ -4,8 +4,8 @@ use super::BackendError;
 use super::DimseBackend;
 use super::assoc::{base_assoc_opts, establish_dimse_assoc, with_read_timeout};
 use super::pdu::{
-    build_cfind_rq, collect_data_pdus, decode_dataset, encode_dataset, parse_error_comment,
-    parse_status, split_command_data,
+    build_cfind_rq, collect_data_pdus, decode_dataset, dimse_failure, encode_dataset, parse_status,
+    split_command_data,
 };
 use crate::backend::QueryCancel;
 use dicom_object::InMemDicomObject;
@@ -154,7 +154,7 @@ impl DimseBackend {
                                     // that matched nothing: a caller diffing
                                     // the answer against a cache would read
                                     // every cached row as gone.
-                                    let err = find_failure(s, &cmd_bytes);
+                                    let err = dimse_failure("C-FIND", s, &cmd_bytes);
                                     error!("{err}");
                                     let _ = assoc.release();
                                     return Err(err);
@@ -174,22 +174,9 @@ impl DimseBackend {
     }
 }
 
-/// The error for a C-FIND-RSP with failure status `status`, carrying the
-/// archive's Error Comment (0000,0902) when it sent one — the only place an
-/// SCP says *which* key it refused.
-fn find_failure(status: u16, cmd_bytes: &[u8]) -> BackendError {
-    let comment = parse_error_comment(cmd_bytes);
-    if comment.is_empty() {
-        BackendError(format!("C-FIND failed: status 0x{status:04X}"))
-    } else {
-        BackendError(format!("C-FIND failed: status 0x{status:04X}: {comment}"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::pdu::{build_command, encode_u16};
-    use super::find_failure;
+    use super::super::pdu::{build_command, dimse_failure, encode_u16};
     use dicom_core::VR;
     use dicom_dictionary_std::tags;
 
@@ -203,8 +190,8 @@ mod tests {
                 b"Extended key 300A0070 needs a series scope".to_vec(),
             ),
         ]);
-        let err = find_failure(0xC000, &cmd).to_string();
-        assert!(err.contains("0xC000"), "{err}");
+        let err = dimse_failure("C-FIND", 0xC000, &cmd).to_string();
+        assert!(err.contains("0xC000 (unable to process)"), "{err}");
         assert!(err.contains("needs a series scope"), "{err}");
     }
 
@@ -212,8 +199,21 @@ mod tests {
     fn a_failure_without_a_comment_names_the_status() {
         let cmd = build_command(&[(tags::STATUS, VR::US, encode_u16(0xA900))]);
         assert_eq!(
-            find_failure(0xA900, &cmd).to_string(),
-            "C-FIND failed: status 0xA900"
+            dimse_failure("C-FIND", 0xA900, &cmd).to_string(),
+            "C-FIND failed: status 0xA900 (identifier does not match SOP class)"
         );
+    }
+
+    #[test]
+    fn a_failure_names_the_offending_element() {
+        let mut at = Vec::new();
+        at.extend_from_slice(&0x0010u16.to_le_bytes());
+        at.extend_from_slice(&0x0020u16.to_le_bytes());
+        let cmd = build_command(&[
+            (tags::STATUS, VR::US, encode_u16(0xA900)),
+            (tags::OFFENDING_ELEMENT, VR::AT, at),
+        ]);
+        let err = dimse_failure("C-FIND", 0xA900, &cmd).to_string();
+        assert!(err.contains("(0010,0020)"), "{err}");
     }
 }

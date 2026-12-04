@@ -20,8 +20,8 @@ use super::attr::{find_pc_ts, get_str, get_u16};
 use super::pdu::decode_implicit_le;
 use super::pdu::{
     CF_C_STORE_RQ, IMPLICIT_VR_LE, NO_DATASET, STORAGE_CLASSES, STUDY_ROOT_MOVE, build_cmove_rq,
-    build_cstore_rsp, encode_dataset, parse_as_dcm_object, parse_command_field_status,
-    split_command_data,
+    build_cstore_rsp, dimse_failure, encode_dataset, parse_as_dcm_object,
+    parse_command_field_status, split_command_data,
 };
 use crate::backend::{
     CMovePushCapable, CMovePushProgress, CMovePushScope, DicomBackend, InstanceRef, RetrieveOutcome,
@@ -616,7 +616,10 @@ impl DimseBackend {
                         }
                         s => {
                             if MoveEnd::Status(s).is_failure() {
-                                error!("C-MOVE {level} failed: status 0x{s:04X}");
+                                error!(
+                                    "{}",
+                                    dimse_failure(&format!("C-MOVE {level}"), s, &cmd_bytes)
+                                );
                             } else if s != 0x0000 {
                                 warn!("C-MOVE {level} warning status: 0x{s:04X}");
                             }

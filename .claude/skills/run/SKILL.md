@@ -26,8 +26,8 @@ CLI argument forms (see `src/main.rs`):
   `--c-store AET@host:port`, `--stow-rs <base url>`, `--calling-aet NAME` (with
   one of them, `-o` is optional), and `--rle` (RLE Lossless; Columns must be a
   multiple of 8); `--help` lists them. Exit 0 / 1 (error, nothing
-  written or sent) / 2 (converted with warnings) / 3 (not every instance sent). Logs go to stderr, not
-  `<config_dir>/logs`. A *release* build is a Windows GUI program: in PowerShell
+  written or sent) / 2 (converted with warnings) / 3 (not every instance sent). The text report goes to
+  stdout; errors and logs go to stderr, not `<config_dir>/logs`. A *release* build is a Windows GUI program: in PowerShell
   pipe it (`… | Out-Default`) so the shell waits and `$LASTEXITCODE` is set.
 
 ## Gotchas

@@ -104,6 +104,7 @@ impl DicomBrowserApp {
                 TaskResult::TraceBatch { tab_id, batch } => self.on_trace_batch(tab_id, *batch),
                 TaskResult::TraceLiveProbed(a) => self.on_trace_live_probed(a),
                 TaskResult::TraceStatus(text) => self.status = text,
+                TaskResult::UpdateChecked(result) => self.on_update_checked(result),
                 TaskResult::TraceLiveStarted { tab_id, warnings } => {
                     self.on_trace_live_started(tab_id, warnings)
                 }
@@ -497,10 +498,17 @@ impl DicomBrowserApp {
                     self.on_delete_set_ready(delete_id, result)
                 }
                 TaskResult::ReferenceClosureReady {
-                    tab,
+                    target,
                     complete_image_series,
                     result,
-                } => self.on_reference_closure_ready(tab, complete_image_series, result),
+                } => match target {
+                    super::reference_selection_worker::ClosureTarget::SelectionTab(tab) => {
+                        self.on_reference_closure_ready(tab, complete_image_series, result)
+                    }
+                    super::reference_selection_worker::ClosureTarget::Drop(id) => {
+                        self.on_drop_closure_ready(id, complete_image_series, result)
+                    }
+                },
                 TaskResult::DeleteDone {
                     browser_id,
                     deleted,

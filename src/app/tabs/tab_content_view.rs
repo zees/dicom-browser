@@ -40,6 +40,25 @@ pub(super) fn show_active_tab_content(
                 tab.source_changed = false;
             }
         }
+        // A failed retrieval leaves nothing to show but the reason; the empty
+        // viewer behind it would read as an empty object.
+        if let Some(error) = &tab.load_error {
+            ui.add_space(12.0);
+            egui::Frame::new()
+                .fill(ui.visuals().error_fg_color.gamma_multiply(0.12))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("⚠ {error}"))
+                                .color(ui.visuals().error_fg_color),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                });
+            return;
+        }
         match &mut tab.content {
             TabContent::PatientOverview {
                 viewer,

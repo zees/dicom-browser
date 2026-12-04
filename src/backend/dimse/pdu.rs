@@ -21,22 +21,45 @@ pub(super) const STUDY_ROOT_MOVE: &str = uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMA
 /// Transfer syntax offered in every negotiation.
 pub(super) const IMPLICIT_VR_LE: &str = "1.2.840.10008.1.2";
 
-/// Common storage SOP classes proposed when acting as storage SCU during C-GET.
+/// Common storage SOP classes proposed for the C-STORE sub-operations of a
+/// C-GET (and accepted by the C-MOVE store SCP).
+///
+/// A SERIES-level C-GET proposes only these: an archive can send an instance
+/// only under a context the requester proposed, so a class missing here is a
+/// sub-operation the archive must fail. An IMAGE-level C-GET adds the
+/// instance's own class when it is not listed.
 pub(super) const STORAGE_CLASSES: &[&str] = &[
     "1.2.840.10008.5.1.4.1.1.2",     // CT Image Storage
     "1.2.840.10008.5.1.4.1.1.2.1",   // Enhanced CT Image Storage
     "1.2.840.10008.5.1.4.1.1.4",     // MR Image Storage
     "1.2.840.10008.5.1.4.1.1.4.1",   // Enhanced MR Image Storage
     "1.2.840.10008.5.1.4.1.1.128",   // Positron Emission Tomography Image Storage
+    "1.2.840.10008.5.1.4.1.1.130",   // Enhanced PET Image Storage
+    "1.2.840.10008.5.1.4.1.1.20",    // Nuclear Medicine Image Storage
+    "1.2.840.10008.5.1.4.1.1.6.1",   // Ultrasound Image Storage
+    "1.2.840.10008.5.1.4.1.1.3.1",   // Ultrasound Multi-frame Image Storage
+    "1.2.840.10008.5.1.4.1.1.12.1",  // X-Ray Angiographic Image Storage
     "1.2.840.10008.5.1.4.1.1.1",     // Computed Radiography Image Storage
     "1.2.840.10008.5.1.4.1.1.1.1",   // Digital X-Ray Image Storage
+    "1.2.840.10008.5.1.4.1.1.1.2",   // Digital Mammography X-Ray Image Storage
     "1.2.840.10008.5.1.4.1.1.7",     // Secondary Capture Image Storage
+    "1.2.840.10008.5.1.4.1.1.7.1",   // Multi-frame Single Bit SC Image Storage
+    "1.2.840.10008.5.1.4.1.1.7.2",   // Multi-frame Grayscale Byte SC Image Storage
+    "1.2.840.10008.5.1.4.1.1.7.3",   // Multi-frame Grayscale Word SC Image Storage
+    "1.2.840.10008.5.1.4.1.1.7.4",   // Multi-frame True Color SC Image Storage
+    "1.2.840.10008.5.1.4.1.1.481.1", // RT Image Storage
     "1.2.840.10008.5.1.4.1.1.481.5", // RT Plan Storage
     "1.2.840.10008.5.1.4.1.1.481.8", // RT Ion Plan Storage
     "1.2.840.10008.5.1.4.1.1.481.2", // RT Dose Storage
     "1.2.840.10008.5.1.4.1.1.481.3", // RT Structure Set Storage
     "1.2.840.10008.5.1.4.1.1.66",    // Raw Data Storage
+    "1.2.840.10008.5.1.4.1.1.66.1",  // Spatial Registration Storage
+    "1.2.840.10008.5.1.4.1.1.66.3",  // Deformable Spatial Registration Storage
+    "1.2.840.10008.5.1.4.1.1.66.4",  // Segmentation Storage
+    "1.2.840.10008.5.1.4.1.1.88.11", // Basic Text SR Storage
+    "1.2.840.10008.5.1.4.1.1.88.22", // Enhanced SR Storage
     "1.2.840.10008.5.1.4.1.1.88.33", // Comprehensive SR Storage
+    "1.2.840.10008.5.1.4.1.1.88.59", // Key Object Selection Document Storage
     "1.2.840.10008.5.1.4.1.1.104.1", // Encapsulated PDF Storage
 ];
 
@@ -273,7 +296,7 @@ pub(super) fn parse_command_field_status(bytes: &[u8]) -> Result<(u16, u16, bool
 
 /// Error Comment (0000,0902) of a raw command PDV, trimmed; empty when the
 /// response carries none or the command does not decode.
-pub(super) fn parse_error_comment(bytes: &[u8]) -> String {
+fn parse_error_comment(bytes: &[u8]) -> String {
     decode_implicit_le(bytes)
         .ok()
         .and_then(|obj| {
@@ -282,6 +305,58 @@ pub(super) fn parse_error_comment(bytes: &[u8]) -> String {
                 .and_then(|e| e.to_str().ok().map(|s| s.trim().to_owned()))
         })
         .unwrap_or_default()
+}
+
+/// Offending Element (0000,0901) of a raw command PDV, as `(gggg,eeee)` tags;
+/// empty when the response carries none.
+fn parse_offending_elements(bytes: &[u8]) -> Vec<Tag> {
+    let Ok(obj) = decode_implicit_le(bytes) else {
+        return Vec::new();
+    };
+    match obj
+        .element(tags::OFFENDING_ELEMENT)
+        .ok()
+        .and_then(|e| e.value().primitive())
+    {
+        Some(dicom_core::PrimitiveValue::Tags(t)) => t.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// What a Query/Retrieve failure status means (PS3.4 C.4).
+fn qr_status_meaning(status: u16) -> Option<&'static str> {
+    Some(match status {
+        0x0122 => "SOP class not supported",
+        0x0124 => "not authorized",
+        0xA700..=0xA7FF => "out of resources",
+        0xA801 => "move destination unknown",
+        0xA900..=0xA9FF => "identifier does not match SOP class",
+        0xAA00..=0xAAFF => "none of the requested frames found",
+        0xC000..=0xCFFF => "unable to process",
+        0xFE00 => "cancelled",
+        _ => return None,
+    })
+}
+
+/// The error for a DIMSE response with failure status `status`: the status
+/// with its meaning, then the archive's own explanation when it sent one —
+/// Error Comment (0000,0902) and Offending Element (0000,0901), the only
+/// place an SCP says *why* (a missing file, a refused key, …).
+pub(super) fn dimse_failure(op: &str, status: u16, cmd_bytes: &[u8]) -> BackendError {
+    let mut msg = format!("{op} failed: status 0x{status:04X}");
+    if let Some(meaning) = qr_status_meaning(status) {
+        msg.push_str(&format!(" ({meaning})"));
+    }
+    let comment = parse_error_comment(cmd_bytes);
+    if !comment.is_empty() {
+        msg.push_str(&format!(": {comment}"));
+    }
+    let offending = parse_offending_elements(cmd_bytes);
+    if !offending.is_empty() {
+        let list: Vec<String> = offending.iter().map(ToString::to_string).collect();
+        msg.push_str(&format!(" [offending element {}]", list.join(", ")));
+    }
+    BackendError(msg)
 }
 
 fn get_u16_raw(obj: &InMemDicomObject, tag: dicom_core::Tag) -> u16 {

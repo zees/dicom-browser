@@ -13,7 +13,7 @@ use crate::ui::selection_tab::{
 };
 
 use super::super::DicomBrowserApp;
-use super::super::reference_selection_worker::spawn_reference_closure;
+use super::super::reference_selection_worker::{ClosureTarget, spawn_reference_closure};
 use super::super::search_results::{SearchScope, picked_tree, results_tree};
 use super::super::types::{TabContent, ViewerTabInit};
 use super::scope_open::{SeededScope, scope_labels, spawn_scope_fetch};
@@ -189,7 +189,13 @@ impl DicomBrowserApp {
         });
         self.active_tab = idx;
         self.show_viewer = true;
-        spawn_reference_closure(references, seeds, complete, tab_id, self.worker());
+        spawn_reference_closure(
+            references,
+            seeds,
+            complete,
+            ClosureTarget::SelectionTab(tab_id),
+            self.worker(),
+        );
     }
 
     /// *Complete image series* was toggled in selection tab `tab_idx`:
@@ -211,7 +217,13 @@ impl DicomBrowserApp {
             refs.complete_image_series,
         );
         viewer.mark_references_loading();
-        spawn_reference_closure(references, seeds, complete, tab_id, self.worker());
+        spawn_reference_closure(
+            references,
+            seeds,
+            complete,
+            ClosureTarget::SelectionTab(tab_id),
+            self.worker(),
+        );
     }
 
     /// *Show results*: open a selection tab on the hits of the finished

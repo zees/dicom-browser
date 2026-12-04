@@ -104,6 +104,8 @@ pub(super) enum TaskResult {
     },
     /// A trace export or *Send to* finished; the status-bar text.
     TraceStatus(String),
+    /// *Help → Check for updates…* finished.
+    UpdateChecked(Result<super::update_check::UpdateCheckOutcome, String>),
     ExternalOpenPaths {
         paths: Vec<std::path::PathBuf>,
         focus: bool,
@@ -684,10 +686,10 @@ pub(super) enum TaskResult {
         /// The enumerated set, or the error to show in place of the tree.
         result: Result<Vec<DeleteTarget>, String>,
     },
-    /// *Select with references…* (plan-78): the outgoing-reference closure
-    /// for a selection tab has been collected from the index.
+    /// *Select with references…* (plan-78) or a Shift-drop (plan-81 §5.4):
+    /// the outgoing-reference closure has been collected from the index.
     ReferenceClosureReady {
-        tab: TabId,
+        target: super::reference_selection_worker::ClosureTarget,
         /// The setting it was collected with; a result for a setting the
         /// user has since toggled away from is dropped.
         complete_image_series: bool,
@@ -1288,6 +1290,7 @@ impl ViewerTabInit {
             origin_address,
             group,
             source_changed: false,
+            load_error: None,
         }
     }
 }
@@ -1315,6 +1318,10 @@ pub(super) struct ViewerTab {
     /// the tab loaded it (plan-55 §7.3). The tab is not reloaded behind the
     /// user's back — that would discard its view state — but says so.
     pub source_changed: bool,
+    /// Why the tab's object could not be retrieved — shown in place of the
+    /// empty content, so a refused retrieval is not mistaken for an empty
+    /// object. `None` while loading and once loaded.
+    pub load_error: Option<String>,
 }
 
 #[derive(Clone)]

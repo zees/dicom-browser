@@ -210,8 +210,9 @@ Behaviour:
 - Exit codes: 0 converted, 1 error (nothing written), 2 converted with warnings
   (dropped contours, skipped ROIs, fallback codes). Output is written atomically
   (`dicomhelper::write::write_atomic`).
-- The report goes to stderr in text and, with `--report`, to a file as JSON
-  (stable keys so a caller can read it).
+- The report goes to stdout in text (errors and the log to stderr) and, with
+  `--report`, to a file as JSON (stable keys so a caller can read it). It
+  first went to stderr with the log; split up after user feedback.
 
 ### 4.2 Tree action *Convert to SEG…*
 
@@ -295,7 +296,8 @@ adapter, golden SHA-256 test), `app/rtstruct_to_seg/` and `src/cli.rs`. Phase 4
   `phantom::contour::inside`.
 - **Windows console:** `AttachConsole` is declared via `extern "system"` like
   `single_instance.rs` (no `windows-sys` dependency), and it is called only when
-  stderr has no handle (not redirected).
+  stdout or stderr has no handle; a stream that was redirected gets its handle
+  back with `SetStdHandle` after attaching.
 - **Content Description** (LO, 64 chars) names the RTSTRUCT UID and tolerance
   when they fit. The full note (UID, label, tolerance, any FoR override) is in
   Image Comments.

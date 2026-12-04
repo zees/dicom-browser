@@ -73,6 +73,38 @@ impl ConversionReport {
         self.frame_of_reference_ignored || self.rois.iter().any(RoiReport::has_warning)
     }
 
+    /// What `has_warnings` found, one entry per kind, counted in ROIs:
+    /// empty exactly when there are no warnings.
+    pub fn warning_summary(&self) -> Vec<String> {
+        type Test = fn(&RoiReport) -> bool;
+        let rois = |n: usize| if n == 1 { "1 ROI".to_owned() } else { format!("{n} ROIs") };
+        let mut out = Vec::new();
+        if self.frame_of_reference_ignored {
+            out.push("Frame of Reference mismatch ignored".to_owned());
+        }
+        let kinds: [(&str, Test); 5] = [
+            ("skipped", |r| r.status == RoiStatus::Skipped),
+            ("with dropped contours", |r| r.contours.dropped > 0),
+            ("with skipped contours", |r| {
+                let c = &r.contours;
+                c.tilted + c.open + c.point + c.degenerate > 0
+            }),
+            ("with slices thinner than a pixel", |r| {
+                r.contours.empty_slices > 0
+            }),
+            ("with generic codes (no mapping)", |r| {
+                r.code_source == Some(CodeSource::Fallback)
+            }),
+        ];
+        for (what, test) in kinds {
+            let n = self.rois.iter().filter(|r| test(r)).count();
+            if n > 0 {
+                out.push(format!("{} {what}", rois(n)));
+            }
+        }
+        out
+    }
+
     /// For people: a summary, then one line per ROI.
     pub fn to_text(&self) -> String {
         let mut s = String::new();
@@ -168,6 +200,10 @@ impl ConversionReport {
             for n in notes {
                 let _ = writeln!(s, "      {n}");
             }
+        }
+        let warnings = self.warning_summary();
+        if !warnings.is_empty() {
+            let _ = writeln!(s, "warnings: {}", warnings.join("; "));
         }
         s
     }

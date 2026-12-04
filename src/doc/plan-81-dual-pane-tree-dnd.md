@@ -53,6 +53,11 @@ refusal table, confirmation, relay, §6 refresh), `trans_move_spec_of` in
   red); nested folders refuse in both directions.
 - *Don't ask again for folder targets* can be undone in Settings → Downloads.
 
+Phase 2b (Shift-drop copies the references too, §5.4) implemented —
+`WithRefs`, `DropRefs` and `on_drop_closure_ready` in `app/tree_drop.rs`;
+`ClosureTarget` in `app/reference_selection_worker.rs` routes the closure
+either to a selection tab or to a drop.
+
 Phase 3 open.
 
 ## 1. What exists
@@ -317,6 +322,44 @@ point:
 Copy resolves the source and target by id (`browser_idx_by_id`; either gone ⇒
 abort with a status) and starts the worker with both tabs' backend `Arc`s.
 
+### 5.4 Shift: copy with references (Phase 2b)
+
+Holding **Shift** at the drop copies the dragged instance — or the picks —
+*and everything it references*. This is the outgoing-reference closure of
+plan-78's *Select with references…*: a dose brings its plan, the plan its
+structure set, the structure set its image series.
+
+- **Read on release, not at drag start.** Shift is checked every frame, so
+  it can be pressed or let go mid-drag; the floating label follows it
+  ("… + references" / "Copy with references to X"). Without Shift, a drag
+  that could take references hints "Hold Shift to include its references".
+  A Shift-click range pick is a click, not a drag, so the two do not clash.
+- **Seeds are fixed at drag start**: `TreeDragPayload::ref_seeds`, the SOP
+  Instance UIDs of the dragged instance or of the picks (UIDs only, as the
+  tree identity invariant requires). A patient, study or series drag has
+  none.
+- **Refusals** (added to the §5.2 table, before *A transfer is running*):
+  Shift over a patient / study / series drag → "References: drag an
+  instance or the picks"; a source without a local reference index (anything
+  but a folder connection — the same limit as *Select with references…*;
+  plan-80's remote cache is navigational only) → "References need a folder
+  source". Shift never falls back silently to a plain copy.
+- **Collected after the drop, in the confirmation.** The closure needs index
+  queries, so the popup opens with "Collecting references…" and the worker
+  (`spawn_reference_closure`, target `ClosureTarget::Drop(id)`) reports
+  back. Then it shows the instance / series count, the scope summary and
+  the `reference_tree` warnings (references not available locally,
+  instances of another patient left out). *Copy* is enabled only once the
+  closure is collected and not empty. *Complete image series* (default on,
+  as in the selection tab) re-collects under a new id; a result for an
+  older id or a cancelled drop is dropped.
+- **Always confirmed**, even into a folder whose confirmation was turned
+  off: what is copied is only known once the closure is collected.
+- **What is copied** is `reference_tree(closure).to_trans_move_spec()`, the
+  same spec the selection tab's *Trans-Move…* would build: whole series
+  where the closure holds all of one, single instances otherwise. The
+  target refresh (§6) uses the closure's studies.
+
 ## 6. After the copy: the target tree (S6, Q2 resolved)
 
 Use the refresh paths that exist; add none.
@@ -386,6 +429,8 @@ the tree panes' minimum size.
    start (incl. the `known`-is-partial rule), drop zones and refusals,
    confirmation, `build_trans_move_spec(&BrowserTab, …)`, the relay +
    `TaskResult::DropCopied`, §6 refresh, dialog guards.
+2b. **Shift-drop with references** (§5.4): seeds on the payload, Shift read
+   at release, the two refusals, the closure collected in the confirmation.
 3. **Transfers strip** under the tree area: concurrent jobs; Send and Download
    runs join it.
 
@@ -441,6 +486,22 @@ Phase 2
   refused, not silently replacing it. Closing the dialog cancels, and says so.
 - Folder target with "don't ask again": no confirmation next time; a PACS target
   still asks.
+
+Phase 2b
+
+- Folder pane → other pane: drag an RT Dose instance, press Shift mid-drag:
+  label switches to "… + references"; release Shift: back to plain copy, with
+  the "Hold Shift" hint. Drop with Shift: popup shows "Collecting
+  references…", then counts and scope; Copy copies dose, plan, structure set
+  and the CT series. Check the target tree.
+- Untick *Complete image series*: re-collects; only the referenced CT
+  images are listed. Esc while collecting: nothing starts.
+- Multi-select two instances, Shift-drag one: closure of both.
+- Shift over a series / study / patient drag, and Shift from a PACS pane:
+  refused with the reason, no drop.
+- An instance whose references are partly missing locally: warning shown in
+  the popup (hover lists them); Copy still copies what is there.
+- Folder target with "don't ask again": a Shift-drop still asks.
 
 ## 10. Decisions
 

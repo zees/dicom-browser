@@ -62,6 +62,7 @@ mod tree_drop;
 mod tree_split;
 pub(crate) mod tree_update;
 mod types;
+mod update_check;
 mod workspace_export;
 mod workspace_ops;
 mod workspace_restore;
@@ -108,7 +109,7 @@ pub struct DicomBrowserApp {
     // The drop verdict for the (source, target) tab pair under the pointer,
     // with whether a transfer was running: computed once per hover, since it
     // canonicalises folder paths.
-    drop_hover: Option<(u64, u64, bool, tree_drop::DropVerdict)>,
+    drop_hover: Option<tree_drop::DropHover>,
 
     // Panel visibility (toggled via View menu)
     show_browser: bool,
@@ -194,6 +195,8 @@ pub struct DicomBrowserApp {
 
     // About window visibility.
     show_about_dialog: bool,
+    /// *Help → Check for updates…*: `Some` while its window is open.
+    update_check: Option<update_check::UpdateCheck>,
 
     // Workspace save/load UI state.
     show_workspace_save: bool,
@@ -444,6 +447,7 @@ impl DicomBrowserApp {
             diff_base: None,
             pdf_session: std::sync::Arc::new(pdf_external::PdfSessionDir::new()),
             show_about_dialog: false,
+            update_check: None,
             show_workspace_save: false,
             workspace_save_name: String::new(),
             workspace_save_description: String::new(),
