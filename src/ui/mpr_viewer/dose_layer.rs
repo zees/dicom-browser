@@ -22,6 +22,8 @@ use std::sync::{Arc, mpsc};
 
 use egui::{Color32, Pos2, Rect, TextureHandle, TextureOptions, Vec2};
 
+use crate::model::ImageVolume;
+
 use super::MprViewer;
 use super::geometry::{cross3, dot3};
 use super::slice_extraction::{DoseGridMap, DoseOverlayParams, render_dose_layer};
@@ -68,16 +70,21 @@ impl MprViewer {
     pub(super) fn dose_overlay_params(&self) -> Option<DoseOverlayParams> {
         self.overlays
             .iter()
-            .find(|o| o.visible)
-            .map(|o| DoseOverlayParams {
-                volume: Arc::clone(&o.volume),
-                iop: o.iop,
-                alpha: o.alpha,
-                display_range: o.display_range,
-                colormap: o.colormap,
-                dose_stops: Arc::new(o.dose_stops.clone()),
-                interpolation: self.dose_interpolation,
-            })
+            .position(|o| o.visible)
+            .and_then(|i| self.overlay_params(i))
+    }
+
+    /// Snapshot of dose overlay `i`, visible or not.
+    pub(super) fn overlay_params(&self, i: usize) -> Option<DoseOverlayParams> {
+        self.overlays.get(i).map(|o| DoseOverlayParams {
+            volume: Arc::clone(&o.volume),
+            iop: o.iop,
+            alpha: o.alpha,
+            display_range: o.display_range,
+            colormap: o.colormap,
+            dose_stops: Arc::new(o.dose_stops.clone()),
+            interpolation: self.dose_interpolation,
+        })
     }
 
     /// Dose (Gy) of the visible dose overlay at the patient point `p`, exactly
@@ -133,6 +140,21 @@ impl PlaneFrame {
             v_flip: t.v_flip,
             phys_h: t.phys_h,
         })
+    }
+
+    /// The frame of acquired slot `slot` shown unflipped, as a grid cell
+    /// shows it (plan-82).
+    pub(super) fn axial_slot(volume: &ImageVolume, iop: [f32; 6], slot: usize) -> Self {
+        let col = [iop[0], iop[1], iop[2]];
+        let row = [iop[3], iop[4], iop[5]];
+        Self {
+            plane: Plane::Axial,
+            origin: volume.origin,
+            dirs: [col, row, cross3(col, row)],
+            fixed_mm: volume.geometry.slot_to_mm(slot as f32),
+            v_flip: false,
+            phys_h: volume.rows() as f32 * volume.geometry.row_mm(),
+        }
     }
 
     /// Unit patient-space directions of screen-right and screen-down.
@@ -386,6 +408,48 @@ fn schedule_render(
     PendingLayer { rx, rect_mm, key }
 }
 
+/// The dose wash over acquired slot `slot`, for a grid cell (plan-82): the
+/// part of the slice the dose grid crosses, sampled on the image's own pixel
+/// pitch so it is independent of the cell's zoom. Returns the image and the
+/// display-mm rectangle it covers (display mm (0, 0) = the centre of the first
+/// pixel, v down), or `None` when the dose misses this slice.
+pub(super) fn native_dose_layer(
+    dose: &DoseOverlayParams,
+    volume: &ImageVolume,
+    iop: [f32; 6],
+    slot: usize,
+) -> Option<(egui::ColorImage, Rect)> {
+    let frame = PlaneFrame::axial_slot(volume, iop, slot);
+    let (dy, dx) = (volume.geometry.row_mm(), volume.geometry.col_mm());
+    let image_mm = super::slice_extraction::slice_image_rect_mm(
+        Plane::Axial,
+        &volume.geometry,
+        volume.cols() as f32 * dx,
+        frame.phys_h,
+        false,
+    );
+    let rect_mm = frame
+        .footprint(DoseGridMap::new(dose).footprint_corners())?
+        .intersect(image_mm);
+    if !rect_mm.is_positive() {
+        return None;
+    }
+    let texel_mm = dx.min(dy).max(1e-3);
+    let w = ((rect_mm.width() / texel_mm).ceil() as usize).clamp(1, MAX_LAYER_SIDE);
+    let h = ((rect_mm.height() / texel_mm).ceil() as usize).clamp(1, MAX_LAYER_SIDE);
+    let (du, dv) = (rect_mm.width() / w as f32, rect_mm.height() / h as f32);
+    let (u0, v0) = (rect_mm.min.x + 0.5 * du, rect_mm.min.y + 0.5 * dv);
+    let p00 = frame.display_to_patient(u0, v0);
+    let px = frame.display_to_patient(u0 + du, v0);
+    let py = frame.display_to_patient(u0, v0 + dv);
+    let step_x: [f32; 3] = std::array::from_fn(|k| px[k] - p00[k]);
+    let step_y: [f32; 3] = std::array::from_fn(|k| py[k] - p00[k]);
+    Some((
+        render_dose_layer(dose, [w, h], p00, step_x, step_y),
+        rect_mm,
+    ))
+}
+
 /// Everything a rendered layer's *pixels* depend on — dose settings, the plane
 /// (slice), zoom and DPI — but not where the view is panned to: a layer with a
 /// matching key stays valid wherever it still covers the view.
@@ -440,5 +504,62 @@ impl DoseOverlayParams {
             s.color.to_array().hash(&mut h);
         }
         h.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DoseInterpolation;
+    use crate::model::Colormap;
+
+    const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+    /// A 20×20 CT, 1 mm pixels, slots at z = 0 … 4 mm.
+    fn ct() -> ImageVolume {
+        ImageVolume::uniform(
+            ndarray::Array3::zeros((5, 20, 20)),
+            (1.0, 1.0, 1.0),
+            [0.0; 3],
+            Some(IDENTITY),
+            Some("CT".to_owned()),
+        )
+    }
+
+    /// A 4×4×2 dose grid of 1 Gy with its first voxel centre at (5, 5, 1):
+    /// it covers x, y ∈ [4.5, 8.5] and z ∈ [0.5, 2.5].
+    fn dose() -> DoseOverlayParams {
+        DoseOverlayParams {
+            volume: Arc::new(ImageVolume::uniform(
+                ndarray::Array3::from_elem((2, 4, 4), 1.0),
+                (1.0, 1.0, 1.0),
+                [5.0, 5.0, 1.0],
+                Some(IDENTITY),
+                Some("RTDOSE".to_owned()),
+            )),
+            iop: IDENTITY,
+            alpha: 1.0,
+            display_range: (0.0, 1.0),
+            colormap: Colormap::Hot,
+            dose_stops: Arc::new(Vec::new()),
+            interpolation: DoseInterpolation::Nearest,
+        }
+    }
+
+    #[test]
+    fn a_grid_cell_wash_covers_only_where_the_dose_crosses_its_slice() {
+        let (ct, dose) = (ct(), dose());
+        // Slices outside the dose grid's slab get no wash at all.
+        assert!(native_dose_layer(&dose, &ct, IDENTITY, 0).is_none());
+        assert!(native_dose_layer(&dose, &ct, IDENTITY, 3).is_none());
+        // Inside: the footprint, in display mm (pixel-centre origin), at the
+        // image's own pixel pitch.
+        let (img, rect_mm) = native_dose_layer(&dose, &ct, IDENTITY, 2).expect("crosses");
+        let want = Rect::from_min_max(Pos2::new(4.5, 4.5), Pos2::new(8.5, 8.5));
+        assert!(
+            (rect_mm.min - want.min).length() < 1e-4 && (rect_mm.max - want.max).length() < 1e-4,
+            "{rect_mm:?}"
+        );
+        assert_eq!(img.size, [4, 4]);
     }
 }
