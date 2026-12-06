@@ -187,6 +187,9 @@ impl MprViewer {
             grid_layout: Some(self.grid.layout.as_str().to_owned()),
             grid_reversed: self.grid.reversed,
             grid_first_sop_uid: self.grid.first_sop_uid(&self.slice_sop_uids),
+            grid_zoom: (self.grid.zoom != 1.0).then_some(self.grid.zoom),
+            grid_pan_mm: (self.grid.pan_mm != egui::Vec2::ZERO)
+                .then_some([self.grid.pan_mm.x, self.grid.pan_mm.y]),
         }
     }
 
@@ -216,6 +219,10 @@ impl MprViewer {
                 .unwrap_or_default(),
             st.grid_reversed,
             st.grid_first_sop_uid.clone(),
+            (
+                st.grid_zoom.unwrap_or(1.0),
+                st.grid_pan_mm.map_or(egui::Vec2::ZERO, egui::Vec2::from),
+            ),
         );
         if let Some(pane) = st.active_info_pane.as_deref().and_then(info_pane_from_str) {
             self.active_info_pane = pane;
@@ -530,6 +537,7 @@ mod tests {
             GridLayout::FourByThree,
             true,
             Some("1.2.826.0.1.3680043.2.1125.9".to_owned()),
+            (2.5, egui::Vec2::new(-12.0, 7.5)),
         );
 
         v.reg.blend = 0.8;

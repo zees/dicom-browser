@@ -18,6 +18,7 @@ impl DicomBrowserApp {
         s.show_value_tooltip = self.settings_dialog.applied_show_value_tooltip();
         s.fill_single_slice_gaps = self.settings_dialog.applied_fill_single_slice_gaps();
         s.grid_wheel_step = self.settings_dialog.applied_grid_wheel_step();
+        s.default_series_view = self.settings_dialog.applied_default_series_view();
         s.contour_display = self.settings_dialog.applied_contour_display();
         s.show_contour_vertices = self.settings_dialog.applied_show_contour_vertices();
         (s.contour_capture, s.contour_capture_mm) = self.settings_dialog.applied_contour_capture();

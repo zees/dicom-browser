@@ -337,6 +337,13 @@ pub struct MprState {
     /// identity, since an index shifts when a reload gains or loses instances.
     #[serde(default)]
     pub grid_first_sop_uid: Option<String>,
+    /// Grid zoom on top of fit-to-cell; `None` = fit (1.0).
+    #[serde(default)]
+    pub grid_zoom: Option<f32>,
+    /// Grid pan: image-centre offset from the cell centre, image mm (screen
+    /// x right, y down); `None` = centred.
+    #[serde(default)]
+    pub grid_pan_mm: Option<[f32; 2]>,
 }
 
 /// Beam selection and MLC-view parameters.

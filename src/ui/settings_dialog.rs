@@ -5,9 +5,9 @@ use egui::{Color32, ComboBox, Grid, TextEdit};
 use egui_extras::{Column, TableBuilder};
 
 use crate::config::{
-    AppSettings, CFindCharacterSet, ContourCapture, ContourDisplay, DoseInterpolation,
-    FigureHandColors, GridWheelStep, ImageInterpolation, IsoSurfaceSmoothing, LogLevel,
-    OrientationMarker, StoreLayout, TabBarPosition, TextColors, VrColorRule,
+    AppSettings, CFindCharacterSet, ContourCapture, ContourDisplay, DefaultSeriesView,
+    DoseInterpolation, FigureHandColors, GridWheelStep, ImageInterpolation, IsoSurfaceSmoothing,
+    LogLevel, OrientationMarker, StoreLayout, TabBarPosition, TextColors, VrColorRule,
 };
 use crate::model::OverviewViewMode;
 use crate::model::timeline::Density;
@@ -102,6 +102,7 @@ pub struct SettingsDialog {
     show_value_tooltip: bool,
     fill_single_slice_gaps: bool,
     grid_wheel_step: GridWheelStep,
+    default_series_view: DefaultSeriesView,
     contour_display: ContourDisplay,
     show_contour_vertices: bool,
     contour_capture: ContourCapture,
@@ -201,6 +202,7 @@ impl Default for SettingsDialog {
             show_value_tooltip: false,
             fill_single_slice_gaps: false,
             grid_wheel_step: GridWheelStep::Row,
+            default_series_view: DefaultSeriesView::Mpr,
             contour_display: ContourDisplay::Smoothed,
             show_contour_vertices: false,
             contour_capture: ContourCapture::default(),
@@ -273,6 +275,7 @@ impl SettingsDialog {
         self.show_value_tooltip = s.show_value_tooltip;
         self.fill_single_slice_gaps = s.fill_single_slice_gaps;
         self.grid_wheel_step = s.grid_wheel_step;
+        self.default_series_view = s.default_series_view;
         self.contour_display = s.contour_display;
         self.show_contour_vertices = s.show_contour_vertices;
         self.contour_capture = s.contour_capture;
@@ -1130,6 +1133,27 @@ The next connect to each archive queries it in full.",
                     self.dirty = true;
                 }
                 ui.end_row();
+
+                ui.label("Default series viewer:");
+                let before = self.default_series_view;
+                ComboBox::from_id_salt("default_series_view_combo")
+                    .selected_text(self.default_series_view.label())
+                    .show_ui(ui, |ui| {
+                        for v in [DefaultSeriesView::Mpr, DefaultSeriesView::Grid] {
+                            ui.selectable_value(&mut self.default_series_view, v, v.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "The view an image series opens in. Either way, the ▦ button in the MPR \
+                         layout and the MPR button in the grid header switch between the two. RTSTRUCT, SEG, KOS, dose and \
+                         registration tabs always open in the MPR layout, since the grid does \
+                         not draw their overlays. Applies to series opened after Apply.",
+                    );
+                if self.default_series_view != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
             });
     }
 
@@ -1648,6 +1672,10 @@ The next connect to each archive queries it in full.",
 
     pub fn applied_grid_wheel_step(&self) -> GridWheelStep {
         self.grid_wheel_step
+    }
+
+    pub fn applied_default_series_view(&self) -> DefaultSeriesView {
+        self.default_series_view
     }
 
     /// `true` if the value-tooltip default changed since the dialog was opened —

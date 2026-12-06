@@ -5,7 +5,8 @@
 //! grid, read left to right and top to bottom, each labelled with its slice
 //! coordinate in patient mm. The mouse wheel scrolls through the stack; a
 //! stack indicator on the right edge shows which part of the series is on
-//! screen.
+//! screen. Ctrl+wheel zooms and left-drag pans — one view for every cell, so
+//! the same region stays in view while scrolling; *Fit* in the header resets.
 //!
 //! The grid reads the tab's own [`ImageVolume`]: `data[z]` *is* the acquired
 //! image (the volume keeps the acquisition grid; reformats are derived), so a
@@ -382,6 +383,60 @@ fn first_from_track(frac: f32, n: usize, cells: usize) -> usize {
     (centre.round().max(0.0) as usize).min(max_first(n, cells))
 }
 
+/// Longest a complete window is held on screen while the one scrolled to
+/// renders; after that the new window shows with its missing cells empty, so
+/// a slow render (or a long scrub) never freezes the grid.
+const HOLD_MAX_S: f64 = 0.25;
+
+/// Which window to draw this frame: the target once every one of its cells
+/// has a texture, else the last complete window (`shown`) for up to
+/// [`HOLD_MAX_S`]. A cell's texture only ever shows under its own label, so
+/// holding the whole window, never single cells, is what keeps a scroll step
+/// from blanking cells without showing an image as another.
+fn window_to_draw(
+    target: usize,
+    target_ready: bool,
+    shown: Option<usize>,
+    held_for_s: f64,
+) -> usize {
+    match shown {
+        Some(s) if !target_ready && held_for_s < HOLD_MAX_S => s,
+        _ => target,
+    }
+}
+
+/// Cell indices rendered ahead of a scroll: one page before and after the
+/// visible window, so the next wheel or page step usually finds them ready.
+fn prefetch_range(first: usize, n: usize, cells: usize) -> std::ops::Range<usize> {
+    first.saturating_sub(cells)..(first + 2 * cells).min(n)
+}
+
+// ---------------------------------------------------------------------------
+// Zoom and pan (one view shared by every cell)
+// ---------------------------------------------------------------------------
+//
+// A cell draws its image at `fit · zoom` points per mm, centred at
+// `cell.center() + pan_mm · fit · zoom`. The pan is in image mm, so it means
+// the same thing in every cell and survives a layout change (which changes
+// `fit`).
+
+/// The pan after zooming from `zoom` to `new_zoom` with the pointer at
+/// `offset` from the cell centre: the image point under the pointer stays put.
+fn pan_after_zoom(pan_mm: Vec2, zoom: f32, new_zoom: f32, fit: f32, offset: Vec2) -> Vec2 {
+    let under_pointer = offset / (fit * zoom) - pan_mm;
+    offset / (fit * new_zoom) - under_pointer
+}
+
+/// Keep the image centre within the image's own half-extent of the cell
+/// centre, so some of the image always stays in view.
+fn clamp_pan(pan_mm: Vec2, phys_mm: (f32, f32)) -> Vec2 {
+    let half = Vec2::new(phys_mm.0, phys_mm.1) / 2.0;
+    Vec2::new(
+        pan_mm.x.clamp(-half.x, half.x),
+        pan_mm.y.clamp(-half.y, half.y),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -396,11 +451,23 @@ struct SlotTexture {
     pending: Option<(mpsc::Receiver<egui::ColorImage>, (u64, u64))>,
 }
 
+/// A window the grid drew complete, and what its index means.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ShownWindow {
+    first: usize,
+    cells_key: (usize, bool),
+    layout: GridLayout,
+}
+
 pub(super) struct GridViewState {
     pub(super) mode: ViewMode,
     pub(super) layout: GridLayout,
     pub(super) reversed: bool,
     pub(super) wheel_step: GridWheelStep,
+    /// Zoom on top of fit-to-cell (1 = fit), shared by every cell.
+    pub(super) zoom: f32,
+    /// Offset of the image centre from the cell centre, image mm.
+    pub(super) pan_mm: Vec2,
     /// Index into the cell list of the upper-left cell.
     first: usize,
     cells: Option<GridCells>,
@@ -412,6 +479,12 @@ pub(super) struct GridViewState {
     /// MPR slot to bring into view when the grid is entered.
     pending_focus_slot: Option<usize>,
     textures: HashMap<usize, SlotTexture>,
+    /// The window drawn last frame, while it was complete — held on screen
+    /// while the textures of a newly scrolled-to window render (see
+    /// [`window_to_draw`]). Valid only for the cells and layout it names.
+    shown: Option<ShownWindow>,
+    /// `egui` time the current hold began.
+    held_since: Option<f64>,
     /// `egui` time of the last scroll step — drives the indicator fade.
     last_scroll: Option<f64>,
     /// `egui` time of the last right-drag windowing step.
@@ -425,12 +498,16 @@ impl GridViewState {
             layout: GridLayout::default(),
             reversed: false,
             wheel_step,
+            zoom: 1.0,
+            pan_mm: Vec2::ZERO,
             first: 0,
             cells: None,
             cells_key: None,
             pending_first_uid: None,
             pending_focus_slot: None,
             textures: HashMap::new(),
+            shown: None,
+            held_since: None,
             last_scroll: None,
             last_windowing: None,
         }
@@ -441,17 +518,29 @@ impl GridViewState {
         self.textures.clear();
     }
 
-    /// Restore from a workspace. The first image is resolved lazily.
+    /// Restore from a workspace. The first image is resolved lazily; the pan
+    /// is clamped against the image size when it is drawn.
     pub(super) fn restore(
         &mut self,
         mode: ViewMode,
         layout: GridLayout,
         reversed: bool,
         first_uid: Option<String>,
+        (zoom, pan_mm): (f32, Vec2),
     ) {
         self.mode = mode;
         self.layout = layout;
         self.reversed = reversed;
+        self.zoom = if zoom.is_finite() {
+            zoom.clamp(crate::ui::zoom::ZOOM_MIN, crate::ui::zoom::ZOOM_MAX)
+        } else {
+            1.0
+        };
+        self.pan_mm = if pan_mm.x.is_finite() && pan_mm.y.is_finite() {
+            pan_mm
+        } else {
+            Vec2::ZERO
+        };
         self.pending_first_uid = first_uid;
         self.pending_focus_slot = None;
     }
@@ -542,8 +631,47 @@ impl GridViewState {
         entry.tex.clone()
     }
 
+    /// Make sure every cell in `range` has a texture or a render under way;
+    /// `true` when all of them have one to draw (a stale-W/L one counts).
+    fn request_cells(
+        &mut self,
+        ctx: &egui::Context,
+        vol: &Arc<ImageVolume>,
+        range: std::ops::Range<usize>,
+        wl: (f64, f64),
+        options: TextureOptions,
+    ) -> bool {
+        if self.cells.is_none() {
+            return false;
+        }
+        // Every cell gets its render requested — no short-circuit.
+        let mut ready = true;
+        for slot in self.slots_in(range) {
+            ready &= self.slot_texture(ctx, vol, slot, wl, options).is_some();
+        }
+        ready
+    }
+
+    /// Slots of the cells in `range`, for the texture cache to keep.
+    fn slots_in(&self, range: std::ops::Range<usize>) -> Vec<usize> {
+        self.cells
+            .as_ref()
+            .map(|c| range.filter_map(|k| c.slots.get(k).copied()).collect())
+            .unwrap_or_default()
+    }
+
     fn mark_scrolled(&mut self, now: f64) {
         self.last_scroll = Some(now);
+    }
+
+    /// Whether the cells show the whole image (no zoom, no pan).
+    fn is_fit(&self) -> bool {
+        self.zoom == 1.0 && self.pan_mm == Vec2::ZERO
+    }
+
+    fn reset_view(&mut self) {
+        self.zoom = 1.0;
+        self.pan_mm = Vec2::ZERO;
     }
 }
 
@@ -563,6 +691,22 @@ impl MprViewer {
     pub(super) fn enter_grid(&mut self) {
         self.grid.mode = ViewMode::Grid;
         self.grid.pending_focus_slot = Some(self.cursor.axial_index());
+    }
+
+    /// Open a new tab in the grid (Settings → Image → Default series viewer).
+    /// The grid shows once the volume and its SOP UIDs are in; until then, and
+    /// for a volume with no acquired instances, the MPR layout stands in. The
+    /// window starts at the first image in reading order.
+    pub fn start_in_grid(&mut self) {
+        self.grid.mode = ViewMode::Grid;
+    }
+
+    /// Show the MPR layout, for a caller that needs it (the defacing tool
+    /// draws in the MPR viewports only). A no-op outside the grid.
+    pub fn show_mpr_layout(&mut self) {
+        if self.grid.mode == ViewMode::Grid {
+            self.leave_grid(None);
+        }
     }
 
     /// Back to the MPR layout. With `slot`, the cursor moves to that slice
@@ -605,6 +749,7 @@ impl MprViewer {
     fn show_grid_header(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let mut layout = self.grid.layout;
         let mut reverse = false;
+        let mut reset_view = false;
         let mut back_to_mpr = false;
         let mut toggle_fullscreen = false;
         let (plane_full, plane_detail) = self
@@ -652,6 +797,17 @@ impl MprViewer {
                 back_to_mpr = true;
             }
             ui.separator();
+            if !self.grid.is_fit()
+                && ui
+                    .button(format!("Fit ({:.0}%)", self.grid.zoom * 100.0))
+                    .on_hover_text(
+                        "Show the whole image in every cell again \
+                         (Ctrl+wheel zooms, left-drag pans)",
+                    )
+                    .clicked()
+            {
+                reset_view = true;
+            }
             if ui
                 .selectable_label(self.grid.reversed, "⇅")
                 .on_hover_text("Reverse the order (default: superior / anterior / right first)")
@@ -678,6 +834,9 @@ impl MprViewer {
                     mirrored_first(self.grid.first, cells.len(), self.grid.layout.cells());
             }
             self.grid.reversed = !self.grid.reversed;
+        }
+        if reset_view {
+            self.grid.reset_view();
         }
         if toggle_fullscreen {
             self.app_fullscreen = !self.app_fullscreen;
@@ -740,6 +899,72 @@ impl MprViewer {
         let mut wl_delta = Vec2::ZERO;
         let mut visible_slots = Vec::with_capacity(n_cells);
 
+        // Zoom and pan: one view for every cell. Every cell has the same size,
+        // so they share one fit-to-cell scale.
+        let phys = match self.grid.cells.as_ref() {
+            Some(c) => c.phys_mm,
+            None => return,
+        };
+        let fit = (cell_size.x / phys.0).min(cell_size.y / phys.1);
+        if !(fit.is_finite() && fit > 0.0) {
+            return;
+        }
+        self.grid.pan_mm = clamp_pan(self.grid.pan_mm, phys);
+        let scale = fit * self.grid.zoom;
+        let ctrl_scroll: f32 = if ui.rect_contains_pointer(grid_rect) {
+            ui.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::MouseWheel {
+                            delta, modifiers, ..
+                        } if modifiers.ctrl || modifiers.command => Some(delta.y),
+                        _ => None,
+                    })
+                    .sum()
+            })
+        } else {
+            0.0
+        };
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        // Cell under the pointer, for zooming about the pointer.
+        let mut zoom_cell: Option<Rect> = None;
+        let mut pan_delta = Vec2::ZERO;
+
+        // ── Which window to draw: hold the last complete one while the
+        //    scrolled-to window renders, instead of blanking its cells ───────
+        let target = self.grid.first;
+        let target_ready =
+            self.grid
+                .request_cells(&ctx, vol, target..(target + n_cells).min(n), wl, options);
+        let cells_key = self.grid.cells_key;
+        let shown = self
+            .grid
+            .shown
+            .filter(|s| Some(s.cells_key) == cells_key && s.layout == layout && s.first < n)
+            .map(|s| s.first);
+        let held_for = self.grid.held_since.map_or(0.0, |t| now - t);
+        let display = window_to_draw(target, target_ready, shown, held_for);
+        if display == target {
+            // Ready, nothing to hold, or the hold ran out — in the last case
+            // nothing is held again until a complete window has been drawn,
+            // so the grid never flips between the old window and the new one.
+            self.grid.held_since = None;
+            self.grid.shown = match (target_ready, cells_key) {
+                (true, Some(cells_key)) => Some(ShownWindow {
+                    first: target,
+                    cells_key,
+                    layout,
+                }),
+                _ => None,
+            };
+        } else {
+            let since = *self.grid.held_since.get_or_insert(now);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                (HOLD_MAX_S - (now - since)).max(0.0),
+            ));
+        }
+
         for i in 0..n_cells {
             let (r, c) = (i / cols, i % cols);
             let cell = Rect::from_min_size(
@@ -756,21 +981,23 @@ impl MprViewer {
                 Stroke::new(1.0, Color32::from_gray(45)),
                 egui::StrokeKind::Inside,
             );
-            let k = self.grid.first + i;
+            let k = display + i;
             if k >= n {
                 continue;
             }
-            let (slot, position, coord, phys, axis, letters) = {
+            let (slot, position, coord, axis, letters) = {
                 let cells = self.grid.cells.as_ref().expect("checked above");
                 (
                     cells.slots[k],
                     cells.positions[k],
                     cells.coords[k],
-                    cells.phys_mm,
                     cells.axis,
                     cells.edge_letters,
                 )
             };
+            if pointer.is_some_and(|p| cell.contains(p)) {
+                zoom_cell = Some(cell);
+            }
             visible_slots.push(slot);
 
             let response = ui.interact(
@@ -780,19 +1007,16 @@ impl MprViewer {
             );
 
             if let Some(tex) = self.grid.slot_texture(&ctx, vol, slot, wl, options) {
-                let scale = (cell.width() / phys.0).min(cell.height() / phys.1);
-                if scale.is_finite() && scale > 0.0 {
-                    let draw = Rect::from_center_size(
-                        cell.center(),
-                        Vec2::new(phys.0 * scale, phys.1 * scale),
-                    );
-                    painter.with_clip_rect(cell).image(
-                        tex.id(),
-                        draw,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
+                let draw = Rect::from_center_size(
+                    cell.center() + self.grid.pan_mm * scale,
+                    Vec2::new(phys.0 * scale, phys.1 * scale),
+                );
+                painter.with_clip_rect(cell).image(
+                    tex.id(),
+                    draw,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
             }
             draw_cell_text(&painter, cell, k, n, &format_coord(axis, coord), letters);
 
@@ -807,6 +1031,10 @@ impl MprViewer {
             if response.dragged_by(egui::PointerButton::Secondary) {
                 wl_delta += response.drag_delta();
             }
+            if response.dragged_by(egui::PointerButton::Primary) {
+                pan_delta += response.drag_delta();
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
             if response.double_clicked() {
                 open_in_mpr = Some(slot);
             }
@@ -820,17 +1048,51 @@ impl MprViewer {
                     ui.label(format!("SOP Instance UID: {sop}"));
                 }
                 ui.label(
-                    RichText::new("Double-click to open this slice in the MPR layout")
-                        .small()
-                        .color(TEXT_MUTED),
+                    RichText::new(
+                        "Double-click to open this slice in the MPR layout · \
+                         Ctrl+wheel zooms, left-drag pans, every cell alike",
+                    )
+                    .small()
+                    .color(TEXT_MUTED),
                 );
             });
         }
-        // Keep the cache to what is on screen; dropping an entry also drops
-        // its in-flight render.
-        self.grid
-            .textures
-            .retain(|slot, _| visible_slots.contains(slot));
+
+        // ── Zoom / pan (applied next frame; the texture is unchanged) ────────
+        if pan_delta != Vec2::ZERO {
+            self.grid.pan_mm = clamp_pan(self.grid.pan_mm + pan_delta / scale, phys);
+        }
+        if ctrl_scroll != 0.0 {
+            let new_zoom = crate::ui::zoom::zoom_by_scroll(self.grid.zoom, ctrl_scroll);
+            // Zoom about the pointer when it is over a cell, else the centre.
+            let offset = match (zoom_cell, pointer) {
+                (Some(cell), Some(p)) => p - cell.center(),
+                _ => Vec2::ZERO,
+            };
+            self.grid.pan_mm = clamp_pan(
+                pan_after_zoom(self.grid.pan_mm, self.grid.zoom, new_zoom, fit, offset),
+                phys,
+            );
+            self.grid.zoom = new_zoom;
+        }
+        if pan_delta != Vec2::ZERO || ctrl_scroll != 0.0 {
+            ctx.request_repaint();
+        }
+        // Render a page ahead in both directions, and keep the cache to that
+        // and what is on screen; dropping an entry also drops its result.
+        // Only slots with nothing cached: a stale-W/L neighbour is re-rendered
+        // once it scrolls into view, so windowing doesn't render three pages.
+        let ahead = self.grid.slots_in(prefetch_range(target, n, n_cells));
+        for &slot in &ahead {
+            if !self.grid.textures.contains_key(&slot) {
+                self.grid.slot_texture(&ctx, vol, slot, wl, options);
+            }
+        }
+        let keep: std::collections::HashSet<usize> = ahead
+            .into_iter()
+            .chain(visible_slots.iter().copied())
+            .collect();
+        self.grid.textures.retain(|slot, _| keep.contains(slot));
         if self.grid.textures.values().any(|t| t.pending.is_some()) {
             ctx.request_repaint();
         }
@@ -1210,6 +1472,66 @@ mod tests {
         assert_eq!(first_from_track(0.0, 120, 12), 0);
         assert_eq!(first_from_track(1.0, 120, 12), 108);
         assert_eq!(first_from_track(0.5, 120, 12), 54);
+    }
+
+    // ── Hold / prefetch ─────────────────────────────────────────────────────
+
+    #[test]
+    fn a_scroll_holds_the_complete_window_until_the_next_is_ready() {
+        // Target not rendered yet: the last complete window stays.
+        assert_eq!(window_to_draw(12, false, Some(9), 0.0), 9);
+        // Ready: the target shows.
+        assert_eq!(window_to_draw(12, true, Some(9), 0.0), 12);
+        // Nothing complete to hold (first frame, or after a timed-out hold).
+        assert_eq!(window_to_draw(12, false, None, 0.0), 12);
+        // The hold is bounded, so a slow render never freezes the grid.
+        assert_eq!(window_to_draw(12, false, Some(9), HOLD_MAX_S), 12);
+    }
+
+    #[test]
+    fn prefetch_covers_a_page_each_way_within_the_stack() {
+        assert_eq!(prefetch_range(0, 100, 12), 0..24);
+        assert_eq!(prefetch_range(30, 100, 12), 18..54);
+        assert_eq!(prefetch_range(88, 100, 12), 76..100);
+        assert_eq!(prefetch_range(0, 5, 9), 0..5);
+    }
+
+    // ── Zoom / pan ──────────────────────────────────────────────────────────
+
+    /// Screen offset from the cell centre of image point `m` (mm from the
+    /// image centre), as the cell draws it.
+    fn screen_of(m: Vec2, pan: Vec2, zoom: f32, fit: f32) -> Vec2 {
+        (m + pan) * fit * zoom
+    }
+
+    #[test]
+    fn zooming_keeps_the_image_point_under_the_pointer() {
+        let (fit, pan, zoom) = (1.6, Vec2::new(5.0, -3.0), 1.5);
+        let offset = Vec2::new(80.0, -40.0);
+        let m = offset / (fit * zoom) - pan;
+        for new_zoom in [0.5, 1.0, 4.0, 50.0] {
+            let pan2 = pan_after_zoom(pan, zoom, new_zoom, fit, offset);
+            let at = screen_of(m, pan2, new_zoom, fit);
+            assert!((at - offset).length() < 1e-3, "zoom {new_zoom}: {at:?}");
+        }
+        // At the cell centre, zooming leaves a centred image centred.
+        assert_eq!(
+            pan_after_zoom(Vec2::ZERO, 1.0, 3.0, fit, Vec2::ZERO),
+            Vec2::ZERO
+        );
+    }
+
+    #[test]
+    fn panning_stops_with_the_image_still_in_view() {
+        let phys = (500.0, 300.0);
+        assert_eq!(
+            clamp_pan(Vec2::new(400.0, -400.0), phys),
+            Vec2::new(250.0, -150.0)
+        );
+        assert_eq!(
+            clamp_pan(Vec2::new(10.0, 20.0), phys),
+            Vec2::new(10.0, 20.0)
+        );
     }
 
     // ── Labels ──────────────────────────────────────────────────────────────

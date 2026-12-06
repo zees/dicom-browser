@@ -38,8 +38,8 @@ tab would duplicate all of that for no gain.
   raw-frame source can be added later without touching the grid UI.
 - **Grid before the volume is built.** The toggle is disabled until
   `MprVolumeReady`; the existing building placeholder shows meanwhile.
-- **Overlays on cells** (contours, dose, markers), zoom/pan inside cells, and
-  reference lines on a localizer. These are follow-ups (§9).
+- **Overlays on cells** (contours, dose, markers) and reference lines on a
+  localizer. These are follow-ups (§9). (Zoom/pan was added after v1: §9 item 4.)
 
 ---
 
@@ -178,6 +178,7 @@ area.
 | `view_mode: SeriesViewMode { Mpr, Grid }`, `grid: GridViewState` fields; early branch in `MprViewer::show` after the volume check: Grid draws header + grid over the whole `avail` rect and returns | `src/ui/mpr_viewer/mod.rs` |
 | `MPR \| Grid` toggle in the MPR layout | next to the full-screen button in the lower-right viewer corner, plus the Grid header's own toggle |
 | Setting `grid_wheel_step: GridWheelStep { Row, Image }` (default `Row`) | `src/config/settings.rs`; Settings → **Image** tab; propagated to open viewers through the same `*_changed` path as `image_interpolation` |
+| Setting `default_series_view: DefaultSeriesView { Mpr, Grid }` (default `Mpr`): the view a *plain image series* tab opens in (`view_series` → `open_series_mpr(.., start_in_grid)` → `MprViewer::start_in_grid`). RTSTRUCT/SEG/KOS/dose/REG tabs and the deface viewer always open in MPR (the grid draws no overlays); attaching the deface tool to a tab in the grid switches it to MPR (`show_mpr_layout`). Workspace restore overrides it with the saved `view_mode`. New tabs only. | `src/config/settings.rs`; Settings → **Image** tab; `src/app/tree_actions/{viewer_open,deface_actions}.rs` |
 | Workspace: `view_mode`, `grid_layout`, `grid_reversed`, `grid_first_sop_uid` | `MprState` (`src/workspace`), `src/ui/mpr_viewer/workspace_state.rs` |
 
 `maximized_quadrant` is untouched by Grid mode and comes back unchanged.
@@ -219,7 +220,24 @@ missing UID falls back to `first = 0`.
 2. Contour/SEG outlines on cells (the native plane is the RTSTRUCT plane, so
    raw contours draw without reformatting).
 3. Optional scout panel: a reformat with lines at the visible slice positions.
-4. Ctrl+wheel zoom shared across all cells.
+4. ~~Ctrl+wheel zoom shared across all cells.~~ **Done.** Ctrl+wheel zooms
+   about the pointer, left-drag pans; one `zoom` (× fit-to-cell, clamped to
+   `ui::zoom` bounds) and one `pan_mm` (image-centre offset in image mm, so a
+   layout change keeps the view) for every cell, kept while scrolling. The pan
+   is clamped to half the image extent so the image never leaves the cell.
+   *Fit (NN%)* in the header resets; it shows only when zoomed or panned.
+   Saved in the workspace as `grid_zoom` / `grid_pan_mm` (`None` = fit).
+   Textures stay native resolution — no re-render on zoom.
+5. **Scroll without flicker (done).** Cells render off-thread, so a scrolled-to
+   cell had no texture for a few frames and drew black. Now (a) one page
+   before and after the window is rendered ahead and kept in the cache (only
+   uncached slots — a stale-W/L neighbour refreshes when it scrolls in), and
+   (b) while any cell of the scrolled-to window lacks a texture, the last
+   *complete* window is drawn instead, images and labels together, for at
+   most 250 ms (`window_to_draw`, `HOLD_MAX_S`). Holding whole windows, never
+   single cells, keeps the rule that a texture shows only under its own slot's
+   label. After a timed-out hold nothing is held until a complete window has
+   been drawn, so the grid never flips between old and new.
 
 ## 10. Manual test checklist (for the user)
 

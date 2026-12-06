@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::enums::{
-    CFindCharacterSet, ContourCapture, ContourDisplay, DoseInterpolation, FigureHandColors,
-    GridWheelStep, ImageInterpolation, IsoSurfaceSmoothing, LogLevel, OrientationMarker,
-    StoreLayout, TabBarPosition,
+    CFindCharacterSet, ContourCapture, ContourDisplay, DefaultSeriesView, DoseInterpolation,
+    FigureHandColors, GridWheelStep, ImageInterpolation, IsoSurfaceSmoothing, LogLevel,
+    OrientationMarker, StoreLayout, TabBarPosition,
 };
 use super::settings_path;
 use crate::model::OverviewViewMode;
@@ -50,6 +50,10 @@ pub struct AppSettings {
     /// Mouse-wheel step of the series grid view (plan-82).
     #[serde(default)]
     pub grid_wheel_step: GridWheelStep,
+    /// View an image series opens in: MPR layout or stack grid (plan-82).
+    /// Applies to series opened after the change.
+    #[serde(default)]
+    pub default_series_view: DefaultSeriesView,
     #[serde(default)]
     pub contour_display: ContourDisplay,
     /// Show small filled dots at contour vertices (axial) / computed crossings
@@ -391,6 +395,7 @@ impl Default for AppSettings {
             show_value_tooltip: false,
             fill_single_slice_gaps: false,
             grid_wheel_step: GridWheelStep::default(),
+            default_series_view: DefaultSeriesView::default(),
             contour_display: ContourDisplay::default(),
             show_contour_vertices: false,
             contour_capture: ContourCapture::default(),
@@ -572,6 +577,20 @@ mod tests {
         )
         .expect("deserialize");
         assert!(!old.fill_single_slice_gaps);
+    }
+
+    #[test]
+    fn default_series_view_round_trips_and_defaults_to_mpr() {
+        let s = AppSettings {
+            default_series_view: DefaultSeriesView::Grid,
+            ..AppSettings::default()
+        };
+        let text = toml::to_string_pretty(&s).expect("serialize");
+        let back: AppSettings = toml::from_str(&text).expect("deserialize");
+        assert_eq!(back.default_series_view, DefaultSeriesView::Grid);
+
+        let old: AppSettings = toml::from_str("log_level = \"info\"\n").expect("deserialize");
+        assert_eq!(old.default_series_view, DefaultSeriesView::Mpr);
     }
 
     #[test]

@@ -16,12 +16,15 @@ use super::viewer_open::patient_info_of;
 
 impl DicomBrowserApp {
     /// Open (or bring forward) the MPR viewer of image series `(pi, si, ri)` of
-    /// the active browser tab. Returns the viewer's tab index.
+    /// the active browser tab. Returns the viewer's tab index. A newly opened
+    /// tab starts in the stack grid when `start_in_grid`; an already open one
+    /// keeps the view it shows.
     pub(in crate::app) fn open_series_mpr(
         &mut self,
         pi: usize,
         si: usize,
         ri: usize,
+        start_in_grid: bool,
     ) -> Option<usize> {
         let (Some(study), Some(series)) = (
             self.browser().study(pi, si),
@@ -41,14 +44,14 @@ impl DicomBrowserApp {
             // (updated as frames arrive).
             total_instances: series.instances.len(),
         };
-        self.open_mpr_on(pi, head)
+        self.open_mpr_on(pi, head, start_in_grid)
     }
 
     /// Open (or bring forward) the MPR viewer of a series of patient `pi` of
     /// the active browser tab. The series need not be in the tree: a study
     /// loads its series list only when expanded, and the viewer streams from
     /// the backend by UID either way.
-    fn open_mpr_on(&mut self, pi: usize, head: SeriesHead) -> Option<usize> {
+    fn open_mpr_on(&mut self, pi: usize, head: SeriesHead, start_in_grid: bool) -> Option<usize> {
         let backend = Arc::clone(self.browser().backend.as_ref()?);
         let SeriesHead {
             study_uid,
@@ -92,6 +95,9 @@ impl DicomBrowserApp {
         }
         mpr_viewer.series_date = series_date;
         mpr_viewer.series_time = series_time;
+        if start_in_grid {
+            mpr_viewer.start_in_grid();
+        }
 
         let (tab_idx, tab_id) = self.push_tab(ViewerTabInit {
             origin_address: self.active_origin_address(),
@@ -158,7 +164,8 @@ impl DicomBrowserApp {
         let previous = self.active_browser;
         self.active_browser = bi;
         let opened = match at {
-            Some((si, ri)) => self.open_series_mpr(pi, si, ri),
+            // Defacing is authored in the MPR layout, never the grid.
+            Some((si, ri)) => self.open_series_mpr(pi, si, ri, false),
             None => self.open_mpr_on(
                 pi,
                 SeriesHead {
@@ -170,6 +177,7 @@ impl DicomBrowserApp {
                     modality: request.modality.clone(),
                     total_instances: 0,
                 },
+                false,
             ),
         };
         self.active_browser = previous;
@@ -180,6 +188,7 @@ impl DicomBrowserApp {
         if let Some(TabContent::Mpr { viewer, .. }) =
             self.instance_tabs.get_mut(idx).map(|t| &mut t.content)
         {
+            viewer.show_mpr_layout();
             viewer.deface.attach(target, request.spec, request.preview);
             viewer.deface.offer_no_face = request.confirm_no_face;
         }
