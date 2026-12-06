@@ -15,6 +15,7 @@ mod dose_layer;
 mod dvh;
 mod field_layer;
 mod geometry;
+mod grid_view;
 mod image_grid_layer;
 mod image_sets;
 mod info_pane;
@@ -319,6 +320,9 @@ pub struct MprViewer {
     /// The defacing tool (plan-57): cut plane, dental block, preview and the
     /// hand-off to an anonymize tab.
     pub(crate) deface: deface::DefaceTool,
+
+    /// The series grid view mode and its state (plan-82).
+    grid: grid_view::GridViewState,
 }
 
 impl MprViewer {
@@ -402,6 +406,9 @@ impl MprViewer {
             app_fullscreen: false,
             object_downloads: std::collections::BTreeMap::new(),
             deface: deface::DefaceTool::new(),
+            grid: grid_view::GridViewState::new(
+                crate::config::AppSettings::load_or_default().grid_wheel_step,
+            ),
         }
     }
 
@@ -503,6 +510,12 @@ impl MprViewer {
         self.poll_structure_cache_build(ui.ctx());
         self.sync_deface(ui.ctx());
         self.show_warning_banner(ui);
+
+        // ── Grid mode: the whole tab, no quadrants, no sidebar (plan-82) ──────
+        if self.grid_showing() {
+            self.show_grid(ui);
+            return;
+        }
 
         // ── Layout ────────────────────────────────────────────────────────────
         //
@@ -796,6 +809,25 @@ impl MprViewer {
             .stroke(Stroke::new(1.0, Color32::from_gray(96)));
             if ui.put(btn_rect, button).on_hover_text(tooltip).clicked() {
                 self.app_fullscreen = !self.app_fullscreen;
+            }
+
+            // Grid toggle, left of the full-screen button (plan-82).
+            if self.grid_available() {
+                let grid_rect = btn_rect.translate(Vec2::new(-(BTN_SIZE + 4.0), 0.0));
+                let button = egui::Button::new(
+                    RichText::new("▦")
+                        .size(14.0)
+                        .color(Color32::from_rgb(240, 240, 240)),
+                )
+                .fill(Color32::from_rgb(36, 36, 36))
+                .stroke(Stroke::new(1.0, Color32::from_gray(96)));
+                if ui
+                    .put(grid_rect, button)
+                    .on_hover_text("Show the series as an image grid")
+                    .clicked()
+                {
+                    self.enter_grid();
+                }
             }
         }
     }

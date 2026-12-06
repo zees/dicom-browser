@@ -6,8 +6,8 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::config::{
     AppSettings, CFindCharacterSet, ContourCapture, ContourDisplay, DoseInterpolation,
-    FigureHandColors, ImageInterpolation, IsoSurfaceSmoothing, LogLevel, OrientationMarker,
-    StoreLayout, TabBarPosition, TextColors, VrColorRule,
+    FigureHandColors, GridWheelStep, ImageInterpolation, IsoSurfaceSmoothing, LogLevel,
+    OrientationMarker, StoreLayout, TabBarPosition, TextColors, VrColorRule,
 };
 use crate::model::OverviewViewMode;
 use crate::model::timeline::Density;
@@ -101,6 +101,7 @@ pub struct SettingsDialog {
     figure_hand_colors: FigureHandColors,
     show_value_tooltip: bool,
     fill_single_slice_gaps: bool,
+    grid_wheel_step: GridWheelStep,
     contour_display: ContourDisplay,
     show_contour_vertices: bool,
     contour_capture: ContourCapture,
@@ -199,6 +200,7 @@ impl Default for SettingsDialog {
             figure_hand_colors: FigureHandColors::default(),
             show_value_tooltip: false,
             fill_single_slice_gaps: false,
+            grid_wheel_step: GridWheelStep::Row,
             contour_display: ContourDisplay::Smoothed,
             show_contour_vertices: false,
             contour_capture: ContourCapture::default(),
@@ -270,6 +272,7 @@ impl SettingsDialog {
         self.figure_hand_colors = s.figure_hand_colors;
         self.show_value_tooltip = s.show_value_tooltip;
         self.fill_single_slice_gaps = s.fill_single_slice_gaps;
+        self.grid_wheel_step = s.grid_wheel_step;
         self.contour_display = s.contour_display;
         self.show_contour_vertices = s.show_contour_vertices;
         self.contour_capture = s.contour_capture;
@@ -1108,6 +1111,25 @@ The next connect to each archive queries it in full.",
                     self.dirty = true;
                 }
                 ui.end_row();
+
+                ui.label("Grid view scrolling:");
+                let before = self.grid_wheel_step;
+                ComboBox::from_id_salt("grid_wheel_step_combo")
+                    .selected_text(self.grid_wheel_step.label())
+                    .show_ui(ui, |ui| {
+                        for v in [GridWheelStep::Row, GridWheelStep::Image] {
+                            ui.selectable_value(&mut self.grid_wheel_step, v, v.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "How far one mouse-wheel notch scrolls a series shown as an image grid. \
+                         Shift+wheel scrolls by the other unit.",
+                    );
+                if self.grid_wheel_step != before {
+                    self.dirty = true;
+                }
+                ui.end_row();
             });
     }
 
@@ -1622,6 +1644,10 @@ The next connect to each archive queries it in full.",
 
     pub fn applied_fill_single_slice_gaps(&self) -> bool {
         self.fill_single_slice_gaps
+    }
+
+    pub fn applied_grid_wheel_step(&self) -> GridWheelStep {
+        self.grid_wheel_step
     }
 
     /// `true` if the value-tooltip default changed since the dialog was opened —

@@ -17,6 +17,7 @@ impl DicomBrowserApp {
         s.figure_hand_colors = self.settings_dialog.applied_figure_hand_colors();
         s.show_value_tooltip = self.settings_dialog.applied_show_value_tooltip();
         s.fill_single_slice_gaps = self.settings_dialog.applied_fill_single_slice_gaps();
+        s.grid_wheel_step = self.settings_dialog.applied_grid_wheel_step();
         s.contour_display = self.settings_dialog.applied_contour_display();
         s.show_contour_vertices = self.settings_dialog.applied_show_contour_vertices();
         (s.contour_capture, s.contour_capture_mm) = self.settings_dialog.applied_contour_capture();
@@ -88,6 +89,12 @@ impl DicomBrowserApp {
     /// Hand the display settings that changed to every open viewer, so they
     /// take effect without reopening the tab.
     fn push_settings_to_tabs(&mut self, s: &AppSettings, image_interp_changed: bool) {
+        // Cheap and idempotent, so pushed unconditionally rather than tracked.
+        for tab in &mut self.instance_tabs {
+            if let TabContent::Mpr { viewer, .. } = &mut tab.content {
+                viewer.set_grid_wheel_step(s.grid_wheel_step);
+            }
+        }
         if image_interp_changed {
             for tab in &mut self.instance_tabs {
                 if let crate::app::types::TabContent::Mpr { viewer, .. } = &mut tab.content {

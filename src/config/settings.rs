@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use super::enums::{
     CFindCharacterSet, ContourCapture, ContourDisplay, DoseInterpolation, FigureHandColors,
-    ImageInterpolation, IsoSurfaceSmoothing, LogLevel, OrientationMarker, StoreLayout,
-    TabBarPosition,
+    GridWheelStep, ImageInterpolation, IsoSurfaceSmoothing, LogLevel, OrientationMarker,
+    StoreLayout, TabBarPosition,
 };
 use super::settings_path;
 use crate::model::OverviewViewMode;
@@ -47,6 +47,9 @@ pub struct AppSettings {
     /// series opened after the change, not to ones already on screen.
     #[serde(default)]
     pub fill_single_slice_gaps: bool,
+    /// Mouse-wheel step of the series grid view (plan-82).
+    #[serde(default)]
+    pub grid_wheel_step: GridWheelStep,
     #[serde(default)]
     pub contour_display: ContourDisplay,
     /// Show small filled dots at contour vertices (axial) / computed crossings
@@ -387,6 +390,7 @@ impl Default for AppSettings {
             figure_hand_colors: FigureHandColors::default(),
             show_value_tooltip: false,
             fill_single_slice_gaps: false,
+            grid_wheel_step: GridWheelStep::default(),
             contour_display: ContourDisplay::default(),
             show_contour_vertices: false,
             contour_capture: ContourCapture::default(),

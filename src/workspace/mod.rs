@@ -322,6 +322,21 @@ pub struct MprState {
     pub markers: Vec<MarkerDto>,
     #[serde(default)]
     pub geometry: Vec<GeometryDto>,
+
+    /// Series grid view (plan-82): `"grid"` when the tab showed the image
+    /// grid instead of the MPR layout; `None` for the MPR layout.
+    #[serde(default)]
+    pub view_mode: Option<String>,
+    /// Grid size, `"3x3"` or `"4x3"` (columns × rows).
+    #[serde(default)]
+    pub grid_layout: Option<String>,
+    /// Grid order reversed from the default (superior / anterior / right first).
+    #[serde(default)]
+    pub grid_reversed: bool,
+    /// SOP Instance UID of the image in the grid's upper-left cell — by
+    /// identity, since an index shifts when a reload gains or loses instances.
+    #[serde(default)]
+    pub grid_first_sop_uid: Option<String>,
 }
 
 /// Beam selection and MLC-view parameters.
