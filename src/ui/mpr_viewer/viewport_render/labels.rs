@@ -132,7 +132,7 @@ pub(in crate::ui::mpr_viewer) struct PlaneOrientation {
 const TILT_EPS_DEG: f32 = 1.0;
 /// Above this no single plane name is honest, so both contributing axes are
 /// named. The largest possible tilt is 54.7° (the fully diagonal plane).
-const TILT_OBLIQUE_DEG: f32 = 30.0;
+pub(in crate::ui::mpr_viewer) const TILT_OBLIQUE_DEG: f32 = 30.0;
 
 /// Classify what a viewport actually shows, from the same [`ViewBasis`] the
 /// mannequin badge and the edge letters read.

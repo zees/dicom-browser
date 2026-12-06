@@ -96,6 +96,28 @@ pub(super) fn extract_slice_image(
     }
 }
 
+/// Acquired slice `z` exactly as stored, windowed like the transversal
+/// viewport (it *is* that viewport's path, minus overlays and base swap): the
+/// series grid's cell image (plan-82).
+pub(super) fn native_slice_image(
+    vol: &ImageVolume,
+    z: usize,
+    wc: f64,
+    ww: f64,
+) -> egui::ColorImage {
+    extract_slice_image(
+        vol,
+        vol.iop_or_identity(),
+        Cursor3D::new(0.0, 0.0, z as f32),
+        Plane::Axial,
+        wc,
+        ww,
+        false,
+        None,
+        None,
+    )
+}
+
 /// The plane's slice of a colour volume, on the same raster as the grayscale
 /// one; `None` for a grayscale volume.
 fn color_slice_image(

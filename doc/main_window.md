@@ -84,7 +84,8 @@ The Browser displays a four-level hierarchy loaded from the active backend.
 
 The Tree View can show two trees at once, each on its own connection — for example a local folder beside a PACS.
 
-- Open it with **View → Split Tree View**, the **◫** button in the *Patients* header, or **Ctrl+Shift+D**. The browser tab after the current one moves to the new pane; with only one tab open, the new pane starts with the connection picker. Choose **Split orientation** in the View menu to place the panes **side by side** or **stacked**, and drag the line between them to resize them.
+- Open it with **View → Split Tree View**, the **◫** button at the left end of the browser tab strip, or **Ctrl+Shift+D**. The browser tab after the current one moves to the new pane; with only one tab open, the new pane starts with the connection picker. Choose **Split orientation** in the View menu to place the panes **side by side** or **stacked**, and drag the line between them to resize them.
+- Each browser tab shows an icon for its backend: 🖧 DIMSE, 🌐 DICOMweb, 🔥 FHIR, 🗁 file system.
 - Each pane has its own tab strip and **+** button. Right-click a browser tab and choose **Move to right pane** / **Move to left pane** (**Move to bottom pane** / **Move to top pane** when stacked) to move it to the other pane. If the view isn't split yet, **Move to right pane (split view)** splits it. A pane's last tab can't be closed or moved away.
 - One pane is *focused* and shown with an outline. Click into a pane to focus it, or press **F6** to switch. The address bar, the **Actions** menu, **Ctrl+1…9** (which count the focused pane's tabs) and the Structure View drawer all follow the focused pane. Keyboard shortcuts in a tree (arrows, Enter, F5, Ctrl+F, F3) act on the pane under the mouse pointer.
 - Closing the split (same menu entry, button or shortcut) moves the second pane's tabs (right, or bottom when stacked) back into the first one. Nothing is disconnected.

@@ -18,6 +18,7 @@ use crate::workspace::{
 };
 
 use super::MprViewer;
+use super::grid_view::{GridLayout, ViewMode};
 use super::types::{GeometryItem, InfoPaneKind, MarkerKind, MaximizedQuadrant, MlcBackground};
 
 fn info_pane_to_str(p: InfoPaneKind) -> &'static str {
@@ -182,6 +183,13 @@ impl MprViewer {
             structures,
             markers,
             geometry,
+            view_mode: (self.grid.mode == ViewMode::Grid).then(|| "grid".to_owned()),
+            grid_layout: Some(self.grid.layout.as_str().to_owned()),
+            grid_reversed: self.grid.reversed,
+            grid_first_sop_uid: self.grid.first_sop_uid(&self.slice_sop_uids),
+            grid_zoom: (self.grid.zoom != 1.0).then_some(self.grid.zoom),
+            grid_pan_mm: (self.grid.pan_mm != egui::Vec2::ZERO)
+                .then_some([self.grid.pan_mm.x, self.grid.pan_mm.y]),
         }
     }
 
@@ -199,6 +207,23 @@ impl MprViewer {
             self.zoom = st.zoom;
         }
         self.maximized_quadrant = st.maximized_quadrant.as_deref().and_then(quadrant_from_str);
+        self.grid.restore(
+            if st.view_mode.as_deref() == Some("grid") {
+                ViewMode::Grid
+            } else {
+                ViewMode::Mpr
+            },
+            st.grid_layout
+                .as_deref()
+                .and_then(GridLayout::parse)
+                .unwrap_or_default(),
+            st.grid_reversed,
+            st.grid_first_sop_uid.clone(),
+            (
+                st.grid_zoom.unwrap_or(1.0),
+                st.grid_pan_mm.map_or(egui::Vec2::ZERO, egui::Vec2::from),
+            ),
+        );
         if let Some(pane) = st.active_info_pane.as_deref().and_then(info_pane_from_str) {
             self.active_info_pane = pane;
         }
@@ -504,6 +529,16 @@ mod tests {
         v.display_3d.isodose_alpha = 0.6;
         v.dvh.sort_alphabetical = true;
         v.dvh.dose_axis_gy = true;
+        // Grid view (plan-82). No volume here, so the first image stays the
+        // pending restore target — which is exactly what a save before the
+        // series has loaded must write back.
+        v.grid.restore(
+            ViewMode::Grid,
+            GridLayout::FourByThree,
+            true,
+            Some("1.2.826.0.1.3680043.2.1125.9".to_owned()),
+            (2.5, egui::Vec2::new(-12.0, 7.5)),
+        );
 
         v.reg.blend = 0.8;
         v.reg.show_primary = false;

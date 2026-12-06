@@ -136,6 +136,47 @@ impl ImageInterpolation {
     }
 }
 
+/// How far one mouse-wheel notch scrolls the series grid view (plan-82).
+/// Shift+wheel always scrolls by the other unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GridWheelStep {
+    /// One row of images per notch (default) — the grid keeps its columns.
+    #[default]
+    Row,
+    /// One image per notch — every cell shifts by one in reading order.
+    Image,
+}
+
+impl GridWheelStep {
+    pub fn label(self) -> &'static str {
+        match self {
+            GridWheelStep::Row => "One row per notch",
+            GridWheelStep::Image => "One image per notch",
+        }
+    }
+}
+
+/// Which view an image series opens in (plan-82). Only a plain image series
+/// follows this: RTSTRUCT, SEG, KOS, dose and REG tabs carry overlays the grid
+/// does not draw, so they always open in the MPR layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DefaultSeriesView {
+    /// The MPR layout (default).
+    #[default]
+    Mpr,
+    /// The stack grid ("lightbox") view.
+    Grid,
+}
+
+impl DefaultSeriesView {
+    pub fn label(self) -> &'static str {
+        match self {
+            DefaultSeriesView::Mpr => "MPR",
+            DefaultSeriesView::Grid => "Stack grid",
+        }
+    }
+}
+
 /// How the dose grid is sampled between voxel centres — for the dose wash, the
 /// point-dose readouts (cursor tooltip, markers), the DVH and the conformity
 /// metrics. The 3D isodose surfaces are not affected.

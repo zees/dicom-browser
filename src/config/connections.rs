@@ -565,14 +565,14 @@ impl Connection {
         }
     }
 
-    /// TLS state of this connection: `Some(true/false)` for network backends,
-    /// `None` where TLS does not apply (filesystem).
-    pub fn tls_enabled(&self) -> Option<bool> {
+    /// Icon glyph for the backend type, shown on browser tabs. All are in
+    /// egui's bundled icon font.
+    pub fn kind_icon(&self) -> &'static str {
         match self {
-            Connection::Dimse(c) => Some(c.use_tls),
-            Connection::DicomWeb(c) => Some(c.address.trim().starts_with("https://")),
-            Connection::Fhir(c) => Some(c.address.trim().starts_with("https://")),
-            Connection::FileSystem(_) => None,
+            Connection::Dimse(_) => "🖧",
+            Connection::DicomWeb(_) => "🌐",
+            Connection::Fhir(_) => "🔥",
+            Connection::FileSystem(_) => "🗁",
         }
     }
 
@@ -713,25 +713,6 @@ mod tests {
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed.open_tabs, cfg.open_tabs);
         assert_eq!(parsed.active_tab, cfg.active_tab);
-    }
-
-    #[test]
-    fn tls_enabled_per_kind() {
-        assert_eq!(
-            Connection::DicomWeb(DicomWebConfig::new("https://x/dicom-web")).tls_enabled(),
-            Some(true)
-        );
-        assert_eq!(
-            Connection::Fhir(FhirConfig::new("http://x/fhir")).tls_enabled(),
-            Some(false)
-        );
-        assert_eq!(
-            Connection::FileSystem(FileSystemConfig::new("/x")).tls_enabled(),
-            None
-        );
-        let mut dimse = DimseConfig::new("A@h:1");
-        dimse.use_tls = true;
-        assert_eq!(Connection::Dimse(dimse).tls_enabled(), Some(true));
     }
 
     #[test]

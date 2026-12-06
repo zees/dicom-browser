@@ -572,7 +572,9 @@ impl DicomBrowserApp {
                 return;
             }
         }
-        self.open_series_mpr(pi, si, ri);
+        let start_in_grid = crate::config::AppSettings::load_or_default().default_series_view
+            == crate::config::DefaultSeriesView::Grid;
+        self.open_series_mpr(pi, si, ri, start_in_grid);
     }
 
     pub(super) fn view_mlc_leaves(&mut self, pi: usize, si: usize, ri: usize, ii: usize) {
