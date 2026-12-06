@@ -38,8 +38,9 @@ tab would duplicate all of that for no gain.
   raw-frame source can be added later without touching the grid UI.
 - **Grid before the volume is built.** The toggle is disabled until
   `MprVolumeReady`; the existing building placeholder shows meanwhile.
-- **Overlays on cells** (contours, dose, markers) and reference lines on a
-  localizer. These are follow-ups (§9). (Zoom/pan was added after v1: §9 item 4.)
+- **Overlays on cells** (markers) and reference lines on a localizer. These
+  are follow-ups (§9). (Zoom/pan, contours and dose were added after v1: §9
+  items 2 and 4.)
 
 ---
 
@@ -178,7 +179,7 @@ area.
 | `view_mode: SeriesViewMode { Mpr, Grid }`, `grid: GridViewState` fields; early branch in `MprViewer::show` after the volume check: Grid draws header + grid over the whole `avail` rect and returns | `src/ui/mpr_viewer/mod.rs` |
 | `MPR \| Grid` toggle in the MPR layout | next to the full-screen button in the lower-right viewer corner, plus the Grid header's own toggle |
 | Setting `grid_wheel_step: GridWheelStep { Row, Image }` (default `Row`) | `src/config/settings.rs`; Settings → **Image** tab; propagated to open viewers through the same `*_changed` path as `image_interpolation` |
-| Setting `default_series_view: DefaultSeriesView { Mpr, Grid }` (default `Mpr`): the view a *plain image series* tab opens in (`view_series` → `open_series_mpr(.., start_in_grid)` → `MprViewer::start_in_grid`). RTSTRUCT/SEG/KOS/dose/REG tabs and the deface viewer always open in MPR (the grid draws no overlays); attaching the deface tool to a tab in the grid switches it to MPR (`show_mpr_layout`). Workspace restore overrides it with the saved `view_mode`. New tabs only. | `src/config/settings.rs`; Settings → **Image** tab; `src/app/tree_actions/{viewer_open,deface_actions}.rs` |
+| Setting `default_series_view: DefaultSeriesView { Mpr, Grid }` (default `Mpr`): the view a *plain image series* tab opens in (`view_series` → `open_series_mpr(.., start_in_grid)` → `MprViewer::start_in_grid`). RTSTRUCT/SEG/KOS/dose/REG tabs and the deface viewer always open in MPR (the RT tools live in the MPR sidebar; the grid's contour and dose overlays are opt-in, §9 item 2); attaching the deface tool to a tab in the grid switches it to MPR (`show_mpr_layout`). Workspace restore overrides it with the saved `view_mode`. New tabs only. | `src/config/settings.rs`; Settings → **Image** tab; `src/app/tree_actions/{viewer_open,deface_actions}.rs` |
 | Workspace: `view_mode`, `grid_layout`, `grid_reversed`, `grid_first_sop_uid` | `MprState` (`src/workspace`), `src/ui/mpr_viewer/workspace_state.rs` |
 
 `maximized_quadrant` is untouched by Grid mode and comes back unchanged.
@@ -217,8 +218,21 @@ missing UID falls back to `first = 0`.
 
 1. `FrameGridSource`: grid for mixed-orientation series (localizers), and as an
    early view while the volume is still building.
-2. Contour/SEG outlines on cells (the native plane is the RTSTRUCT plane, so
-   raw contours draw without reformatting).
+2. ~~Contour/SEG outlines on cells.~~ **Done, with dose.** The header gets
+   *Contours* and *Dose* toggles to the left of the grid sizes, shown only
+   when the tab has structures / a dose overlay; both start off. Contours go
+   through the MPR's own `draw_structure_overlays` on the axial plane at the
+   cell's slot (raw/smoothed mode, vertex dots, BRTO flags, per-ROI
+   visibility all as in the MPR; hovering a contour highlights it in every
+   cell and replaces the cell tooltip with the ROI's). The grid calls
+   `ensure_structure_masks` itself, so SEG meshes build when a tab opens in
+   the grid. The dose wash is `dose_layer::native_dose_layer`: rendered on
+   the rayon pool per slot, only over the dose footprint, at the image's
+   pixel pitch (so zoom never re-renders it), cached with the slot's image
+   texture and keyed by `DoseOverlayParams::signature`. A cell counts as
+   ready for the scroll hold only once its wash is in too. The grid shows the
+   MPR's visible dose, else the first loaded one (it has no sidebar to switch
+   one on). Saved in the workspace as `grid_show_contours` / `grid_show_dose`.
 3. Optional scout panel: a reformat with lines at the visible slice positions.
 4. ~~Ctrl+wheel zoom shared across all cells.~~ **Done.** Ctrl+wheel zooms
    about the pointer, left-drag pans; one `zoom` (× fit-to-cell, clamped to
@@ -264,3 +278,12 @@ missing UID falls back to `first = 0`.
     and first image restored.
 11. An RT bundle tab: grid shows the CT; switching back to MPR keeps
     structures, dose and the active info pane.
+12. Same tab: *Contours* and *Dose* buttons appear left of 3×3 / 4×3 (a
+    plain CT tab shows neither). Turn on *Contours*: outlines match the MPR
+    axial view at the same slice, ROIs hidden in the MPR stay hidden, and
+    hovering one highlights it in all cells with its name. Turn on *Dose*:
+    the wash matches the MPR, sits under the contours, and scrolling doesn't
+    flicker it. Zoom / pan keep both aligned with the image.
+13. A SEG tab opened straight into the grid (workspace): segment outlines
+    appear once the mesh build finishes.
+14. Save a workspace with both toggles on, reload: both still on.

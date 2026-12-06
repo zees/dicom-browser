@@ -29,11 +29,13 @@ use egui::{
 };
 
 use crate::config::GridWheelStep;
-use crate::model::{ImageVolume, SliceOrigin};
+use crate::model::{Cursor3D, ImageVolume, SliceOrigin};
 
 use super::MprViewer;
-use super::slice_extraction::native_slice_image;
-use super::types::Plane;
+use super::dose_layer::native_dose_layer;
+use super::slice_extraction::{DoseOverlayParams, native_slice_image};
+use super::structure_cache::draw_structure_overlays;
+use super::types::{ContourViewSettings, Plane};
 use super::viewport_render::labels::{
     AnatomicalPlane, TILT_OBLIQUE_DEG, anatomical_edge_labels, classify_plane, plane_title,
 };
@@ -449,6 +451,21 @@ struct SlotTexture {
     /// `(wc, ww)` bits the texture was windowed with.
     wl: (u64, u64),
     pending: Option<(mpsc::Receiver<egui::ColorImage>, (u64, u64))>,
+    /// The dose wash over this slot, once rendered for some dose state.
+    dose: Option<DoseWash>,
+    dose_pending: Option<(mpsc::Receiver<Option<DoseImage>>, u64)>,
+}
+
+/// A slot's rendered dose wash and the display-mm rectangle it covers.
+type DoseImage = (egui::ColorImage, Rect);
+
+/// A slot's dose wash, as last rendered.
+struct DoseWash {
+    /// [`DoseOverlayParams::signature`] it was rendered for.
+    key: u64,
+    /// The texture and its display-mm rectangle; `None` when the dose grid
+    /// misses this slice (nothing to draw, nothing to re-render).
+    layer: Option<(TextureHandle, Rect)>,
 }
 
 /// A window the grid drew complete, and what its index means.
@@ -468,6 +485,12 @@ pub(super) struct GridViewState {
     pub(super) zoom: f32,
     /// Offset of the image centre from the cell centre, image mm.
     pub(super) pan_mm: Vec2,
+    /// Draw the RT structures / SEG segments on the cells (header toggle,
+    /// offered only when the tab has structures).
+    pub(super) show_contours: bool,
+    /// Draw the dose wash on the cells (header toggle, offered only when the
+    /// tab has a dose).
+    pub(super) show_dose: bool,
     /// Index into the cell list of the upper-left cell.
     first: usize,
     cells: Option<GridCells>,
@@ -500,6 +523,8 @@ impl GridViewState {
             wheel_step,
             zoom: 1.0,
             pan_mm: Vec2::ZERO,
+            show_contours: false,
+            show_dose: false,
             first: 0,
             cells: None,
             cells_key: None,
@@ -631,8 +656,59 @@ impl GridViewState {
         entry.tex.clone()
     }
 
-    /// Make sure every cell in `range` has a texture or a render under way;
-    /// `true` when all of them have one to draw (a stale-W/L one counts).
+    /// The dose wash of `slot` for the dose state `key`, scheduling a render
+    /// when it is missing or stale. As with the image, a stale wash of the
+    /// *same* slot stays meanwhile. `None` until a first render has landed.
+    fn slot_dose(
+        &mut self,
+        ctx: &egui::Context,
+        vol: &Arc<ImageVolume>,
+        slot: usize,
+        (dose, key): (&DoseOverlayParams, u64),
+    ) -> Option<&DoseWash> {
+        let entry = self.textures.entry(slot).or_default();
+        if let Some((rx, pending_key)) = &entry.dose_pending {
+            match rx.try_recv() {
+                Ok(result) => {
+                    let key = *pending_key;
+                    let old = entry.dose.take().and_then(|w| w.layer);
+                    let layer = result.map(|(img, rect_mm)| match old {
+                        Some((mut tex, _)) => {
+                            tex.set(img, TextureOptions::LINEAR);
+                            (tex, rect_mm)
+                        }
+                        None => (
+                            ctx.load_texture(
+                                format!("mpr_grid_dose_{slot}"),
+                                img,
+                                TextureOptions::LINEAR,
+                            ),
+                            rect_mm,
+                        ),
+                    });
+                    entry.dose = Some(DoseWash { key, layer });
+                    entry.dose_pending = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => entry.dose_pending = None,
+            }
+        }
+        let stale = entry.dose.as_ref().is_none_or(|w| w.key != key);
+        if entry.dose_pending.is_none() && stale {
+            let (tx, rx) = mpsc::channel();
+            entry.dose_pending = Some((rx, key));
+            let (vol, dose, ctx) = (Arc::clone(vol), dose.clone(), ctx.clone());
+            rayon::spawn(move || {
+                let _ = tx.send(native_dose_layer(&dose, &vol, vol.iop_or_identity(), slot));
+                ctx.request_repaint();
+            });
+        }
+        entry.dose.as_ref()
+    }
+
+    /// Make sure every cell in `range` has its image (and, with `dose`, its
+    /// dose wash) or a render under way; `true` when all of them have
+    /// something to draw (a stale one counts).
     fn request_cells(
         &mut self,
         ctx: &egui::Context,
@@ -640,6 +716,7 @@ impl GridViewState {
         range: std::ops::Range<usize>,
         wl: (f64, f64),
         options: TextureOptions,
+        dose: Option<(&DoseOverlayParams, u64)>,
     ) -> bool {
         if self.cells.is_none() {
             return false;
@@ -648,6 +725,9 @@ impl GridViewState {
         let mut ready = true;
         for slot in self.slots_in(range) {
             ready &= self.slot_texture(ctx, vol, slot, wl, options).is_some();
+            if let Some(dose) = dose {
+                ready &= self.slot_dose(ctx, vol, slot, dose).is_some();
+            }
         }
         ready
     }
@@ -725,6 +805,23 @@ impl MprViewer {
         self.grid.wheel_step = step;
     }
 
+    /// Whether the tab has structures (RTSTRUCT ROIs, SEG segments) the grid
+    /// can draw.
+    fn grid_has_contours(&self) -> bool {
+        !self.structures.is_empty()
+    }
+
+    fn grid_has_dose(&self) -> bool {
+        !self.overlays.is_empty()
+    }
+
+    /// The dose the grid draws: the one the MPR shows, else the first loaded
+    /// — the grid has no sidebar to switch one on, so its own toggle decides.
+    fn grid_dose_params(&self) -> Option<DoseOverlayParams> {
+        self.dose_overlay_params()
+            .or_else(|| self.overlay_params(0))
+    }
+
     /// Whether this frame should show the grid instead of the MPR layout.
     pub(super) fn grid_showing(&self) -> bool {
         self.grid.mode == ViewMode::Grid && self.grid_available()
@@ -736,6 +833,16 @@ impl MprViewer {
             return;
         };
         self.grid.sync_cells(&vol, &self.slice_sop_uids);
+        if self.grid.show_contours && self.grid_has_contours() {
+            // SEG segments draw through their mesh, which the MPR layout
+            // would otherwise build; a grid opened first must ask too.
+            self.ensure_structure_masks(
+                (vol.n_slices(), vol.rows(), vol.cols()),
+                vol.geometry.resolution_hint_mm(),
+                ui.ctx(),
+            );
+            self.ensure_reference_check();
+        }
 
         let avail = ui.available_rect_before_wrap();
         ui.allocate_rect(avail, Sense::hover());
@@ -752,6 +859,8 @@ impl MprViewer {
         let mut reset_view = false;
         let mut back_to_mpr = false;
         let mut toggle_fullscreen = false;
+        let (has_contours, has_dose) = (self.grid_has_contours(), self.grid_has_dose());
+        let (mut show_contours, mut show_dose) = (self.grid.show_contours, self.grid.show_dose);
         let (plane_full, plane_detail) = self
             .grid
             .cells
@@ -818,7 +927,29 @@ impl MprViewer {
             for l in [GridLayout::FourByThree, GridLayout::ThreeByThree] {
                 ui.selectable_value(&mut layout, l, l.label());
             }
+            // Overlay toggles, offered only when there is something to show.
+            if has_dose || has_contours {
+                ui.separator();
+            }
+            if has_dose
+                && ui
+                    .selectable_label(show_dose, RichText::new("Dose").small())
+                    .on_hover_text("Show the dose wash on the images")
+                    .clicked()
+            {
+                show_dose = !show_dose;
+            }
+            if has_contours
+                && ui
+                    .selectable_label(show_contours, RichText::new("Contours").small())
+                    .on_hover_text("Show the structure contours on the images")
+                    .clicked()
+            {
+                show_contours = !show_contours;
+            }
         });
+        self.grid.show_dose = show_dose;
+        self.grid.show_contours = show_contours;
 
         if layout != self.grid.layout {
             self.grid.layout = layout;
@@ -898,6 +1029,16 @@ impl MprViewer {
         let mut open_in_mpr: Option<usize> = None;
         let mut wl_delta = Vec2::ZERO;
         let mut visible_slots = Vec::with_capacity(n_cells);
+        let dose = self
+            .grid
+            .show_dose
+            .then(|| self.grid_dose_params())
+            .flatten();
+        let dose_req = dose.as_ref().map(|d| (d, d.signature()));
+        let show_contours = self.grid.show_contours && self.grid_has_contours();
+        let (dy, dx) = (vol.geometry.row_mm(), vol.geometry.col_mm());
+        // Structure under the pointer this frame, highlighted in every cell.
+        let mut next_hover: Option<Option<usize>> = None;
 
         // Zoom and pan: one view for every cell. Every cell has the same size,
         // so they share one fit-to-cell scale.
@@ -934,9 +1075,14 @@ impl MprViewer {
         // ── Which window to draw: hold the last complete one while the
         //    scrolled-to window renders, instead of blanking its cells ───────
         let target = self.grid.first;
-        let target_ready =
-            self.grid
-                .request_cells(&ctx, vol, target..(target + n_cells).min(n), wl, options);
+        let target_ready = self.grid.request_cells(
+            &ctx,
+            vol,
+            target..(target + n_cells).min(n),
+            wl,
+            options,
+            dose_req,
+        );
         let cells_key = self.grid.cells_key;
         let shown = self
             .grid
@@ -1006,17 +1152,66 @@ impl MprViewer {
                 Sense::click_and_drag(),
             );
 
+            let cell_painter = painter.with_clip_rect(cell);
+            let draw = Rect::from_center_size(
+                cell.center() + self.grid.pan_mm * scale,
+                Vec2::new(phys.0 * scale, phys.1 * scale),
+            );
+            // Screen position of display mm (0, 0): the centre of the image's
+            // first pixel, half a pixel in from its corner.
+            let origin = draw.min + Vec2::new(0.5 * dx, 0.5 * dy) * scale;
+            let full_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
             if let Some(tex) = self.grid.slot_texture(&ctx, vol, slot, wl, options) {
-                let draw = Rect::from_center_size(
-                    cell.center() + self.grid.pan_mm * scale,
-                    Vec2::new(phys.0 * scale, phys.1 * scale),
+                cell_painter.image(tex.id(), draw, full_uv, Color32::WHITE);
+            }
+            // Dose wash over the image, below the contours.
+            if let Some(req) = dose_req
+                && let Some(DoseWash {
+                    layer: Some((tex, rect_mm)),
+                    ..
+                }) = self.grid.slot_dose(&ctx, vol, slot, req)
+            {
+                let screen = Rect::from_min_max(
+                    origin + rect_mm.min.to_vec2() * scale,
+                    origin + rect_mm.max.to_vec2() * scale,
                 );
-                painter.with_clip_rect(cell).image(
-                    tex.id(),
-                    draw,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
+                cell_painter.image(tex.id(), screen, full_uv, Color32::WHITE);
+            }
+            // Contours on the cell's own acquired plane: an axial slice at
+            // this slot, drawn by the MPR's overlay renderer.
+            let mut roi_hovered = false;
+            if show_contours {
+                let hover = draw_structure_overlays(
+                    &cell_painter,
+                    self.structures.items(),
+                    self.structures.masks.as_ref(),
+                    Plane::Axial,
+                    Cursor3D::new(0.0, 0.0, slot as f32),
+                    (vol.n_slices(), vol.rows(), vol.cols()),
+                    &vol.geometry,
+                    self.iop(),
+                    origin,
+                    scale,
+                    false,
+                    phys.1,
+                    ContourViewSettings {
+                        display: self.contour_display,
+                        show_vertices: self.show_contour_vertices,
+                        capture: self.contour_capture,
+                        capture_mm: self.contour_capture_mm,
+                    },
+                    vol.origin,
+                    self.hovered_structure,
+                    None,
+                    self.structures.states(),
+                    None,
+                    self.reference_check.as_ref(),
+                    self.brto_flag_unreferenced,
                 );
+                if let Some(d) = hover.structure {
+                    roi_hovered = d.is_some();
+                    next_hover = Some(d);
+                }
             }
             draw_cell_text(&painter, cell, k, n, &format_coord(axis, coord), letters);
 
@@ -1038,6 +1233,10 @@ impl MprViewer {
             if response.double_clicked() {
                 open_in_mpr = Some(slot);
             }
+            if roi_hovered {
+                // The contour's own name tooltip is showing.
+                continue;
+            }
             let sop = self.slice_sop_uids.get(slot).cloned().unwrap_or_default();
             response.on_hover_ui(|ui| {
                 ui.label(format!(
@@ -1056,6 +1255,12 @@ impl MprViewer {
                     .color(TEXT_MUTED),
                 );
             });
+        }
+
+        if show_contours {
+            // Over a cell: what it found (possibly nothing). Elsewhere, no
+            // structure is hovered.
+            self.hovered_structure = next_hover.flatten();
         }
 
         // ── Zoom / pan (applied next frame; the texture is unchanged) ────────
@@ -1084,8 +1289,15 @@ impl MprViewer {
         // once it scrolls into view, so windowing doesn't render three pages.
         let ahead = self.grid.slots_in(prefetch_range(target, n, n_cells));
         for &slot in &ahead {
-            if !self.grid.textures.contains_key(&slot) {
+            let cached = self.grid.textures.get(&slot);
+            let no_dose = cached.is_none_or(|t| t.dose.is_none() && t.dose_pending.is_none());
+            if cached.is_none() {
                 self.grid.slot_texture(&ctx, vol, slot, wl, options);
+            }
+            if let Some(req) = dose_req
+                && no_dose
+            {
+                self.grid.slot_dose(&ctx, vol, slot, req);
             }
         }
         let keep: std::collections::HashSet<usize> = ahead
@@ -1093,7 +1305,12 @@ impl MprViewer {
             .chain(visible_slots.iter().copied())
             .collect();
         self.grid.textures.retain(|slot, _| keep.contains(slot));
-        if self.grid.textures.values().any(|t| t.pending.is_some()) {
+        if self
+            .grid
+            .textures
+            .values()
+            .any(|t| t.pending.is_some() || t.dose_pending.is_some())
+        {
             ctx.request_repaint();
         }
 

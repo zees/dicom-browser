@@ -190,6 +190,8 @@ impl MprViewer {
             grid_zoom: (self.grid.zoom != 1.0).then_some(self.grid.zoom),
             grid_pan_mm: (self.grid.pan_mm != egui::Vec2::ZERO)
                 .then_some([self.grid.pan_mm.x, self.grid.pan_mm.y]),
+            grid_show_contours: self.grid.show_contours,
+            grid_show_dose: self.grid.show_dose,
         }
     }
 
@@ -224,6 +226,8 @@ impl MprViewer {
                 st.grid_pan_mm.map_or(egui::Vec2::ZERO, egui::Vec2::from),
             ),
         );
+        self.grid.show_contours = st.grid_show_contours;
+        self.grid.show_dose = st.grid_show_dose;
         if let Some(pane) = st.active_info_pane.as_deref().and_then(info_pane_from_str) {
             self.active_info_pane = pane;
         }
@@ -539,6 +543,8 @@ mod tests {
             Some("1.2.826.0.1.3680043.2.1125.9".to_owned()),
             (2.5, egui::Vec2::new(-12.0, 7.5)),
         );
+        v.grid.show_contours = true;
+        v.grid.show_dose = true;
 
         v.reg.blend = 0.8;
         v.reg.show_primary = false;

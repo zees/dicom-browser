@@ -344,6 +344,12 @@ pub struct MprState {
     /// x right, y down); `None` = centred.
     #[serde(default)]
     pub grid_pan_mm: Option<[f32; 2]>,
+    /// Grid cells draw the structure contours.
+    #[serde(default)]
+    pub grid_show_contours: bool,
+    /// Grid cells draw the dose wash.
+    #[serde(default)]
+    pub grid_show_dose: bool,
 }
 
 /// Beam selection and MLC-view parameters.
