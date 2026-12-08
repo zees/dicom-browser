@@ -1,0 +1,26 @@
+name: fmt
+
+# Keep the tree rustfmt-clean (see the one-time reformat in .git-blame-ignore-revs).
+
+on:
+  push:
+    paths-ignore:
+      - 'doc/**'
+      - 'README.md'
+      - '.gitignore'
+      - 'LICENSE'
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rustfmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # rustup on the runner installs the toolchain pinned in rust-toolchain.toml
+      # (with rustfmt and clippy) on first use.
+      - name: Check formatting
+        run: cargo fmt --all -- --check

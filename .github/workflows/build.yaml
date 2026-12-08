@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '.github/workflows/**'
+      - 'doc/**'
+      - 'README.md'
+      - '.gitignore'
+      - 'LICENSE'
+  release:
+    types:
+      - published
+
+jobs:
+  build-release:
+    strategy:
+      # A failing platform must not cancel the other's release asset.
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-amd64
+            binary: dicom_browser
+          - os: windows-latest
+            platform: windows-amd64
+            binary: dicom_browser.exe
+
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write # attach the binaries to the release
+    defaults:
+      run:
+        shell: bash # Git Bash on Windows, so the steps below are shared
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            libgl-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxkbcommon-dev \
+            pkg-config
+
+      # Installs the toolchain pinned in rust-toolchain.toml before rust-cache
+      # keys on it.
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Package binary
+        if: github.event_name == 'release'
+        id: package
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          name="dicom-browser-${TAG#v}-${{ matrix.platform }}"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            archive="$name.zip"
+            7z a -tzip "$archive" "./target/release/${{ matrix.binary }}"
+          else
+            archive="$name.tar.gz"
+            tar -czf "$archive" -C target/release "${{ matrix.binary }}"
+          fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifact
+        if: github.event_name == 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: ${{ steps.package.outputs.archive }}
+
+      - name: Attach binary to release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" "${{ steps.package.outputs.archive }}" --clobber
