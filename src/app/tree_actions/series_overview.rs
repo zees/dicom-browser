@@ -102,7 +102,7 @@ impl DicomBrowserApp {
         self.status = format!("Series overview: querying {} study(ies)…", studies.len());
 
         info!(
-            "[series_overview] starting for patient {patient_id} over {} study(ies)",
+            "[series_overview] starting over {} study(ies)",
             studies.len()
         );
         run_series_overview_worker(SeriesOverviewRequest {
