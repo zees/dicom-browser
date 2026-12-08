@@ -37,7 +37,7 @@ jobs:
         shell: bash # Git Bash on Windows, so the steps below are shared
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install system libraries
         if: runner.os == 'Linux'
@@ -82,7 +82,7 @@ jobs:
 
       - name: Upload workflow artifact
         if: github.event_name == 'release'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ steps.package.outputs.name }}
           path: ${{ steps.package.outputs.archive }}

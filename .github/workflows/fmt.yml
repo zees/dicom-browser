@@ -19,7 +19,7 @@ jobs:
   rustfmt:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       # rustup on the runner installs the toolchain pinned in rust-toolchain.toml
       # (with rustfmt and clippy) on first use.
       - name: Check formatting
