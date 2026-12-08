@@ -1068,7 +1068,10 @@ mod tests {
         let (code, text, err) = run_captured(&a);
         assert_eq!(code, EXIT_SEND_FAILED);
         assert!(err.contains("instance 1 failed"), "{err}");
-        assert!(text.contains(&format!("0 of {n} instance(s) stored")), "{text}");
+        assert!(
+            text.contains(&format!("0 of {n} instance(s) stored")),
+            "{text}"
+        );
         assert_eq!(
             rx.try_iter().count(),
             1,

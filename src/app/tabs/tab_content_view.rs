@@ -50,8 +50,7 @@ pub(super) fn show_active_tab_content(
                 .show(ui, |ui| {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!("⚠ {error}"))
-                                .color(ui.visuals().error_fg_color),
+                            RichText::new(format!("⚠ {error}")).color(ui.visuals().error_fg_color),
                         )
                         .selectable(true)
                         .wrap(),

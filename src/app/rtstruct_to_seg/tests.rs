@@ -547,7 +547,10 @@ fn markers_and_empty_rois_are_skipped_and_the_rest_converts() {
     let last = text.lines().last().unwrap();
     assert!(last.starts_with("warnings: 3 ROIs skipped; "), "{text}");
     assert!(last.contains("1 ROI with dropped contours"), "{last}");
-    assert!(last.ends_with("; 1 ROI with generic codes (no mapping)"), "{last}");
+    assert!(
+        last.ends_with("; 1 ROI with generic codes (no mapping)"),
+        "{last}"
+    );
     let json: serde_json::Value = serde_json::from_str(&serde_json::to_string(r).unwrap()).unwrap();
     assert_eq!(json["rois"][0]["status"], "converted");
     assert_eq!(json["rois"][4]["code_source"], "fallback");

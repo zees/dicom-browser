@@ -8,8 +8,7 @@ use super::pdu::decode_implicit_le;
 use super::pdu::{
     CF_C_STORE_RQ, IMPLICIT_VR_LE, PdvReader, RT_IMPLICIT_ONLY, STORAGE_CLASSES, STUDY_ROOT_GET,
     build_cget_rq, build_cstore_rsp, collect_data_pdus, dimse_failure, encode_dataset,
-    parse_as_dcm_object,
-    parse_command_field_status, parse_dataset_until, split_command_data,
+    parse_as_dcm_object, parse_command_field_status, parse_dataset_until, split_command_data,
 };
 use crate::backend::InstanceTransfer;
 use crate::dicomhelper::raw_bytes::part10_with_meta;
@@ -640,8 +639,7 @@ impl DimseBackend {
                                     0xFF00 => {}           // pending, continue
                                     s => {
                                         if s & 0xF000 != 0 {
-                                            let err =
-                                                dimse_failure("C-GET series", s, &cmd_bytes);
+                                            let err = dimse_failure("C-GET series", s, &cmd_bytes);
                                             error!("{err} (series={series_uid})");
                                             failure = Some(err);
                                             break 'recv;

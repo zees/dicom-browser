@@ -77,7 +77,13 @@ impl ConversionReport {
     /// empty exactly when there are no warnings.
     pub fn warning_summary(&self) -> Vec<String> {
         type Test = fn(&RoiReport) -> bool;
-        let rois = |n: usize| if n == 1 { "1 ROI".to_owned() } else { format!("{n} ROIs") };
+        let rois = |n: usize| {
+            if n == 1 {
+                "1 ROI".to_owned()
+            } else {
+                format!("{n} ROIs")
+            }
+        };
         let mut out = Vec::new();
         if self.frame_of_reference_ignored {
             out.push("Frame of Reference mismatch ignored".to_owned());
