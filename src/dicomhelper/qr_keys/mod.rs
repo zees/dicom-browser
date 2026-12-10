@@ -10,6 +10,7 @@
 
 mod lint;
 mod matching;
+mod qido;
 mod ranges;
 mod tables;
 mod template;
@@ -18,6 +19,7 @@ pub use lint::{Lint, LintContext, LintKind, lint, paired_time};
 pub use matching::{
     MatchKind, element_match_kind, match_kind, range_parts, validate_temporal, value_matches,
 };
+pub use qido::{QidoOptions, QidoQuery, qido_query};
 pub use ranges::{DatePreset, compose_range, resolve_presets};
 pub use tables::{CONTROL_KEYS, KEYS, KeyKind, QrKey, is_control_key, key_spec};
 pub use template::{APP_DEFAULT_KEYS, TemplateKind, app_default_keys, template};

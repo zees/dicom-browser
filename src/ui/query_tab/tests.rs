@@ -104,7 +104,7 @@ fn a_run_streams_into_the_results_and_ends_on_the_terminal_event() {
     let mut tab = QueryTab::new(None, None, None, 0);
     tab.identifier
         .put(DataElement::new(tags::PATIENT_NAME, VR::PN, "Doe*"));
-    tab.results.start(&tab.identifier.clone());
+    tab.results.start(&tab.identifier.clone(), false, true);
     let (tx, rx) = std::sync::mpsc::channel();
     tab.attach_run(rx, QueryCancel::new());
     tx.send(QueryMsg::Events(vec![
@@ -130,7 +130,7 @@ fn a_run_streams_into_the_results_and_ends_on_the_terminal_event() {
 #[test]
 fn a_worker_that_vanishes_is_reported() {
     let mut tab = QueryTab::new(None, None, None, 0);
-    tab.results.start(&tab.identifier.clone());
+    tab.results.start(&tab.identifier.clone(), false, true);
     let (tx, rx) = std::sync::mpsc::channel::<QueryMsg>();
     tab.attach_run(rx, QueryCancel::new());
     drop(tx);
@@ -142,7 +142,7 @@ fn a_worker_that_vanishes_is_reported() {
 #[test]
 fn rows_past_the_cap_are_counted_not_kept() {
     let mut res = results::Results::default();
-    res.start(&InMemDicomObject::new_empty());
+    res.start(&InMemDicomObject::new_empty(), false, true);
     for _ in 0..results::MAX_ROWS + 3 {
         res.push(response(study("1", "A", "20240101")));
     }
@@ -165,4 +165,67 @@ fn stop_cancels_the_run() {
     tab.attach_run(rx, cancel.clone());
     tab.stop();
     assert!(cancel.is_cancelled());
+}
+
+fn http_done(status: u16) -> FindEvent {
+    FindEvent::HttpDone {
+        status,
+        request: "GET http://h/dicom-web/studies".to_owned(),
+        warnings: Vec::new(),
+        message: String::new(),
+        elapsed: Duration::from_millis(5),
+    }
+}
+
+#[test]
+fn the_qido_request_follows_the_editor_until_typed_over() {
+    let mut tab = QueryTab::new(Some(1), Some("doe"), None, 0);
+    let translated = tab
+        .qido
+        .translate(tab.model, tab.level, &tab.identifier_to_send());
+    let target = tab.qido.target(&translated).unwrap();
+    assert!(target.starts_with("studies?PatientName=*doe*&"), "{target}");
+    tab.qido.override_text = Some(" studies?Foo=1 ".to_owned());
+    assert_eq!(tab.qido.target(&translated).unwrap(), "studies?Foo=1");
+    tab.qido.override_text = Some("   ".to_owned());
+    assert!(tab.qido.target(&translated).is_none(), "nothing to send");
+    // A level QIDO-RS has no resource for leaves nothing to send either.
+    tab.retarget(InfoModel::PatientRoot, QrLevel::Patient);
+    tab.qido.override_text = None;
+    let translated = tab
+        .qido
+        .translate(tab.model, tab.level, &tab.identifier_to_send());
+    assert!(translated.is_err());
+    assert!(tab.qido.target(&translated).is_none());
+}
+
+#[test]
+fn a_dicomweb_run_reports_http_statuses() {
+    let mut res = results::Results::default();
+    res.start(&study("1", "Doe^J", "20240101"), true, true);
+    res.push(FindEvent::Response {
+        status: 200,
+        identifier: Some(study("1", "Doe^J", "20240101")),
+        decode_error: None,
+        elapsed: Duration::ZERO,
+    });
+    res.push(http_done(200));
+    let summary = res.summary().unwrap();
+    assert!(summary.contains("1 response(s)"), "{summary}");
+    assert!(summary.contains("HTTP 200 OK"), "{summary}");
+}
+
+#[test]
+fn a_hand_typed_request_is_not_compared_with_the_identifier() {
+    let mut res = results::Results::default();
+    let mut asked = study("1", "Doe*", "20240101");
+    asked.put(DataElement::new(tags::PATIENT_NAME, VR::PN, "Doe*"));
+    res.start(&asked, true, false);
+    res.push(response(study("2", "Smith^A", "20240101")));
+    res.push(http_done(200));
+    assert_eq!(res.mismatched_rows, 0);
+    // Compared, the same answer differs.
+    res.start(&asked, true, true);
+    res.push(response(study("2", "Smith^A", "20240101")));
+    assert_eq!(res.mismatched_rows, 1);
 }

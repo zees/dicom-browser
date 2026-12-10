@@ -6,6 +6,7 @@ pub(crate) mod http;
 mod json;
 mod json_instance;
 mod qido;
+mod raw_query;
 mod send_rs;
 mod store_gate;
 mod stow;
@@ -350,6 +351,15 @@ impl DicomBackend for DicomwebBackend {
 
     fn query_studies(&self, query: &StudyQuery) -> Result<Vec<Patient>, BackendError> {
         self.query_studies_impl(query, &QueryCancel::none(), &mut ())
+    }
+
+    fn raw_find(
+        &self,
+        req: &super::RawFindRequest,
+        cancel: &QueryCancel,
+        on_event: &mut dyn FnMut(super::FindEvent),
+    ) -> Result<(), BackendError> {
+        self.raw_find_impl(req, cancel, on_event)
     }
 
     fn query_studies_cancellable(

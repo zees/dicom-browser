@@ -1,6 +1,7 @@
-//! The query editor tab (plan-83 phase 3): build a C-FIND identifier from a
-//! template, edit it freely — wrong on purpose included — run it, and see
-//! every response raw.
+//! The query editor tab (plan-83 phases 3–4): build a C-FIND identifier from
+//! a template, edit it freely — wrong on purpose included — run it, and see
+//! every response raw. On a DICOMweb connection the identifier is sent as a
+//! QIDO-RS request, which can be edited as text ([`qido`]).
 //!
 //! The tab owns its run: the receiver the worker streams into and the
 //! [`QueryCancel`] that stops it. Closing the tab drops the receiver, so the
@@ -9,6 +10,7 @@
 //! events of the old run then go nowhere.
 
 mod editor;
+mod qido;
 mod results;
 
 use std::collections::HashSet;
@@ -29,6 +31,7 @@ use crate::dicomhelper::qr_keys::{
 };
 
 use editor::EditorState;
+use qido::QidoState;
 use results::Results;
 
 const ERROR_COLOR: Color32 = Color32::from_rgb(210, 70, 70);
@@ -40,6 +43,8 @@ const MUTED: Color32 = Color32::GRAY;
 pub struct ConnectionChoice {
     pub browser_id: u64,
     pub label: String,
+    /// A DICOMweb connection: queries go out as QIDO-RS.
+    pub web: bool,
 }
 
 /// What the worker sends the tab: batches of events, or the transport error
@@ -101,6 +106,7 @@ pub struct QueryTab {
     pending_target: Option<PendingTarget>,
     running: Option<Running>,
     results: Results,
+    qido: QidoState,
 }
 
 impl QueryTab {
@@ -131,6 +137,7 @@ impl QueryTab {
             pending_target: None,
             running: None,
             results: Results::default(),
+            qido: QidoState::new(),
         };
         tab.apply_template(false);
         if let Some(text) = search.map(str::trim).filter(|s| !s.is_empty()) {
@@ -155,11 +162,13 @@ impl QueryTab {
     }
 
     fn connection_label(&self) -> Option<&str> {
+        self.connection().map(|c| c.label.as_str())
+    }
+
+    /// The open browser tab the query runs against.
+    fn connection(&self) -> Option<&ConnectionChoice> {
         let id = self.browser_id?;
-        self.connections
-            .iter()
-            .find(|c| c.browser_id == id)
-            .map(|c| c.label.as_str())
+        self.connections.iter().find(|c| c.browser_id == id)
     }
 
     /// The open browser tabs, refreshed by the app every frame.
@@ -311,7 +320,16 @@ impl QueryTab {
         self.refresh_lints();
         let mut request = None;
 
-        self.show_header(ui, &mut request);
+        // DICOMweb: what the identifier becomes, for the strip and for Run.
+        let translated = self.connection().is_some_and(|c| c.web).then(|| {
+            self.qido
+                .translate(self.model, self.level, &self.identifier_to_send())
+        });
+        self.show_header(ui, translated.as_ref(), &mut request);
+        if let Some(translated) = &translated {
+            ui.separator();
+            qido::show(ui, &mut self.qido, translated, self.id);
+        }
         self.show_confirm_retarget(ui.ctx());
         ui.separator();
 
@@ -330,7 +348,13 @@ impl QueryTab {
         request
     }
 
-    fn show_header(&mut self, ui: &mut egui::Ui, request: &mut Option<QueryTabRequest>) {
+    /// `translated`: the QIDO-RS request on a DICOMweb connection.
+    fn show_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        translated: Option<&Result<qr_keys::QidoQuery, String>>,
+        request: &mut Option<QueryTabRequest>,
+    ) {
         ui.horizontal_wrapped(|ui| {
             // Connection (D2): the browser tab, by id.
             ui.label("Connection:");
@@ -439,31 +463,53 @@ impl QueryTab {
                     "⏹ Stop"
                 };
                 let stopping = run.stop_requested;
+                let hover = if translated.is_some() {
+                    "Stop waiting: the answer is discarded (HTTP has no cancel)"
+                } else {
+                    "Send a C-CANCEL; abort if the SCP does not end the query"
+                };
                 if ui
                     .add_enabled(!stopping, egui::Button::new(label))
-                    .on_hover_text("Send a C-CANCEL; abort if the SCP does not end the query")
+                    .on_hover_text(hover)
                     .clicked()
                 {
                     self.stop();
                 }
                 ui.spinner();
             } else {
-                let resp = ui
-                    .add_enabled(target.is_some(), egui::Button::new("▶ Run"))
-                    .on_disabled_hover_text(if self.browser_id.is_some() {
-                        "The connection's browser tab was closed: pick another"
-                    } else {
-                        "Pick a connection first"
-                    });
+                // DICOMweb: the request text, or why there is none.
+                let qido_target = translated.map(|t| {
+                    self.qido.target(t).ok_or_else(|| match t {
+                        Err(e) if !self.qido.detached() => e.clone(),
+                        _ => "The QIDO-RS request is empty".to_owned(),
+                    })
+                });
+                let blocked = match (&target, &qido_target) {
+                    (None, _) if self.browser_id.is_some() => {
+                        Some("The connection's browser tab was closed: pick another".to_owned())
+                    }
+                    (None, _) => Some("Pick a connection first".to_owned()),
+                    (_, Some(Err(e))) => Some(e.clone()),
+                    _ => None,
+                };
+                let resp = ui.add_enabled(blocked.is_none(), egui::Button::new("▶ Run"));
+                let resp = match &blocked {
+                    Some(why) => resp.on_disabled_hover_text(why),
+                    None => resp,
+                };
                 if resp.clicked()
                     && let Some(browser_id) = target
                 {
                     let identifier = self.identifier_to_send();
-                    self.results.start(&identifier);
+                    let web = qido_target.is_some();
+                    // Hand-typed QIDO-RS: the identifier is not what was sent.
+                    let compare = !(web && self.qido.detached());
+                    self.results.start(&identifier, web, compare);
                     *request = Some(QueryTabRequest::Run {
                         browser_id,
                         request: Box::new(RawFindRequest {
                             priority: self.priority,
+                            qido_target: qido_target.and_then(Result::ok),
                             ..RawFindRequest::new(self.model, identifier)
                         }),
                     });

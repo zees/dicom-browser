@@ -13,7 +13,7 @@ use egui::RichText;
 use egui_extras::{Column, TableBuilder};
 
 use super::{ERROR_COLOR, MUTED, WARNING_COLOR, element_text, status_text, tag_name};
-use crate::backend::FindEvent;
+use crate::backend::{FindEvent, http_status_text};
 use crate::dicomhelper::dicom_edit::dictionary_keyword;
 use crate::dicomhelper::dicom_file::{AttrNode, NodeValue, build_tree};
 use crate::dicomhelper::qr_keys::{is_control_key, value_matches};
@@ -54,11 +54,17 @@ pub(super) struct Results {
     /// Returned keys that were not requested, over all kept rows.
     pub(super) extra: BTreeSet<Tag>,
     pub(super) mismatched_rows: usize,
+    /// The run went out as QIDO-RS: statuses are HTTP statuses.
+    web: bool,
+    /// The identifier is what was sent, so answers are compared with it.
+    compare: bool,
 }
 
 impl Results {
-    /// A new run of `sent`: forget the last one.
-    pub(super) fn start(&mut self, sent: &InMemDicomObject) {
+    /// A new run of `sent`: forget the last one. `web`: sent as QIDO-RS.
+    /// `compare`: `sent` is what went out, so the response diff applies; a
+    /// hand-typed QIDO-RS request is not, and then every returned key shows.
+    pub(super) fn start(&mut self, sent: &InMemDicomObject, web: bool, compare: bool) {
         *self = Results {
             requested: sent
                 .iter()
@@ -69,7 +75,9 @@ impl Results {
                 })
                 .collect(),
             started: Some(Instant::now()),
-            show_extra: self.show_extra,
+            show_extra: self.show_extra || !compare,
+            web,
+            compare,
             ..Results::default()
         };
     }
@@ -115,6 +123,9 @@ impl Results {
     /// The response diff: keys the SCP returned with a value the query
     /// excludes — a filter it ignored (plan-68 D4).
     fn mismatches(&self, id: &InMemDicomObject) -> Vec<(Tag, String)> {
+        if !self.compare {
+            return Vec::new();
+        }
         self.requested
             .iter()
             .filter(|r| !is_control_key(r.tag))
@@ -139,6 +150,12 @@ impl Results {
                 status, elapsed, ..
             }) => {
                 s.push_str(&format!(" · final {}", status_text(*status)));
+                *elapsed
+            }
+            Some(FindEvent::HttpDone {
+                status, elapsed, ..
+            }) => {
+                s.push_str(&format!(" · {}", http_status_text(*status)));
                 *elapsed
             }
             Some(FindEvent::Rejected { elapsed, .. }) => {
@@ -166,13 +183,28 @@ impl Results {
         }
         Some(s)
     }
+
+    /// A response row's status: DIMSE, or the HTTP status of the answer it
+    /// came in.
+    fn row_status(&self, status: u16) -> String {
+        if self.web {
+            format!("HTTP {status}")
+        } else {
+            status_text(status)
+        }
+    }
 }
 
 pub(super) fn show(ui: &mut egui::Ui, res: &mut Results, id: egui::Id) {
     show_outcome(ui, res);
     if res.rows.is_empty() {
         if res.started.is_some() && res.final_event.is_some() {
-            ui.label(RichText::new("No pending responses: nothing matched.").color(MUTED));
+            let text = if res.web {
+                "No answer objects: nothing matched."
+            } else {
+                "No pending responses: nothing matched."
+            };
+            ui.label(RichText::new(text).color(MUTED));
         } else if res.started.is_none() {
             ui.label(RichText::new("Run the query to see the responses here.").color(MUTED));
         }
@@ -193,7 +225,15 @@ pub(super) fn show(ui: &mut egui::Ui, res: &mut Results, id: egui::Id) {
         egui::Panel::bottom(id.with("result_detail"))
             .resizable(true)
             .default_size(height)
-            .show(ui, |ui| show_detail(ui, sel, res.selected.unwrap_or(0), id));
+            .show(ui, |ui| {
+                show_detail(
+                    ui,
+                    sel,
+                    &res.row_status(sel.status),
+                    res.selected.unwrap_or(0),
+                    id,
+                )
+            });
     }
     show_table(ui, res);
 }
@@ -224,6 +264,28 @@ fn show_outcome(ui: &mut egui::Ui, res: &Results) {
             }
             let color = if failure { ERROR_COLOR } else { MUTED };
             ui.label(RichText::new(text).color(color));
+        }
+        Some(FindEvent::HttpDone {
+            status,
+            request,
+            warnings,
+            message,
+            ..
+        }) => {
+            ui.add(egui::Label::new(RichText::new(request).monospace().color(MUTED)).wrap());
+            let mut text = format!("Final status {}", http_status_text(*status));
+            if !message.is_empty() {
+                text.push_str(&format!(": {message}"));
+            }
+            let color = if *status >= 300 || !message.is_empty() {
+                ERROR_COLOR
+            } else {
+                MUTED
+            };
+            ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+            for w in warnings {
+                ui.label(RichText::new(format!("Warning: {w}")).color(WARNING_COLOR));
+            }
         }
         Some(FindEvent::Rejected { reason, .. }) => {
             ui.label(RichText::new(format!("Rejected: {reason}")).color(ERROR_COLOR));
@@ -302,7 +364,7 @@ fn show_table(ui: &mut egui::Ui, res: &mut Results) {
                             ui.label(format!("{}", i + 1));
                         });
                         row.col(|ui| {
-                            let mut text = RichText::new(status_text(r.status)).monospace();
+                            let mut text = RichText::new(res.row_status(r.status)).monospace();
                             if r.decode_error.is_some() {
                                 text = text.color(ERROR_COLOR);
                             }
@@ -350,16 +412,11 @@ fn cell(ui: &mut egui::Ui, row: &Row, tag: Tag) {
     }
 }
 
-fn show_detail(ui: &mut egui::Ui, row: &Row, index: usize, id: egui::Id) {
+fn show_detail(ui: &mut egui::Ui, row: &Row, status: &str, index: usize, id: egui::Id) {
     ui.horizontal(|ui| {
         ui.strong(format!("Response {}", index + 1));
         ui.label(
-            RichText::new(format!(
-                "{} · {:.3} s",
-                status_text(row.status),
-                row.elapsed.as_secs_f64()
-            ))
-            .color(MUTED),
+            RichText::new(format!("{status} · {:.3} s", row.elapsed.as_secs_f64())).color(MUTED),
         );
     });
     if let Some(e) = &row.decode_error {

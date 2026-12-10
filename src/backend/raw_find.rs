@@ -21,6 +21,11 @@ pub struct RawFindRequest {
     pub sop_class_override: Option<String>,
     pub priority: u16,
     pub identifier: InMemDicomObject,
+    /// DICOMweb: the QIDO-RS request to send, relative to the service's base
+    /// URL (`studies?PatientName=…`), as the query editor built or the user
+    /// typed it. `None`: translate `identifier` with default options. Other
+    /// backends ignore it.
+    pub qido_target: Option<String>,
 }
 
 impl RawFindRequest {
@@ -30,6 +35,7 @@ impl RawFindRequest {
             sop_class_override: None,
             priority: PRIORITY_MEDIUM,
             identifier,
+            qido_target: None,
         }
     }
 
@@ -45,11 +51,13 @@ impl RawFindRequest {
 ///
 /// A [`raw_find`](super::DicomBackend::raw_find) that returns `Ok` has sent
 /// exactly one terminal event ([`Done`](Self::Done),
-/// [`Rejected`](Self::Rejected) or [`Aborted`](Self::Aborted)), last. A
+/// [`HttpDone`](Self::HttpDone), [`Rejected`](Self::Rejected) or
+/// [`Aborted`](Self::Aborted)), last. A
 /// refusal is a result the user asked to see, so it is an event, never `Err`.
 #[derive(Debug, Clone)]
 pub enum FindEvent {
-    /// A pending response (`FF00`/`FF01`) and the identifier it carried.
+    /// A pending response (`FF00`/`FF01`) and the identifier it carried. On
+    /// DICOMweb, one object of the JSON answer, with the HTTP status.
     /// `identifier` is `None` when there was none, or it did not decode
     /// (`decode_error` says why).
     Response {
@@ -68,6 +76,20 @@ pub enum FindEvent {
         after_cancel: bool,
         elapsed: Duration,
     },
+    /// The QIDO-RS answer's HTTP status. An error status (400, 413, …) is a
+    /// result too, with the server's explanation.
+    HttpDone {
+        status: u16,
+        /// The request as sent: method and full URL.
+        request: String,
+        /// `Warning` header values (PS3.18 §8.3.4.4: ignored keys, truncated
+        /// results).
+        warnings: Vec<String>,
+        /// Why the answer is not what was asked for: the start of an error
+        /// response's body, or why a success body did not parse.
+        message: String,
+        elapsed: Duration,
+    },
     /// No query took place: the association or the SOP class's presentation
     /// context was rejected.
     Rejected { reason: String, elapsed: Duration },
@@ -84,6 +106,15 @@ impl FindEvent {
     pub fn is_terminal(&self) -> bool {
         !matches!(self, FindEvent::Response { .. })
     }
+}
+
+/// An HTTP status with its reason phrase: `HTTP 400 Bad Request`.
+pub fn http_status_text(status: u16) -> String {
+    let reason = reqwest::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|s| s.canonical_reason())
+        .unwrap_or("");
+    format!("HTTP {status} {reason}").trim_end().to_owned()
 }
 
 /// The error a backend without raw queries answers with.

@@ -67,6 +67,7 @@ impl DicomBrowserApp {
                 .map(|t| ConnectionChoice {
                     browser_id: t.id,
                     label: t.label(),
+                    web: matches!(t.connection, Some(crate::config::Connection::DicomWeb(_))),
                 })
                 .collect(),
         );

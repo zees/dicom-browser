@@ -1,6 +1,6 @@
 # Plan 83 — Custom query editor
 
-Status: **phases 1–3 implemented**; phase 4 (DICOMweb) next.
+Status: **phases 1–4 implemented**; phase 5 (store/load, history, exchange) next.
 
 ### Implementation notes (phases 1–2)
 
@@ -51,8 +51,38 @@ Status: **phases 1–3 implemented**; phase 4 (DICOMweb) next.
   preset. The date-time pair is one control that spells out the independent matching
   (combined matching waits for phase 7).
 - From phase 7: the Priority picker. The backend already sent the priority.
-- Filesystem and DICOMweb connections answer "raw queries are not supported" until
-  phases 8 and 4.
+- Filesystem connections answer "raw queries are not supported" until phase 8.
+
+### Implementation notes (phase 4)
+
+- Translation: `qr_keys::qido_query(model, level_hint, identifier, &QidoOptions)` →
+  `QidoQuery { resource, params, notes }`, `target()` percent-encodes it, keeping
+  `* , ^ :` readable. Pure and unit-tested. The level is the identifier's
+  QueryRetrieveLevel; the tab's level is used only when the identifier has none (with
+  a note). PATIENT, or a level value QIDO-RS does not know, is `Err` and *Run* is
+  disabled. Where the code differs from §6: Patient Root is not refused. QIDO-RS has
+  no models, so the keys go out as they are, with a note. A UID list is sent
+  comma-separated. Parameters use keywords (`ggggeeee` for unnamed tags), including in
+  dotted sequence paths. Sequence keys with a value become dotted *matching*
+  parameters, not only `includefield`.
+- `RawFindRequest.qido_target`: the request relative to the base URL. The tab always
+  sends it (generated or typed); without it the backend translates with default
+  options. `backend/dicomweb/raw_query.rs` refuses an absolute URL to any other host
+  (the connection's credentials stay with it), as `FindEvent::Rejected`.
+- New terminal event `FindEvent::HttpDone { status, request, warnings, message }`.
+  An HTTP error status is a result, not `Err`, with the body excerpt as `message`. A
+  200 whose body is not a JSON array gets `message` too. Each answer object is a
+  `Response` carrying the HTTP status (decoded by `json_instance::query_answer_object`,
+  the same smoothing as retrieved metadata). Stop: HTTP has no cancel, so a stop
+  before sending or before the body is read ends in `Aborted`. A body already being
+  read is waited for.
+- Tab: `ConnectionChoice.web`. The QIDO strip (`ui/query_tab/qido.rs`) shows
+  `limit`/`offset`/`fuzzymatching`/`includefield=all`, the request as an editable
+  line, and the translation's notes. Edited text is *detached* until *Reset*. A
+  detached run is not compared with the identifier (`Results::start(.., compare =
+  false)`), and its returned-but-not-requested keys show at once.
+- Logging: `info` has the resource path and parameter *names*; the full URL is at
+  `debug`.
 
 Today the only way to query an archive is the address-bar search: its text becomes
 `*text*` in Patient Name (`app/navigation.rs::query_tab_from_backend`), sent in a fixed
