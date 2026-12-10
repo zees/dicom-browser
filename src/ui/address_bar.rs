@@ -14,6 +14,8 @@ pub struct AddressBar {
     pub search: String,
     /// Set to `true` during `show()` whenever the dialog mutates the list.
     pub settings_changed: bool,
+    /// The ⋯ next to Search was clicked: open the query editor (plan-83 D1).
+    pub query_requested: bool,
     settings_dialog: ConnectionSettingsDialog,
 }
 
@@ -56,6 +58,7 @@ impl AddressBar {
             history,
             search: String::new(),
             settings_changed: false,
+            query_requested: false,
             settings_dialog: ConnectionSettingsDialog::default(),
         }
     }
@@ -158,6 +161,13 @@ impl AddressBar {
 
             if ui.button("🔍 Search").clicked() {
                 confirmed = true;
+            }
+            if ui
+                .button("⋯")
+                .on_hover_text("Open the query editor with this search")
+                .clicked()
+            {
+                self.query_requested = true;
             }
         });
 

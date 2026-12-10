@@ -220,6 +220,15 @@ pub(super) enum TaskResult {
         /// matches the filter. `Err` is not: it removes nothing.
         result: Result<Vec<Patient>, BackendError>,
     },
+    /// The study a query tab asked to reveal, looked up because the tree
+    /// did not hold it (plan-83 phase 6). Dropped when the tree was replaced
+    /// meanwhile (`query_gen`).
+    QueryStudyFetched {
+        browser_id: u64,
+        query_gen: u64,
+        result: Result<Vec<Patient>, String>,
+        target: PendingNavigation,
+    },
     /// Initial patient/study list loaded from the backend.
     PatientsLoaded {
         browser_id: u64,
@@ -1007,6 +1016,11 @@ pub(super) enum TabContent {
         /// `Delete`/`Anonymize`: *Extract* must read the archive the study
         /// came from, whichever browser tab is active by then.
         backend: std::sync::Arc<dyn crate::backend::DicomBackend>,
+    },
+    /// The query editor (plan-83): a C-FIND built and run by hand. It names
+    /// its connection by browser-tab id and resolves it on every run (D2).
+    Query {
+        viewer: Box<crate::ui::query_tab::QueryTab>,
     },
     /// *Tools → Generate Phantom…*: the synthetic-phantom form (plan-58).
     Phantom {

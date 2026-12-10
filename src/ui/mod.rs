@@ -23,6 +23,7 @@ pub mod overview_common;
 pub mod patient_overview;
 pub mod pdf_viewer;
 pub mod phantom_tab;
+pub mod query_tab;
 pub mod radial_viewer;
 pub mod recent_dialog;
 pub mod rt_bundle_viewer;

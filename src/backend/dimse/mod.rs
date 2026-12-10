@@ -10,7 +10,7 @@ mod echo;
 mod pdu;
 
 use dicom_core::value::PrimitiveValue;
-use dicom_core::{DataElement, VR};
+use dicom_core::{DataElement, Tag, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use log::{debug, error, info};
@@ -19,12 +19,13 @@ use std::sync::atomic::{AtomicBool, AtomicU16};
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::{
-    BackendError, DicomAttribute, DicomBackend, Instance, InstanceRef, InstanceTransfer, LoadState,
-    OnBatchResult, Patient, QueryCancel, RetrieveOutcome, Series, Study, StudyQuery,
-    StudyQueryObserver, TransferMeter, is_image_modality, is_rtdose, is_rtplan, is_rtstruct,
-    run_batch_with, write_scratch_file,
+    BackendError, DicomAttribute, DicomBackend, FindEvent, Instance, InstanceRef, InstanceTransfer,
+    LoadState, OnBatchResult, Patient, QueryCancel, RawFindRequest, RetrieveOutcome, Series, Study,
+    StudyQuery, StudyQueryObserver, TransferMeter, is_image_modality, is_rtdose, is_rtplan,
+    is_rtstruct, run_batch_with, write_scratch_file,
 };
 use crate::config::{DimseConfig, RetrieveMethod, RetrieveMode, RtMetadataQuery};
+use crate::dicomhelper::qr_keys::{self, InfoModel, QrLevel, TemplateKind};
 use crate::dicomhelper::raw_bytes::{RawInstance, Transport};
 use assoc::aet_implied_port;
 use attr::{collect_attributes, get_str};
@@ -33,18 +34,64 @@ use pdu::STUDY_ROOT_FIND;
 
 pub use echo::echo;
 
-/// SpecificCharacterSet (0008,0005) element for outgoing C-FIND identifiers,
-/// per the user-configured default. Returns `None` when the user selected the
-/// legacy "do not send" option, so the request omits the attribute entirely.
+/// The browser's own Study Root C-FIND identifier at `level`: the plan-83
+/// "App default" template, so what the query editor offers as the app's
+/// query is what goes out, by construction, with `values` filled in (an empty
+/// value stays universal matching).
 ///
+/// SpecificCharacterSet (0008,0005) is set per the user-configured default,
+/// and left out when the user selected the legacy "do not send" option.
 /// dicom-rs' encoder switches its text codec right after writing (0008,0005),
 /// and identifiers are always serialised in ascending tag order, so declaring
-/// the set here makes every following PN/LO matching key encode accordingly.
-fn cfind_charset_element() -> Option<DataElement<InMemDicomObject>> {
-    crate::config::AppSettings::load_or_default()
-        .cfind_charset
-        .dicom_code()
-        .map(|code| DataElement::new(tags::SPECIFIC_CHARACTER_SET, VR::CS, code))
+/// the set here makes every following PN/LO matching key encode accordingly
+/// (and returned text keys decode correctly).
+fn app_identifier(level: QrLevel, values: &[(Tag, &str)]) -> InMemDicomObject {
+    let charset = crate::config::AppSettings::load_or_default().cfind_charset;
+    let mut obj = qr_keys::template(
+        InfoModel::StudyRoot,
+        level,
+        TemplateKind::AppDefault,
+        charset.dicom_code(),
+    )
+    .expect("Study Root has an App default template at STUDY, SERIES and IMAGE");
+    for &(tag, value) in values {
+        if value.is_empty() {
+            continue;
+        }
+        let vr = obj.get(tag).map_or(VR::UN, |e| e.vr());
+        obj.put(DataElement::new(tag, vr, value));
+    }
+    obj
+}
+
+/// STUDY-level identifiers (raw query results, plan-83 phase 6) as the
+/// patients and studies a browser tab shows, mapped as the browser's own
+/// query maps them. A row without a Study Instance UID cannot be a tree node:
+/// it is skipped and counted. A study answered twice is kept once.
+pub fn patients_from_study_rows(rows: &[InMemDicomObject]) -> (Vec<Patient>, usize) {
+    let mut patients: Vec<Patient> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut skipped = 0;
+    for ds in rows {
+        let patient = patient_with_study(ds);
+        let uid = &patient.studies[0].study_instance_uid;
+        if uid.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        if !seen.insert(uid.clone()) {
+            continue;
+        }
+        match by_id.get(&patient.patient_id) {
+            Some(&i) => patients[i].studies.extend(patient.studies),
+            None => {
+                by_id.insert(patient.patient_id.clone(), patients.len());
+                patients.push(patient);
+            }
+        }
+    }
+    (patients, skipped)
 }
 
 /// One STUDY-level C-FIND response as a patient holding that one study.
@@ -372,48 +419,19 @@ impl DimseBackend {
         cancel: &QueryCancel,
         observer: &mut dyn StudyQueryObserver,
     ) -> Result<Vec<Patient>, BackendError> {
-        let mut elements = vec![
-            DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, "STUDY"),
-            DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, ""),
-            DataElement::new(
-                tags::STUDY_DATE,
-                VR::DA,
-                query.date_range().as_deref().unwrap_or(""),
-            ),
-            DataElement::new(
-                tags::STUDY_DESCRIPTION,
-                VR::LO,
-                query.study_description.as_deref().unwrap_or(""),
-            ),
-            DataElement::new(
-                tags::ACCESSION_NUMBER,
-                VR::SH,
-                query.accession_number.as_deref().unwrap_or(""),
-            ),
-            DataElement::new(
-                tags::PATIENT_NAME,
-                VR::PN,
-                query.patient_name.as_deref().unwrap_or(""),
-            ),
-            DataElement::new(
-                tags::PATIENT_ID,
-                VR::LO,
-                query.patient_id.as_deref().unwrap_or(""),
-            ),
-            DataElement::new(tags::PATIENT_BIRTH_DATE, VR::DA, ""),
-            DataElement::new(tags::PATIENT_SEX, VR::CS, ""),
-            DataElement::new(
-                tags::MODALITIES_IN_STUDY,
-                VR::CS,
-                query.modality.as_deref().unwrap_or(""),
-            ),
-            DataElement::new(tags::NUMBER_OF_STUDY_RELATED_SERIES, VR::IS, ""),
-            DataElement::new(tags::NUMBER_OF_STUDY_RELATED_INSTANCES, VR::IS, ""),
-        ];
-        // Declare how the (possibly non-ASCII) matching keys are encoded.
-        elements.extend(cfind_charset_element());
-
-        let id_obj = InMemDicomObject::from_element_iter(elements);
+        let date_range = query.date_range();
+        let opt = |v: &Option<String>| v.as_deref().unwrap_or("").to_owned();
+        let id_obj = app_identifier(
+            QrLevel::Study,
+            &[
+                (tags::STUDY_DATE, date_range.as_deref().unwrap_or("")),
+                (tags::STUDY_DESCRIPTION, &opt(&query.study_description)),
+                (tags::ACCESSION_NUMBER, &opt(&query.accession_number)),
+                (tags::PATIENT_NAME, &opt(&query.patient_name)),
+                (tags::PATIENT_ID, &opt(&query.patient_id)),
+                (tags::MODALITIES_IN_STUDY, &opt(&query.modality)),
+            ],
+        );
 
         // Every Pending response is a complete study, so each one goes to the
         // observer as it arrives (plan-45 §3.6); the UI batches them. The
@@ -442,14 +460,14 @@ fn instance_identifier(
     series_instance_uid: &str,
     modality: &str,
 ) -> InMemDicomObject {
-    let mut elems: Vec<DataElement<InMemDicomObject>> = vec![
-        DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, "IMAGE"),
-        DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, study_instance_uid),
-        DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, series_instance_uid),
-        DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, ""),
-        DataElement::new(tags::SOP_CLASS_UID, VR::UI, ""),
-        DataElement::new(tags::INSTANCE_NUMBER, VR::IS, ""),
-    ];
+    let mut obj = app_identifier(
+        QrLevel::Image,
+        &[
+            (tags::STUDY_INSTANCE_UID, study_instance_uid),
+            (tags::SERIES_INSTANCE_UID, series_instance_uid),
+        ],
+    );
+    let mut elems: Vec<DataElement<InMemDicomObject>> = Vec::new();
     if is_rtstruct(modality) {
         elems.extend([
             DataElement::new(tags::STRUCTURE_SET_LABEL, VR::LO, ""), // StructureSetLabel
@@ -485,9 +503,10 @@ fn instance_identifier(
             DataElement::new(tags::COLUMNS, VR::US, PrimitiveValue::Empty),
         ]);
     }
-    // Declare the character set so returned text keys decode correctly.
-    elems.extend(cfind_charset_element());
-    InMemDicomObject::from_element_iter(elems)
+    for e in elems {
+        obj.put(e);
+    }
+    obj
 }
 
 fn instance_from_identifier(ds: &InMemDicomObject) -> Instance {
@@ -519,6 +538,15 @@ impl DicomBackend for DimseBackend {
         self.query_studies_impl(query, cancel, observer)
     }
 
+    fn raw_find(
+        &self,
+        req: &RawFindRequest,
+        cancel: &QueryCancel,
+        on_event: &mut dyn FnMut(FindEvent),
+    ) -> Result<(), BackendError> {
+        self.raw_find_with_grace(req, cancel, cfind::CANCEL_GRACE, on_event)
+    }
+
     fn query_series(&self, study_instance_uid: &str) -> Result<Vec<Series>, BackendError> {
         let mut series: Vec<Series> = Vec::new();
         self.query_series_stream(study_instance_uid, &mut |s| series.push(s))?;
@@ -530,20 +558,10 @@ impl DicomBackend for DimseBackend {
         study_instance_uid: &str,
         on_series: &mut dyn FnMut(Series),
     ) -> Result<(), BackendError> {
-        let mut elems = vec![
-            DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, "SERIES"),
-            DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, study_instance_uid),
-            DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, ""),
-            DataElement::new(tags::SERIES_NUMBER, VR::IS, ""),
-            DataElement::new(tags::MODALITY, VR::CS, ""),
-            DataElement::new(tags::SERIES_DESCRIPTION, VR::LO, ""),
-            DataElement::new(tags::SERIES_DATE, VR::DA, ""),
-            DataElement::new(tags::SERIES_TIME, VR::TM, ""),
-            DataElement::new(tags::NUMBER_OF_SERIES_RELATED_INSTANCES, VR::IS, ""),
-        ];
-        // Declare the character set so returned SeriesDescription decodes correctly.
-        elems.extend(cfind_charset_element());
-        let id_obj = InMemDicomObject::from_element_iter(elems);
+        let id_obj = app_identifier(
+            QrLevel::Series,
+            &[(tags::STUDY_INSTANCE_UID, study_instance_uid)],
+        );
 
         self.do_cfind_stream(STUDY_ROOT_FIND, id_obj, &mut |ds| {
             on_series(Series {
@@ -862,6 +880,18 @@ mod tests {
     use dicom_encoding::TransferSyntaxIndex;
     use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 
+    /// The per-modality keys the browser adds on top of the App default
+    /// IMAGE template are still a clean query (plan-83 §3).
+    #[test]
+    fn instance_identifiers_lint_clean_for_every_modality() {
+        let ctx = qr_keys::LintContext::new(InfoModel::StudyRoot, None);
+        for modality in ["CT", "MR", "RTSTRUCT", "RTPLAN", "RTDOSE", "SR", ""] {
+            let id = instance_identifier("1.2.3", "1.2.3.4", modality);
+            let lints = qr_keys::lint(&ctx, &id);
+            assert!(lints.is_empty(), "{modality}: {lints:#?}");
+        }
+    }
+
     /// The whole feature rests on dicom-rs switching its text codec after it
     /// writes SpecificCharacterSet, so a following PN matching key must encode
     /// in the declared set. Guard that contract.
@@ -891,6 +921,31 @@ mod tests {
     fn none_variant_omits_charset() {
         assert_eq!(CFindCharacterSet::None.dicom_code(), None);
         assert_eq!(CFindCharacterSet::IsoIr192.dicom_code(), Some("ISO_IR 192"));
+    }
+
+    #[test]
+    fn study_rows_group_by_patient_and_skip_rows_without_a_study() {
+        let row = |pid: &str, uid: &str| {
+            InMemDicomObject::from_element_iter([
+                DataElement::new(tags::PATIENT_ID, VR::LO, pid),
+                DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, uid),
+            ])
+        };
+        let (patients, skipped) = patients_from_study_rows(&[
+            row("P1", "1.1"),
+            row("P2", "2.1"),
+            row("P1", "1.2"),
+            row("P1", "1.1"),
+            row("P3", ""),
+        ]);
+        assert_eq!(skipped, 1);
+        assert_eq!(patients.len(), 2);
+        let uids: Vec<&str> = patients[0]
+            .studies
+            .iter()
+            .map(|s| s.study_instance_uid.as_str())
+            .collect();
+        assert_eq!(uids, ["1.1", "1.2"]);
     }
 
     /// Each C-FIND response is streamed to the tree on its own (plan-45), so

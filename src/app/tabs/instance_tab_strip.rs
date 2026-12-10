@@ -40,6 +40,11 @@ pub(in crate::app) enum TabAction {
         tab_idx: usize,
         request: ExtractionRequest,
     },
+    /// A query tab asks for a run (plan-83).
+    Query {
+        tab_idx: usize,
+        request: crate::ui::query_tab::QueryTabRequest,
+    },
     /// Render a phantom into a new MPR tab (plan-58 §6.2).
     PhantomPreview(Box<crate::model::phantom::PhantomRecipe>),
     /// Render a phantom and export it as DICOM (plan-58 §7).
@@ -254,8 +259,10 @@ pub(in crate::app) fn show_instance_tabs(
                 if i == keep {
                     continue;
                 }
-                // A tab with unsaved attribute edits stays open.
-                if matches!(&tabs[i].content, TabContent::Attribute { viewer, .. } if viewer.is_dirty()) {
+                // A tab with unsaved attribute or query edits stays open.
+                if matches!(&tabs[i].content, TabContent::Attribute { viewer, .. } if viewer.is_dirty())
+                    || matches!(&tabs[i].content, TabContent::Query { viewer } if viewer.is_dirty())
+                {
                     continue;
                 }
                 tabs.remove(i);
@@ -284,6 +291,13 @@ fn close_tab(tabs: &mut Vec<ViewerTab>, active_tab: &mut usize, visible: &[usize
     // Unsaved attribute edits are not thrown away by a click on ✕: the tab
     // comes to the front and asks (plan-55 §4).
     if let TabContent::Attribute { viewer, .. } = &mut tabs[idx].content
+        && !viewer.request_close()
+    {
+        *active_tab = idx;
+        return;
+    }
+    // Likewise a stored query with unsaved edits (plan-83 §7.3).
+    if let TabContent::Query { viewer } = &mut tabs[idx].content
         && !viewer.request_close()
     {
         *active_tab = idx;
@@ -766,6 +780,7 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         TabContent::CreateZip { .. } => false,
         TabContent::Selection { .. } => false,
         TabContent::Phantom { .. } => false,
+        TabContent::Query { viewer } => viewer.busy(),
         TabContent::Trace { viewer, .. } => viewer.busy(),
         TabContent::MetaImageList { viewer } => viewer.busy(),
         TabContent::Anonymize { .. } => false,
@@ -825,6 +840,7 @@ fn tab_hover_base(tab: &ViewerTab) -> String {
         TabContent::CreateZip { viewer } => viewer.context_label.clone(),
         TabContent::Selection { viewer, .. } => viewer.context_label.clone(),
         TabContent::Phantom { viewer } => viewer.context_label(),
+        TabContent::Query { viewer } => viewer.title(),
         TabContent::Trace { viewer, .. } => viewer.title(),
         TabContent::MetaImageList { viewer } => viewer.context_label(),
         TabContent::Anonymize { viewer, .. } => viewer.context_label.clone(),

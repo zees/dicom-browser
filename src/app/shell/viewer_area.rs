@@ -52,6 +52,9 @@ impl DicomBrowserApp {
             .map(|g| g.tabs.clone())
             .unwrap_or_default();
 
+        // The active query tab's connection list follows the browser tabs.
+        self.refresh_query_tab_connections();
+
         // Resolved here as plain field accesses (not behind a `&self` method,
         // and not inside a closure that would need to capture `self` as a
         // whole) so the borrow of `self.browser_tabs` this needs can coexist

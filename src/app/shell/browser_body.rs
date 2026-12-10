@@ -273,6 +273,7 @@ impl DicomBrowserApp {
                 BrowserTabAction::NewTab => self.new_browser_tab_in(pane),
                 BrowserTabAction::MoveToOtherPane(i) => self.move_browser_tab_to_other_pane(i),
                 BrowserTabAction::ToggleSplit => self.set_tree_split(self.tree_split.is_none()),
+                BrowserTabAction::NewQuery(i) => self.open_query_tab(Some(i)),
             }
         }
         for (id, actions) in tree_actions {

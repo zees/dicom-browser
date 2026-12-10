@@ -21,6 +21,7 @@ mod address;
 mod cancel;
 mod modality;
 mod model;
+mod raw_find;
 mod retrieve;
 mod store;
 mod transfer;
@@ -29,6 +30,7 @@ pub use address::*;
 pub use cancel::*;
 pub use modality::*;
 pub use model::*;
+pub use raw_find::*;
 pub use retrieve::*;
 pub use send_rs::{
     SendRsResult, SendRsScope, SendRsStatus, new_transaction_uid, parse_send_result,
@@ -662,6 +664,22 @@ pub trait DicomBackend: Send + Sync {
     /// `Some`; others return `None`. Cache-only — performs no network I/O.
     fn fhir_imaging_study(&self, _study_instance_uid: &str) -> Option<serde_json::Value> {
         None
+    }
+
+    /// Send `req` as is and report every response through `on_event`
+    /// (plan-83 phase 2); see [`FindEvent`] for the contract. `Err` only for
+    /// a transport failure, or when the backend cannot send raw queries (the
+    /// default, [`RAW_FIND_UNSUPPORTED`]).
+    ///
+    /// A backend that wraps another must delegate this: the default would
+    /// quietly turn the feature off behind the wrapper.
+    fn raw_find(
+        &self,
+        _req: &RawFindRequest,
+        _cancel: &QueryCancel,
+        _on_event: &mut dyn FnMut(FindEvent),
+    ) -> Result<(), BackendError> {
+        Err(BackendError(RAW_FIND_UNSUPPORTED.to_owned()))
     }
 }
 

@@ -197,6 +197,12 @@ impl DicomBrowserApp {
                     query_gen,
                     result,
                 } => self.on_patients_loaded(browser_id, query_gen, result, ui),
+                TaskResult::QueryStudyFetched {
+                    browser_id,
+                    query_gen,
+                    result,
+                    target,
+                } => self.on_query_study_fetched(browser_id, query_gen, result, target),
                 TaskResult::AvailabilityChecked {
                     browser_id,
                     query_gen,

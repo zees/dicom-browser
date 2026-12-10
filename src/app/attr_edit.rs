@@ -212,17 +212,19 @@ impl DicomBrowserApp {
         });
     }
 
-    /// How many attribute tabs hold unsaved edits.
+    /// How many attribute and query tabs hold unsaved edits.
     pub(super) fn dirty_attribute_tabs(&self) -> usize {
         self.instance_tabs
             .iter()
-            .filter(
-                |t| matches!(&t.content, TabContent::Attribute { viewer, .. } if viewer.is_dirty()),
-            )
+            .filter(|t| match &t.content {
+                TabContent::Attribute { viewer, .. } => viewer.is_dirty(),
+                TabContent::Query { viewer } => viewer.is_dirty(),
+                _ => false,
+            })
             .count()
     }
 
-    /// Closing the window with unsaved attribute edits asks first.
+    /// Closing the window with unsaved attribute or query edits asks first.
     pub(super) fn guard_unsaved_edits_on_close(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested())
             && !self.quit_confirmed
@@ -237,13 +239,13 @@ impl DicomBrowserApp {
         let dirty = self.dirty_attribute_tabs();
         let mut quit = false;
         let mut cancel = false;
-        egui::Window::new("Unsaved attribute edits")
+        egui::Window::new("Unsaved edits")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label(format!(
-                    "{dirty} attribute tab(s) have unsaved edits. Quitting discards them."
+                    "{dirty} attribute or query tab(s) have unsaved edits. Quitting discards them."
                 ));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {

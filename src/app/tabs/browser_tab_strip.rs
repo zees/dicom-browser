@@ -17,6 +17,8 @@ pub(in crate::app) enum BrowserTabAction {
     MoveToOtherPane(usize),
     /// Open or close the split Tree View (plan-81).
     ToggleSplit,
+    /// Open the query editor on this tab's connection (plan-83).
+    NewQuery(usize),
 }
 
 /// Tab strip for one pane of the browser panel: one tab per open backend
@@ -207,6 +209,15 @@ fn draw_one_browser_tab(
         actions.push(BrowserTabAction::Select(i));
     }
     body_resp.context_menu(|ui| {
+        if ui
+            .add_enabled(tab.backend.is_some(), egui::Button::new("New query…"))
+            .on_disabled_hover_text("Connect this tab first")
+            .clicked()
+        {
+            actions.push(BrowserTabAction::NewQuery(i));
+            ui.close();
+        }
+        ui.separator();
         let target = tab.pane.other().name(flags.orientation);
         let other = if flags.split {
             format!("Move to {target} pane")
