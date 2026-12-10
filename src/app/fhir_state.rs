@@ -364,9 +364,9 @@ impl FhirState {
         let webhook_url = self.webhook_url_for(&callback_base, &local_id);
         let base = cfg.address.trim_end_matches('/').to_owned();
 
-        info!(
-            "FHIR subscription create: POST {base}/Subscription criteria={criteria} endpoint={webhook_url}"
-        );
+        // No criteria in the log: a patient-scoped one carries the PatientID,
+        // and logs persist and get shared.
+        info!("FHIR subscription create: POST {base}/Subscription endpoint={webhook_url}");
         match create_subscription(&base, &HttpAuth::from(cfg), criteria, &webhook_url) {
             Ok(location) => {
                 self.status = format!("Subscribed ({criteria})");
@@ -409,11 +409,11 @@ impl FhirState {
                 // stored — the usual reason "ours" filtering hides them (e.g. the
                 // server rewrote the endpoint, or an R5 shape parsed empty).
                 for s in &list {
+                    // Criteria omitted: they may name a PatientID.
                     debug!(
-                        "  sub: status={} ours={} criteria={:?} endpoint={:?}",
+                        "  sub: status={} ours={} endpoint={:?}",
                         s.status,
                         s.is_ours(&self.client_id),
-                        s.criteria,
                         s.endpoint
                     );
                 }
