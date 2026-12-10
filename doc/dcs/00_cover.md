@@ -10,7 +10,7 @@
 | **Internal Version Number** | 0.9.9 |
 | **Release Date of Conformance Statement** | 2026-09-27 |
 | **Contact** | Christof Schadt |
-| **Source Repository** | https://git.christofschadt.de/IHE-RO-Tooling/dicom-browser |
+| **Source Repository** | https://github.com/zees/dicom-browser |
 | **License** | GNU Affero General Public License v3 (AGPLv3) |
 
 ## Disclaimer
