@@ -103,6 +103,14 @@ const DATE_TIME_PAIRS: &[(Tag, Tag)] = &[
     ),
 ];
 
+/// The time key a date key pairs with for date-time range matching.
+pub fn paired_time(date: Tag) -> Option<Tag> {
+    DATE_TIME_PAIRS
+        .iter()
+        .find(|(d, _)| *d == date)
+        .map(|(_, t)| *t)
+}
+
 fn name(tag: Tag) -> String {
     match dictionary_keyword(tag) {
         Some(kw) => format!("{kw} {tag}"),

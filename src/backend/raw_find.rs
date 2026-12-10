@@ -1,12 +1,6 @@
 //! A C-FIND sent exactly as built, answered response by response (plan-83
 //! phase 2): the query editor's path to an archive.
 
-// Nothing outside the tests calls `raw_find` until the query tab does.
-#![allow(
-    dead_code,
-    reason = "plan-83 phase 3: the query tab consumes these; remove then"
-)]
-
 use crate::dicomhelper::qr_keys::InfoModel;
 use dicom_core::Tag;
 use dicom_object::InMemDicomObject;

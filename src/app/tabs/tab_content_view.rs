@@ -301,6 +301,14 @@ pub(super) fn show_active_tab_content(
             TabContent::CreateZip { viewer } => {
                 viewer.show_inline(ui);
             }
+            TabContent::Query { viewer } => {
+                if let Some(request) = viewer.show_inline(ui) {
+                    actions.push(TabAction::Query {
+                        tab_idx: active,
+                        request,
+                    });
+                }
+            }
             TabContent::Selection { viewer, .. } => {
                 if let Some(request) = viewer.show_inline(ui) {
                     actions.push(TabAction::Selection {

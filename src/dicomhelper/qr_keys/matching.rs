@@ -146,6 +146,105 @@ pub fn validate_temporal(vr: VR, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The two ends of a DA/TM/DT range value (`from-to`, `from-`, `-to`; an
+/// absent end is `""`), split where the matcher splits it. `None` when the
+/// value is not one range (a single value, several dashes, another VR).
+pub fn range_parts(vr: VR, value: &str) -> Option<(String, String)> {
+    let v = value.trim_matches([' ', '\0']);
+    let (from, to) = match vr {
+        VR::DT => split_dt_range(v)?,
+        VR::DA | VR::TM if v.matches('-').count() == 1 => v.split_once('-')?,
+        _ => return None,
+    };
+    Some((from.to_owned(), to.to_owned()))
+}
+
+/// Whether a returned value satisfies the matching key the query sent
+/// (PS3.4 C.2.2.2), judged locally to show where an SCP ignored a filter.
+///
+/// `query` and `returned` are whole values (several values joined with
+/// `\`); a returned value matches when any of its values does. `None`: this
+/// side cannot tell (a sequence, a range over numbers, a value that does not
+/// parse). PN is compared case-insensitively: whether an SCP does is its own
+/// choice, and flagging that would be noise.
+pub fn value_matches(vr: VR, query: &str, returned: &str) -> Option<bool> {
+    if vr == VR::SQ {
+        return None;
+    }
+    let q = query.trim_matches([' ', '\0']);
+    let returned = returned.trim_matches([' ', '\0']);
+    let values: Vec<&str> = returned
+        .split('\\')
+        .map(|v| v.trim_matches([' ', '\0']))
+        .collect();
+    let fold = |s: &str| {
+        if vr == VR::PN {
+            s.to_lowercase()
+        } else {
+            s.to_owned()
+        }
+    };
+    match match_kind(vr, q) {
+        MatchKind::Universal => Some(true),
+        MatchKind::EmptyValue => Some(returned.is_empty()),
+        MatchKind::Sequence => None,
+        MatchKind::Single => Some(values.iter().any(|v| fold(v) == fold(q))),
+        MatchKind::List => {
+            let wanted: Vec<String> = q.split('\\').map(|w| fold(w.trim())).collect();
+            Some(values.iter().any(|v| wanted.contains(&fold(v))))
+        }
+        MatchKind::Wildcard => Some(values.iter().any(|v| glob(&fold(q), &fold(v)))),
+        MatchKind::Range => {
+            let parse: fn(&str) -> Result<Instant, String> = match vr {
+                VR::DA => parse_da,
+                VR::TM => parse_tm,
+                VR::DT => parse_dt,
+                _ => return None,
+            };
+            let (from, to) = range_parts(vr, q)?;
+            let from = (!from.is_empty()).then(|| parse(&from)).transpose().ok()?;
+            let to = (!to.is_empty()).then(|| parse(&to)).transpose().ok()?;
+            let mut any = false;
+            for v in values.iter().filter(|v| !v.is_empty()) {
+                let at = parse(v).ok()?;
+                let inside = match (&from, &to) {
+                    // A TM range ending before it starts spans midnight.
+                    (Some(f), Some(t)) if vr == VR::TM && f > t => at >= *f || at <= *t,
+                    (f, t) => {
+                        f.as_ref().is_none_or(|f| at >= *f) && t.as_ref().is_none_or(|t| at <= *t)
+                    }
+                };
+                any |= inside;
+            }
+            Some(any)
+        }
+    }
+}
+
+/// `*` matches any run of characters, `?` exactly one.
+fn glob(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}
+
 /// Split a DT range at the `-` that leaves a valid date-time (or nothing) on
 /// both sides. A DT may itself contain a `-` (a negative UTC offset), so a
 /// value that parses whole as one date-time is not a range: `2024-0500` is

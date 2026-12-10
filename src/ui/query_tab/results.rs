@@ -1,0 +1,433 @@
+//! Raw results (plan-83 §5.1): one row per response with its status, one
+//! column per requested key, the full returned identifier of the selected
+//! row, and the keys whose returned value does not match what was asked.
+
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+use dicom_core::header::Header;
+use dicom_core::value::Value;
+use dicom_core::{Tag, VR};
+use dicom_object::InMemDicomObject;
+use egui::RichText;
+use egui_extras::{Column, TableBuilder};
+
+use super::{ERROR_COLOR, MUTED, WARNING_COLOR, element_text, status_text, tag_name};
+use crate::backend::FindEvent;
+use crate::dicomhelper::dicom_edit::dictionary_keyword;
+use crate::dicomhelper::dicom_file::{AttrNode, NodeValue, build_tree};
+use crate::dicomhelper::qr_keys::{is_control_key, value_matches};
+
+/// Rows kept for display; responses past it are still counted, so an
+/// accidental universal query does not exhaust memory.
+pub(super) const MAX_ROWS: usize = 5000;
+
+/// A key of the identifier as sent.
+struct Requested {
+    tag: Tag,
+    vr: VR,
+    /// The matching value; `None` for a sequence.
+    value: Option<String>,
+}
+
+struct Row {
+    status: u16,
+    identifier: Option<InMemDicomObject>,
+    decode_error: Option<String>,
+    elapsed: Duration,
+    /// Requested keys whose returned value does not match the query value,
+    /// with that value.
+    mismatches: Vec<(Tag, String)>,
+}
+
+#[derive(Default)]
+pub(super) struct Results {
+    requested: Vec<Requested>,
+    rows: Vec<Row>,
+    /// Pending responses received, kept or not.
+    pub(super) total: usize,
+    pub final_event: Option<FindEvent>,
+    pub error: Option<String>,
+    started: Option<Instant>,
+    selected: Option<usize>,
+    show_extra: bool,
+    /// Returned keys that were not requested, over all kept rows.
+    pub(super) extra: BTreeSet<Tag>,
+    pub(super) mismatched_rows: usize,
+}
+
+impl Results {
+    /// A new run of `sent`: forget the last one.
+    pub(super) fn start(&mut self, sent: &InMemDicomObject) {
+        *self = Results {
+            requested: sent
+                .iter()
+                .map(|e| Requested {
+                    tag: e.tag(),
+                    vr: e.vr(),
+                    value: element_text(e),
+                })
+                .collect(),
+            started: Some(Instant::now()),
+            show_extra: self.show_extra,
+            ..Results::default()
+        };
+    }
+
+    pub(super) fn push(&mut self, event: FindEvent) {
+        match event {
+            FindEvent::Response {
+                status,
+                identifier,
+                decode_error,
+                elapsed,
+            } => {
+                self.total += 1;
+                if self.rows.len() >= MAX_ROWS {
+                    return;
+                }
+                let mismatches = identifier
+                    .as_ref()
+                    .map(|id| self.mismatches(id))
+                    .unwrap_or_default();
+                if !mismatches.is_empty() {
+                    self.mismatched_rows += 1;
+                }
+                if let Some(id) = &identifier {
+                    for e in id.iter() {
+                        if !self.requested.iter().any(|r| r.tag == e.tag()) {
+                            self.extra.insert(e.tag());
+                        }
+                    }
+                }
+                self.rows.push(Row {
+                    status,
+                    identifier,
+                    decode_error,
+                    elapsed,
+                    mismatches,
+                });
+            }
+            terminal => self.final_event = Some(terminal),
+        }
+    }
+
+    /// The response diff: keys the SCP returned with a value the query
+    /// excludes — a filter it ignored (plan-68 D4).
+    fn mismatches(&self, id: &InMemDicomObject) -> Vec<(Tag, String)> {
+        self.requested
+            .iter()
+            .filter(|r| !is_control_key(r.tag))
+            .filter_map(|r| {
+                let query = r.value.as_deref()?;
+                let returned = id.get(r.tag).and_then(element_text)?;
+                (value_matches(r.vr, query, &returned) == Some(false))
+                    .then(|| (r.tag, query.trim().to_owned()))
+            })
+            .collect()
+    }
+
+    /// One line for the header: count, final status, time.
+    pub(super) fn summary(&self) -> Option<String> {
+        let started = self.started?;
+        let mut s = format!("{} response(s)", self.total);
+        if self.total > self.rows.len() {
+            s.push_str(&format!(" ({} shown)", self.rows.len()));
+        }
+        let elapsed = match &self.final_event {
+            Some(FindEvent::Done {
+                status, elapsed, ..
+            }) => {
+                s.push_str(&format!(" · final {}", status_text(*status)));
+                *elapsed
+            }
+            Some(FindEvent::Rejected { elapsed, .. }) => {
+                s.push_str(" · rejected");
+                *elapsed
+            }
+            Some(FindEvent::Aborted {
+                by_peer, elapsed, ..
+            }) => {
+                s.push_str(if *by_peer {
+                    " · aborted by the SCP"
+                } else {
+                    " · aborted"
+                });
+                *elapsed
+            }
+            _ => started.elapsed(),
+        };
+        s.push_str(&format!(" · {:.2} s", elapsed.as_secs_f64()));
+        if self.mismatched_rows > 0 {
+            s.push_str(&format!(
+                " · {} differ from the query",
+                self.mismatched_rows
+            ));
+        }
+        Some(s)
+    }
+}
+
+pub(super) fn show(ui: &mut egui::Ui, res: &mut Results, id: egui::Id) {
+    show_outcome(ui, res);
+    if res.rows.is_empty() {
+        if res.started.is_some() && res.final_event.is_some() {
+            ui.label(RichText::new("No pending responses: nothing matched.").color(MUTED));
+        } else if res.started.is_none() {
+            ui.label(RichText::new("Run the query to see the responses here.").color(MUTED));
+        }
+        return;
+    }
+    if !res.extra.is_empty() {
+        let label = format!(
+            "{} {} key(s) returned but not requested",
+            if res.show_extra { "Hide" } else { "Show" },
+            res.extra.len()
+        );
+        if ui.small_button(label).clicked() {
+            res.show_extra = !res.show_extra;
+        }
+    }
+    if let Some(sel) = res.selected.and_then(|i| res.rows.get(i)) {
+        let height = (ui.available_height() * 0.4).max(160.0);
+        egui::Panel::bottom(id.with("result_detail"))
+            .resizable(true)
+            .default_size(height)
+            .show(ui, |ui| show_detail(ui, sel, res.selected.unwrap_or(0), id));
+    }
+    show_table(ui, res);
+}
+
+fn show_outcome(ui: &mut egui::Ui, res: &Results) {
+    if let Some(e) = &res.error {
+        ui.label(RichText::new(format!("⚠ {e}")).color(ERROR_COLOR));
+    }
+    match &res.final_event {
+        Some(FindEvent::Done {
+            status,
+            error_comment,
+            offending,
+            after_cancel,
+            ..
+        }) => {
+            let failure = status & 0xF000 != 0 && *status != 0xFE00;
+            let mut text = format!("Final status {}", status_text(*status));
+            if *after_cancel {
+                text.push_str(" — the SCP honoured the C-CANCEL");
+            }
+            if !error_comment.is_empty() {
+                text.push_str(&format!(": {error_comment}"));
+            }
+            if !offending.is_empty() {
+                let list: Vec<String> = offending.iter().map(|t| tag_name(*t)).collect();
+                text.push_str(&format!(" [offending: {}]", list.join(", ")));
+            }
+            let color = if failure { ERROR_COLOR } else { MUTED };
+            ui.label(RichText::new(text).color(color));
+        }
+        Some(FindEvent::Rejected { reason, .. }) => {
+            ui.label(RichText::new(format!("Rejected: {reason}")).color(ERROR_COLOR));
+        }
+        Some(FindEvent::Aborted {
+            by_peer, reason, ..
+        }) => {
+            let who = if *by_peer {
+                "The SCP ended the association"
+            } else {
+                "Aborted after the stop"
+            };
+            ui.label(RichText::new(format!("{who}: {reason}")).color(WARNING_COLOR));
+        }
+        _ => {}
+    }
+}
+
+fn show_table(ui: &mut egui::Ui, res: &mut Results) {
+    let extra: Vec<Tag> = if res.show_extra {
+        res.extra.iter().copied().collect()
+    } else {
+        Vec::new()
+    };
+    let columns: Vec<Tag> = res
+        .requested
+        .iter()
+        .map(|r| r.tag)
+        .chain(extra.iter().copied())
+        .collect();
+    let n_requested = res.requested.len();
+    let mut clicked = None;
+    egui::ScrollArea::horizontal()
+        .id_salt("query_results_h")
+        .show(ui, |ui| {
+            TableBuilder::new(ui)
+                .striped(true)
+                .resizable(true)
+                .sense(egui::Sense::click())
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::exact(48.0))
+                .column(Column::initial(110.0).clip(true))
+                .columns(
+                    Column::initial(130.0).resizable(true).clip(true),
+                    columns.len(),
+                )
+                .min_scrolled_height(80.0)
+                .header(20.0, |mut header| {
+                    header.col(|ui| {
+                        ui.strong("#");
+                    });
+                    header.col(|ui| {
+                        ui.strong("Status");
+                    });
+                    for (i, &t) in columns.iter().enumerate() {
+                        header.col(|ui| {
+                            let kw = dictionary_keyword(t).unwrap_or("(private)");
+                            let mut text = RichText::new(kw).strong();
+                            if i >= n_requested {
+                                text = text.italics().color(MUTED);
+                            }
+                            ui.label(text).on_hover_text(if i >= n_requested {
+                                format!("{}\nReturned but not requested", tag_name(t))
+                            } else {
+                                tag_name(t)
+                            });
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(18.0, res.rows.len(), |mut row| {
+                        let i = row.index();
+                        let r = &res.rows[i];
+                        row.set_selected(res.selected == Some(i));
+                        row.col(|ui| {
+                            ui.label(format!("{}", i + 1));
+                        });
+                        row.col(|ui| {
+                            let mut text = RichText::new(status_text(r.status)).monospace();
+                            if r.decode_error.is_some() {
+                                text = text.color(ERROR_COLOR);
+                            }
+                            ui.label(text);
+                        });
+                        for &t in &columns {
+                            row.col(|ui| cell(ui, r, t));
+                        }
+                        if row.response().clicked() {
+                            clicked = Some(i);
+                        }
+                    });
+                });
+        });
+    if let Some(i) = clicked {
+        res.selected = (res.selected != Some(i)).then_some(i);
+    }
+}
+
+fn cell(ui: &mut egui::Ui, row: &Row, tag: Tag) {
+    let Some(id) = &row.identifier else {
+        ui.label(RichText::new("—").color(MUTED));
+        return;
+    };
+    let Some(elem) = id.get(tag) else {
+        ui.label(RichText::new("∅").color(MUTED))
+            .on_hover_text("Requested, but not in the response");
+        return;
+    };
+    let text = match elem.value() {
+        Value::Sequence(seq) => format!("[{} item(s)]", seq.items().len()),
+        _ => element_text(elem).unwrap_or_default().trim().to_owned(),
+    };
+    match row.mismatches.iter().find(|(t, _)| *t == tag) {
+        Some((_, query)) => {
+            ui.label(RichText::new(&text).color(WARNING_COLOR))
+                .on_hover_text(format!("Does not match the query value `{query}`"));
+        }
+        None if text.is_empty() => {
+            ui.label(RichText::new("(empty)").color(MUTED));
+        }
+        None => {
+            ui.label(text);
+        }
+    }
+}
+
+fn show_detail(ui: &mut egui::Ui, row: &Row, index: usize, id: egui::Id) {
+    ui.horizontal(|ui| {
+        ui.strong(format!("Response {}", index + 1));
+        ui.label(
+            RichText::new(format!(
+                "{} · {:.3} s",
+                status_text(row.status),
+                row.elapsed.as_secs_f64()
+            ))
+            .color(MUTED),
+        );
+    });
+    if let Some(e) = &row.decode_error {
+        ui.label(RichText::new(format!("Identifier did not decode: {e}")).color(ERROR_COLOR));
+    }
+    for (tag, query) in &row.mismatches {
+        ui.label(
+            RichText::new(format!(
+                "⚠ {} does not match the query value `{query}`: the SCP ignored that filter, \
+                 or matches differently",
+                tag_name(*tag)
+            ))
+            .color(WARNING_COLOR),
+        );
+    }
+    let Some(identifier) = &row.identifier else {
+        ui.label(RichText::new("No identifier in this response.").color(MUTED));
+        return;
+    };
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .id_salt(id.with(("detail", index)))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for node in build_tree(identifier) {
+                show_node(ui, &node);
+            }
+        });
+}
+
+fn show_node(ui: &mut egui::Ui, node: &AttrNode) {
+    let head = format!("{} {}", node.tag, node.keyword);
+    match &node.value {
+        NodeValue::Primitive { vr, display, .. } => {
+            ui.horizontal(|ui| {
+                ui.monospace(head);
+                ui.label(RichText::new(vr).color(MUTED));
+                ui.add(egui::Label::new(display.as_str()).selectable(true).wrap());
+            });
+        }
+        NodeValue::Sequence { display, .. } => {
+            egui::CollapsingHeader::new(format!("{head}  {display}"))
+                .id_salt(&node.path)
+                .default_open(true)
+                .show(ui, |ui| {
+                    for c in &node.children {
+                        show_node(ui, c);
+                    }
+                });
+        }
+        NodeValue::SequenceItem { index } => {
+            egui::CollapsingHeader::new(format!("Item {}", index + 1))
+                .id_salt(&node.path)
+                .default_open(true)
+                .show(ui, |ui| {
+                    for c in &node.children {
+                        show_node(ui, c);
+                    }
+                });
+        }
+        NodeValue::Other { vr } => {
+            ui.horizontal(|ui| {
+                ui.monospace(head);
+                ui.label(RichText::new(format!("{vr} (binary)")).color(MUTED));
+            });
+        }
+        NodeValue::Embedded { value, .. } => {
+            ui.label(format!("{} {value}", node.keyword));
+        }
+    }
+}

@@ -32,6 +32,7 @@ mod pdf_external;
 mod pdf_open;
 mod phantom_export;
 mod phantom_worker;
+mod query_worker;
 mod recent_dialog;
 mod recent_items;
 mod reference_selection_worker;

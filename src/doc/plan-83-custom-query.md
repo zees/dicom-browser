@@ -1,6 +1,6 @@
 # Plan 83 — Custom query editor
 
-Status: **phases 1–2 implemented**; phase 3 next.
+Status: **phases 1–3 implemented**; phase 4 (DICOMweb) next.
 
 ### Implementation notes (phases 1–2)
 
@@ -23,8 +23,36 @@ Status: **phases 1–2 implemented**; phase 3 next.
   queries) / `OnCancel::CCancel { grace }` (raw queries, 5 s) decide what a stop does.
   Behaviour change in the app's own queries: a non-pending *warning* status now ends
   the query, as the standard says. Before, the receive loop kept waiting after one.
-- **Remove in phase 3**: the `allow(dead_code)` on `DicomBackend::raw_find` and at the
-  top of `backend/raw_find.rs`. The query tab is their first non-test caller.
+
+### Implementation notes (phase 3)
+
+- View: `ui/query_tab/` (`mod.rs` holds the state, header and run intake; `editor.rs`
+  the key rows, *Add key* and the range window; `results.rs` the table, detail pane and
+  response diff). App: `app/query_worker.rs` (open, connection list, run).
+  `TabContent::Query`, `TabAction::Query`. Entry points: *Tools → New Query…*, a
+  browser tab's context menu *New query…*, and the address bar's ⋯ button.
+- Where the code differs from §5.2: there is no `TaskResult::QueryEvent` and no run
+  generation. The tab owns the receiver and the `QueryCancel`, as the extract tab
+  does. When the tab closes, or a new run replaces the old one, the receiver is
+  dropped. The worker's next send then fails and it cancels the query, so the TabId
+  invariant holds without a round trip. Events go one per message: the tab drains
+  everything that has arrived each frame, and batching in the worker would only delay
+  a slow trickle.
+- Key editing reuses `dicom_edit` (`apply`/`EditOp`, `parse_value`, `charset_error`),
+  the layer under the plan-55 viewer, not the viewer itself: that is tied to a file,
+  save, review and conflicts. A value that cannot be encoded is shown in red and is not
+  applied (D3's only hard error). *Add key* ranks the level's keys first, then control
+  keys, then other levels, then the dictionary (`global_lookup`). A typed tag gets any
+  VR.
+- The result detail renders `dicom_file::build_tree`, the attribute viewer's own rows.
+  The response diff is `qr_keys::value_matches`. Rows are capped at `MAX_ROWS` (5000,
+  a constant, not yet a setting), and responses past that are still counted.
+- Ranges: `qr_keys::DatePreset` is resolved only in what is sent. Phase 5 stores the
+  preset. The date-time pair is one control that spells out the independent matching
+  (combined matching waits for phase 7).
+- From phase 7: the Priority picker. The backend already sent the priority.
+- Filesystem and DICOMweb connections answer "raw queries are not supported" until
+  phases 8 and 4.
 
 Today the only way to query an archive is the address-bar search: its text becomes
 `*text*` in Patient Name (`app/navigation.rs::query_tab_from_backend`), sent in a fixed

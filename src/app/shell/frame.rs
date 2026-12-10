@@ -145,6 +145,14 @@ impl DicomBrowserApp {
                             self.attribute_lookup_dialog.open();
                             ui.close();
                         }
+                        if ui
+                            .button("New Query...")
+                            .on_hover_text("Build a C-FIND by hand and see every response raw")
+                            .clicked()
+                        {
+                            self.open_query_tab(None);
+                            ui.close();
+                        }
                         ui.menu_button("Phantom Definition", |ui| {
                             if ui.button("Generate Phantom...").clicked() {
                                 self.open_phantom_tab();
@@ -225,6 +233,9 @@ impl DicomBrowserApp {
                         ui.add_space(4.0);
                         if self.address_bar.show(ui, &mut self.send_destinations) {
                             self.connect_to_address();
+                        }
+                        if std::mem::take(&mut self.address_bar.query_requested) {
+                            self.open_query_tab(None);
                         }
                         if self.address_bar.settings_changed {
                             self.persist_address_history();

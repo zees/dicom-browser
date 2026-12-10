@@ -673,13 +673,6 @@ pub trait DicomBackend: Send + Sync {
     ///
     /// A backend that wraps another must delegate this: the default would
     /// quietly turn the feature off behind the wrapper.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "plan-83 phase 3: the query tab calls it; remove then"
-        )
-    )]
     fn raw_find(
         &self,
         _req: &RawFindRequest,

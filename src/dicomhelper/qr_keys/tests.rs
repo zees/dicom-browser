@@ -556,3 +556,50 @@ fn temporal_validation() {
         assert!(validate_temporal(vr, v).is_err(), "{vr} `{v}` accepted");
     }
 }
+
+// ── Local matching (the response diff) ──
+
+#[test]
+fn value_matches_follows_the_matching_rules() {
+    let cases: &[(VR, &str, &str, Option<bool>)] = &[
+        (VR::PN, "", "anything", Some(true)),
+        (VR::LO, "\"\"", "", Some(true)),
+        (VR::LO, "\"\"", "x", Some(false)),
+        (VR::CS, "CT", "CT", Some(true)),
+        (VR::CS, "CT", "MR", Some(false)),
+        (VR::CS, "CT", "MR\\CT", Some(true)),
+        (VR::PN, "doe^john", "DOE^JOHN", Some(true)),
+        (VR::PN, "Doe*", "Doe^John", Some(true)),
+        (VR::PN, "D?e*", "Dxe^J", Some(true)),
+        (VR::PN, "Doe*", "Smith", Some(false)),
+        (VR::UI, "1.2\\1.3", "1.3", Some(true)),
+        (VR::UI, "1.2\\1.3", "1.4", Some(false)),
+        (VR::DA, "20240101-20240131", "20240115", Some(true)),
+        (VR::DA, "20240101-20240131", "20240201", Some(false)),
+        (VR::DA, "20240101-", "20991231", Some(true)),
+        (VR::DA, "-20240101", "20240102", Some(false)),
+        (VR::TM, "2200-0200", "2330", Some(true)),
+        (VR::TM, "2200-0200", "1200", Some(false)),
+        (VR::DA, "20240101-20240131", "garbage", None),
+        (VR::IS, "1-5", "3", None),
+        (VR::SQ, "", "", None),
+    ];
+    for &(vr, q, r, expected) in cases {
+        assert_eq!(value_matches(vr, q, r), expected, "{vr} `{q}` vs `{r}`");
+    }
+}
+
+#[test]
+fn range_parts_split_where_the_matcher_does() {
+    assert_eq!(
+        range_parts(VR::DA, "20240101-"),
+        Some(("20240101".to_owned(), String::new()))
+    );
+    assert_eq!(range_parts(VR::DA, "20240101"), None);
+    assert_eq!(range_parts(VR::DA, "1-2-3"), None);
+    assert_eq!(
+        range_parts(VR::DT, "2024-2025"),
+        Some(("2024".to_owned(), "2025".to_owned()))
+    );
+    assert_eq!(range_parts(VR::LO, "a-b"), None);
+}

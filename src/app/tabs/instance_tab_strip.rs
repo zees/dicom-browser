@@ -40,6 +40,11 @@ pub(in crate::app) enum TabAction {
         tab_idx: usize,
         request: ExtractionRequest,
     },
+    /// A query tab asks for a run (plan-83).
+    Query {
+        tab_idx: usize,
+        request: crate::ui::query_tab::QueryTabRequest,
+    },
     /// Render a phantom into a new MPR tab (plan-58 §6.2).
     PhantomPreview(Box<crate::model::phantom::PhantomRecipe>),
     /// Render a phantom and export it as DICOM (plan-58 §7).
@@ -766,6 +771,7 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         TabContent::CreateZip { .. } => false,
         TabContent::Selection { .. } => false,
         TabContent::Phantom { .. } => false,
+        TabContent::Query { viewer } => viewer.busy(),
         TabContent::Trace { viewer, .. } => viewer.busy(),
         TabContent::MetaImageList { viewer } => viewer.busy(),
         TabContent::Anonymize { .. } => false,
@@ -825,6 +831,7 @@ fn tab_hover_base(tab: &ViewerTab) -> String {
         TabContent::CreateZip { viewer } => viewer.context_label.clone(),
         TabContent::Selection { viewer, .. } => viewer.context_label.clone(),
         TabContent::Phantom { viewer } => viewer.context_label(),
+        TabContent::Query { viewer } => viewer.title(),
         TabContent::Trace { viewer, .. } => viewer.title(),
         TabContent::MetaImageList { viewer } => viewer.context_label(),
         TabContent::Anonymize { viewer, .. } => viewer.context_label.clone(),

@@ -1008,6 +1008,11 @@ pub(super) enum TabContent {
         /// came from, whichever browser tab is active by then.
         backend: std::sync::Arc<dyn crate::backend::DicomBackend>,
     },
+    /// The query editor (plan-83): a C-FIND built and run by hand. It names
+    /// its connection by browser-tab id and resolves it on every run (D2).
+    Query {
+        viewer: Box<crate::ui::query_tab::QueryTab>,
+    },
     /// *Tools → Generate Phantom…*: the synthetic-phantom form (plan-58).
     Phantom {
         viewer: Box<crate::ui::phantom_tab::PhantomTab>,
