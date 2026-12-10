@@ -1,4 +1,4 @@
-//! *Help → Check for updates…*: asks the project's Forgejo server for its
+//! *Help → Check for updates…*: asks the project's GitHub repository for its
 //! latest release and compares the tag with this build's version.
 //!
 //! Only ever started by the user; nothing is checked automatically. The request
@@ -14,13 +14,11 @@ use serde::Deserialize;
 use super::spawn::spawn_task;
 use super::types::TaskResult;
 
-/// Forgejo's "latest release" endpoint: excludes drafts and pre-releases.
-const LATEST_RELEASE_URL: &str =
-    "https://git.christofschadt.de/api/v1/repos/IHE-RO-Tooling/dicom-browser/releases/latest";
+/// GitHub's "latest release" endpoint: excludes drafts and pre-releases.
+const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/zees/dicom-browser/releases/latest";
 
 /// The project's release list, offered when the check fails.
-pub(super) const RELEASES_PAGE_URL: &str =
-    "https://git.christofschadt.de/IHE-RO-Tooling/dicom-browser/releases";
+pub(super) const RELEASES_PAGE_URL: &str = "https://github.com/zees/dicom-browser/releases";
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -131,6 +129,7 @@ fn fetch_latest() -> Result<UpdateCheckOutcome, String> {
         .map_err(|e| format!("HTTP client: {e}"))?;
     let release: Release = client
         .get(LATEST_RELEASE_URL)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .send()
         .and_then(|r| r.error_for_status())
         .map_err(|e| format!("Request failed: {e}"))?

@@ -6,7 +6,7 @@ build = "build.rs"
 publish = false
 description = "A browser/editor for DICOM messages and files."
 license = "AGPL"
-repository = "https://git.christofschadt.de/IHE-RO-Tooling/dicom-browser/"
+repository = "https://github.com/zees/dicom-browser"
 
 [workspace]
 members = [".", "crates/phantom", "crates/dicom-trace"]

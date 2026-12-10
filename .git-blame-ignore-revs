@@ -1,7 +1,7 @@
 # Commits to skip in `git blame` (bulk reformats, no logic changes).
 # Enable locally once with:
 #   git config blame.ignoreRevsFile .git-blame-ignore-revs
-# Forgejo's web blame reads this file automatically.
+# GitHub's web blame reads this file automatically.
 
 # style: apply rustfmt across the codebase (no logic changes)
 6ba226652f931ca7e98dc74007d37fd0b9eb0214

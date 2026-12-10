@@ -8,6 +8,7 @@ name: check
 on:
   push:
     paths-ignore:
+      - '.github/workflows/**'
       - 'doc/**'
       - 'README.md'
       - '.gitignore'
@@ -19,7 +20,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A PR that only touches meta files still has to report the required check,
+  # so the PR trigger has no paths-ignore: this job decides instead, and the
+  # check job below is skipped (which counts as passing) when no code changed.
+  # Pushes are filtered by paths-ignore above, so this only runs for PRs; the
+  # check runs unless the filter positively found no code (fail-safe).
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          predicate-quantifier: every
+          filters: |
+            code:
+              - '**'
+              - '!.github/workflows/**'
+              - '!doc/**'
+              - '!README.md'
+              - '!.gitignore'
+              - '!LICENSE'
+
   clippy-and-test:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
