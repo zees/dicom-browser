@@ -220,6 +220,15 @@ pub(super) enum TaskResult {
         /// matches the filter. `Err` is not: it removes nothing.
         result: Result<Vec<Patient>, BackendError>,
     },
+    /// The study a query tab asked to reveal, looked up because the tree
+    /// did not hold it (plan-83 phase 6). Dropped when the tree was replaced
+    /// meanwhile (`query_gen`).
+    QueryStudyFetched {
+        browser_id: u64,
+        query_gen: u64,
+        result: Result<Vec<Patient>, String>,
+        target: PendingNavigation,
+    },
     /// Initial patient/study list loaded from the backend.
     PatientsLoaded {
         browser_id: u64,

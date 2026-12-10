@@ -16,7 +16,8 @@ use super::{ERROR_COLOR, MUTED, WARNING_COLOR, element_text, status_text, tag_na
 use crate::backend::{FindEvent, http_status_text};
 use crate::dicomhelper::dicom_edit::dictionary_keyword;
 use crate::dicomhelper::dicom_file::{AttrNode, NodeValue, build_tree};
-use crate::dicomhelper::qr_keys::{is_control_key, value_matches};
+use crate::dicomhelper::qr_keys::{QrLevel, is_control_key, value_matches};
+use dicom_dictionary_std::tags;
 
 /// Rows kept for display; responses past it are still counted, so an
 /// accidental universal query does not exhaust memory.
@@ -58,6 +59,28 @@ pub(super) struct Results {
     web: bool,
     /// The identifier is what was sent, so answers are compared with it.
     compare: bool,
+    /// The browser tab the run went to: results go back to it, whatever the
+    /// tab's connection picker says now.
+    pub(super) browser_id: Option<u64>,
+    /// The level the run asked at, when known.
+    pub(super) level: Option<QrLevel>,
+}
+
+/// What the user asked the results to do in the browser (plan-83 phase 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResultAction {
+    /// STUDY rows into the browser tab's tree: replacing it, or added to it.
+    LoadStudies { replace: bool },
+    /// Select row `i`'s node in the tree, loading what leads to it.
+    Reveal(usize),
+}
+
+/// The tree node a row names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RevealTarget {
+    pub study_uid: String,
+    pub series_uid: Option<String>,
+    pub sop_uid: Option<String>,
 }
 
 impl Results {
@@ -184,6 +207,38 @@ impl Results {
         Some(s)
     }
 
+    /// Where the run went and at what level.
+    pub(super) fn set_origin(&mut self, browser_id: Option<u64>, level: Option<QrLevel>) {
+        self.browser_id = browser_id;
+        self.level = level;
+    }
+
+    /// The study, series and instance row `i` names. The study comes from
+    /// the row, or from the query when it asked for one study (a SERIES or
+    /// IMAGE query need not return its parent key). Series and instance only
+    /// at their levels, when the level is known.
+    pub(super) fn reveal_target(&self, i: usize) -> Option<RevealTarget> {
+        let id = self.rows.get(i)?.identifier.as_ref()?;
+        let single = |v: &str| {
+            let v = v.trim_matches(['\0', ' ']);
+            (!v.is_empty() && !v.contains(['\\', '*', '?'])).then(|| v.to_owned())
+        };
+        let uid = |tag| id.get(tag).and_then(element_text).and_then(|v| single(&v));
+        let study_uid = uid(tags::STUDY_INSTANCE_UID).or_else(|| {
+            self.requested
+                .iter()
+                .find(|r| r.tag == tags::STUDY_INSTANCE_UID)
+                .and_then(|r| r.value.as_deref())
+                .and_then(single)
+        })?;
+        let at_least = |l: QrLevel| self.level.is_none_or(|lv| lv >= l);
+        Some(RevealTarget {
+            study_uid,
+            series_uid: uid(tags::SERIES_INSTANCE_UID).filter(|_| at_least(QrLevel::Series)),
+            sop_uid: uid(tags::SOP_INSTANCE_UID).filter(|_| at_least(QrLevel::Image)),
+        })
+    }
+
     pub(super) fn has_rows(&self) -> bool {
         !self.rows.is_empty()
     }
@@ -242,7 +297,8 @@ impl Results {
     }
 }
 
-pub(super) fn show(ui: &mut egui::Ui, res: &mut Results, id: egui::Id) {
+pub(super) fn show(ui: &mut egui::Ui, res: &mut Results, id: egui::Id) -> Option<ResultAction> {
+    let mut action = None;
     show_outcome(ui, res);
     if res.rows.is_empty() {
         if res.started.is_some() && res.final_event.is_some() {
@@ -255,7 +311,28 @@ pub(super) fn show(ui: &mut egui::Ui, res: &mut Results, id: egui::Id) {
         } else if res.started.is_none() {
             ui.label(RichText::new("Run the query to see the responses here.").color(MUTED));
         }
-        return;
+        return None;
+    }
+    if res.level == Some(QrLevel::Study) {
+        ui.horizontal(|ui| {
+            ui.label("Studies into the browser tab:");
+            if ui
+                .button("Replace its tree")
+                .on_hover_text(
+                    "Show exactly these studies, as a search does; ⟳ brings the whole archive back",
+                )
+                .clicked()
+            {
+                action = Some(ResultAction::LoadStudies { replace: true });
+            }
+            if ui
+                .button("Add to its tree")
+                .on_hover_text("Merge these studies into the tree it shows")
+                .clicked()
+            {
+                action = Some(ResultAction::LoadStudies { replace: false });
+            }
+        });
     }
     if !res.extra.is_empty() {
         let label = format!(
@@ -273,16 +350,17 @@ pub(super) fn show(ui: &mut egui::Ui, res: &mut Results, id: egui::Id) {
             .resizable(true)
             .default_size(height)
             .show(ui, |ui| {
-                show_detail(
-                    ui,
-                    sel,
-                    &res.row_status(sel.status),
-                    res.selected.unwrap_or(0),
-                    id,
-                )
+                let index = res.selected.unwrap_or(0);
+                let revealable = res.reveal_target(index).is_some();
+                if show_detail(ui, sel, &res.row_status(sel.status), index, revealable, id) {
+                    action = Some(ResultAction::Reveal(index));
+                }
             });
     }
-    show_table(ui, res);
+    if let Some(i) = show_table(ui, res) {
+        action = Some(ResultAction::Reveal(i));
+    }
+    action
 }
 
 fn show_outcome(ui: &mut egui::Ui, res: &Results) {
@@ -351,7 +429,8 @@ fn show_outcome(ui: &mut egui::Ui, res: &Results) {
     }
 }
 
-fn show_table(ui: &mut egui::Ui, res: &mut Results) {
+/// Returns a row the user double-clicked to reveal.
+fn show_table(ui: &mut egui::Ui, res: &mut Results) -> Option<usize> {
     let extra: Vec<Tag> = if res.show_extra {
         res.extra.iter().copied().collect()
     } else {
@@ -365,6 +444,7 @@ fn show_table(ui: &mut egui::Ui, res: &mut Results) {
         .collect();
     let n_requested = res.requested.len();
     let mut clicked = None;
+    let mut reveal = None;
     egui::ScrollArea::horizontal()
         .id_salt("query_results_h")
         .show(ui, |ui| {
@@ -420,7 +500,10 @@ fn show_table(ui: &mut egui::Ui, res: &mut Results) {
                         for &t in &columns {
                             row.col(|ui| cell(ui, r, t));
                         }
-                        if row.response().clicked() {
+                        let response = row.response();
+                        if response.double_clicked() {
+                            reveal = Some(i);
+                        } else if response.clicked() {
                             clicked = Some(i);
                         }
                     });
@@ -429,6 +512,10 @@ fn show_table(ui: &mut egui::Ui, res: &mut Results) {
     if let Some(i) = clicked {
         res.selected = (res.selected != Some(i)).then_some(i);
     }
+    if let Some(i) = reveal {
+        res.selected = Some(i);
+    }
+    reveal
 }
 
 fn cell(ui: &mut egui::Ui, row: &Row, tag: Tag) {
@@ -459,12 +546,26 @@ fn cell(ui: &mut egui::Ui, row: &Row, tag: Tag) {
     }
 }
 
-fn show_detail(ui: &mut egui::Ui, row: &Row, status: &str, index: usize, id: egui::Id) {
+/// Returns whether the user asked to reveal the row in the tree.
+fn show_detail(
+    ui: &mut egui::Ui,
+    row: &Row,
+    status: &str,
+    index: usize,
+    revealable: bool,
+    id: egui::Id,
+) -> bool {
+    let mut reveal = false;
     ui.horizontal(|ui| {
         ui.strong(format!("Response {}", index + 1));
         ui.label(
             RichText::new(format!("{status} · {:.3} s", row.elapsed.as_secs_f64())).color(MUTED),
         );
+        reveal = ui
+            .add_enabled(revealable, egui::Button::new("🔎 Reveal in tree"))
+            .on_hover_text("Select this row's node in the browser tab, loading its study if needed")
+            .on_disabled_hover_text("The row names no single Study Instance UID")
+            .clicked();
     });
     if let Some(e) = &row.decode_error {
         ui.label(RichText::new(format!("Identifier did not decode: {e}")).color(ERROR_COLOR));
@@ -481,7 +582,7 @@ fn show_detail(ui: &mut egui::Ui, row: &Row, status: &str, index: usize, id: egu
     }
     let Some(identifier) = &row.identifier else {
         ui.label(RichText::new("No identifier in this response.").color(MUTED));
-        return;
+        return reveal;
     };
     ui.separator();
     egui::ScrollArea::vertical()
@@ -492,6 +593,7 @@ fn show_detail(ui: &mut egui::Ui, row: &Row, status: &str, index: usize, id: egu
                 show_node(ui, &node);
             }
         });
+    reveal
 }
 
 fn show_node(ui: &mut egui::Ui, node: &AttrNode) {

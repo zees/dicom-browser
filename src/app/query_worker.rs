@@ -201,6 +201,27 @@ impl DicomBrowserApp {
                     tab.notice(notice);
                 }
             }
+            QueryTabRequest::LoadIntoBrowser {
+                browser_id,
+                rows,
+                replace,
+            } => {
+                let notice = self.load_query_results_into_browser(browser_id, &rows, replace);
+                if let Some(tab) = self.query_tab(tab_idx) {
+                    tab.notice(notice);
+                }
+            }
+            QueryTabRequest::Reveal {
+                browser_id,
+                study_uid,
+                series_uid,
+                sop_uid,
+            } => {
+                let notice = self.reveal_query_row(browser_id, study_uid, series_uid, sop_uid);
+                if let Some(tab) = self.query_tab(tab_idx) {
+                    tab.notice(notice);
+                }
+            }
             QueryTabRequest::CloseTab => {
                 self.remove_tab(tab_idx);
                 if self.active_tab > tab_idx {

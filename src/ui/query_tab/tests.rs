@@ -337,3 +337,81 @@ fn results_export_as_csv() {
     );
     assert_eq!(res.identifiers().len(), 1);
 }
+
+fn series_row(study: Option<&str>, series: &str) -> InMemDicomObject {
+    let mut obj = InMemDicomObject::new_empty();
+    if let Some(s) = study {
+        obj.put(DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, s));
+    }
+    obj.put(DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, series));
+    obj.put(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, "9.9"));
+    obj
+}
+
+#[test]
+fn a_row_names_its_node_down_to_the_level_asked() {
+    let mut res = results::Results::default();
+    let mut asked = InMemDicomObject::new_empty();
+    asked.put(DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, "1.2"));
+    res.start(&asked, false, true);
+    res.set_origin(Some(7), Some(QrLevel::Series));
+    // The study from the row, or from the query's single study UID.
+    res.push(response(series_row(Some("1.3"), "1.3.1")));
+    res.push(response(series_row(None, "1.2.1")));
+    let t = res.reveal_target(0).unwrap();
+    assert_eq!(t.study_uid, "1.3");
+    assert_eq!(t.series_uid.as_deref(), Some("1.3.1"));
+    assert_eq!(t.sop_uid, None, "SERIES level stops at the series");
+    assert_eq!(res.reveal_target(1).unwrap().study_uid, "1.2");
+
+    // A wildcard or list names no single study.
+    let mut asked = InMemDicomObject::new_empty();
+    asked.put(DataElement::new(
+        tags::STUDY_INSTANCE_UID,
+        VR::UI,
+        "1.2\\1.3",
+    ));
+    res.start(&asked, false, true);
+    res.push(response(series_row(None, "1.2.1")));
+    assert!(res.reveal_target(0).is_none());
+}
+
+#[test]
+fn result_actions_go_to_the_browser_tab_the_run_went_to() {
+    let mut tab = QueryTab::new(Some(1), None, None, 0);
+    tab.results.start(&tab.identifier.clone(), false, true);
+    tab.results
+        .push(response(study("1.1", "Doe^J", "20240101")));
+    assert!(
+        tab.result_request(results::ResultAction::LoadStudies { replace: true })
+            .is_none(),
+        "no origin: nothing to send to"
+    );
+    tab.results.set_origin(Some(3), Some(QrLevel::Study));
+    // Retargeting the picker afterwards does not move the results.
+    tab.browser_id = Some(5);
+    match tab.result_request(results::ResultAction::LoadStudies { replace: false }) {
+        Some(QueryTabRequest::LoadIntoBrowser {
+            browser_id,
+            rows,
+            replace,
+        }) => {
+            assert_eq!(browser_id, 3);
+            assert_eq!(rows.len(), 1);
+            assert!(!replace);
+        }
+        _ => panic!("expected a load"),
+    }
+    match tab.result_request(results::ResultAction::Reveal(0)) {
+        Some(QueryTabRequest::Reveal {
+            browser_id,
+            study_uid,
+            series_uid,
+            ..
+        }) => {
+            assert_eq!((browser_id, study_uid.as_str()), (3, "1.1"));
+            assert_eq!(series_uid, None);
+        }
+        _ => panic!("expected a reveal"),
+    }
+}

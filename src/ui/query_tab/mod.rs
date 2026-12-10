@@ -100,6 +100,22 @@ pub enum QueryTabRequest {
     },
     /// The user confirmed closing the tab over unsaved edits.
     CloseTab,
+    /// STUDY-level rows into browser tab `browser_id`'s tree: replacing it
+    /// (a filtered load, as a search is) or merged into it (plan-83 §8).
+    LoadIntoBrowser {
+        browser_id: u64,
+        rows: Vec<InMemDicomObject>,
+        replace: bool,
+    },
+    /// Select a row's node in browser tab `browser_id`'s tree, loading its
+    /// study, series and instances as needed; a study the tree does not hold
+    /// is queried and added first.
+    Reveal {
+        browser_id: u64,
+        study_uid: String,
+        series_uid: Option<String>,
+        sop_uid: Option<String>,
+    },
 }
 
 struct Running {
@@ -439,11 +455,44 @@ impl QueryTab {
                     self.lints_stale = true;
                 }
             });
-        results::show(ui, &mut self.results, self.id);
+        if let Some(action) = results::show(ui, &mut self.results, self.id)
+            && let Some(r) = self.result_request(action)
+        {
+            request = Some(r);
+        }
         request
     }
 
     /// `translated`: the QIDO-RS request on a DICOMweb connection.
+    /// A results action as a request for the app, to the browser tab the
+    /// run went to.
+    fn result_request(&mut self, action: results::ResultAction) -> Option<QueryTabRequest> {
+        let Some(browser_id) = self.results.browser_id else {
+            self.notice(Err(
+                "The run has no browser tab to show its results in".to_owned()
+            ));
+            return None;
+        };
+        match action {
+            results::ResultAction::LoadStudies { replace } => {
+                Some(QueryTabRequest::LoadIntoBrowser {
+                    browser_id,
+                    rows: self.results.identifiers(),
+                    replace,
+                })
+            }
+            results::ResultAction::Reveal(i) => {
+                let target = self.results.reveal_target(i)?;
+                Some(QueryTabRequest::Reveal {
+                    browser_id,
+                    study_uid: target.study_uid,
+                    series_uid: target.series_uid,
+                    sop_uid: target.sop_uid,
+                })
+            }
+        }
+    }
+
     fn show_header(
         &mut self,
         ui: &mut egui::Ui,
@@ -600,6 +649,19 @@ impl QueryTab {
                     // Hand-typed QIDO-RS: the identifier is not what was sent.
                     let compare = !(web && self.qido.detached());
                     self.results.start(&identifier, web, compare);
+                    // The level the archive was asked at: the identifier's,
+                    // which QIDO-RS falls back from to the tab's. A hand-typed
+                    // QIDO-RS request says it in its path, not known here.
+                    let sent_level = identifier
+                        .get(tags::QUERY_RETRIEVE_LEVEL)
+                        .and_then(element_text)
+                        .and_then(|v| QrLevel::from_code(&v));
+                    let level = match (web, compare) {
+                        (true, false) => None,
+                        (true, true) => sent_level.or(Some(self.level)),
+                        _ => sent_level,
+                    };
+                    self.results.set_origin(Some(browser_id), level);
                     *request = Some(QueryTabRequest::Run {
                         browser_id,
                         request: Box::new(RawFindRequest {

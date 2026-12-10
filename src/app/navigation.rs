@@ -1128,6 +1128,7 @@ impl DicomBrowserApp {
 
         let Some(target_series_uid) = series_uid else {
             self.browser_tabs[tab_idx].pending_navigation = None;
+            self.browser_tabs[tab_idx].tree_state.scroll_to_selection = PendingScroll::Center;
             self.status = format!("Loaded study: {target_study_uid}");
             return;
         };
@@ -1186,6 +1187,7 @@ impl DicomBrowserApp {
 
         let Some(target_sop_uid) = sop_uid else {
             self.browser_tabs[tab_idx].pending_navigation = None;
+            self.browser_tabs[tab_idx].tree_state.scroll_to_selection = PendingScroll::Center;
             self.status = format!("Loaded series: {target_series_uid}");
             return;
         };

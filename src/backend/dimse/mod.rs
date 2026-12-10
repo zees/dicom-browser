@@ -64,6 +64,36 @@ fn app_identifier(level: QrLevel, values: &[(Tag, &str)]) -> InMemDicomObject {
     obj
 }
 
+/// STUDY-level identifiers (raw query results, plan-83 phase 6) as the
+/// patients and studies a browser tab shows, mapped as the browser's own
+/// query maps them. A row without a Study Instance UID cannot be a tree node:
+/// it is skipped and counted. A study answered twice is kept once.
+pub fn patients_from_study_rows(rows: &[InMemDicomObject]) -> (Vec<Patient>, usize) {
+    let mut patients: Vec<Patient> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut skipped = 0;
+    for ds in rows {
+        let patient = patient_with_study(ds);
+        let uid = &patient.studies[0].study_instance_uid;
+        if uid.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        if !seen.insert(uid.clone()) {
+            continue;
+        }
+        match by_id.get(&patient.patient_id) {
+            Some(&i) => patients[i].studies.extend(patient.studies),
+            None => {
+                by_id.insert(patient.patient_id.clone(), patients.len());
+                patients.push(patient);
+            }
+        }
+    }
+    (patients, skipped)
+}
+
 /// One STUDY-level C-FIND response as a patient holding that one study.
 fn patient_with_study(ds: &InMemDicomObject) -> Patient {
     let patient_name = get_str(ds, tags::PATIENT_NAME);
@@ -891,6 +921,31 @@ mod tests {
     fn none_variant_omits_charset() {
         assert_eq!(CFindCharacterSet::None.dicom_code(), None);
         assert_eq!(CFindCharacterSet::IsoIr192.dicom_code(), Some("ISO_IR 192"));
+    }
+
+    #[test]
+    fn study_rows_group_by_patient_and_skip_rows_without_a_study() {
+        let row = |pid: &str, uid: &str| {
+            InMemDicomObject::from_element_iter([
+                DataElement::new(tags::PATIENT_ID, VR::LO, pid),
+                DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, uid),
+            ])
+        };
+        let (patients, skipped) = patients_from_study_rows(&[
+            row("P1", "1.1"),
+            row("P2", "2.1"),
+            row("P1", "1.2"),
+            row("P1", "1.1"),
+            row("P3", ""),
+        ]);
+        assert_eq!(skipped, 1);
+        assert_eq!(patients.len(), 2);
+        let uids: Vec<&str> = patients[0]
+            .studies
+            .iter()
+            .map(|s| s.study_instance_uid.as_str())
+            .collect();
+        assert_eq!(uids, ["1.1", "1.2"]);
     }
 
     /// Each C-FIND response is streamed to the tree on its own (plan-45), so

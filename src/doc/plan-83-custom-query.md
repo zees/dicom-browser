@@ -1,6 +1,6 @@
 # Plan 83 — Custom query editor
 
-Status: **phases 1–5 implemented**; phase 6 (into the browser) next.
+Status: **phases 1–6 implemented**; phase 7 (negotiation and command options) next.
 
 ### Implementation notes (phases 1–2)
 
@@ -130,6 +130,34 @@ Status: **phases 1–5 implemented**; phase 6 (into the browser) next.
   multi-select import/export = copy files in the folder), recent files in *Load ▾*,
   and *Queries ▸* in the browser tab's context menu (it would have to scan the
   library while the menu draws).
+
+### Implementation notes (phase 6)
+
+- Results remember where the run went (`Results::set_origin(browser_id, level)`), so
+  retargeting the connection picker afterwards does not send them elsewhere. The
+  level is the identifier's QueryRetrieveLevel. A hand-typed QIDO-RS request has
+  none: it is unknown, and the STUDY-only actions are not offered.
+- STUDY results: *Replace its tree* / *Add to its tree*
+  (`app/query_browser.rs::load_query_results_into_browser`). Rows go through
+  `backend::dimse::patients_from_study_rows`, the browser's own `patient_with_study`,
+  grouped by patient ID and with duplicate studies dropped. Rows without a Study
+  Instance UID are skipped and counted in the message.
+  - Replace empties the tree, bumps the query generation (old in-flight loads are
+    dropped) and merges with `tree_update::merge_patients`, which sorts. Add only
+    merges.
+  - Both clear `snapshot_key` (D6): the tree is a filtered view, and nothing
+    is written to the archive cache until the next unfiltered query (⟳).
+  - Refused while the tab is still loading its own tree.
+- *Reveal in tree* (detail pane button, or double-click a row) for any row whose
+  study is a single UID, from the row or from the query. Series and instance UIDs
+  are used only at their levels.
+  - It drives the existing `PendingNavigation`, which loads series and instances on
+    the way and now centres the selection at study and series level too.
+  - Where the code differs from §8: a study the tree does not hold is not *offered*
+    for loading, it is looked up at once. A STUDY-level raw find by UID
+    (`TaskResult::QueryStudyFetched`, dropped if the tree was replaced meanwhile)
+    is merged in, then the reveal continues. A SERIES row in Study Root carries no
+    patient keys, so "load its patient" had nothing to go on.
 
 Today the only way to query an archive is the address-bar search: its text becomes
 `*text*` in Patient Name (`app/navigation.rs::query_tab_from_backend`), sent in a fixed
