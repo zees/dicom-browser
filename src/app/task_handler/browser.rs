@@ -509,9 +509,8 @@ impl DicomBrowserApp {
                             fresh.extend(found);
                         }
                         Err(e) => {
-                            log::warn!(
-                                "change feed: query for new patient {patient_id} failed: {e}"
-                            );
+                            // No patient ID in the log: logs persist and get shared.
+                            log::warn!("change feed: query for a new patient failed: {e}");
                             missing.push(patient_id.clone());
                         }
                     }

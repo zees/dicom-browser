@@ -229,7 +229,8 @@ impl DicomBrowserApp {
             match apply_patient_reload(&mut self.browser_tabs[bi], patient_id, study_uid, result) {
                 Ok(outcome) => outcome,
                 Err(e) => {
-                    log::warn!("reload of patient {patient_id} failed: {e}");
+                    // The status bar names the patient; the persistent log does not.
+                    log::warn!("patient reload failed: {e}");
                     self.status = format!("{prefix}Reload of {label} failed: {e}");
                     return;
                 }

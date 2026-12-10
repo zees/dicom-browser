@@ -1,3 +1,6 @@
+[![Clippy and Tests](https://github.com/zees/dicom-browser/actions/workflows/check.yml/badge.svg)](https://github.com/zees/dicom-browser/actions/workflows/check.yml) [![Format](https://github.com/zees/dicom-browser/actions/workflows/fmt.yml/badge.svg)](https://github.com/zees/dicom-browser/actions/workflows/fmt.yml) [![Release Builds](https://github.com/zees/dicom-browser/actions/workflows/build.yaml/badge.svg)](https://github.com/zees/dicom-browser/actions/workflows/build.yaml)
+
+
 # DICOM Browser
 
 ![](img/DICOM_Browser.png)
