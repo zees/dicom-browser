@@ -229,3 +229,111 @@ fn a_hand_typed_request_is_not_compared_with_the_identifier() {
     res.push(response(study("2", "Smith^A", "20240101")));
     assert_eq!(res.mismatched_rows, 1);
 }
+
+fn stored_series_query() -> StoredQuery {
+    let id = qr_keys::template(
+        InfoModel::PatientRoot,
+        QrLevel::Series,
+        TemplateKind::Required,
+        None,
+    )
+    .unwrap();
+    let mut q = StoredQuery::new(InfoModel::PatientRoot, QrLevel::Series, id);
+    q.name = "Series check".to_owned();
+    q.priority = PRIORITY_HIGH;
+    q.presets.push((tags::STUDY_DATE, DatePreset::Yesterday));
+    q.qido_override = Some("series?Foo=1".to_owned());
+    q
+}
+
+#[test]
+fn a_loaded_query_is_taken_over_exactly_and_is_clean() {
+    let mut tab = QueryTab::new(Some(1), None, None, 0);
+    tab.load(
+        stored_series_query(),
+        Some(QuerySource::Library("/q/series-check.json".into())),
+        Vec::new(),
+    );
+    assert_eq!(tab.model, InfoModel::PatientRoot);
+    assert_eq!(tab.level, QrLevel::Series);
+    assert_eq!(tab.priority, PRIORITY_HIGH);
+    assert_eq!(tab.presets, [(tags::STUDY_DATE, DatePreset::Yesterday)]);
+    assert_eq!(tab.qido.override_text.as_deref(), Some("series?Foo=1"));
+    assert!(tab.template_tags.contains(&tags::SERIES_INSTANCE_UID));
+    tab.refresh_dirty();
+    assert!(!tab.is_dirty());
+    assert!(tab.title().starts_with("Series check"));
+
+    // An edit makes it dirty, and closing then asks first.
+    tab.identifier
+        .put(DataElement::new(tags::MODALITY, VR::CS, "CT"));
+    tab.refresh_dirty();
+    assert!(tab.is_dirty());
+    assert!(tab.title().starts_with("Series check •"));
+    assert!(!tab.request_close());
+    // A level change after loading asks too, instead of re-templating.
+    tab.retarget(InfoModel::PatientRoot, QrLevel::Image);
+    assert!(tab.pending_target.is_some());
+}
+
+#[test]
+fn saving_marks_the_tab_clean_and_resolves_presets_only_in_the_file() {
+    let mut tab = QueryTab::new(None, None, None, 0);
+    tab.identifier
+        .put(DataElement::new(tags::STUDY_DATE, VR::DA, ""));
+    tab.presets.push((tags::STUDY_DATE, DatePreset::Today));
+    let written = tab.stored_for_save("Today's".to_owned(), String::new());
+    assert!(!text(&written.identifier, tags::STUDY_DATE).is_empty());
+    assert_eq!(written.presets, [(tags::STUDY_DATE, DatePreset::Today)]);
+    assert!(written.created.is_some() && written.modified.is_some());
+    tab.saved(QuerySource::File("/tmp/t.json".into()), &written);
+    tab.refresh_dirty();
+    assert!(!tab.is_dirty());
+    assert_eq!(tab.doc.name, "Today's");
+
+    // Reading the file back gives the same, clean, state.
+    let (back, _) = qr_keys::parse_query(&written.to_json()).unwrap();
+    let mut other = QueryTab::new(None, None, None, 1);
+    other.load(back, None, Vec::new());
+    assert_eq!(other.presets, tab.presets);
+    other.refresh_dirty();
+    assert!(!other.is_dirty());
+}
+
+#[test]
+fn an_unsaved_query_never_asks_and_runs_are_kept_in_history() {
+    let mut tab = QueryTab::new(Some(1), Some("doe"), None, 0);
+    tab.edited = true;
+    tab.refresh_dirty();
+    assert!(!tab.is_dirty(), "a scratch query is never dirty");
+    assert!(tab.request_close());
+
+    tab.record_run();
+    tab.results.start(&tab.identifier.clone(), false, true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    tab.attach_run(rx, QueryCancel::new());
+    tx.send(QueryMsg::Events(vec![done(0)])).unwrap();
+    tab.drain_events(&egui::Context::default());
+    let outcome = tab.store.history[0].outcome.clone().unwrap();
+    assert!(outcome.contains("0000 success"), "{outcome}");
+}
+
+#[test]
+fn results_export_as_csv() {
+    let mut res = results::Results::default();
+    let mut asked = InMemDicomObject::new_empty();
+    asked.put(DataElement::new(tags::PATIENT_NAME, VR::PN, ""));
+    res.start(&asked, false, true);
+    res.push(response(study("1.2", "Doe, \"J\"", "20240101")));
+    let csv = res.to_csv();
+    let mut lines = csv.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        "#,Status,PatientName,StudyDate,InstitutionName,StudyInstanceUID"
+    );
+    assert_eq!(
+        lines.next().unwrap(),
+        "1,FF00 pending,\"Doe, \"\"J\"\"\",20240101,Clinic,1.2"
+    );
+    assert_eq!(res.identifiers().len(), 1);
+}

@@ -1,6 +1,6 @@
 # Plan 83 — Custom query editor
 
-Status: **phases 1–4 implemented**; phase 5 (store/load, history, exchange) next.
+Status: **phases 1–5 implemented**; phase 6 (into the browser) next.
 
 ### Implementation notes (phases 1–2)
 
@@ -83,6 +83,53 @@ Status: **phases 1–4 implemented**; phase 5 (store/load, history, exchange) ne
   false)`), and its returned-but-not-requested keys show at once.
 - Logging: `info` has the resource path and parameter *names*; the full URL is at
   `debug`.
+
+### Implementation notes (phase 5)
+
+- Document: `qr_keys::document`, with `StoredQuery`, `parse_query` and `to_json`. The
+  wire form follows §7.1, minus `negotiation`, which phase 7 adds; unknown fields are
+  ignored, so it can be added without a version bump. `fingerprint()` (the document
+  without name, description and times) drives the dirty marker.
+  - The identifier codec is our own, not `dicom_json`: DS/IS are written as strings
+    so a malformed number survives, empty values are `null`, binary is
+    `InlineBinary`, and a PN value goes whole into `Alphabetic`.
+  - Loading is per element: a bad tag, VR or value is left out with a warning.
+  - A file with no `format` whose keys are all tags loads as a bare DICOM JSON
+    identifier (Study Root).
+- Where the code differs from §7.1: element order is tag order, because
+  `InMemDicomObject` is sorted. A save writes the identifier with the presets
+  resolved for today, as the plan's fallback; the editor's own copy and the
+  fingerprint keep the unresolved one.
+- Exchange: `qr_keys::exchange`.
+  - `findscu_command(target, model, identifier)` builds `-S`/`-P`, `-aet`/`-aec`,
+    host and port from the DIMSE address, and one `-k '(gggg,eeee)=v'` per leaf;
+    sequences use dcmtk's `(gggg,eeee)[n].(gggg,eeee)` paths. TLS adds
+    `+tls KEY.pem CERT.pem` placeholders.
+  - `identifier_file` writes Explicit VR LE with the FIND SOP class in the meta.
+- Library: `app/query_library.rs`, `config_dir()/queries/<slug>.json`, written
+  through a temporary `.json.part` file. Small local files are read and written on
+  the UI thread, as settings are. An unreadable file is still listed, so it can be
+  deleted.
+- Tab:
+  - `ui/query_tab/store.rs` adds the toolbar: *Load ▾* (library with a filter;
+    right-click for *Open in new tab* / *Delete…*; *Open file…* for `.json` or a
+    `.dcm` identifier), *Save* (Ctrl+S), *Save as…* (name and description, always a
+    new library entry), *Save to file…*, *History ▾* and *Export ▾* (copy as
+    `findscu`, copy identifier as DICOM JSON, identifier as `.dcm`, results as CSV,
+    results as a folder of `.dcm`).
+  - The tab does no I/O; `QueryTabRequest` grew variants that
+    `app::query_worker::handle_query_request` serves.
+  - A loaded query is taken over exactly, with every key counted as template, so a
+    level change asks before re-templating.
+  - Dirty marker `•` in the title. Closing a dirty tab (✕, *close others*, quitting
+    the app) and loading over it ask first. A never-saved query is scratch: never
+    dirty, never asks.
+- History: per tab, in memory only (30 runs). It holds patient data, so it never
+  touches disk (§7.5, the private option). An entry restores into the editor.
+- Not done (follow-ups): a library manager window (rename = *Save as* + delete,
+  multi-select import/export = copy files in the folder), recent files in *Load ▾*,
+  and *Queries ▸* in the browser tab's context menu (it would have to scan the
+  library while the menu draws).
 
 Today the only way to query an archive is the address-bar search: its text becomes
 `*text*` in Patient Name (`app/navigation.rs::query_tab_from_backend`), sent in a fixed

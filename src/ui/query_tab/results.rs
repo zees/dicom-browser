@@ -184,6 +184,53 @@ impl Results {
         Some(s)
     }
 
+    pub(super) fn has_rows(&self) -> bool {
+        !self.rows.is_empty()
+    }
+
+    /// The kept rows' identifiers, for export.
+    pub(super) fn identifiers(&self) -> Vec<InMemDicomObject> {
+        self.rows
+            .iter()
+            .filter_map(|r| r.identifier.clone())
+            .collect()
+    }
+
+    /// The kept rows as CSV (RFC 4180): `#`, status, the requested keys, then
+    /// every returned key that was not requested. A sequence is its item
+    /// count; a key not returned is an empty field.
+    pub(super) fn to_csv(&self) -> String {
+        let columns: Vec<Tag> = self
+            .requested
+            .iter()
+            .map(|r| r.tag)
+            .chain(self.extra.iter().copied())
+            .collect();
+        let mut out = String::new();
+        let header = ["#".to_owned(), "Status".to_owned()].into_iter().chain(
+            columns
+                .iter()
+                .map(|t| dictionary_keyword(*t).map_or_else(|| t.to_string(), str::to_owned)),
+        );
+        push_csv_line(&mut out, header);
+        for (i, r) in self.rows.iter().enumerate() {
+            let values = columns.iter().map(|t| {
+                let Some(elem) = r.identifier.as_ref().and_then(|id| id.get(*t)) else {
+                    return String::new();
+                };
+                match elem.value() {
+                    Value::Sequence(seq) => format!("[{} item(s)]", seq.items().len()),
+                    _ => element_text(elem).unwrap_or_default().trim().to_owned(),
+                }
+            });
+            let line = [(i + 1).to_string(), self.row_status(r.status)]
+                .into_iter()
+                .chain(values);
+            push_csv_line(&mut out, line);
+        }
+        out
+    }
+
     /// A response row's status: DIMSE, or the HTTP status of the answer it
     /// came in.
     fn row_status(&self, status: u16) -> String {
@@ -487,4 +534,18 @@ fn show_node(ui: &mut egui::Ui, node: &AttrNode) {
             ui.label(format!("{} {value}", node.keyword));
         }
     }
+}
+
+fn push_csv_line(out: &mut String, fields: impl Iterator<Item = String>) {
+    let fields: Vec<String> = fields
+        .map(|f| {
+            if f.contains([',', '"', '\n', '\r']) {
+                format!("\"{}\"", f.replace('"', "\"\""))
+            } else {
+                f
+            }
+        })
+        .collect();
+    out.push_str(&fields.join(","));
+    out.push_str("\r\n");
 }

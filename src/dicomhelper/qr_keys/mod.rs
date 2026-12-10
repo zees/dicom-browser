@@ -8,6 +8,8 @@
 //! The editor sends what the user built (plan-83 D3), so nothing here rejects
 //! or repairs an identifier: lints are warnings, the identifier goes out as is.
 
+mod document;
+mod exchange;
 mod lint;
 mod matching;
 mod qido;
@@ -15,6 +17,10 @@ mod ranges;
 mod tables;
 mod template;
 
+pub use document::{
+    QUERY_FORMAT, QUERY_VERSION, StoredQuery, identifier_from_json, identifier_to_json, parse_query,
+};
+pub use exchange::{FindscuTarget, findscu_command, identifier_file, identifier_from_file};
 pub use lint::{Lint, LintContext, LintKind, lint, paired_time};
 pub use matching::{
     MatchKind, element_match_kind, match_kind, range_parts, validate_temporal, value_matches,

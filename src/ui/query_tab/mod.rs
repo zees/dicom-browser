@@ -12,8 +12,10 @@
 mod editor;
 mod qido;
 mod results;
+mod store;
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use dicom_core::header::Header;
@@ -27,12 +29,15 @@ use crate::backend::{
     FindEvent, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_MEDIUM, QueryCancel, RawFindRequest,
 };
 use crate::dicomhelper::qr_keys::{
-    self, DatePreset, InfoModel, Lint, LintContext, QrLevel, TemplateKind,
+    self, DatePreset, FindscuTarget, InfoModel, Lint, LintContext, QrLevel, StoredQuery,
+    TemplateKind,
 };
 
 use editor::EditorState;
 use qido::QidoState;
 use results::Results;
+use store::{DocState, StoreUi};
+pub use store::{LibraryEntry, QuerySource, SaveTarget};
 
 const ERROR_COLOR: Color32 = Color32::from_rgb(210, 70, 70);
 const WARNING_COLOR: Color32 = Color32::from_rgb(200, 150, 40);
@@ -45,6 +50,8 @@ pub struct ConnectionChoice {
     pub label: String,
     /// A DICOMweb connection: queries go out as QIDO-RS.
     pub web: bool,
+    /// A DIMSE connection: what *Copy as findscu* needs.
+    pub findscu: Option<FindscuTarget>,
 }
 
 /// What the worker sends the tab: batches of events, or the transport error
@@ -63,6 +70,36 @@ pub enum QueryTabRequest {
         browser_id: u64,
         request: Box<RawFindRequest>,
     },
+    /// Re-read the library and hand it over with [`QueryTab::set_library`].
+    RefreshLibrary,
+    /// Read the query at `path` into this tab, or into a new one on the same
+    /// connection ([`QueryTab::load`]).
+    Load {
+        path: PathBuf,
+        from_library: bool,
+        new_tab: bool,
+    },
+    /// Pick a query file (`.json`, or a `.dcm` identifier) and load it.
+    OpenFile,
+    /// Write `query`, then report [`QueryTab::saved`].
+    Save {
+        query: Box<StoredQuery>,
+        to: SaveTarget,
+    },
+    DeleteFromLibrary(PathBuf),
+    /// Write the identifier as a DICOM file the user picks.
+    ExportIdentifier {
+        model: InfoModel,
+        identifier: Box<InMemDicomObject>,
+    },
+    ExportResultsCsv(String),
+    /// One `.dcm` per response identifier, into a folder the user picks.
+    ExportResultsDcm {
+        model: InfoModel,
+        identifiers: Vec<InMemDicomObject>,
+    },
+    /// The user confirmed closing the tab over unsaved edits.
+    CloseTab,
 }
 
 struct Running {
@@ -89,6 +126,9 @@ pub struct QueryTab {
     level: QrLevel,
     /// C-FIND-RQ Priority (0000,0700).
     priority: u16,
+    /// Affected SOP Class to send in place of the model's (phase 7 edits it;
+    /// a stored query keeps it).
+    sop_class: Option<String>,
     template_kind: TemplateKind,
     /// SpecificCharacterSet a template inserts (the app's C-FIND default).
     charset: Option<String>,
@@ -107,6 +147,8 @@ pub struct QueryTab {
     running: Option<Running>,
     results: Results,
     qido: QidoState,
+    doc: DocState,
+    store: StoreUi,
 }
 
 impl QueryTab {
@@ -138,6 +180,9 @@ impl QueryTab {
             running: None,
             results: Results::default(),
             qido: QidoState::new(),
+            sop_class: None,
+            doc: DocState::default(),
+            store: StoreUi::default(),
         };
         tab.apply_template(false);
         if let Some(text) = search.map(str::trim).filter(|s| !s.is_empty()) {
@@ -155,10 +200,39 @@ impl QueryTab {
 
     /// The tab strip's label.
     pub fn title(&self) -> String {
+        let name = if self.doc.name.is_empty() {
+            "Query"
+        } else {
+            self.doc.name.as_str()
+        };
+        let dirty = if self.doc.dirty { " •" } else { "" };
         match self.connection_label() {
-            Some(label) => format!("Query · {label}"),
-            None => "Query".to_owned(),
+            Some(label) => format!("{name}{dirty} · {label}"),
+            None => format!("{name}{dirty}"),
         }
+    }
+
+    /// Take over a query's model, level, options and identifier as they are.
+    fn apply_query(&mut self, q: &StoredQuery) {
+        self.model = q.model;
+        self.level = if q.level.valid_in(q.model) {
+            q.level
+        } else {
+            QrLevel::Study
+        };
+        self.priority = q.priority;
+        self.sop_class = q.sop_class.clone();
+        self.identifier = q.identifier.clone();
+        self.presets = q.presets.clone();
+        self.qido.options = q.qido.clone();
+        self.qido.override_text = q.qido_override.clone();
+        // Every key counts as "in the template": nothing is marked added.
+        self.template_tags = self.identifier.iter().map(|e| e.tag()).collect();
+        // A level change re-applying a template asks first.
+        self.edited = true;
+        self.pending_target = None;
+        self.editor.reset();
+        self.lints_stale = true;
     }
 
     fn connection_label(&self) -> Option<&str> {
@@ -169,6 +243,11 @@ impl QueryTab {
     fn connection(&self) -> Option<&ConnectionChoice> {
         let id = self.browser_id?;
         self.connections.iter().find(|c| c.browser_id == id)
+    }
+
+    /// The browser tab the query runs against, by id.
+    pub fn browser_id(&self) -> Option<u64> {
+        self.browser_id
     }
 
     /// The open browser tabs, refreshed by the app every frame.
@@ -308,6 +387,17 @@ impl QueryTab {
         }
         if finished {
             self.running = None;
+            if let Some(h) = self.store.history.front_mut()
+                && h.outcome.is_none()
+            {
+                h.outcome = Some(
+                    self.results
+                        .error
+                        .clone()
+                        .or_else(|| self.results.summary())
+                        .unwrap_or_default(),
+                );
+            }
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -318,7 +408,9 @@ impl QueryTab {
     pub fn show_inline(&mut self, ui: &mut egui::Ui) -> Option<QueryTabRequest> {
         self.drain_events(ui.ctx());
         self.refresh_lints();
-        let mut request = None;
+        self.refresh_dirty();
+        let mut request = store::show_toolbar(ui, self);
+        ui.separator();
 
         // DICOMweb: what the identifier becomes, for the strip and for Run.
         let translated = self.connection().is_some_and(|c| c.web).then(|| {
@@ -331,6 +423,9 @@ impl QueryTab {
             qido::show(ui, &mut self.qido, translated, self.id);
         }
         self.show_confirm_retarget(ui.ctx());
+        if let Some(r) = store::show_dialogs(ui.ctx(), self) {
+            request = Some(r);
+        }
         ui.separator();
 
         egui::Panel::left(self.id.with("editor"))
@@ -509,10 +604,12 @@ impl QueryTab {
                         browser_id,
                         request: Box::new(RawFindRequest {
                             priority: self.priority,
+                            sop_class_override: self.sop_class.clone(),
                             qido_target: qido_target.and_then(Result::ok),
                             ..RawFindRequest::new(self.model, identifier)
                         }),
                     });
+                    self.record_run();
                     self.running = Some(Running {
                         rx: None,
                         cancel: QueryCancel::new(),

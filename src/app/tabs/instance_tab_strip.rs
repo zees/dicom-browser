@@ -259,8 +259,10 @@ pub(in crate::app) fn show_instance_tabs(
                 if i == keep {
                     continue;
                 }
-                // A tab with unsaved attribute edits stays open.
-                if matches!(&tabs[i].content, TabContent::Attribute { viewer, .. } if viewer.is_dirty()) {
+                // A tab with unsaved attribute or query edits stays open.
+                if matches!(&tabs[i].content, TabContent::Attribute { viewer, .. } if viewer.is_dirty())
+                    || matches!(&tabs[i].content, TabContent::Query { viewer } if viewer.is_dirty())
+                {
                     continue;
                 }
                 tabs.remove(i);
@@ -289,6 +291,13 @@ fn close_tab(tabs: &mut Vec<ViewerTab>, active_tab: &mut usize, visible: &[usize
     // Unsaved attribute edits are not thrown away by a click on ✕: the tab
     // comes to the front and asks (plan-55 §4).
     if let TabContent::Attribute { viewer, .. } = &mut tabs[idx].content
+        && !viewer.request_close()
+    {
+        *active_tab = idx;
+        return;
+    }
+    // Likewise a stored query with unsaved edits (plan-83 §7.3).
+    if let TabContent::Query { viewer } = &mut tabs[idx].content
         && !viewer.request_close()
     {
         *active_tab = idx;

@@ -204,7 +204,7 @@ impl DicomBrowserApp {
                     self.start_tab_extraction(tab_idx, request, ui.ctx());
                 }
                 TabAction::Query { tab_idx, request } => {
-                    self.start_query(tab_idx, request, ui.ctx());
+                    self.handle_query_request(tab_idx, request, ui.ctx());
                 }
                 TabAction::StartDelete { tab_idx, request } => {
                     self.start_tab_delete(tab_idx, request, ui.ctx());

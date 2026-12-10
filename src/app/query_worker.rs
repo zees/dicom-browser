@@ -1,5 +1,6 @@
-//! The query editor tab's side of the app (plan-83 phase 3): opening the
-//! tab, keeping its connection list current, and running its queries.
+//! The query editor tab's side of the app (plan-83 phases 3 and 5): opening
+//! the tab, keeping its connection list current, running its queries, and
+//! the library, files and exports it asks for.
 //!
 //! A run streams [`FindEvent`]s into a channel the tab owns. Closing the tab
 //! (or starting another run) drops the receiver; the next send then fails and
@@ -9,11 +10,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 
+use std::path::PathBuf;
+
+use log::{info, warn};
+
 use super::DicomBrowserApp;
+use super::query_library;
 use super::spawn::spawn_stream;
 use super::types::{TabContent, TabGroup, ViewerTabInit};
 use crate::backend::{DicomBackend, QueryCancel, RawFindRequest};
-use crate::ui::query_tab::{ConnectionChoice, QueryMsg, QueryTab, QueryTabRequest};
+use crate::config::Connection;
+use crate::dicomhelper::qr_keys::{FindscuTarget, InfoModel, StoredQuery, identifier_file};
+use crate::ui::query_tab::{
+    ConnectionChoice, QueryMsg, QuerySource, QueryTab, QueryTabRequest, SaveTarget,
+};
 
 /// Salts each query tab's widget ids.
 static NEXT_QUERY_TAB: AtomicU64 = AtomicU64::new(0);
@@ -36,7 +46,8 @@ impl DicomBrowserApp {
             .dicom_code()
             .map(str::to_owned);
         let salt = NEXT_QUERY_TAB.fetch_add(1, Ordering::Relaxed);
-        let viewer = QueryTab::new(browser_id, search.as_deref(), charset, salt);
+        let mut viewer = QueryTab::new(browser_id, search.as_deref(), charset, salt);
+        viewer.set_library(query_library::scan(&query_library::library_dir()));
         let (idx, _) = self.push_tab(ViewerTabInit {
             origin_address,
             group: TabGroup::Misc,
@@ -67,24 +78,228 @@ impl DicomBrowserApp {
                 .map(|t| ConnectionChoice {
                     browser_id: t.id,
                     label: t.label(),
-                    web: matches!(t.connection, Some(crate::config::Connection::DicomWeb(_))),
+                    web: matches!(t.connection, Some(Connection::DicomWeb(_))),
+                    findscu: match &t.connection {
+                        Some(Connection::Dimse(c)) => Some(FindscuTarget {
+                            calling_ae: c.calling_ae_title.clone(),
+                            address: c.address.clone(),
+                            tls: c.use_tls,
+                        }),
+                        _ => None,
+                    },
                 })
                 .collect(),
         );
     }
 
-    /// Start the run the query tab at `tab_idx` asked for, on its browser
-    /// tab's backend as it is now.
-    pub(super) fn start_query(
+    fn query_tab(&mut self, tab_idx: usize) -> Option<&mut QueryTab> {
+        match self.instance_tabs.get_mut(tab_idx).map(|t| &mut t.content) {
+            Some(TabContent::Query { viewer }) => Some(viewer),
+            _ => None,
+        }
+    }
+
+    /// Do what the query tab at `tab_idx` asked for.
+    pub(super) fn handle_query_request(
         &mut self,
         tab_idx: usize,
         request: QueryTabRequest,
         ctx: &egui::Context,
     ) {
-        let QueryTabRequest::Run {
-            browser_id,
-            request,
-        } = request;
+        match request {
+            QueryTabRequest::Run {
+                browser_id,
+                request,
+            } => self.start_query(tab_idx, browser_id, *request, ctx),
+            QueryTabRequest::RefreshLibrary => {
+                let entries = query_library::scan(&query_library::library_dir());
+                if let Some(tab) = self.query_tab(tab_idx) {
+                    tab.set_library(entries);
+                }
+            }
+            QueryTabRequest::Load {
+                path,
+                from_library,
+                new_tab,
+            } => {
+                let source = if from_library {
+                    QuerySource::Library(path.clone())
+                } else {
+                    QuerySource::File(path.clone())
+                };
+                self.load_query_from(tab_idx, &path, Some(source), new_tab);
+            }
+            QueryTabRequest::OpenFile => {
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("Open query")
+                    .add_filter("Query or identifier", &["json", "dcm"])
+                    .add_filter("All files", &["*"])
+                    .pick_file()
+                else {
+                    return;
+                };
+                // A `.dcm` identifier is not a query document: saving goes
+                // elsewhere, never over it.
+                let is_json = path
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("json"));
+                let source = is_json.then(|| QuerySource::File(path.clone()));
+                self.load_query_from(tab_idx, &path, source, false);
+            }
+            QueryTabRequest::Save { query, to } => self.save_query(tab_idx, *query, to),
+            QueryTabRequest::DeleteFromLibrary(path) => {
+                let notice = std::fs::remove_file(&path)
+                    .map(|()| "Deleted from the library".to_owned())
+                    .map_err(|e| format!("{}: {e}", path.display()));
+                let entries = query_library::scan(&query_library::library_dir());
+                if let Some(tab) = self.query_tab(tab_idx) {
+                    tab.notice(notice);
+                    tab.set_library(entries);
+                }
+            }
+            QueryTabRequest::ExportIdentifier { model, identifier } => {
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("Export identifier")
+                    .add_filter("DICOM", &["dcm"])
+                    .set_file_name("query.dcm")
+                    .save_file()
+                else {
+                    return;
+                };
+                let notice = identifier_file(model, &identifier)
+                    .and_then(|f| f.write_to_file(&path).map_err(|e| e.to_string()))
+                    .map(|()| format!("Identifier written to {}", path.display()));
+                if let Some(tab) = self.query_tab(tab_idx) {
+                    tab.notice(notice);
+                }
+            }
+            QueryTabRequest::ExportResultsCsv(csv) => {
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("Export results")
+                    .add_filter("CSV", &["csv"])
+                    .set_file_name("query-results.csv")
+                    .save_file()
+                else {
+                    return;
+                };
+                let notice = std::fs::write(&path, csv)
+                    .map(|()| format!("Results written to {}", path.display()))
+                    .map_err(|e| format!("{}: {e}", path.display()));
+                if let Some(tab) = self.query_tab(tab_idx) {
+                    tab.notice(notice);
+                }
+            }
+            QueryTabRequest::ExportResultsDcm { model, identifiers } => {
+                let Some(dir) = rfd::FileDialog::new()
+                    .set_title("Export response identifiers to folder")
+                    .pick_folder()
+                else {
+                    return;
+                };
+                let notice = export_identifiers(&dir, model, &identifiers);
+                if let Some(tab) = self.query_tab(tab_idx) {
+                    tab.notice(notice);
+                }
+            }
+            QueryTabRequest::CloseTab => {
+                self.remove_tab(tab_idx);
+                if self.active_tab > tab_idx {
+                    self.active_tab -= 1;
+                }
+                self.active_tab = self
+                    .active_tab
+                    .min(self.instance_tabs.len().saturating_sub(1));
+            }
+        }
+    }
+
+    /// Read `path` into the tab, or into a new query tab on the same
+    /// connection.
+    fn load_query_from(
+        &mut self,
+        tab_idx: usize,
+        path: &std::path::Path,
+        source: Option<QuerySource>,
+        new_tab: bool,
+    ) {
+        let read = query_library::read(path);
+        let target = if new_tab && read.is_ok() {
+            let browser_idx = self
+                .query_tab(tab_idx)
+                .and_then(|t| t.browser_id())
+                .and_then(|id| self.browser_idx_by_id(id));
+            self.open_query_tab(browser_idx);
+            self.active_tab
+        } else {
+            tab_idx
+        };
+        let Some(tab) = self.query_tab(target) else {
+            return;
+        };
+        match read {
+            Ok((query, warnings)) => {
+                info!("query loaded from {}", path.display());
+                tab.load(query, source, warnings);
+            }
+            Err(e) => {
+                warn!("query load failed: {e}");
+                tab.notice(Err(e));
+            }
+        }
+    }
+
+    fn save_query(&mut self, tab_idx: usize, query: StoredQuery, to: SaveTarget) {
+        let (path, source) = match to {
+            SaveTarget::Library(existing) => {
+                let dir = query_library::library_dir();
+                let path = existing.unwrap_or_else(|| query_library::new_path(&dir, &query.name));
+                (path.clone(), QuerySource::Library(path))
+            }
+            SaveTarget::File(Some(path)) => (path.clone(), QuerySource::File(path)),
+            SaveTarget::File(None) => {
+                let name = if query.name.is_empty() {
+                    "query".to_owned()
+                } else {
+                    query_library::slug(&query.name)
+                };
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("Save query to file")
+                    .add_filter("Query", &["json"])
+                    .set_file_name(format!("{name}.json"))
+                    .save_file()
+                else {
+                    return;
+                };
+                (path.clone(), QuerySource::File(path))
+            }
+        };
+        let result = query_library::write(&path, &query);
+        let in_library = matches!(source, QuerySource::Library(_));
+        let entries = in_library.then(|| query_library::scan(&query_library::library_dir()));
+        let Some(tab) = self.query_tab(tab_idx) else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                tab.saved(source, &query);
+                tab.notice(Ok(format!("Saved to {}", path.display())));
+            }
+            Err(e) => tab.notice(Err(e)),
+        }
+        if let Some(entries) = entries {
+            tab.set_library(entries);
+        }
+    }
+
+    /// Start a run of `request` on browser tab `browser_id`'s backend as it
+    /// is now.
+    fn start_query(
+        &mut self,
+        tab_idx: usize,
+        browser_id: u64,
+        request: RawFindRequest,
+        ctx: &egui::Context,
+    ) {
         let backend = self
             .browser_idx_by_id(browser_id)
             .and_then(|bi| self.browser_tabs[bi].backend.clone());
@@ -105,6 +320,25 @@ impl DicomBrowserApp {
             run_raw_query(backend, &request, &cancel, &tx, &|| ctx.request_repaint());
         });
     }
+}
+
+/// One numbered `.dcm` per identifier.
+fn export_identifiers(
+    dir: &std::path::Path,
+    model: InfoModel,
+    identifiers: &[dicom_object::InMemDicomObject],
+) -> Result<String, String> {
+    for (i, id) in identifiers.iter().enumerate() {
+        let path: PathBuf = dir.join(format!("response-{:05}.dcm", i + 1));
+        identifier_file(model, id)
+            .and_then(|f| f.write_to_file(&path).map_err(|e| e.to_string()))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(format!(
+        "{} identifier(s) written to {}",
+        identifiers.len(),
+        dir.display()
+    ))
 }
 
 /// Run `request`, sending every event as it arrives. A send that fails means
