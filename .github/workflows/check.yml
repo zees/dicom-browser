@@ -1,4 +1,4 @@
-name: check
+name: Run Tests and Clippy
 
 # Lints and tests for the whole workspace (src/doc/plan-77-maintainability.md,
 # phase 0). The two DIMSE tests that need dcmtk `storescp` stay `#[ignore]`d and

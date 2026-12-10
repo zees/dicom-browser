@@ -1,4 +1,4 @@
-name: layering
+name: Check Layering
 
 # Enforce the app/ui/model boundary (src/doc/plan-08-layering-assessment.md §7).
 # Pure grep — no Rust toolchain needed, so this runs in seconds.
