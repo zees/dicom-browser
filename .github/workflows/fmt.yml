@@ -1,4 +1,4 @@
-name: fmt
+name: Check Rustfmt
 
 # Keep the tree rustfmt-clean (see the one-time reformat in .git-blame-ignore-revs).
 
