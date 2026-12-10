@@ -1,6 +1,30 @@
 # Plan 83 — Custom query editor
 
-Status: **proposed.**
+Status: **phases 1–2 implemented**; phase 3 next.
+
+### Implementation notes (phases 1–2)
+
+- `dicomhelper::qr_keys` (`tables`, `template`, `matching`, `lint`). Where the code
+  differs from §3: `lint(&LintContext, obj)` takes a context (model, level hint and the
+  phase-7 `relational` / `combined_datetime` flags) in place of `(model, level_hint)`.
+  `template(model, level, kind, charset)` takes the SpecificCharacterSet value, so the
+  template stays free of config. Ethnic Group is left out of the tables because it is
+  retired in the dictionary. A TM range whose end is earlier than its start is not
+  flagged, because it reads as spanning midnight.
+- The DIMSE backend now builds its STUDY/SERIES/IMAGE identifiers from the
+  "App default" template (`app_identifier`, `qr_keys::APP_DEFAULT_KEYS`), so the
+  template is what the app sends. Two tests cover this: the filled-templates lint test
+  and `instance_identifiers_lint_clean_for_every_modality`.
+- `FindEvent` has two more terminal variants than §4: `Rejected` (association or
+  presentation context refused) and `Aborted { by_peer }`. `Response` has
+  `decode_error`, and `Done` has `after_cancel`. `RawFindRequest` has no
+  `ext_negotiation` yet (phase 7).
+- `dimse/cfind.rs`: `cfind_exchange` is the core, and `OnCancel::Abort` (the app's own
+  queries) / `OnCancel::CCancel { grace }` (raw queries, 5 s) decide what a stop does.
+  Behaviour change in the app's own queries: a non-pending *warning* status now ends
+  the query, as the standard says. Before, the receive loop kept waiting after one.
+- **Remove in phase 3**: the `allow(dead_code)` on `DicomBackend::raw_find` and at the
+  top of `backend/raw_find.rs`. The query tab is their first non-test caller.
 
 Today the only way to query an archive is the address-bar search: its text becomes
 `*text*` in Patient Name (`app/navigation.rs::query_tab_from_backend`), sent in a fixed

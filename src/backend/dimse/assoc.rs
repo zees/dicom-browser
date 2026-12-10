@@ -45,6 +45,15 @@ impl DimseClientAssociation {
         }
     }
 
+    /// Change the socket read timeout of an established association (`None`:
+    /// block indefinitely). Only between PDUs.
+    pub(super) fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            DimseClientAssociation::Plain(a) => a.inner_stream().set_read_timeout(timeout),
+            DimseClientAssociation::Tls(a) => a.inner_stream().sock.set_read_timeout(timeout),
+        }
+    }
+
     pub(super) fn release(self) -> Result<(), String> {
         match self {
             DimseClientAssociation::Plain(a) => a.release().map_err(|e| e.to_string()),
@@ -126,6 +135,9 @@ pub(super) struct EstablishError {
     /// The peer answered with an A-ASSOCIATE-RJ, as opposed to the connection
     /// itself failing. Lets a retry tell "busy" from "not there".
     pub peer_rejected: bool,
+    /// The peer accepted the association but none of the proposed
+    /// presentation contexts: it does not serve the abstract syntax asked for.
+    pub no_presentation_context: bool,
     pub error: BackendError,
 }
 
@@ -171,6 +183,13 @@ fn classify_connect_io(kind: std::io::ErrorKind) -> EstablishClass {
 /// connection itself failing.
 fn is_peer_rejection(e: &dicom_ul::association::Error) -> bool {
     matches!(e, dicom_ul::association::Error::Rejected { .. })
+}
+
+fn is_no_presentation_context(e: &dicom_ul::association::Error) -> bool {
+    matches!(
+        e,
+        dicom_ul::association::Error::NoAcceptedPresentationContexts { .. }
+    )
 }
 
 pub(super) fn establish_dimse_assoc(
@@ -257,6 +276,7 @@ pub(super) fn establish_dimse_assoc_for(
     let permanent = |error: BackendError| EstablishError {
         class: EstablishClass::Permanent,
         peer_rejected: false,
+        no_presentation_context: false,
         error,
     };
     let connect_address = normalize_dimse_connect_address(&config.address);
@@ -303,6 +323,7 @@ pub(super) fn establish_dimse_assoc_for(
                 EstablishError {
                     class: classify_establish_error(&e),
                     peer_rejected: is_peer_rejection(&e),
+                    no_presentation_context: is_no_presentation_context(&e),
                     error: BackendError(format!("{operation} association failed: {e}{hint}")),
                 }
             })?;
@@ -317,6 +338,7 @@ pub(super) fn establish_dimse_assoc_for(
             EstablishError {
                 class: classify_establish_error(&e),
                 peer_rejected: is_peer_rejection(&e),
+                no_presentation_context: is_no_presentation_context(&e),
                 error: BackendError(format!("{operation} association failed: {e}{hint}")),
             }
         })?;
@@ -450,6 +472,7 @@ mod tests {
         EstablishError {
             class,
             peer_rejected,
+            no_presentation_context: false,
             error: BackendError("association rejected".to_owned()),
         }
     }

@@ -9,6 +9,7 @@ pub mod encapsulated_doc;
 pub mod metaimage_manifest;
 pub mod open;
 pub mod private_attributes;
+pub mod qr_keys;
 pub mod raw_bytes;
 pub mod raw_layout;
 pub mod read;

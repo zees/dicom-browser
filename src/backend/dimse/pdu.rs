@@ -79,13 +79,15 @@ pub(super) const CF_C_FIND_RQ: u16 = 0x0020;
 pub(super) const CF_C_GET_RQ: u16 = 0x0010;
 pub(super) const CF_C_MOVE_RQ: u16 = 0x0021;
 pub(super) const CF_C_STORE_RSP: u16 = 0x8001;
+pub(super) const CF_C_CANCEL_RQ: u16 = 0x0FFF;
 
 /// CommandDataSetType value indicating no dataset follows.
 pub(super) const NO_DATASET: u16 = 0x0101;
 
 // ── Command builders ─────────────────────────────────────────────────────────
 
-pub(super) fn build_cfind_rq(sop_class_uid: &str, message_id: u16) -> Vec<u8> {
+/// C-FIND-RQ command. `priority`: 0 MEDIUM, 1 HIGH, 2 LOW (PS3.7 9.1.2.1).
+pub(super) fn build_cfind_rq(sop_class_uid: &str, message_id: u16, priority: u16) -> Vec<u8> {
     build_command(&[
         (
             tags::AFFECTED_SOP_CLASS_UID,
@@ -94,8 +96,21 @@ pub(super) fn build_cfind_rq(sop_class_uid: &str, message_id: u16) -> Vec<u8> {
         ),
         (tags::COMMAND_FIELD, VR::US, encode_u16(CF_C_FIND_RQ)),
         (tags::MESSAGE_ID, VR::US, encode_u16(message_id)),
-        (tags::PRIORITY, VR::US, encode_u16(0x0000)),
+        (tags::PRIORITY, VR::US, encode_u16(priority)),
         (tags::COMMAND_DATA_SET_TYPE, VR::US, encode_u16(0x0001)), // has dataset
+    ])
+}
+
+/// C-CANCEL-RQ for the request with `message_id` (PS3.7 9.3.2.3).
+pub(super) fn build_ccancel_rq(message_id: u16) -> Vec<u8> {
+    build_command(&[
+        (tags::COMMAND_FIELD, VR::US, encode_u16(CF_C_CANCEL_RQ)),
+        (
+            tags::MESSAGE_ID_BEING_RESPONDED_TO,
+            VR::US,
+            encode_u16(message_id),
+        ),
+        (tags::COMMAND_DATA_SET_TYPE, VR::US, encode_u16(NO_DATASET)),
     ])
 }
 
@@ -296,7 +311,7 @@ pub(super) fn parse_command_field_status(bytes: &[u8]) -> Result<(u16, u16, bool
 
 /// Error Comment (0000,0902) of a raw command PDV, trimmed; empty when the
 /// response carries none or the command does not decode.
-fn parse_error_comment(bytes: &[u8]) -> String {
+pub(super) fn parse_error_comment(bytes: &[u8]) -> String {
     decode_implicit_le(bytes)
         .ok()
         .and_then(|obj| {
@@ -309,7 +324,7 @@ fn parse_error_comment(bytes: &[u8]) -> String {
 
 /// Offending Element (0000,0901) of a raw command PDV, as `(gggg,eeee)` tags;
 /// empty when the response carries none.
-fn parse_offending_elements(bytes: &[u8]) -> Vec<Tag> {
+pub(super) fn parse_offending_elements(bytes: &[u8]) -> Vec<Tag> {
     let Ok(obj) = decode_implicit_le(bytes) else {
         return Vec::new();
     };

@@ -564,6 +564,16 @@ impl DicomBackend for RecordingBackend {
     fn fhir_imaging_study(&self, study_instance_uid: &str) -> Option<serde_json::Value> {
         self.inner.fhir_imaging_study(study_instance_uid)
     }
+
+    // A raw query is never recorded or cached (plan-83 D6): straight through.
+    fn raw_find(
+        &self,
+        req: &crate::backend::RawFindRequest,
+        cancel: &crate::backend::QueryCancel,
+        on_event: &mut dyn FnMut(crate::backend::FindEvent),
+    ) -> Result<(), BackendError> {
+        self.inner.raw_find(req, cancel, on_event)
+    }
 }
 
 /// Wrap a freshly built backend so its retrievals are recorded, keeping the
