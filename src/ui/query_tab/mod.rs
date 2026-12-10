@@ -142,8 +142,8 @@ pub struct QueryTab {
     level: QrLevel,
     /// C-FIND-RQ Priority (0000,0700).
     priority: u16,
-    /// Affected SOP Class to send in place of the model's (phase 7 edits it;
-    /// a stored query keeps it).
+    /// Affected SOP Class to send in place of the model's. Not editable in
+    /// the UI (phase 7 is out of scope for now); a stored query keeps it.
     sop_class: Option<String>,
     template_kind: TemplateKind,
     /// SpecificCharacterSet a template inserts (the app's C-FIND default).

@@ -17,7 +17,8 @@ use dicom_object::InMemDicomObject;
 
 /// What a query is linted against: the model it is sent under, the level to
 /// assume when QueryRetrieveLevel does not name one, and the extended
-/// negotiation options in effect (plan-83 §9; until then both `false`).
+/// negotiation options in effect (plan-83 §9, out of scope for now: both
+/// `false` in the app).
 #[derive(Debug, Clone, Copy)]
 pub struct LintContext {
     pub model: InfoModel,

@@ -1,6 +1,8 @@
 # Plan 83 — Custom query editor
 
-Status: **phases 1–6 implemented**; phase 7 (negotiation and command options) next.
+Status: **phases 1–6 implemented; the plan is complete for now.** Phases 7
+(negotiation and command options) and 8 (filesystem backend) are out of scope for
+now (§9, §10): they stay described below for a later plan or revision.
 
 ### Implementation notes (phases 1–2)
 
@@ -18,7 +20,7 @@ Status: **phases 1–6 implemented**; phase 7 (negotiation and command options) 
 - `FindEvent` has two more terminal variants than §4: `Rejected` (association or
   presentation context refused) and `Aborted { by_peer }`. `Response` has
   `decode_error`, and `Done` has `after_cancel`. `RawFindRequest` has no
-  `ext_negotiation` yet (phase 7).
+  `ext_negotiation` (phase 7, out of scope for now).
 - `dimse/cfind.rs`: `cfind_exchange` is the core, and `OnCancel::Abort` (the app's own
   queries) / `OnCancel::CCancel { grace }` (raw queries, 5 s) decide what a stop does.
   Behaviour change in the app's own queries: a non-pending *warning* status now ends
@@ -49,9 +51,11 @@ Status: **phases 1–6 implemented**; phase 7 (negotiation and command options) 
   a constant, not yet a setting), and responses past that are still counted.
 - Ranges: `qr_keys::DatePreset` is resolved only in what is sent. Phase 5 stores the
   preset. The date-time pair is one control that spells out the independent matching
-  (combined matching waits for phase 7).
-- From phase 7: the Priority picker. The backend already sent the priority.
-- Filesystem connections answer "raw queries are not supported" until phase 8.
+  (combined matching would come with phase 7, out of scope for now).
+- From phase 7: the Priority picker. The backend already sent the priority. It is
+  the only part of phase 7 that was built.
+- Filesystem connections answer "raw queries are not supported" (phase 8 is out of
+  scope for now).
 
 ### Implementation notes (phase 4)
 
@@ -87,7 +91,7 @@ Status: **phases 1–6 implemented**; phase 7 (negotiation and command options) 
 ### Implementation notes (phase 5)
 
 - Document: `qr_keys::document`, with `StoredQuery`, `parse_query` and `to_json`. The
-  wire form follows §7.1, minus `negotiation`, which phase 7 adds; unknown fields are
+  wire form follows §7.1, minus `negotiation`, which phase 7 would add; unknown fields are
   ignored, so it can be added without a version bump. `fingerprint()` (the document
   without name, description and times) drives the dirty marker.
   - The identifier codec is our own, not `dicom_json`: DS/IS are written as strings
@@ -179,8 +183,8 @@ as a tree.
 | 4 | DICOMweb (QIDO-RS) translation, with a raw query-string override | 2, 3 |
 | 5 | Store/load queries (library + files), history, import/export (`.dcm`, `findscu` command line) | 1, 3 |
 | 6 | Load results into a browser tab / reveal in tree | 3 |
-| 7 | Extended negotiation and command-level options (priority, SOP class) | 2, 3 |
-| 8 | Optional: filesystem backend matcher over the local index | 2 |
+| 7 | *Out of scope for now.* Extended negotiation and command-level options (priority, SOP class) | 2, 3 |
+| 8 | *Out of scope for now.* Optional: filesystem backend matcher over the local index | 2 |
 
 ---
 
@@ -508,7 +512,13 @@ A *query document*: one self-contained, versioned JSON value.
 
 ---
 
-## 9. Phase 7 — Negotiation and command options
+## 9. Phase 7 — Negotiation and command options (out of scope for now)
+
+**Not planned for now.** What exists: the Priority picker (phase 3), and a
+stored query's `sop_class`, which is kept and sent but cannot be edited in the
+UI. Lints run with `relational` and `combined_datetime` off, and the range window
+warns that date and time are matched separately. Without this phase, those
+warnings are the right answer. The design below stays for a later revision.
 
 dicom-ul 0.10 supports `UserVariableItem::SopClassExtendedNegotiationSubItem`. Offer
 checkboxes for the C-FIND extended negotiation bytes (PS3.4 C.5.1.1.2):
@@ -520,7 +530,10 @@ options: a deeper-level key is fine with relational queries accepted.
 Command options: Priority (LOW/MEDIUM/HIGH), and an arbitrary Affected SOP Class UID
 (testing an SCP's handling of unknown classes).
 
-## 10. Phase 8 — Filesystem backend (optional)
+## 10. Phase 8 — Filesystem backend (out of scope for now)
+
+**Not planned for now.** Filesystem connections answer "raw queries are not
+supported" (the trait's default). The design below stays for a later revision.
 
 Run the identifier against the SQLite index, using the matching rules from
 `qr_keys`, for the attributes the index holds. Keys it cannot evaluate are reported
@@ -542,6 +555,8 @@ that comparison is wanted.
 - **C-MOVE/C-GET from results**: retrieving a raw row's study through the existing
   workers, once phase 6 has put it in a tree.
 - Persistent per-connection return keys are plan-68.
+- Phases 7 and 8 (§9, §10) and the phase-5 follow-ups (a library manager window,
+  recent files in *Load ▾*, *Queries ▸* in the browser tab's context menu).
 
 ## 12. Risks
 

@@ -894,7 +894,7 @@ fn show_range(ctx: &egui::Context, tab: &mut QueryTab, today: chrono::NaiveDate)
                         Some(p) => p.resolve(today),
                         None => draft.value(),
                     };
-                    // Combined date-time matching is not negotiated (phase 7):
+                    // Combined date-time matching is never negotiated (plan-83 phase 7 is out of scope):
                     // spell out what the two keys will match.
                     ui.label(
                         RichText::new(format!(
