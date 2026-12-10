@@ -1,0 +1,398 @@
+# Plan 83 — Custom query editor
+
+Status: **proposed.**
+
+Today the only way to query an archive is the address-bar search: its text becomes
+`*text*` in Patient Name (`app/navigation.rs::query_tab_from_backend`), sent in a fixed
+STUDY-level Study Root identifier (`backend/dimse/mod.rs::query_studies_impl`,
+`backend/dicomweb/qido.rs::query_studies_impl`). `StudyQuery` has fields for date range,
+modality, accession and description, but no UI sets them.
+
+This plan adds a **query editor**: the user picks an information model and a level, gets
+the minimum identifier for it, then edits it freely. Keys can be changed, added and
+removed, including keys that make the query **wrong on purpose**. Dates and times can be
+given as ranges. Results come back as raw identifiers with their DIMSE status, not only
+as a tree.
+
+| Phase | Delivers | Depends on |
+|---|---|---|
+| 1 | Key tables (PS3.4 C.6) and the identifier builder/linter, no UI | — |
+| 2 | `DicomBackend::raw_find`: DIMSE, all decorators, per-response status | — |
+| 3 | Query tab: model/level, template, key editor, date/time range editor, result table | 1, 2 |
+| 4 | DICOMweb (QIDO-RS) translation, with a raw query-string override | 2, 3 |
+| 5 | Store/load queries (library + files), history, import/export (`.dcm`, `findscu` command line) | 1, 3 |
+| 6 | Load results into a browser tab / reveal in tree | 3 |
+| 7 | Extended negotiation and command-level options (priority, SOP class) | 2, 3 |
+| 8 | Optional: filesystem backend matcher over the local index | 2 |
+
+---
+
+## 1. Current state
+
+- **Levels**: STUDY (top-level), SERIES (by study UID) and IMAGE (by study + series UID).
+  All Study Root. Nothing queries at PATIENT level, and nothing uses Patient Root, except
+  a plan-46 probe.
+- **Identifiers** are built inline in each backend. A `SpecificCharacterSet` is added
+  automatically (`cfind_charset_element`).
+- **Responses**: `do_cfind_stream_cancellable` (`dimse/cfind.rs`) treats `FF00` and `FF01`
+  the same way and drops the status. On failure it returns a `BackendError` string with
+  the error comment and the offending element (`pdu::dimse_failure`). A raw query needs
+  the status of every response.
+- **Answers** are mapped into `Patient/Study/Series/Instance`. Everything returned lands
+  in `attributes` (`dimse/attr.rs::collect_attributes`), flattened to strings. Sequences
+  lose their structure.
+- **Decorators**: `RecordingBackend` and `CachingBackend` wrap every backend and delegate
+  each trait method explicitly.
+- **Reusable UI**: the plan-55 attribute editor (`ui/attribute_editor/edit/`) and
+  `AttributeLookupDialog` in picker mode (`ui/attribute_lookup_dialog.rs`).
+- **Plan-68** (proposed) adds per-connection *persistent* extra return keys. This plan is
+  the ad-hoc, single-query counterpart. The two share the key tables (§3) and the
+  "deeper-level tag" warning.
+
+---
+
+## 2. Decisions
+
+**D1. A tool tab, not a modal dialog.** Result tables are large. Users compare queries.
+A modal would lose the results when it closes. The tab works like `delete_tab` /
+`extract_data_tab`: `TabContent::Query`, created via `push_tab`. It is opened from the
+browser tab's menu ("New query…") and from the address bar (a ⋯ button next to search).
+The tab takes the address-bar search text as its initial Patient Name value.
+
+**D2. The tab names its connection by `BrowserTab::id`.** On *Run* it resolves the id,
+clones the `Arc<dyn DicomBackend>`, and hands that to the worker. If the browser tab is
+gone, *Run* is disabled and shows "connection closed". The query and the earlier results
+are kept. A connection picker lets the user retarget the tab to another open browser tab.
+
+**D3. The editor sends what the user built, and nothing else.** This is the plan-55
+premise again: violations are **lint warnings, never errors**. The only hard errors are
+values that cannot be *encoded* (for example, non-numeric text in a `US`). The
+automatic `SpecificCharacterSet` becomes a visible key that the template inserts. The
+user can edit or delete it; the backend does not re-add it.
+
+**D4. Templates give the minimum, not the app's choices.** Choosing model + level offers:
+- **Minimal**: `QueryRetrieveLevel`, the unique keys of every level above (empty
+  placeholders the user must fill), and the level's own unique key as universal match.
+- **Required keys**: Minimal + every key of type **R** at that level (PS3.4 C.6.1/C.6.2).
+- **App default**: exactly what the browser sends today for that level, so a user can
+  reproduce and then mutate a normal query.
+- **Saved…**: any stored query (phase 5), used as a starting point.
+
+Changing the level after editing asks first, then re-applies the template. Keys the user
+added stay in the editor, marked "not in template".
+
+**D5. A raw result first, the tree second.** Each response is a row: index, status
+(`FF00`/`FF01`/final), and the identifier as a `DefaultDicomObject`-like tree.
+Sequences are kept. Mapping results into the browser tree is an explicit action
+(phase 6), never automatic. Raw results can be anything: missing UIDs, wrong level,
+keys from other levels.
+
+**D6. A custom query never touches the archive tree cache.** It is a filtered query by
+construction. Results loaded into a browser tab (phase 6) go in as a *filtered* load
+(`unfiltered = false`), so no snapshot is written.
+
+**D7. DIMSE has full fidelity. DICOMweb gets a translation. FHIR is out of scope.**
+QIDO-RS cannot express everything a C-FIND identifier can, and the reverse is also
+true (`limit`, `offset`, `fuzzymatching`). The DICOMweb path shows the generated URL
+and lets the user edit the query string directly. That is DICOMweb's equivalent of a
+malformed identifier.
+
+---
+
+## 3. Phase 1 — Key tables and the identifier model (`dicomhelper::qr_keys`)
+
+DICOM-level data, so it lives in `dicomhelper` (no egui), unit-tested.
+
+- `enum InfoModel { PatientRoot, StudyRoot }`. Patient/Study Only is retired; leave it
+  out. Modality Worklist and UPS are listed in §11 as follow-ups.
+- `enum QrLevel { Patient, Study, Series, Image }`. `QrLevel::valid_in(model)`: Study
+  Root has no PATIENT level. Patient-level keys go into the STUDY identifier, as they do
+  today.
+- `static KEYS: &[QrKey]`: `{ tag, level, kind: Unique | Required | Optional, models }`.
+  These come from the PS3.4 C.6.1.1.x / C.6.2.1.x tables, transcribed by hand with a
+  comment naming the table. Tags use `tags::*` constants. VRs come from the dictionary,
+  not from the table.
+- `fn template(model, level, kind: TemplateKind) -> InMemDicomObject`.
+- `fn lint(model, level_hint, obj) -> Vec<Lint>`. Non-blocking warnings, each naming the
+  element:
+  - `QueryRetrieveLevel` missing, multi-valued, or not one of the four values;
+  - a parent level's unique key missing, empty, or using wildcards/ranges/lists (only
+    single-value or UID-list matching is allowed there in a hierarchical query);
+  - a key from a level *below* the query level (needs relational negotiation, §9);
+  - a key not in the level's table (optional at best: the SCP may ignore it);
+  - a matching form the VR does not allow: a range on a non-DA/TM/DT key, wildcards in
+    `UI`/`DA`/`TM`/`DT`, a UID list outside a UID key;
+  - a malformed range (`20240231`, from > to, two dashes);
+  - a value too long for its VR, or with the wrong character repertoire;
+  - a Date range and a Time range both set without combined date-time negotiation (§5.3).
+- `MatchKind` classifier for a value: universal / single / wildcard / range / UID list /
+  empty-value (`""`) / sequence. The editor shows it per row, so the user can see how the
+  SCP *should* read each key.
+
+### Tests
+Template contents per model × level × kind. Each lint fires on a minimal example, and
+none fires on each "App default" template (that is also the regression test that today's
+queries are clean). `MatchKind` covers every form.
+
+---
+
+## 4. Phase 2 — `raw_find` on the backend
+
+```rust
+pub struct RawFindRequest {
+    pub model: InfoModel,           // picks the Affected SOP Class
+    pub sop_class_override: Option<String>, // phase 7: send any UID
+    pub priority: u16,              // phase 7; default 0 (MEDIUM)
+    pub identifier: InMemDicomObject,
+    pub ext_negotiation: Option<Vec<u8>>,   // phase 7
+}
+
+pub enum FindEvent {
+    Response { status: u16, identifier: Option<InMemDicomObject>, elapsed: Duration },
+    Done { status: u16, error_comment: String, offending: Vec<Tag>, elapsed: Duration },
+}
+
+fn raw_find(&self, req: &RawFindRequest, cancel: &QueryCancel,
+            on_event: &mut dyn FnMut(FindEvent)) -> Result<(), BackendError>
+```
+
+- Default: `Err("raw queries are not supported by this connection")`.
+- **Every decorator must delegate it** (`RecordingBackend`, `CachingBackend`, and any
+  other `impl DicomBackend` that wraps another backend). This is the trap: the trait's
+  default would quietly make the feature "unsupported" behind the wrapper. Add a test
+  that the decorated DIMSE backend does not return the default.
+- DIMSE: split `do_cfind_stream_cancellable` so that its core yields
+  `(status, Option<dataset>)` per response. The existing wrappers keep their behaviour on
+  top of that core. A failure status is a `Done` event, **not** an `Err`: a refusal is a
+  result the user asked to see. `Err` stays for transport/association failures.
+  Presentation context: the model's SOP class (or the override). An SOP class the SCP
+  rejects is reported as "presentation context rejected", which is again a result.
+- Cancel: today a stop aborts the association. Send a proper **C-CANCEL-RQ** first and
+  abort only if the SCP does not finish within a short grace period. A query editor is
+  where users test that an SCP honours C-CANCEL, so the editor shows which of the two
+  happened.
+- Logging: the identifier holds PHI. Log the level, model, key *tags* and status at
+  `info`. Values go at `debug` only, following the identifier-logging fix in `71f5bf9`.
+
+### Tests
+A fake SCP (or the existing DIMSE test harness, `#[ignore]` without `storescp` where
+needed) answering `FF00`, `FF01`, `A700`, `C000` with comment and offending element.
+Check the event sequence and that a failure is `Ok` with `Done`.
+
+---
+
+## 5. Phase 3 — The query tab
+
+### 5.1 Layout
+- **Header**: connection (picker, D2), model, level, template + *Apply*, and *Run* /
+  *Stop*. After a run: response count, final status, time.
+- **Key editor** (left): one row per element showing tag, keyword, VR, value,
+  `MatchKind`, and lint icons. It reuses plan-55's editing (add/remove element, add
+  sequence, add item, edit value, VR override). It edits an in-memory `InMemDicomObject`
+  with no file behind it. *Add key…* opens `AttributeLookupDialog` in picker mode, ranked
+  so that keys of the current level come first. Private tags can be added as raw
+  `(gggg,eeee)` with a chosen VR.
+- **Lint list** under the editor. Click a lint to select its row. *Run* stays enabled
+  regardless.
+- **Results** (right): a table with one column per key in the identifier, plus a
+  "returned but not requested" column group that is collapsed by default. Cells show
+  ∅ for a key that was requested but absent, which is different from returned-empty.
+  Selecting a row shows the full returned dataset in the attribute viewer. The table
+  shows the first N rows (setting, default 5 000) and keeps counting past that, so an
+  accidental universal query does not exhaust memory.
+- **Response diff**: for each result, flag keys whose value does not match what was
+  asked (for example, an SCP that ignored a date range). Plan-68 D4 points out that
+  archives ignore filters they do not support. This makes that visible and runs
+  locally against the returned values.
+
+### 5.2 Worker
+`app/query_worker.rs` runs `raw_find` on a cloned backend and streams
+`TaskResult::QueryEvent { tab: TabId, run: u64, event }`, batching rows like plan-45.
+`run` is a per-tab generation: events from a superseded or stopped run are dropped. A
+closed tab resolves to `None` and its events are dropped (TabId invariant).
+
+### 5.3 Date / time ranges
+A range widget for any DA, TM or DT key, opened from the row:
+- **Forms**: single value, `from-`, `-to`, `from-to`, and *raw text* (the escape hatch
+  for invalid ranges).
+- **Presets** relative to *now*: today, yesterday, last 7 / 30 / 365 days, this
+  month/year. A preset is resolved to fixed values **when the query runs**, and the
+  stored query keeps the preset, so a saved "last 7 days" stays relative.
+- **TM** with optional fractional seconds. **DT** with an optional UTC offset.
+- **Date + time pairs** (StudyDate/StudyTime, SeriesDate/SeriesTime, …): without the
+  *combined date-time matching* extended negotiation, the SCP matches the two ranges
+  *independently*. So `20240101-20240102` with `2200-0200` does **not** mean "the
+  night across the two days". The widget offers "date-time range" as one control. If
+  the option is not negotiated (phase 7), it warns and shows what the two separate
+  keys will actually match.
+- **Timezone**: `TimezoneOffsetFromUTC` (0008,0201) as an optional key in the
+  template, with a note that only SCPs supporting timezone adjustment act on it.
+
+### Manual test checklist (to be filled when built)
+Each template per level against a known archive, a deliberately broken query per lint
+class, a range per form, stop during a long query, and closing the source browser tab
+mid-run.
+
+---
+
+## 6. Phase 4 — DICOMweb
+
+- Level → resource: STUDY `/studies`, SERIES `/series` or `/studies/{uid}/series`,
+  IMAGE `/instances`, `/studies/{uid}/instances`, `/studies/{uid}/series/{uid}/instances`.
+  Which form is used depends on whether the parent UIDs are present (single-valued).
+  PATIENT and Patient Root: not expressible. The tab says so.
+- Keys with a value → `{keyword}={value}`. Universal keys → `includefield`. Sequence
+  leaves → dotted `includefield` paths (as `query_instances_with_keys` does).
+  `SpecificCharacterSet` is dropped with a note (HTTP is UTF-8).
+- Extra controls only for DICOMweb: `limit`, `offset`, `fuzzymatching`, and
+  `includefield=all`.
+- The generated URL is shown and can be **edited as text**. Once edited, the key
+  editor is detached ("query string overridden") until the user resets it.
+- `FindEvent`: HTTP status as the final status. Each JSON object is converted to a
+  dataset by the existing `json.rs`. A `Warning` header is shown as the final comment.
+  204 and an empty 200 are both zero results.
+
+---
+
+## 7. Phase 5 — Storing and loading queries, history, exchange
+
+### 7.1 What a stored query is
+A *query document*: one self-contained, versioned JSON value.
+
+```json
+{
+  "format": "dicom-browser-query", "version": 1,
+  "name": "Night shift CTs, broken level", "description": "…",
+  "model": "StudyRoot", "level": "STUDY",
+  "identifier": { "00080052": { "vr": "CS", "Value": ["STUDY"] }, … },
+  "ranges": { "00080020": { "preset": "last_7_days" } },
+  "negotiation": { "relational": false, "combined_datetime": true },
+  "command": { "priority": 0, "sop_class": null },
+  "dicomweb": { "query_string_override": null, "limit": null, "offset": null,
+                "fuzzymatching": false },
+  "created": "…", "modified": "…"
+}
+```
+
+- **Identifier as DICOM JSON (PS3.18 F)**: lossless for everything the editor can
+  build. That includes sequences, empty values, private tags with their VR, and values
+  that are invalid for their VR. Encode deliberately wrong values as the raw string.
+  `InlineBinary` covers binary VRs.
+- **Element order** is kept as written. DICOM sorts it on the wire anyway, but the
+  editor shows the user's order.
+- **Relative presets** are stored as presets. The concrete range is worked out at run
+  time (§5.3), and the identifier holds the last resolved value only as a fallback for
+  other tools.
+- **Not stored**: the connection and results. A query is a test case that runs against
+  any archive. The last-used connection may be remembered as a *hint* only.
+- **Versioned**: `version` is checked on load. An unknown higher version is refused
+  with a message. Unknown fields are ignored, so a newer minor writer stays readable.
+- **Loading is lenient**: a bad element (unparseable tag, unknown VR) is loaded as far
+  as possible, flagged with a warning, and never stops the rest from loading.
+  Deliberately broken queries must survive a save/load round trip unchanged.
+
+### 7.2 Where queries live
+- **Library**: `config_dir()/queries/`, one `<slug>.json` per query. Separate files
+  diff, sync and share better than one big TOML. They can also be copied by hand.
+- **Files**: *Save to file…* / *Open file…* with any path, for test suites kept in
+  a repo or sent to a colleague. Opening a file does not add it to the library.
+  *Add to library* is a separate action.
+- Both paths use the same `QueryDocument` (serde) in `dicomhelper::qr_keys::document`.
+  It has no egui dependency and is unit-tested.
+
+### 7.3 UI in the query tab
+- **Header**: *Load ▾*, which lists the library with a filter box, shows recent
+  files, and has *Open file…*. Also *Save* (Ctrl+S), *Save as…*, and *Save to file…*.
+- **Dirty marker**: the tab title shows the query name and `•` when the editor differs
+  from the stored version. Closing a dirty tab, or loading over it, asks first.
+- **Library manager** (from *Load ▾ → Manage…*): rename, duplicate, delete (with
+  confirmation), edit the description, import/export several queries at once, and
+  *Open in new tab*.
+- Loading sets model, level, negotiation, command and DICOMweb options **exactly as
+  stored**. No template is applied, and no lint "fixes" anything. If a loaded
+  query's model/level is not supported by the current connection (Patient Root on
+  DICOMweb), it still loads, and *Run* explains why it can't send.
+- **Run a saved query directly**: in a browser tab's context menu, *Queries ▸ <name>*
+  opens a query tab with the query loaded, and runs it if you hold Shift.
+
+### 7.4 Tests
+- Round trip document → editor model → document is identical for: a sequence with
+  nested items, an empty value, `""` empty-value matching, a private tag, an invalid
+  DA value, and a missing `QueryRetrieveLevel`.
+- A relative preset survives the round trip as a preset.
+- A version-2 file is refused, and a file with unknown fields is accepted.
+- A file with one corrupt element loads with a warning.
+
+### 7.5 History
+- **History**: the last N runs per connection (identifier, time, count, final status)
+  in the same file. A setting turns this off. The history holds patient identifiers on
+  disk, so it is off by default, or values are kept only in memory (decide at
+  implementation time; default to the more private option).
+### 7.6 Exchange with other tools
+
+- **Export/import**: identifier as DICOM JSON, as a `.dcm` dataset (what
+  `findscu` accepts as a query file), and *Copy as `findscu` command line*
+  (`-S/-P`, `-k` per key, AE titles from the connection). Results export as CSV and as
+  a folder of `.dcm` identifiers. These cover "reproduce this against dcmtk" and "attach
+  it to a bug report".
+
+---
+
+## 8. Phase 6 — Into the browser
+
+- STUDY-level results (with patient keys) → *Load into browser tab*. The rows are
+  grouped with the same `patient_with_study` mapping and applied as a filtered load
+  (D6). Rows without a Study Instance UID are skipped and counted in the status message.
+- SERIES/IMAGE results → *Reveal in tree*: resolve by UID (`NodeKey`/`find_node`,
+  never by position). A row whose parents are not in the tree offers to load its
+  patient first.
+- The address-bar search can later be reframed as "Patient Name template, one key".
+  That is not part of this plan.
+
+---
+
+## 9. Phase 7 — Negotiation and command options
+
+dicom-ul 0.10 supports `UserVariableItem::SopClassExtendedNegotiationSubItem`. Offer
+checkboxes for the C-FIND extended negotiation bytes (PS3.4 C.5.1.1.2):
+relational queries, combined date-time matching, fuzzy semantic PN matching,
+timezone query adjustment, and enhanced multi-frame conversion. Show what the SCP
+**accepted** (the AC sub-item) next to what was asked. Lints then use the *accepted*
+options: a deeper-level key is fine with relational queries accepted.
+
+Command options: Priority (LOW/MEDIUM/HIGH), and an arbitrary Affected SOP Class UID
+(testing an SCP's handling of unknown classes).
+
+## 10. Phase 8 — Filesystem backend (optional)
+
+Run the identifier against the SQLite index, using the matching rules from
+`qr_keys`, for the attributes the index holds. Keys it cannot evaluate are reported
+as "not evaluated" rather than treated as matching. This is useful for comparing an
+archive's answer with the local truth for the same data. It is only worth doing if
+that comparison is wanted.
+
+---
+
+## 11. Out of scope / follow-ups
+
+- **Byte-level malformation** (odd lengths, unsorted tags, duplicate elements, a VR
+  that disagrees with the declared transfer syntax). `InMemDicomObject` cannot hold
+  them. If needed, a "raw identifier bytes" mode would send a hex buffer as the
+  P-DATA payload. That would be a separate plan; `hex_grid.rs` exists for the editor.
+- **Modality Worklist** (`1.2.840.10008.5.1.4.31`) and **UPS** queries. These are the
+  same machinery with their own key tables. They become cheap once `InfoModel` is an
+  open enum.
+- **C-MOVE/C-GET from results**: retrieving a raw row's study through the existing
+  workers, once phase 6 has put it in a tree.
+- Persistent per-connection return keys are plan-68.
+
+## 12. Risks
+
+- **Decorator delegation** (§4): the main correctness risk. It is covered by a test.
+- **Refactoring `do_cfind_stream_cancellable`**: every existing query uses it. The
+  existing wrappers must keep their semantics exactly (`FF01` is still a result, and a
+  failure is still `Err` for them).
+- **Key table drift from the standard**: transcribe once, cite the table, and test
+  the templates. The tables change rarely.
+- **PHI**: in logs, in history, in exported files. Everything that writes values
+  goes through the debug-level / opt-in path described above.
