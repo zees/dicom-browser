@@ -20,8 +20,8 @@ pub(in crate::backend::filesystem) use schema::{
     close_db_connection, finalize_db_connection, migrate_db_schema, open_db,
     recover_db_after_unclean_shutdown,
 };
+#[cfg(test)]
+pub(in crate::backend::filesystem) use write::insert_reference;
 pub(in crate::backend::filesystem) use write::{
     delete_outgoing_references, insert_instance, store_references, sweep_orphan_uids,
 };
-#[cfg(test)]
-pub(in crate::backend::filesystem) use write::insert_reference;

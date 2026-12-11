@@ -253,7 +253,9 @@ mod tests {
         make_index(&stale, "/data/stale", now - MAX_AGE_SECS - 1);
         make_index(
             &zip_gone,
-            &dir.0.join(format!("{ZIP_ROOT_PREFIX}gone")).to_string_lossy(),
+            &dir.0
+                .join(format!("{ZIP_ROOT_PREFIX}gone"))
+                .to_string_lossy(),
             now,
         );
         make_index(&zip_here, &zip_here_root.to_string_lossy(), now);
@@ -294,7 +296,11 @@ mod tests {
     #[test]
     fn legacy_shared_index_is_removed_with_its_sidecars() {
         let dir = temp_dir();
-        for name in [LEGACY_DB, "filesystem_cache.db-wal", "filesystem_cache.db-shm"] {
+        for name in [
+            LEGACY_DB,
+            "filesystem_cache.db-wal",
+            "filesystem_cache.db-shm",
+        ] {
             std::fs::write(dir.0.join(name), b"x").unwrap();
         }
         std::fs::write(dir.0.join("connections.toml"), b"keep").unwrap();

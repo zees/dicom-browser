@@ -16,7 +16,8 @@ use super::db::{
 };
 use super::db::{file_paths_for_patient_in_root, records_for_scope};
 use super::parser::{
-    InstanceRecord, ParsedInstance, entry_mtime, file_mtime, group_into_patients, now_unix, parse_dicom_file,
+    InstanceRecord, ParsedInstance, entry_mtime, file_mtime, group_into_patients, now_unix,
+    parse_dicom_file,
 };
 use crate::backend::watch::{IndexDelta, TouchedSeries, WatchableRoot, is_within_root};
 use crate::backend::{BackendError, LoadState, Patient, QueryCancel};

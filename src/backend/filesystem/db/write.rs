@@ -59,8 +59,10 @@ pub(in crate::backend::filesystem) fn insert_reference(
     let from_id = intern_uid(conn, from_uid, "", "", "")?;
     let to_id = intern_uid(conn, to_uid, to_class, to_study, to_series)?;
     let seq_id = intern_seq(conn, seq_tag, seq_name)?;
-    conn.prepare_cached("INSERT OR IGNORE INTO ref_edge (from_id, to_id, seq_id) VALUES (?1, ?2, ?3)")?
-        .execute(params![from_id, to_id, seq_id])?;
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO ref_edge (from_id, to_id, seq_id) VALUES (?1, ?2, ?3)",
+    )?
+    .execute(params![from_id, to_id, seq_id])?;
     Ok(())
 }
 
@@ -74,7 +76,9 @@ fn intern_uid(
 ) -> rusqlite::Result<i64> {
     let existing: Option<(i64, String, String, String)> = conn
         .prepare_cached("SELECT id, class_uid, study_uid, series_uid FROM ref_uid WHERE uid = ?1")?
-        .query_row(params![uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .query_row(params![uid], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
         .optional()?;
     let Some((id, old_class, old_study, old_series)) = existing else {
         conn.prepare_cached(
@@ -148,8 +152,9 @@ pub(in crate::backend::filesystem) fn insert_instance(
     rec: &InstanceRecord,
     mtime: i64,
 ) {
-    let result = conn.prepare_cached(
-        "INSERT OR REPLACE INTO instances (\
+    let result = conn
+        .prepare_cached(
+            "INSERT OR REPLACE INTO instances (\
             file_path, file_mtime, patient_id, patient_name, patient_birth_date, patient_sex, \
             study_instance_uid, study_date, study_description, accession_number, \
             series_instance_uid, series_number, modality, series_description, \
@@ -162,45 +167,47 @@ pub(in crate::backend::filesystem) fn insert_instance(
          ) VALUES \
          (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,\
           ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36)",
-    )
-    .and_then(|mut stmt| stmt.execute(params![
-            &rec.file_path,
-            mtime,
-            &rec.patient_id,
-            &rec.patient_name,
-            &rec.patient_birth_date,
-            &rec.patient_sex,
-            &rec.study_instance_uid,
-            &rec.study_date,
-            &rec.study_description,
-            &rec.accession_number,
-            &rec.series_instance_uid,
-            &rec.series_number,
-            &rec.modality,
-            &rec.series_description,
-            &rec.sop_instance_uid,
-            &rec.sop_class_uid,
-            &rec.instance_number,
-            &rec.structure_set_label,
-            &rec.structure_set_name,
-            &rec.structure_set_date,
-            &rec.structure_set_time,
-            &rec.rt_plan_label,
-            &rec.rt_plan_name,
-            &rec.rt_plan_description,
-            &rec.rt_plan_date,
-            &rec.rt_plan_time,
-            &rec.plan_intent,
-            &rec.treatment_site,
-            &rec.content_date,
-            &rec.content_time,
-            &rec.dose_type,
-            &rec.dose_comment,
-            &rec.dose_summation_type,
-            &rec.image_position_patient,
-            &rec.rows,
-            &rec.columns,
-        ]));
+        )
+        .and_then(|mut stmt| {
+            stmt.execute(params![
+                &rec.file_path,
+                mtime,
+                &rec.patient_id,
+                &rec.patient_name,
+                &rec.patient_birth_date,
+                &rec.patient_sex,
+                &rec.study_instance_uid,
+                &rec.study_date,
+                &rec.study_description,
+                &rec.accession_number,
+                &rec.series_instance_uid,
+                &rec.series_number,
+                &rec.modality,
+                &rec.series_description,
+                &rec.sop_instance_uid,
+                &rec.sop_class_uid,
+                &rec.instance_number,
+                &rec.structure_set_label,
+                &rec.structure_set_name,
+                &rec.structure_set_date,
+                &rec.structure_set_time,
+                &rec.rt_plan_label,
+                &rec.rt_plan_name,
+                &rec.rt_plan_description,
+                &rec.rt_plan_date,
+                &rec.rt_plan_time,
+                &rec.plan_intent,
+                &rec.treatment_site,
+                &rec.content_date,
+                &rec.content_time,
+                &rec.dose_type,
+                &rec.dose_comment,
+                &rec.dose_summation_type,
+                &rec.image_position_patient,
+                &rec.rows,
+                &rec.columns,
+            ])
+        });
     if let Err(e) = result {
         error!("[FS] INSERT failed for {}: {e}", rec.file_path);
     }
@@ -231,7 +238,15 @@ mod tests {
             )
             .unwrap()
             .query_map([], |r| {
-                Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?])
+                Ok([
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ])
             })
             .unwrap()
             .map(|r| r.unwrap())
@@ -250,31 +265,76 @@ mod tests {
         store_references(
             &conn,
             "seg",
-            &[target("ct1", "CT", "st", "se"), target("ct2", "CT", "st", "se")],
+            &[
+                target("ct1", "CT", "st", "se"),
+                target("ct2", "CT", "st", "se"),
+            ],
             "(0008,1140)",
             "ReferencedImageSequence",
         );
-        store_references(&conn, "seg", &[target("plan", "PLAN", "", "")], "(300C,0002)", "Plan");
+        store_references(
+            &conn,
+            "seg",
+            &[target("plan", "PLAN", "", "")],
+            "(300C,0002)",
+            "Plan",
+        );
         assert_eq!(
             view(&conn),
             vec![
-                row(["seg", "ct1", "CT", "st", "se", "(0008,1140)", "ReferencedImageSequence"]),
-                row(["seg", "ct2", "CT", "st", "se", "(0008,1140)", "ReferencedImageSequence"]),
+                row([
+                    "seg",
+                    "ct1",
+                    "CT",
+                    "st",
+                    "se",
+                    "(0008,1140)",
+                    "ReferencedImageSequence"
+                ]),
+                row([
+                    "seg",
+                    "ct2",
+                    "CT",
+                    "st",
+                    "se",
+                    "(0008,1140)",
+                    "ReferencedImageSequence"
+                ]),
                 row(["seg", "plan", "PLAN", "", "", "(300C,0002)", "Plan"]),
             ]
         );
         // Each UID and each sequence is stored once.
-        let uids: i64 = conn.query_row("SELECT COUNT(*) FROM ref_uid", [], |r| r.get(0)).unwrap();
+        let uids: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ref_uid", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(uids, 4);
     }
 
     #[test]
     fn storing_again_replaces_only_that_sequence() {
         let conn = db();
-        store_references(&conn, "seg", &[target("ct1", "", "", "")], "(0008,1140)", "Img");
-        store_references(&conn, "seg", &[target("plan", "", "", "")], "(300C,0002)", "Plan");
+        store_references(
+            &conn,
+            "seg",
+            &[target("ct1", "", "", "")],
+            "(0008,1140)",
+            "Img",
+        );
+        store_references(
+            &conn,
+            "seg",
+            &[target("plan", "", "", "")],
+            "(300C,0002)",
+            "Plan",
+        );
         // The file was rewritten: its image references now name ct9 only.
-        store_references(&conn, "seg", &[target("ct9", "", "", "")], "(0008,1140)", "Img");
+        store_references(
+            &conn,
+            "seg",
+            &[target("ct9", "", "", "")],
+            "(0008,1140)",
+            "Img",
+        );
         let to: Vec<String> = view(&conn).into_iter().map(|r| r[1].clone()).collect();
         assert_eq!(to, ["ct9", "plan"]);
         // An empty list clears the sequence.
@@ -290,7 +350,11 @@ mod tests {
         // A referrer that knows the series, but not the class.
         store_references(&conn, "b", &[target("ct", "", "", "se1")], "t", "s");
         let rows = view(&conn);
-        assert!(rows.iter().all(|r| r[2] == "CT" && r[3] == "st1" && r[4] == "se1"), "{rows:?}");
+        assert!(
+            rows.iter()
+                .all(|r| r[2] == "CT" && r[3] == "st1" && r[4] == "se1"),
+            "{rows:?}"
+        );
     }
 
     #[test]
