@@ -236,7 +236,7 @@ impl FilesystemBackend {
 mod delete_tests {
     use crate::backend::delete::{DeleteCapable, DeleteTarget};
     use crate::backend::filesystem::FilesystemBackend;
-    use crate::backend::filesystem::db::{finalize_db_connection, open_db};
+    use crate::backend::filesystem::db::{finalize_db_connection, insert_reference, open_db};
     use crate::config::FileSystemConfig;
     use rusqlite::params;
     use std::path::{Path, PathBuf};
@@ -266,12 +266,7 @@ mod delete_tests {
             .unwrap();
         }
         for (from, to) in refs {
-            conn.execute(
-                "INSERT INTO instance_references (from_sop_instance_uid, to_sop_instance_uid, \
-                 to_sop_class_uid, sequence_tag, sequence_name) VALUES (?1,?2,'','t','seq')",
-                params![from, to],
-            )
-            .unwrap();
+            insert_reference(&conn, from, to, "", "", "", "t", "seq").unwrap();
         }
         finalize_db_connection(conn).unwrap();
     }

@@ -590,6 +590,8 @@ impl DicomBrowserApp {
                 previews.forget_archive(key);
                 rt.forget_archive(key);
                 trees.forget_archive(key);
+                // A folder connection's own index (plan-84 §2.3).
+                crate::backend::filesystem::index_files::forget(key);
                 if let Some(instances) = &instances {
                     instances.forget_archive(key);
                 }

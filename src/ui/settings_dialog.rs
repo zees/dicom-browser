@@ -159,6 +159,8 @@ pub struct SettingsDialog {
     preview_cache_stats: Option<crate::preview_cache::CacheStats>,
     /// RT scan cache size as of the last time the Preview tab measured it.
     rt_cache_stats: Option<crate::rt_bundle_cache::RtCacheStats>,
+    /// Folder index files (plan-84), read when the cache section is shown.
+    fs_index_stats: Option<crate::backend::filesystem::index_files::IndexStats>,
     // ── Archive tree cache (plan-46) ────────────────────────────────────────
     /// Site-wide master switch. Always wins over a connection's own
     /// *Remember this archive* setting, which is the per-archive refinement.
@@ -242,6 +244,7 @@ impl Default for SettingsDialog {
             series_preview_cache_mb: 512,
             preview_cache_stats: None,
             rt_cache_stats: None,
+            fs_index_stats: None,
             archive_tree_cache: true,
             archive_tree_cache_mb: 256,
             archive_tree_max_age_hours: 24,
@@ -296,6 +299,7 @@ impl SettingsDialog {
         self.series_preview_cache_mb = s.series_preview_cache_mb;
         self.preview_cache_stats = None;
         self.rt_cache_stats = None;
+        self.fs_index_stats = None;
         self.archive_tree_cache = s.archive_tree_cache;
         self.review_attribute_saves = s.review_attribute_saves;
         self.archive_tree_cache_mb = s.archive_tree_cache_mb;
@@ -770,6 +774,31 @@ The next \"Patient Overview\" re-reads every RT object.",
             {
                 rt_cache.clear();
                 self.rt_cache_stats = Some(rt_cache.stats());
+            }
+        });
+
+        // Folder connections' own indexes (plan-84): one file per folder,
+        // rebuilt by the next scan, so clearing costs a rescan and nothing else.
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            use crate::backend::filesystem::index_files;
+            let stats = *self.fs_index_stats.get_or_insert_with(index_files::stats);
+            ui.label(format!(
+                "Folder indexes: {} folder(s), {:.1} MB",
+                stats.files,
+                stats.bytes as f64 / (1024.0 * 1024.0)
+            ));
+            if ui
+                .add_enabled(stats.files > 0, egui::Button::new("Clear folder indexes"))
+                .on_hover_text(format!(
+                    "{}\n\nEach folder is scanned again when it is next opened. \
+                     An index a running scan holds open is kept.",
+                    index_files::index_dir().display()
+                ))
+                .clicked()
+            {
+                index_files::clear_all();
+                self.fs_index_stats = Some(index_files::stats());
             }
         });
 

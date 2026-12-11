@@ -7,19 +7,23 @@ description: Locate local DICOM test datasets for a given scenario (KOS, SEG, RT
 
 ## Querying the index (generic, works on both machines)
 
-The app maintains a SQLite index of all filesystem-backend data:
-`<config_dir>/filesystem_cache.db` (config_dir: `%APPDATA%\dicom_browser` on Windows,
-`~/.config/dicom_browser` on Linux). The configured data roots are in
-`<config_dir>/connections.toml` (`type = "file_system"` entries).
+The app keeps one SQLite index per opened folder (plan-84):
+`<cache_dir>/fs_index/<hash>.db` (cache_dir: `%LOCALAPPDATA%\dicom_browser\cache` on
+Windows, `~/.cache/dicom_browser` on Linux). The `meta` table of each file names
+its folder (`SELECT root_path FROM meta`), so loop over the files and run the
+query on each. The configured data roots are in `<config_dir>/connections.toml`
+(`type = "file_system"` entries; config_dir: `%APPDATA%\dicom_browser` /
+`~/.config/dicom_browser`).
 
 Query with the `sqlite3` CLI if available, else via `python` (`import sqlite3`).
-Relevant tables (schema in `src/backend/filesystem/db.rs`):
+Relevant tables (schema in `src/backend/filesystem/db/schema.rs`):
 
 - `instances` — one row per file: `file_path`, `patient_name`, `study_instance_uid`,
   `series_instance_uid`, `modality`, `series_description`, `sop_instance_uid`,
   `sop_class_uid`, `structure_set_label`, …
-- `instance_references` — `from_sop_instance_uid` → `to_sop_instance_uid`,
+- `instance_references` — a view: `from_sop_instance_uid` → `to_sop_instance_uid`,
   `to_sop_class_uid`, `to_study_instance_uid`, `to_series_instance_uid`
+  (stored compactly in `ref_uid` / `ref_seq` / `ref_edge`)
 
 Example — studies containing a given mix of modalities:
 

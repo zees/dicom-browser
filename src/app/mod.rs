@@ -343,6 +343,10 @@ impl DicomBrowserApp {
                     .prune(tree_cap, crate::archive_tree_cache::DEFAULT_MAX_AGE_DAYS);
                 // PDFs a crashed session left for the system viewer (plan-63).
                 pdf_external::sweep_stale(&std::env::temp_dir(), pdf_external::STALE_AFTER);
+                // Folder indexes not opened for 90 days, those of vanished zip
+                // temp folders, and the shared index of earlier versions
+                // (plan-84 §2.3).
+                crate::backend::filesystem::index_files::sweep();
             });
         }
         // The instance cache (plan-50): switch the process-wide store on or

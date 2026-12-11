@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Once, mpsc};
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use walkdir::WalkDir;
 
 use dicom_object::DefaultDicomObject;
@@ -10,13 +10,14 @@ use dicom_object::DefaultDicomObject;
 use log::{debug, info, trace, warn};
 
 use super::db::{
-    ROOT_MAX_AGE_SECS, close_db_connection, evict_stale_roots, insert_instance, load_all_for_root,
+    close_db_connection, delete_outgoing_references, insert_instance, load_all_for_root,
     load_file_mtimes_for_root, migrate_db_schema, open_db, recover_db_after_unclean_shutdown,
-    stamp_root, store_references,
+    stamp_root, store_references, sweep_orphan_uids,
 };
 use super::db::{file_paths_for_patient_in_root, records_for_scope};
 use super::parser::{
-    InstanceRecord, ParsedInstance, file_mtime, group_into_patients, now_unix, parse_dicom_file,
+    InstanceRecord, ParsedInstance, entry_mtime, file_mtime, group_into_patients, now_unix,
+    parse_dicom_file,
 };
 use crate::backend::watch::{IndexDelta, TouchedSeries, WatchableRoot, is_within_root};
 use crate::backend::{BackendError, LoadState, Patient, QueryCancel};
@@ -148,12 +149,9 @@ impl FilesystemBackend {
         info!("FS scan_and_sync: root={:?}", self.root_path);
         let root_path_str = normalize_path_sep(self.root_path.to_string_lossy().into_owned());
 
-        // Mark this root as freshly accessed, then evict roots that have not
-        // been opened within the retention window. Stamping first guarantees
-        // the active root is never a candidate for eviction.
-        let now = now_unix();
-        stamp_root(conn, &root_path_str, now);
-        evict_stale_roots(conn, now, ROOT_MAX_AGE_SECS);
+        // Mark this root as freshly opened: the retention sweep over the index
+        // files (`index_files::sweep`) goes by this stamp.
+        stamp_root(conn, &root_path_str, now_unix());
 
         // Reopening a folder: the index already describes it as of the last
         // scan. Show that at once rather than after enumeration, which on a
@@ -191,9 +189,8 @@ impl FilesystemBackend {
                     parsed: 0,
                 });
             }
-            let path = entry.path();
-            let path_str = normalize_path_sep(path.to_string_lossy().into_owned());
-            let mtime = file_mtime(path).unwrap_or(0);
+            let path_str = normalize_path_sep(entry.path().to_string_lossy().into_owned());
+            let mtime = entry_mtime(&entry).unwrap_or(0);
             disk_files.insert(path_str, mtime);
         }
         let total = disk_files.len();
@@ -270,6 +267,9 @@ impl FilesystemBackend {
                     .filter(|e| e.file_type().is_file())
                 {
                     let p = normalize_path_sep(entry.path().to_string_lossy().into_owned());
+                    // A real stat, not `entry_mtime`: the watcher reacts to
+                    // files being written right now, and NTFS updates the
+                    // directory listing's timestamps lazily.
                     let mtime = file_mtime(entry.path()).unwrap_or(0);
                     disk_files.insert(p, mtime);
                 }
@@ -351,14 +351,15 @@ fn touched_series_for_path(conn: &rusqlite::Connection, path: &str) -> Option<To
 /// Drop every reference the instance stored at `path` makes. Keyed by that
 /// row's SOP UID, which is read before the row itself goes or is replaced.
 fn clear_references_of_path(conn: &rusqlite::Connection, path: &str) -> Result<(), BackendError> {
-    conn.execute(
-        "DELETE FROM instance_references \
-         WHERE from_sop_instance_uid = \
-           (SELECT sop_instance_uid FROM instances WHERE file_path = ?1)",
-        params![path],
-    )
-    .map(|_| ())
-    .map_err(|e| BackendError(format!("DB reference cleanup failed: {e}")))
+    let sop: Option<String> = conn
+        .prepare_cached("SELECT sop_instance_uid FROM instances WHERE file_path = ?1")
+        .and_then(|mut stmt| stmt.query_row(params![path], |r| r.get(0)))
+        .optional()
+        .map_err(|e| BackendError(format!("DB reference cleanup failed: {e}")))?;
+    let Some(sop) = sop else { return Ok(()) };
+    delete_outgoing_references(conn, &sop)
+        .map(|_| ())
+        .map_err(|e| BackendError(format!("DB reference cleanup failed: {e}")))
 }
 
 /// Reconcile `db_files` (what the index holds) against `disk_files` (what is on
@@ -377,11 +378,15 @@ fn apply_sync(
     // extra SELECT per removed file, which a full scan has no use for.
     mut touched: Option<&mut Vec<TouchedSeries>>,
 ) -> Result<bool, BackendError> {
-    let to_process: Vec<String> = disk_files
+    let mut to_process: Vec<String> = disk_files
         .iter()
         .filter(|&(path, &mtime)| db_files.get(path).copied() != Some(mtime))
         .map(|(path, _)| path.clone())
         .collect();
+    // Path order, not `HashMap` order: files of one series sit in one
+    // directory, so the readers stay close together on disk and the OS
+    // read-ahead helps (plan-84 §1).
+    to_process.sort_unstable();
     let to_remove: Vec<String> = db_files
         .keys()
         .filter(|path| !disk_files.contains_key(*path))
@@ -398,6 +403,10 @@ fn apply_sync(
     if to_process.is_empty() && to_remove.is_empty() {
         return Ok(false);
     }
+
+    // Whether any instance's references were dropped (a removal or a rewrite),
+    // so reference UIDs may have been orphaned.
+    let mut retired_refs = !to_remove.is_empty();
 
     // Remove DB rows for files that no longer exist on disk
     for path in &to_remove {
@@ -478,6 +487,7 @@ fn apply_sync(
         // only those under sequences the new content still has.
         let rewritten = db_files.contains_key(&path_str);
         if rewritten {
+            retired_refs = true;
             if let Some(acc) = touched.as_deref_mut()
                 && let Some(t) = touched_series_for_path(conn, &path_str)
             {
@@ -543,6 +553,9 @@ fn apply_sync(
     // far -- also on cancellation, so the next scan resumes from here.
     drop(res_rx);
     txn("COMMIT");
+    if retired_refs {
+        sweep_orphan_uids(conn);
+    }
     if let Some(e) = cancelled {
         return Err(e);
     }

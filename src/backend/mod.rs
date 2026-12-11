@@ -119,7 +119,8 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
             edit: None,
         },
         Connection::FileSystem(cfg) => {
-            let db_path = crate::config::config_dir().join("filesystem_cache.db");
+            // One index per root (plan-84 §2).
+            let db_path = filesystem::index_files::index_path_for_root(&cfg.address);
             let fs = Arc::new(filesystem::FilesystemBackend::new(cfg, db_path));
             BuiltBackend {
                 reference: Some(Arc::clone(&fs) as Arc<dyn ReferenceQueryable>),

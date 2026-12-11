@@ -431,26 +431,21 @@ mod tests {
         assert_eq!(resolved, None);
     }
 
-    /// Build an in-memory DB with the columns eviction/referrer lookups touch.
-    fn mem_db_for_eviction() -> Connection {
+    /// The columns referrer lookups touch, plus the real reference tables.
+    fn mem_db_for_referrers() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE instances (file_path TEXT PRIMARY KEY, sop_instance_uid TEXT NOT NULL);
-             CREATE TABLE instance_references (
-                from_sop_instance_uid TEXT NOT NULL,
-                to_sop_instance_uid   TEXT NOT NULL,
-                sequence_tag          TEXT NOT NULL,
-                PRIMARY KEY (from_sop_instance_uid, to_sop_instance_uid, sequence_tag));
-             CREATE TABLE roots (root_path TEXT PRIMARY KEY, access_time INTEGER NOT NULL);",
+            "CREATE TABLE instances (file_path TEXT PRIMARY KEY, sop_instance_uid TEXT NOT NULL);",
         )
         .unwrap();
+        crate::backend::filesystem::db::schema::create_reference_schema(&conn).unwrap();
         conn
     }
 
     #[test]
     fn referrers_in_root_lists_only_local_referrers() {
         let sep = std::path::MAIN_SEPARATOR;
-        let conn = mem_db_for_eviction();
+        let conn = mem_db_for_referrers();
         let root = format!("{sep}data{sep}R");
         conn.execute(
             "INSERT INTO instances (file_path, sop_instance_uid) VALUES (?1,'struct'),(?2,'plan')",
@@ -462,12 +457,12 @@ mod tests {
         .unwrap();
         // 'struct' is referenced by a local 'plan' and by a dangling 'ghost'
         // (no such instance row). Only the local referrer must be reported.
-        conn.execute(
-            "INSERT INTO instance_references (from_sop_instance_uid, to_sop_instance_uid, sequence_tag) \
-             VALUES ('plan','struct','t'),('ghost','struct','t')",
-            [],
-        )
-        .unwrap();
+        for from in ["plan", "ghost"] {
+            crate::backend::filesystem::db::write::insert_reference(
+                &conn, from, "struct", "", "", "", "t", "seq",
+            )
+            .unwrap();
+        }
 
         let referrers = referrers_in_root(&conn, "struct", &root).unwrap();
         assert_eq!(referrers, vec!["plan".to_owned()]);
