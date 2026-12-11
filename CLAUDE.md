@@ -19,8 +19,9 @@ the UI thread on network/disk.
 - `src/backend/` — `DicomBackend` trait (`mod.rs`) with DIMSE, DICOMweb, filesystem,
   and FHIR implementations. Workers only talk to `Arc<dyn DicomBackend>`.
   `references.rs`: `ReferenceQueryable` resolves SOP→study/series from the local index.
-  The filesystem backend keeps a SQLite index (`filesystem_cache.db`, schema in
-  `filesystem/db.rs`).
+  The filesystem backend keeps one SQLite index per root folder
+  (`cache_dir()/fs_index/<hash>.db`, `filesystem/index_files.rs`; schema in
+  `filesystem/db/schema.rs`, versioned by `PRAGMA user_version`; plan-84).
 - `src/model/` — UI-independent data model: `ImageVolume`, `Structure3D`
   (`structures.rs`), overlays, RT plan/bundle, windowing.
 - `src/ui/` — egui views. `mpr_viewer/` is the MPR viewer (viewports, slice
@@ -28,8 +29,9 @@ the UI thread on network/disk.
   ROI/DVH/markers/… panes — most panes have a full and a compact sidebar renderer).
 - `src/dicomhelper/` — DICOM file/diff/SOP-class utilities.
 - `src/config.rs` — `config_dir()`: `%APPDATA%\dicom_browser` (Windows),
-  `~/.config/dicom_browser` (Linux). Holds `connections.toml`, `logs/`,
-  `filesystem_cache.db`.
+  `~/.config/dicom_browser` (Linux). Holds `connections.toml`, `logs/`.
+  `cache_dir()` (`%LOCALAPPDATA%\dicom_browser\cache`) holds bulky caches, incl.
+  the folder indexes.
 - `src/doc/` — implementation plans (`plan-NN-*.md`); `doc/` — user documentation.
 - `crates/phantom/` — procedural head phantom + CT renderer (plan-58). Pure
   library: **no egui, no dicom-rs** (keep it that way; DICOM export and viewer

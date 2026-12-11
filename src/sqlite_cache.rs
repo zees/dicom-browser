@@ -46,19 +46,25 @@ pub fn archive_key(connection: &Connection) -> String {
         Connection::Dimse(c) => format!("dimse:{}", norm(&c.address)),
         Connection::DicomWeb(c) => format!("web:{}", norm(&c.address)),
         Connection::Fhir(c) => format!("fhir:{}", norm(&c.address)),
-        // Filesystem roots are compared as paths: canonicalise when the root
-        // still exists so `/data/dicom` and `/data/./dicom` share a key, and
-        // fall back to the raw string when it does not.
-        Connection::FileSystem(c) => {
-            let raw = c.address.trim();
-            let canonical = std::fs::canonicalize(raw)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| raw.to_owned());
-            #[cfg(windows)]
-            let canonical = canonical.to_lowercase();
-            format!("fs:{}", canonical.trim_end_matches(['/', '\\']))
-        }
+        Connection::FileSystem(c) => fs_archive_key(&c.address),
     }
+}
+
+/// [`archive_key`] of a filesystem root, from its path alone.
+///
+/// Filesystem roots are compared as paths: canonicalise when the root still
+/// exists so `/data/dicom` and `/data/./dicom` (or an 8.3 short name and its
+/// long form) share a key, and fall back to the raw string when it does not.
+/// Compute it while the folder exists if it must match later: a deleted
+/// folder no longer canonicalises.
+pub fn fs_archive_key(address: &str) -> String {
+    let raw = address.trim();
+    let canonical = std::fs::canonicalize(raw)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| raw.to_owned());
+    #[cfg(windows)]
+    let canonical = canonical.to_lowercase();
+    format!("fs:{}", canonical.trim_end_matches(['/', '\\']))
 }
 
 /// Open (creating if needed) a cache database and apply `init_sql` to it.

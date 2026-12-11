@@ -200,7 +200,7 @@ impl ReferenceQueryable for FilesystemBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::filesystem::db::{finalize_db_connection, open_db};
+    use crate::backend::filesystem::db::{finalize_db_connection, insert_reference, open_db};
     use crate::backend::reference_closure::MemberReason;
     use crate::config::FileSystemConfig;
     use rusqlite::params;
@@ -245,12 +245,7 @@ mod tests {
             .unwrap();
         }
         for (from, to) in refs {
-            conn.execute(
-                "INSERT INTO instance_references (from_sop_instance_uid, to_sop_instance_uid, \
-                 to_sop_class_uid, sequence_tag, sequence_name) VALUES (?1,?2,'','t','seq')",
-                params![from, to],
-            )
-            .unwrap();
+            insert_reference(&conn, from, to, "", "", "", "t", "seq").unwrap();
         }
         finalize_db_connection(conn).unwrap();
     }

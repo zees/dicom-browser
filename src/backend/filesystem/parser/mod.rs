@@ -31,9 +31,18 @@ pub(super) use record::{InstanceRecord, ParsedInstance, RefTuple};
 // ---------------------------------------------------------------------------
 
 pub(super) fn file_mtime(path: &Path) -> Option<i64> {
-    std::fs::metadata(path)
-        .ok()?
-        .modified()
+    metadata_mtime(&std::fs::metadata(path).ok()?)
+}
+
+/// The mtime of a directory-walk entry. On Windows the metadata comes from the
+/// directory listing itself, so a full scan does not open every file just to
+/// stat it (plan-84 §1); elsewhere it is one `stat`, as before.
+pub(super) fn entry_mtime(entry: &walkdir::DirEntry) -> Option<i64> {
+    metadata_mtime(&entry.metadata().ok()?)
+}
+
+fn metadata_mtime(meta: &std::fs::Metadata) -> Option<i64> {
+    meta.modified()
         .ok()?
         .duration_since(UNIX_EPOCH)
         .ok()

@@ -1,4 +1,5 @@
 mod db;
+pub mod index_files;
 mod parser;
 
 mod backend_impl;

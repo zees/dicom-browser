@@ -29,7 +29,8 @@ see `config_dir()` in `src/config.rs`. It contains:
 
 - `connections.toml` — configured backends; `last_connection_idx` = startup connection
 - `logs/<timestamp>.log` — one log file per app start
-- `filesystem_cache.db` — SQLite index of all filesystem-backend DICOM data
+- folder indexes are *not* here: one SQLite file per opened folder in
+  `<cache_dir>/fs_index/` (`%LOCALAPPDATA%\dicom_browser\cache` on Windows; plan-84)
 - `settings.toml`, `trusted_certs.pem`, `recent_items.db`
 
 (egui window/layout state is separate, under the eframe data dir `dicom-browser/data/app.ron`.)

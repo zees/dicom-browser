@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use log::{info, warn};
+use log::{debug, info, warn};
 use rusqlite::Connection;
 
 use crate::backend::BackendError;
@@ -73,135 +73,165 @@ pub(in crate::backend::filesystem) fn open_db(db_path: &Path) -> Result<Connecti
     // per-connection. The busy timeout makes concurrent connections (shard
     // workers, parallel scans) wait for the single writer instead of failing
     // immediately with SQLITE_BUSY.
+    // cache_size: the default page cache (~2 MiB) is tiny against an index of
+    // hundreds of MB; a scan's reference inserts land on random index pages
+    // and would re-read nearly every one of them (plan-84 §1). Negative = KiB.
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; \
+         PRAGMA cache_size=-65536;",
     )
     .map_err(|e| BackendError(format!("Cannot set WAL mode: {e}")))?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS instances (
-            file_path             TEXT PRIMARY KEY,
-            file_mtime            INTEGER NOT NULL,
-            patient_id            TEXT NOT NULL,
-            patient_name          TEXT NOT NULL,
-            patient_birth_date    TEXT NOT NULL,
-            patient_sex           TEXT NOT NULL,
-            study_instance_uid    TEXT NOT NULL,
-            study_date            TEXT NOT NULL,
-            study_description     TEXT NOT NULL,
-            accession_number      TEXT NOT NULL,
-            series_instance_uid   TEXT NOT NULL,
-            series_number         TEXT NOT NULL,
-            modality              TEXT NOT NULL,
-            series_description    TEXT NOT NULL,
-            sop_instance_uid      TEXT NOT NULL,
-            sop_class_uid         TEXT NOT NULL,
-            instance_number       TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS roots (
-            root_path             TEXT PRIMARY KEY,
-            access_time           INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS instance_references (
-            from_sop_instance_uid  TEXT NOT NULL,
-            to_sop_instance_uid    TEXT NOT NULL,
-            to_sop_class_uid       TEXT NOT NULL,
-            to_study_instance_uid  TEXT NOT NULL DEFAULT '',
-            to_series_instance_uid TEXT NOT NULL DEFAULT '',
-            sequence_tag           TEXT NOT NULL,
-            sequence_name          TEXT NOT NULL,
-            PRIMARY KEY (from_sop_instance_uid, to_sop_instance_uid, sequence_tag)
-        );",
-    )
-    .map_err(|e| BackendError(format!("Cannot init DB schema: {e}")))?;
+    create_schema(&conn).map_err(|e| BackendError(format!("Cannot init DB schema: {e}")))?;
     Ok(conn)
 }
 
-/// One-time schema maintenance: column migrations, secondary indexes, and
-/// query-planner statistics. Runs once per backend instance — NOT per
-/// connection: the path-separator UPDATE and ANALYZE both scan the entire DB,
-/// which is far too expensive for the open-per-call connection model.
-/// Best-effort throughout, matching the write helpers below.
+/// The `instances` table: one row per indexed file of the root.
+const INSTANCES_SQL: &str = "
+    CREATE TABLE IF NOT EXISTS instances (
+        file_path              TEXT PRIMARY KEY,
+        file_mtime             INTEGER NOT NULL,
+        patient_id             TEXT NOT NULL,
+        patient_name           TEXT NOT NULL,
+        patient_birth_date     TEXT NOT NULL,
+        patient_sex            TEXT NOT NULL,
+        study_instance_uid     TEXT NOT NULL,
+        study_date             TEXT NOT NULL,
+        study_description      TEXT NOT NULL,
+        accession_number       TEXT NOT NULL,
+        series_instance_uid    TEXT NOT NULL,
+        series_number          TEXT NOT NULL,
+        modality               TEXT NOT NULL,
+        series_description     TEXT NOT NULL,
+        sop_instance_uid       TEXT NOT NULL,
+        sop_class_uid          TEXT NOT NULL,
+        instance_number        TEXT NOT NULL,
+        structure_set_label    TEXT NOT NULL DEFAULT '',
+        structure_set_name     TEXT NOT NULL DEFAULT '',
+        structure_set_date     TEXT NOT NULL DEFAULT '',
+        structure_set_time     TEXT NOT NULL DEFAULT '',
+        rt_plan_label          TEXT NOT NULL DEFAULT '',
+        rt_plan_name           TEXT NOT NULL DEFAULT '',
+        rt_plan_description    TEXT NOT NULL DEFAULT '',
+        rt_plan_date           TEXT NOT NULL DEFAULT '',
+        rt_plan_time           TEXT NOT NULL DEFAULT '',
+        plan_intent            TEXT NOT NULL DEFAULT '',
+        treatment_site         TEXT NOT NULL DEFAULT '',
+        content_date           TEXT NOT NULL DEFAULT '',
+        content_time           TEXT NOT NULL DEFAULT '',
+        dose_type              TEXT NOT NULL DEFAULT '',
+        dose_comment           TEXT NOT NULL DEFAULT '',
+        dose_summation_type    TEXT NOT NULL DEFAULT '',
+        image_position_patient TEXT NOT NULL DEFAULT '',
+        rows                   TEXT NOT NULL DEFAULT '',
+        columns                TEXT NOT NULL DEFAULT ''
+    );
+    -- SOP -> path (trans-move, viewers, reference resolution) and
+    -- study+series -> instances (series/instance queries).
+    CREATE INDEX IF NOT EXISTS idx_instances_sop ON instances(sop_instance_uid);
+    CREATE INDEX IF NOT EXISTS idx_instances_study_series
+        ON instances(study_instance_uid, series_instance_uid);
+    -- The root this index describes, and when it was last opened (retention
+    -- sweep, `index_files`). Exactly one row.
+    CREATE TABLE IF NOT EXISTS meta (
+        id             INTEGER PRIMARY KEY CHECK (id = 1),
+        root_path      TEXT NOT NULL,
+        created_at     INTEGER NOT NULL,
+        last_opened_at INTEGER NOT NULL
+    );";
+
+/// References, compact (plan-84 §3): a derived image or SEG lists hundreds of
+/// targets, so each UID is stored once in `ref_uid` and an edge is three
+/// integers. The class/study/series of a target are facts about the target,
+/// so they live on its `ref_uid` row, not on every edge pointing at it.
+///
+/// `instance_references` is a read-only view with the shape of the old table,
+/// so readers (and ad-hoc SQL against an index) keep their queries; SQLite
+/// flattens it into the joins. Writes go to the tables (`write.rs`).
+const REFERENCES_SQL: &str = "
+    CREATE TABLE IF NOT EXISTS ref_uid (
+        id         INTEGER PRIMARY KEY,
+        uid        TEXT NOT NULL UNIQUE,
+        class_uid  TEXT NOT NULL DEFAULT '',
+        study_uid  TEXT NOT NULL DEFAULT '',
+        series_uid TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS ref_seq (
+        id   INTEGER PRIMARY KEY,
+        tag  TEXT NOT NULL,
+        name TEXT NOT NULL,
+        UNIQUE (tag, name)
+    );
+    CREATE TABLE IF NOT EXISTS ref_edge (
+        from_id INTEGER NOT NULL,
+        to_id   INTEGER NOT NULL,
+        seq_id  INTEGER NOT NULL,
+        PRIMARY KEY (from_id, to_id, seq_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_ref_edge_to ON ref_edge(to_id, from_id);
+    CREATE VIEW IF NOT EXISTS instance_references AS
+        SELECT f.uid        AS from_sop_instance_uid,
+               t.uid        AS to_sop_instance_uid,
+               t.class_uid  AS to_sop_class_uid,
+               t.study_uid  AS to_study_instance_uid,
+               t.series_uid AS to_series_instance_uid,
+               q.tag        AS sequence_tag,
+               q.name       AS sequence_name
+        FROM ref_edge e
+        JOIN ref_uid f ON f.id = e.from_id
+        JOIN ref_uid t ON t.id = e.to_id
+        JOIN ref_seq q ON q.id = e.seq_id;";
+
+/// Create every table, index and view of a root index (idempotent).
+pub(in crate::backend::filesystem) fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(INSTANCES_SQL)?;
+    create_reference_schema(conn)
+}
+
+/// Only the reference tables and their view: for tests that build a reduced
+/// `instances` table of their own.
+pub(in crate::backend::filesystem) fn create_reference_schema(
+    conn: &Connection,
+) -> rusqlite::Result<()> {
+    conn.execute_batch(REFERENCES_SQL)
+}
+
+/// Schema version this build writes, kept in the database itself (`PRAGMA
+/// user_version`) so it travels with the file: a deleted, restored or freshly
+/// created DB is judged by what it actually is, never by a setting.
+///
+/// Version 1 is the per-root layout of plan-84 ([`create_schema`]). A future
+/// change bumps it and adds an `if version < N` step to [`migrate_db_schema`].
+pub(in crate::backend::filesystem) const SCHEMA_VERSION: i64 = 1;
+
+/// Bring the database up to [`SCHEMA_VERSION`] and refresh planner statistics.
+///
+/// Runs once per backend instance (a `Once` in `with_db_connection`); a
+/// migration step runs once per *database*, only while `user_version` is
+/// below it (plan-84 §1). A DB from a newer build is left alone.
+/// Best-effort throughout, matching the write helpers.
 /// Reachable from `scan.rs` (`with_db_connection`), outside the `db` module.
 pub(in crate::backend::filesystem) fn migrate_db_schema(conn: &Connection) {
-    // Migrate instance_references: add study/series columns if absent.
-    for col in &["to_study_instance_uid", "to_series_instance_uid"] {
-        match conn.execute(
-            &format!("ALTER TABLE instance_references ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"),
-            [],
-        ) {
-            Ok(_) | Err(_) => {}
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or_else(|e| {
+            warn!("[FS] reading schema version failed (non-fatal): {e}");
+            0
+        });
+    // Version 0 is a database `open_db` just created with the current
+    // schema: there is nothing to migrate, only the version to record.
+    if version < SCHEMA_VERSION {
+        if let Err(e) = conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}")) {
+            warn!("[FS] storing schema version failed (non-fatal): {e}");
+        } else {
+            debug!("[FS] schema version {version} -> {SCHEMA_VERSION}");
         }
     }
-
-    for col in &[
-        "structure_set_label",
-        "structure_set_name",
-        "structure_set_date",
-        "structure_set_time",
-        "rt_plan_label",
-        "rt_plan_name",
-        "rt_plan_description",
-        "rt_plan_date",
-        "rt_plan_time",
-        "plan_intent",
-        "treatment_site",
-        "content_date",
-        "content_time",
-        "dose_type",
-        "dose_comment",
-        "dose_summation_type",
-        "image_position_patient",
-        "rows",
-        "columns",
-    ] {
-        match conn.execute(
-            &format!("ALTER TABLE instances ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"),
-            [],
-        ) {
-            Ok(_) | Err(_) => {}
-        }
-    }
-    // Migrate: drop the legacy `attributes_json` blob column. It is no longer
-    // written or read; the attributes shown in the UI are built from the typed
-    // columns. Best-effort — on ancient SQLite lacking DROP COLUMN the unused
-    // column simply remains (harmless, no code references it).
-    if conn
-        .execute("ALTER TABLE instances DROP COLUMN attributes_json", [])
-        .is_ok()
-    {
-        info!("[FS] migration: dropped legacy attributes_json column");
-    }
-    // Migrate: normalize path separators stored in the DB to the OS-native
-    // separator so that LIKE queries and exact-match lookups are consistent.
-    // On Windows this replaces every '/' in file_path with '\'.
-    #[cfg(windows)]
-    {
-        match conn.execute(
-            "UPDATE instances SET file_path = REPLACE(file_path, '/', '\\') WHERE file_path LIKE '%/%'",
-            [],
-        ) {
-            Ok(n) if n > 0 => info!("[FS] migration: normalized {n} path separator(s) in instances"),
-            Ok(_) => {}
-            Err(e) => warn!("[FS] migration: path separator normalization failed (non-fatal): {e}"),
-        }
-    }
-    // Secondary indexes for the hot lookups: SOP → path (trans-move, viewers,
-    // reference resolution), study+series → instances (series/instance
-    // queries), and incoming references. Without these every lookup is a full
-    // table scan of the shared cache DB.
-    if let Err(e) = conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_instances_sop
-             ON instances(sop_instance_uid);
-         CREATE INDEX IF NOT EXISTS idx_instances_study_series
-             ON instances(study_instance_uid, series_instance_uid);
-         CREATE INDEX IF NOT EXISTS idx_references_to
-             ON instance_references(to_sop_instance_uid);",
-    ) {
-        warn!("[FS] index creation failed (non-fatal): {e}");
-    }
-    // Update query-planner statistics so index scans are chosen correctly.
-    if let Err(e) = conn.execute_batch("ANALYZE") {
-        warn!("[FS] ANALYZE failed (non-fatal): {e}");
+    // Planner statistics: `optimize` re-analyses only tables whose statistics
+    // are missing or stale (0x10000: consider every table, not just those this
+    // connection queried), with a bounded sample, instead of a full `ANALYZE`
+    // that reads every index of the DB on each open.
+    if let Err(e) = conn.execute_batch("PRAGMA analysis_limit=1000; PRAGMA optimize=0x10002;") {
+        warn!("[FS] PRAGMA optimize failed (non-fatal): {e}");
     }
 }
 
@@ -234,25 +264,68 @@ pub(in crate::backend::filesystem) fn close_db_connection(
 mod tests {
     use super::*;
 
+    fn user_version(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// Removes the test's directory when dropped. Bind as `let (_dir, conn)`:
+    /// `conn` is dropped first, so the file is closed before the delete.
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fresh_db() -> (TempDir, Connection) {
+        let dir = std::env::temp_dir().join(format!("dcmb-schema-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = open_db(&dir.join("index.db")).unwrap();
+        (TempDir(dir), conn)
+    }
+
     #[test]
-    fn bundled_sqlite_supports_drop_column() {
-        // The attributes_json migration relies on ALTER TABLE ... DROP COLUMN
-        // (SQLite >= 3.35). Confirm the bundled engine supports it so the
-        // migration is not silently a no-op on this build.
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE instances (file_path TEXT PRIMARY KEY, attributes_json TEXT NOT NULL);",
-        )
-        .unwrap();
-        conn.execute("ALTER TABLE instances DROP COLUMN attributes_json", [])
-            .expect("bundled SQLite must support DROP COLUMN");
-        let has_col: bool = conn
-            .query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('instances') WHERE name = 'attributes_json'",
-                [],
-                |r| Ok(r.get::<_, i64>(0)? > 0),
-            )
+    fn a_new_database_gets_the_current_schema_version() {
+        let (_dir, conn) = fresh_db();
+        assert_eq!(user_version(&conn), 0);
+        migrate_db_schema(&conn);
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
+        // Opening again keeps it.
+        migrate_db_schema(&conn);
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn database_from_a_newer_build_is_left_alone() {
+        let (_dir, conn) = fresh_db();
+        conn.execute_batch(&format!("PRAGMA user_version = {}", SCHEMA_VERSION + 5))
             .unwrap();
-        assert!(!has_col, "attributes_json column should be gone after DROP");
+        migrate_db_schema(&conn);
+        assert_eq!(user_version(&conn), SCHEMA_VERSION + 5);
+    }
+
+    /// The `instance_references` view must resolve through the indexes in both
+    /// directions: a full scan of `ref_edge` per lookup is exactly the cost
+    /// plan-84 removes.
+    #[test]
+    fn reference_view_lookups_use_the_indexes() {
+        let (_dir, conn) = fresh_db();
+        let plan = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        for sql in [
+            "SELECT * FROM instance_references WHERE from_sop_instance_uid = 'x'",
+            "SELECT * FROM instance_references WHERE to_sop_instance_uid = 'x'",
+        ] {
+            let p = plan(sql);
+            assert!(!p.contains("SCAN e"), "{sql}: {p}");
+            assert!(!p.contains("SCAN ref_edge"), "{sql}: {p}");
+        }
     }
 }
