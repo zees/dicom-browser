@@ -114,4 +114,4 @@ Not implemented.
 
 ## 6.6 Configuration of Audit Trail – Syslog
 
-Not implemented. Logging is performed to a file in the `logs/` folder of the configuration directory and to stdout via the `simplelog` / `log` framework. Log entries include timestamps, log level, operation name, peer address, and relevant UIDs. They are not in the PS3.15 Audit Message format and are not sent to a syslog server.
+Not implemented. Logging is performed to a file in the `logs/` folder of the configuration directory through the `tracing` framework (debug builds also echo warnings to stderr). The `RUST_LOG` environment variable, when set, replaces the configured log level with a per-target filter (e.g. `RUST_LOG=dicom_ul=debug`). Log entries include timestamps, log level, operation name, peer address, and relevant UIDs. They are not in the PS3.15 Audit Message format and are not sent to a syslog server.

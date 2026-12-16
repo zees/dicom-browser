@@ -47,11 +47,10 @@ ndarray = { version = "0.17.2", features = ["rayon"] }
 rayon = "1.12"
 chrono = "0.4.44"
 log = "0.4"
-simplelog = "0.12"
-# Not used directly: dicom-rs emits through `tracing`, and with no subscriber
-# installed the `log` feature forwards those events to `log`, so they reach
-# the simplelog files (plan-86 step 0; removed again by plan-86 step 1).
-tracing = { version = "0.1", features = ["log"] }
+# Diagnostics bus (plan-86): dicom-rs emits through `tracing`, and the app's
+# `log::` records reach it through `LogTracer` (the `tracing-log` feature).
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "registry", "std", "tracing-log"] }
 rustls = "0.23"
 rustls-native-certs = "0.8"
 # ATNA audit messages (plan-70): ParticipantObjectDetail values are base64.
@@ -81,6 +80,8 @@ winresource = "0.1"
 
 [dev-dependencies]
 rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs", "pem"] }
+# The logging tests send `log` records through a `LogTracer` without installing it.
+tracing-log = "0.2"
 
 # Full debug info made every test binary 700–800 MB and filled the disk within
 # days; line tables keep file:line in backtraces at a fraction of the size.

@@ -1,6 +1,7 @@
 # Plan 86 — `tracing` as the logging bus, optional OTLP export
 
-Status: **proposed** (2026-12-16). Step 0 (the stopgap) is implemented.
+Status: **in progress** (2026-12-16). Steps 0 and 1 are implemented; see
+*Implementation notes* at the end.
 
 ## Goal
 
@@ -341,6 +342,28 @@ Recommended order:
 | 7 | 70.6: the OTLP audit transport | needs 70.1 and 86.3 |
 | — | 70.5: the C-MOVE SCP over TLS | gated on the dicom-ul check; independent of everything else, never blocks the rest |
 | 8 | 70.7: documentation and the Integration Statement | describes the final state |
+
+## Implementation notes (step 1, 2026-12-16)
+
+- `src/logging/`: `mod.rs` (init, panic hook, CLI, `clean_old_logs`),
+  `filter.rs` (the per-sink `Targets`) and `tests.rs`. There is no `file.rs`:
+  `Mutex<File>` is already a blocking `MakeWriter`, and the fmt layer writes
+  each line in one call.
+- `init` still returns `Option<PathBuf>`. `LoggingHandle` and its `shutdown`
+  come with step 3, when there are providers to shut down.
+- The stopgap is gone: `simplelog` and tracing's `log` feature are removed.
+  `tracing-subscriber` is built without default features
+  (`env-filter`, `fmt`, `registry`, `std`, `tracing-log`), so no `ansi`: the
+  debug-build stderr echo is uncoloured.
+- The line format is the fmt default: RFC 3339 UTC time with microseconds,
+  level, span context, target, message.
+- An invalid `RUST_LOG` falls back to the configured level and logs one
+  warning after start-up.
+- `cli.rs` calls `logging::init_cli(verbose)`; `init_stderr_logging` is gone.
+- The `log` bridge is tested with a `LogTracer` that is constructed but not
+  installed, inside a scoped subscriber, so the test needs no separate
+  binary. `tracing-log` is a dev-dependency for that.
+- The panic hook no longer flushes: the file layer is unbuffered.
 
 ## 7. Out of scope
 

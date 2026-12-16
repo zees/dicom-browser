@@ -263,7 +263,7 @@ pub fn main(args: &[String]) -> i32 {
         }
         Command::Run(a) => a,
     };
-    init_stderr_logging(a.verbose);
+    crate::logging::init_cli(a.verbose);
     run(&a, &mut std::io::stdout(), &mut std::io::stderr())
 }
 
@@ -648,14 +648,6 @@ fn image_files(paths: &[PathBuf], skip: &[&Path]) -> Result<Vec<PathBuf>, String
     out.sort();
     out.dedup();
     Ok(out)
-}
-
-fn init_stderr_logging(verbose: bool) {
-    crate::logging::init_cli(if verbose {
-        simplelog::LevelFilter::Debug
-    } else {
-        simplelog::LevelFilter::Warn
-    });
 }
 
 /// A release build is a Windows GUI program: started from a terminal it has
