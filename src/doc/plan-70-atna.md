@@ -1,6 +1,7 @@
 # Plan 70 — IHE ATNA: audit trail and node authentication
 
-Status: **proposed** (2026-10-27).
+Status: **proposed** (2026-10-27; updated 2026-12-16: OTLP audit transport,
+decision 11, building on [plan 86](plan-86-tracing-otlp.md)).
 
 ## Goal
 
@@ -41,6 +42,9 @@ What is missing:
 1. **No audit trail.** Logging goes to `simplelog` text files only
    ([06_configuration.md](../../doc/dcs/06_configuration.md) §6.6,
    [08_security.md](../../doc/dcs/08_security.md) §8.4.6).
+   [Plan 86](plan-86-tracing-otlp.md) moves diagnostics to `tracing`, with
+   optional OTLP export. Diagnostics are still not an audit trail
+   (decision 11).
 2. **Plain connections are allowed.** `use_tls` is a per-connection choice, and
    a client certificate is optional.
 3. **The incoming listeners are plain and accept anyone.** These are the
@@ -70,7 +74,9 @@ What is missing:
    offered for ARRs that only listen on UDP and is labelled as unprotected. The
    TLS client reuses `build_rustls_client_config_owned` with the identity set in
    the audit settings, so the ARR link is authenticated the same way as every
-   other node.
+   other node. A third transport, **OTLP**, is for sites that run an
+   OpenTelemetry collector (decision 11). It is a site option, not an ITI-20
+   transport.
 4. **Store and forward.** Every message is written to a SQLite queue
    (`audit_queue.db` in the config directory) **before** any send is attempted.
    A sender thread drains the queue and deletes a row only after the write
@@ -106,6 +112,60 @@ What is missing:
     ITI-19 allows directly configured peer certificates. A pinned leaf that is
     expired or not yet valid is rejected in every mode, not only in ATNA mode.
     This is a correctness fix, not just a matter of policy.
+11. **OpenTelemetry is a transport for audit, not its pipeline.** Plan 86 makes
+    `tracing` the bus for diagnostics, with OTLP export as a settings switch.
+    Audit events do **not** travel on that bus, and do not go through the OTel
+    SDK's processors, for four reasons:
+    - **Durability.** The SDK's batch processors are best-effort by design:
+      bounded in-memory queues, records dropped on overflow, records lost on a
+      crash. The Rust SDK has no disk buffering. Decision 4 needs the opposite.
+    - **Filtering.** A log level, an `EnvFilter` or a sampler set for
+      diagnostics must never be able to drop an audit event. On a shared bus,
+      that guarantee would depend on configuration rather than on code
+      structure.
+    - **Typing.** The A.5 XML needs typed participants. Flattening them into
+      OTel attributes and rebuilding them in an exporter loses that typing.
+    - **State.** Per-study aggregation (decision 5) and flushing *Application
+      Stop* in `on_exit` are stateful and order-sensitive, and belong in
+      `src/audit/`.
+
+    The path stays `audit::emit` → SQLite queue → sender thread. OTLP is one of
+    the sender's transports (`Tls | Udp | Otlp`):
+    - **Request.** The sender builds the `ExportLogsServiceRequest` itself
+      (`opentelemetry-proto` prost types, which becomes a normal dependency)
+      and POSTs it to `{endpoint}/v1/logs` through plan 86's
+      `otlp::http_client`.
+    - **Acknowledgement.** Rows are acknowledged only on a 2xx response that
+      reports no `partial_success.rejected_log_records`. Otherwise the batch
+      stays queued and is retried with the same backoff as syslog. Using the
+      SDK exporter would hide exactly this signal.
+    - **Record.** One log record per queued message:
+      - the body is the A.5 XML string, exactly what syslog would carry;
+      - `event_name = dicom.audit`, and the scope is `dicom_browser.audit`;
+      - the timestamp is EventDateTime;
+      - severity is INFO for outcome 0, WARN for 4, ERROR for 8 and 12;
+      - attributes: `dicom.audit.event_id`, `.event_type`, `.action`,
+        `.outcome` and `.source_id`, plus the syslog header fields (APP-NAME,
+        MSGID, PROCID, PRI). With those fields, a collector's syslog exporter
+        can frame the message toward an ARR without parsing the XML. Check the
+        attribute names that exporter reads in the collector-contrib docs
+        while implementing.
+      - The resource is plan 86's (decision 8).
+    - **Correlation.** When plan 86's OTLP span layer is active, `emit` records
+      the current span's trace and span IDs in the queue row (nullable
+      columns). The OTLP record carries them in its native `trace_id` and
+      `span_id` fields, so an audit entry links to the diagnostic trace of the
+      same retrieve. The syslog transports ignore them, because A.5 has no
+      field for them and none is invented.
+    - **Conformance.** OTLP is not an ITI-20 transport. With it, the
+      application does not send ITI-20 itself: the site's collector acts as an
+      audit forwarder that IHE does not specify. The Integration Statement
+      claims the syslog options only and lists OTLP as a site-specific
+      alternative.
+    - **PHI.** Audit messages name patients (decision 8), so in ATNA mode the
+      OTLP transport requires `https://` (plan 86's `otlp_endpoint_policy`
+      with loopback `http` **not** allowed) **and** a client identity, the same
+      as every other node (§3).
 
 ## Changes
 
@@ -137,11 +197,20 @@ attributes off objects.
   and some older ARRs disagree on the value. Check the current TF-2 edition
   before choosing the default.
 - `queue.rs` is the SQLite store and forward from decision 4: `push(xml)`,
-  `peek_batch(n)`, `ack(ids)`, a cap, and a `dropped` counter.
-- `sender.rs` runs one background thread with one long-lived TLS connection,
-  reconnecting with backoff (1 s up to 60 s). It never blocks the UI thread. It
-  reports `Connected` / `Backlog(n)` / `Failing(reason)` to the UI through a
-  shared status value.
+  `peek_batch(n)`, `ack(ids)`, a cap, and a `dropped` counter. Each row also
+  stores the event ID, type, action and outcome as columns, plus the optional
+  trace and span IDs (decision 11). The OTLP transport needs them as
+  attributes, and re-parsing its own XML would be silly.
+- `sender.rs` runs one background thread over a `Transport` enum
+  (`Tls | Udp | Otlp`). It reconnects or retries with backoff (1 s up to 60 s)
+  and never blocks the UI thread. It reports `Connected` / `Backlog(n)` /
+  `Failing(reason)` to the UI through a shared status value.
+  - `Tls` keeps one long-lived connection.
+  - `Udp` sends one datagram per message.
+  - `Otlp` POSTs batches of up to 100 rows (decision 11).
+- `otlp.rs` maps a queued row to an OTLP log record and builds the
+  `ExportLogsServiceRequest` (decision 11). The HTTP client and the endpoint
+  policy come from plan 86's `logging::otlp`.
 - `mod.rs` provides the global sink `audit::emit(AuditEvent)`. It works like the
   `ArchiveActivity` registry: a `OnceLock` set up at startup from `AppSettings`
   and a no-op while ATNA mode is off. Call sites in the workers and the wire
@@ -158,7 +227,8 @@ files load unchanged.
 |---|---|---|
 | `enabled` | `false` | ATNA mode (decision 1) |
 | `arr_host`, `arr_port` | —, `6514` | Audit Record Repository |
-| `transport` | `tls` | `tls` or `udp` |
+| `transport` | `tls` | `tls`, `udp` or `otlp` (decision 11) |
+| `otlp_endpoint` | — | Collector base URL for `transport = "otlp"`, independent of plan 86's `[telemetry]` endpoint (audit may go to a different collector than diagnostics) |
 | `tls_client_cert`, `tls_client_key` | — | Identity toward the ARR (the same PEM rules as plan 23; the Windows store as in plan 24) |
 | `audit_source_id` | `workstation_name()` | AuditSourceIdentification `AuditSourceID` |
 | `enterprise_site_id` | — | `AuditEnterpriseSiteID` |
@@ -183,6 +253,14 @@ line showing connected / backlog / failing.
   The connection settings dialog shows the same check inline, so an operator
   sees why a connection will not open before trying it. Filesystem connections
   are not network nodes and pass.
+- **The audit link itself.**
+  - With ATNA on, the `otlp` audit transport is refused unless its endpoint is
+    `https://` (loopback `http` is not allowed here, unlike in plan 86's
+    diagnostics export) and an audit identity is set.
+  - With ATNA on, `udp` remains allowed but is labelled as unprotected, as in
+    decision 3.
+  - Plan 86's diagnostics export is **not** gated by ATNA mode. It carries no
+    audit content, and its own policy already requires TLS.
 - **Expiry check on pinned certificates** (decision 10): in
   `PinnedThenWebPkiVerifier::verify_server_cert`, parse the pinned leaf's
   validity, which `parse_cert_info` already extracts, and compare it with `now`.
@@ -294,7 +372,10 @@ Not emitted, with the reason:
   - the event table from §5;
   - the known limitation: the legacy `TLS_RSA_WITH_AES_128_CBC_SHA` suite is not
     offered, because rustls does not implement it, so ATNA peers that only offer
-    that suite cannot connect.
+    that suite cannot connect;
+  - the OTLP transport as a site-specific alternative, outside the claimed
+    options (decision 11), with an example collector pipeline: an OTLP
+    receiver, then a syslog exporter over TLS toward the ARR.
 - User documentation for the settings page and the banner.
 
 ## Out of scope (explicitly)
@@ -330,6 +411,19 @@ All of the following are machine-independent.
   - messages arrive framed correctly and in order;
   - a server requiring a client certificate rejects a sender without one;
   - the backlog drains after the server comes up late.
+- **`otlp.rs` and the OTLP transport:** a `tiny_http` server on
+  `127.0.0.1:0` serves `/v1/logs`, and its requests are decoded with
+  `opentelemetry-proto`. Check that:
+  - the body is the same XML the syslog path would send;
+  - the attributes, the severity mapping and the timestamp are right;
+  - trace and span IDs appear only when the row has them;
+  - rows are acknowledged after a 200;
+  - rows stay queued after a 503, and also after a 200 that reports
+    `rejected_log_records > 0`;
+  - the backlog drains once the server recovers.
+- **Bus separation:** with plan 86's filters set to `error`, an emitted audit
+  event still reaches the queue. Nothing in `src/audit/` depends on the
+  `tracing` subscriber.
 - **`AuditingBackend`** (the fake backend from `caching_backend/tests.rs`):
   - 1 200 single-instance retrieves of one study give two messages (decision 5);
   - two studies give two study objects;
@@ -353,6 +447,11 @@ All of the following are machine-independent.
   rejects a non-TLS `movescu`.
 - **Export**: run an anonymizer export and check in the ARR that the source
   Patient ID appears there and nowhere in the run report.
+- **OTLP transport**: an OTel Collector with an `otlp` receiver (mutual TLS)
+  and a syslog exporter over TLS toward the same `syslog-ng` ARR. Check that
+  the messages arrive framed like the ones sent directly. With plan 86's span
+  export on, an audit record in the collector carries the trace ID of the
+  retrieve that caused it.
 - **Validation**: send a sample of every event type through the Gazelle EVS
   validator ("DICOM audit messages") before claiming conformance.
 
@@ -365,4 +464,7 @@ All of the following are machine-independent.
 4. The ITI-19 tightening: the outbound gate, the pinned-certificate expiry
    check, and the webhook off in ATNA mode.
 5. The C-MOVE SCP over TLS, gated on the dicom-ul check.
-6. Documentation and the Integration Statement.
+6. The OTLP transport (decision 11), after plan 86 step 3 has provided
+   `otlp::http_client` and `otlp_endpoint_policy`. The syslog transports do
+   not depend on plan 86 and can ship before it.
+7. Documentation and the Integration Statement.
