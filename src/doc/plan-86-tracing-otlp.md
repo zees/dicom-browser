@@ -285,20 +285,64 @@ Machine-independent:
 
 ## 5. Suggested order
 
-0. **Stopgap, ships on its own:** turn on tracing's `log` feature
-   (`tracing = { version = "0.1", features = ["log"] }`), and in `simplelog`
-   allow `dicom_` at Warn plus `dicom_trace` and `phantom` at the configured
-   level. This brings in the dropped events now. Step 1 removes it again: with
-   a subscriber installed, the feature is redundant.
+0. **Stopgap, ships on its own.** It is worth doing now because step 1 comes
+   only third in the cross-plan order (§6). It has two parts, and the first
+   alone brings in only dicom-rs *errors*:
+   - **Cargo.toml:** `tracing = { version = "0.1", features = ["log"] }`.
+     With no subscriber installed, tracing forwards its events to `log` under
+     their module target (e.g. `dicom_ul::association::client`).
+   - **`simplelog` filters** in [logging.rs](../logging.rs):
+     - the app logger allows `dicom_browser`, `dicom_trace` and `phantom` at
+       the configured level;
+     - a new logger allows `dicom_` at **Warn** and ignores the two workspace
+       crates;
+     - the dependency logger also ignores `dicom_` and `phantom`, so nothing is
+       written twice.
+
+     [cli.rs](../cli.rs) `init_stderr_logging` gets the same filters.
+
+   Watch the volume. If `dicom_pixeldata` or `dicom_parser` warn once per
+   frame on sloppy data, lower those two targets to Error. Step 1 removes the
+   stopgap again: with a subscriber installed, the feature is redundant.
 1. `src/logging/` on `tracing-subscriber`: file, stderr, CLI and panic hook.
    Remove `simplelog`. No change in behaviour apart from §1's gaps being closed.
 2. Spans: propagation in `spawn.rs`, the wire level, the heavy local work.
 3. The OTLP layer, the settings, the Test button, the docs. Measure the
    dependency cost (decision 11).
 4. Plan 70's OTLP audit transport, which reuses `otlp::http_client` and
-   `otlp_endpoint_policy`.
+   `otlp_endpoint_policy`. It also needs plan 70 step 1 (the audit module,
+   queue and sender).
 
-## 6. Out of scope
+## 6. Cross-plan order (plans 70 and 86)
+
+The two plans are independent in their core, but they meet in three places:
+
+- **The OTLP audit transport** (plan 70 step 6) needs both plan 70 step 1 and
+  this plan's step 3.
+- **The wire functions.** Plan 70 step 3 adds the query audit events in
+  `cfind.rs`, `qido.rs` and the FHIR client. Step 2 here puts the `dimse.op`
+  and `http.request` spans in the same functions. Doing both in one pass
+  avoids touching that code twice, and it places each audit call inside its
+  span, which gives plan 70's trace-ID correlation something to capture.
+- **Trace IDs in the audit queue.** The queue gets its nullable trace and span
+  columns in plan 70 step 1, so no schema migration is needed later. They stay
+  empty until step 3 here installs the span layer.
+
+Recommended order:
+
+| # | Step | Why here |
+|---|---|---|
+| 1 | 86.0, the stopgap | dicom-rs diagnostics now, at almost no cost |
+| 2 | 70.1 and 70.2: the audit module (syslog transports), Application Activity, Security Alerts, Export | the compliance value; needs nothing from this plan |
+| 3 | 86.1: `tracing-subscriber` replaces `simplelog` | prerequisite for the spans |
+| 4 | 86.2 together with 70.3: spans plus `AuditingBackend` and the wire-level query audit | one pass over the wire code |
+| 5 | 70.4: the ITI-19 tightening | independent of this plan |
+| 6 | 86.3: the OTLP layer, settings, Test button | prerequisite for the OTLP audit transport |
+| 7 | 70.6: the OTLP audit transport | needs 70.1 and 86.3 |
+| — | 70.5: the C-MOVE SCP over TLS | gated on the dicom-ul check; independent of everything else, never blocks the rest |
+| 8 | 70.7: documentation and the Integration Statement | describes the final state |
+
+## 7. Out of scope
 
 - **OTel metrics:** transfer throughput and cache hit rates would fit, as a
   follow-up on the same providers.

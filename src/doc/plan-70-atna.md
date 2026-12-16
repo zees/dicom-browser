@@ -463,8 +463,15 @@ All of the following are machine-independent.
 3. `AuditingBackend` and the wire-level query events.
 4. The ITI-19 tightening: the outbound gate, the pinned-certificate expiry
    check, and the webhook off in ATNA mode.
-5. The C-MOVE SCP over TLS, gated on the dicom-ul check.
+5. The C-MOVE SCP over TLS, gated on the dicom-ul check. It is independent of
+   steps 6 and 7: a blocked step 5 holds up nothing else.
 6. The OTLP transport (decision 11), after plan 86 step 3 has provided
    `otlp::http_client` and `otlp_endpoint_policy`. The syslog transports do
    not depend on plan 86 and can ship before it.
 7. Documentation and the Integration Statement.
+
+This order is interleaved with plan 86. See
+[plan 86 §6, Cross-plan order](plan-86-tracing-otlp.md#6-cross-plan-order-plans-70-and-86).
+In particular, step 3 is best done in the same pass as plan 86 step 2 (spans
+on the same wire functions). The queue in step 1 creates its trace and span
+columns from the start, even though they stay empty until plan 86 step 3.
