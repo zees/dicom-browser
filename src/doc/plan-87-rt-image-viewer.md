@@ -115,8 +115,15 @@ stays free of dicom-rs. Today `rt_image_from_object` sits in
   - `referenced_beam_number` (300C,0006), `fraction_number` (3002,0029)
   - `instance_number`, `number_of_frames`, `acquisition_date_time` (for sorting
     and labels)
+  - `isocenter_mm` (Isocenter Position, 300A,012C) and the Referenced RT Plan
+    Sequence (300C,0002) SOP UID. v1 does not use them; they are read now so
+    follow-up §9 item 3 needs no second parse.
   - `exposures: Vec<RtImageExposure>` from the Exposure Sequence (3002,0030):
-    `meterset` (3002,0032), `kvp`, `exposure_time_ms`, and `bld: RtImageBld`.
+    `meterset` (3002,0032), `kvp`, `exposure_time_ms`, the item's own
+    gantry / collimator / couch angle (`Option`, falling back to the top-level
+    value when absent), and `bld: RtImageBld`. Eclipse writes the angles into
+    every exposure item. The overlay of an exposure uses *its* collimator
+    angle.
     `RtImageBld` holds jaws `x` / `y` (`Option<[f32; 2]>`) and
     `mlc: Option<(RtMlcDefinition, Vec<Option<Vec<f32>>>)>`. The second part is
     the leaf positions per layer, parallel to `layers`.
@@ -165,6 +172,15 @@ gantry (u, v)         ──ImageToBeamMap⁻¹───────────
   assume.
 - `NON_NORMAL` images (`rt_image_to_iso_plane` returns `None`) get no overlay
   and no mm readout. The overlay line says *not normal to the beam*.
+- **Open question: SID = SAD.** Dataset R writes Radiation Machine SAD equal to
+  RT Image SID (1513 mm on the treatment beams, 997 mm on the setup beam). The
+  scale factor is then 1, and the image is taken as lying in the isocentre
+  plane. That is plausible for a DRR exported "at isocentre", but a SAD of
+  1513 mm is not a real machine SAD. Before v1 trusts the overlay size on such
+  data, check the jaw rectangle against the beam's field in the RT Plan's BEV
+  (MLC pane) for the same beam. If they disagree, the rule becomes "SAD = SID
+  means already at isocentre" and is written down here. In both cases the
+  tooltip names the SID/SAD actually used.
 
 **What is drawn**, per exposure, in one colour. Following `mlc_pane`'s decision,
 a stacked MLC reads as one collimator, and the overlay line names the layer
@@ -188,12 +204,19 @@ count:
 **Filmstrip** (left, resizable, about 180 px):
 
 - One row per image: thumbnail, then two text lines.
-  - Line 1: `Beam 3 · PORTAL` (or the RT Image Label when there is no beam
-    reference)
-  - Line 2: `G 180° · C 0° · T 0° · 12.0 MU`
-- Group headers when sorted by beam (`Beam 3 "LAO 45"`). The beam name is not
-  in the RT Image, so the header shows the number plus the RT Image Label of the
-  first image in the group.
+  - Line 1: RT Image Label, then kind (`A3-DRR · DRR`), and `· Beam 3` when the
+    image references a beam
+  - Line 2: `G 60° · C 0° · T 0°`, then `· 12.0 MU` **only when the meterset
+    is > 0**. DRRs carry a meterset of 0 (dataset R), and "0.0 MU" next to a
+    DRR is noise.
+- Group headers when sorted by beam, and only when some beam has more than
+  one image (a DRR + portal pair). With one image per beam, as in a typical
+  DRR series, the beam number in line 1 is enough. The beam name is not in the
+  RT Image, so a header shows the number plus the label of the group's first
+  image.
+- **RT Image Description is not shown as a label.** Eclipse fills it with a
+  machine-readable window-preset string (`MultiWindow1.0 50 0 1 -450 150 …`).
+  It goes into the row's hover tooltip only, as written.
 - Loading placeholders up to the total; failed images in red with the error as
   a tooltip.
 - ↑/↓ and the mouse wheel over the strip move the selection.
@@ -206,7 +229,7 @@ count:
   image's own VOI or the percentile window (`RtImage2d::window`), and *Reset W/L*
   returns to that. Ctrl+wheel zoom about the pointer, left-drag pan, *Fit*.
 - The field overlay (§4), with a header toggle (default on).
-- Corner text: top left, label, kind and description; top right, gantry,
+- Corner text: top left, label and kind; top right, gantry,
   collimator and couch angle, SID, receptor angle; bottom left,
   `frame 1 / N` and the image's position in the strip.
 - Hover readout: pixel value, plus `(u, v)` mm at the isocentre when the image
@@ -251,6 +274,10 @@ Synthetic objects built in memory, as the `rt/plan.rs` tests do:
   `CT` stays `ImageStack`.
 - **Header:** every field above from a full object; Image Type value 3 mapped,
   unknown kept as `Other`; missing optional attributes give `None`, not a panic.
+  An exposure item's own collimator angle wins over the top-level one, and the
+  top-level one is used when the item has none.
+- **Labels:** meterset 0 prints no MU; a description is never part of the
+  row text.
 - **Exposure / BLD:** single-layer MLCX + ASYMX/ASYMY; MLCY; dual-layer
   `MLCX1`/`MLCX2` keeps two layers in the parser's order; an MLC item with
   too few boundaries is dropped; two exposures stay two.
@@ -291,8 +318,13 @@ Synthetic objects built in memory, as the `rt/plan.rs` tests do:
 
 ## 10. Manual test checklist (for the user)
 
-Test data: the reference RT Image series (`.claude/skills/find-test-data/datasets.local.md`,
-or the ARIA series this plan was raised on).
+Test data: **dataset R** (`.claude/skills/find-test-data/datasets.local.md`), the
+series this plan was raised on. It has 5 single-frame Eclipse DRRs, one per
+beam (beams 1–5, gantry 0/30/60/90 plus a setup beam), collimator 0 throughout,
+**jaws only, no MLC**, and meterset 0. It covers items 1–4, 6 (crosshair), 8–11.
+Items 5 and 7 (MLC outline, portal image, double exposure) and a collimator
+angle ≠ 0 need other data: a portal-image series from the treatment
+machine, or the RTIMAGE series of dataset E.
 
 1. Double-click / *View* an RTIMAGE series: a tab opens with the filmstrip and
    the main view. No MPR placeholder or "building volume" appears at any point,
@@ -302,8 +334,14 @@ or the ARIA series this plan was raised on).
 3. Default order: grouped by beam, DRR before portal within a beam. Switch to
    *Gantry* and *Series order*: order changes, selection stays on the same
    image.
-4. Each row reads beam, kind, gantry/collimator/couch angle and MU, and matches the
-   attribute viewer for that instance.
+4. Each row reads label, kind, beam, and gantry/collimator/couch angle, and matches
+   the attribute viewer for that instance. On dataset R: `A1-DRR` … `A4-DRR` at
+   G 0/30/60/90 and `SB1_1-DRR`, no MU anywhere, no `MultiWindow…` text in a
+   row (only in the tooltip).
+   - Dataset R overlay: the jaw rectangle is 200 × 240 mm on the treatment
+     DRRs and 100 × 100 mm on the setup DRR, centred on the crosshair. Compare
+     its size with the same beam in the RT bundle's MLC pane (the SID = SAD
+     question, §4).
 5. Portal image: the jaw rectangle and MLC outline sit on the field edge visible
    in the image. For a beam with a collimator angle, the outline is rotated the
    same way as in the RT bundle's MLC pane for that beam.
