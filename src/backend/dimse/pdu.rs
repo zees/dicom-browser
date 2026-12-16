@@ -358,7 +358,13 @@ fn qr_status_meaning(status: u16) -> Option<&'static str> {
 /// Error Comment (0000,0902) and Offending Element (0000,0901), the only
 /// place an SCP says *why* (a missing file, a refused key, …).
 pub(super) fn dimse_failure(op: &str, status: u16, cmd_bytes: &[u8]) -> BackendError {
-    let mut msg = format!("{op} failed: status 0x{status:04X}");
+    BackendError(format!("{op} failed: {}", status_detail(status, cmd_bytes)))
+}
+
+/// `status 0xC001 (unable to process): <Error Comment> [offending element …]`
+/// — the status of a DIMSE response with what the SCP said about it.
+pub(super) fn status_detail(status: u16, cmd_bytes: &[u8]) -> String {
+    let mut msg = format!("status 0x{status:04X}");
     if let Some(meaning) = qr_status_meaning(status) {
         msg.push_str(&format!(" ({meaning})"));
     }
@@ -371,7 +377,7 @@ pub(super) fn dimse_failure(op: &str, status: u16, cmd_bytes: &[u8]) -> BackendE
         let list: Vec<String> = offending.iter().map(ToString::to_string).collect();
         msg.push_str(&format!(" [offending element {}]", list.join(", ")));
     }
-    BackendError(msg)
+    msg
 }
 
 fn get_u16_raw(obj: &InMemDicomObject, tag: dicom_core::Tag) -> u16 {

@@ -20,8 +20,8 @@ use super::attr::{find_pc_ts, get_str, get_u16};
 use super::pdu::decode_implicit_le;
 use super::pdu::{
     CF_C_STORE_RQ, IMPLICIT_VR_LE, NO_DATASET, STORAGE_CLASSES, STUDY_ROOT_MOVE, build_cmove_rq,
-    build_cstore_rsp, dimse_failure, encode_dataset, parse_as_dcm_object,
-    parse_command_field_status, split_command_data,
+    build_cstore_rsp, encode_dataset, parse_as_dcm_object, parse_command_field_status,
+    split_command_data, status_detail,
 };
 use crate::backend::{
     CMovePushCapable, CMovePushProgress, CMovePushScope, DicomBackend, InstanceRef, RetrieveOutcome,
@@ -91,28 +91,71 @@ impl Drop for MoveRegistration<'_> {
 }
 
 /// How a C-MOVE's response exchange ended, when it got that far.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum MoveEnd {
-    /// Final C-MOVE-RSP with this status.
-    Status(u16),
+    /// Final C-MOVE-RSP.
+    Status {
+        status: u16,
+        /// The status with its meaning and what the archive said about it
+        /// (Error Comment, Offending Element) — see [`status_detail`] — plus,
+        /// when delivery evidently failed, a hint at the cause.
+        detail: String,
+        /// Number of Failed Sub-operations (0 when the archive leaves it out).
+        failed_subops: u16,
+    },
     /// The archive released or aborted before sending a final response.
     Cut,
 }
 
+/// Success (0x0000) and Warning (0xBxxx — some sub-operations failed) are not
+/// failures of the move itself; everything else is.
+fn is_failure_status(s: u16) -> bool {
+    s != 0x0000 && s & 0xF000 != 0xB000
+}
+
 impl MoveEnd {
-    /// Success (0x0000) and Warning (0xBxxx — some sub-operations failed) are
-    /// not failures of the move itself; everything else is.
-    fn is_failure(self) -> bool {
+    fn is_failure(&self) -> bool {
         match self {
-            MoveEnd::Status(s) => s != 0x0000 && s & 0xF000 != 0xB000,
+            MoveEnd::Status { status, .. } => is_failure_status(*status),
             MoveEnd::Cut => true,
         }
     }
 
-    fn describe(self) -> String {
+    fn describe(&self) -> String {
         match self {
-            MoveEnd::Status(s) => format!("status 0x{s:04X}"),
+            MoveEnd::Status { detail, .. } => detail.clone(),
             MoveEnd::Cut => "association ended before the final response".to_owned(),
+        }
+    }
+
+    /// Explain a move that delivered nothing to the listener (AE `aet`, port
+    /// `port`) when the archive says why: it does not know the destination
+    /// (0xA801), or its C-STORE sub-operations failed — almost always the
+    /// archive being unable to connect back (its entry for `aet` names the
+    /// wrong address, or a firewall / Windows "Public" network profile blocks
+    /// the port). C-FIND working proves nothing here: it only connects out.
+    fn add_delivery_hint(&mut self, aet: &str, port: u16) {
+        let MoveEnd::Status {
+            status,
+            detail,
+            failed_subops,
+        } = self
+        else {
+            return;
+        };
+        if *status == 0xA801 {
+            detail.push_str(&format!(
+                " — the archive does not know the move destination \"{aet}\": register \
+                 this AE title there with this computer's address and port {port}"
+            ));
+        } else if *failed_subops > 0 {
+            detail.push_str(&format!(
+                " — nothing reached this computer's C-MOVE listener (AE \"{aet}\", port \
+                 {port}): the archive could probably not connect back. Check that its entry \
+                 for \"{aet}\" names this computer's address and port {port}, and that the \
+                 firewall allows incoming TCP on port {port} for the active network profile \
+                 (VPN adapters are often \"Public\")"
+            ));
         }
     }
 }
@@ -263,7 +306,8 @@ impl DimseBackend {
                 end.describe()
             ))),
             None => Err(BackendError(format!(
-                "C-MOVE: instance {sop_uid} not received"
+                "C-MOVE: instance {sop_uid} not received ({})",
+                end.describe()
             ))),
         }
     }
@@ -519,9 +563,13 @@ impl DimseBackend {
             });
 
             let mut total_reported = false;
+            let mut delivered = 0usize;
             for event in rx {
                 match event {
-                    MoveEvent::Instance(Ok((obj, raw))) => on_instance(obj, raw),
+                    MoveEvent::Instance(Ok((obj, raw))) => {
+                        delivered += 1;
+                        on_instance(obj, raw);
+                    }
                     MoveEvent::Instance(Err(e)) => error!("C-MOVE SCP instance error: {e}"),
                     MoveEvent::Total(total) if !total_reported => {
                         total_reported = true;
@@ -530,8 +578,13 @@ impl DimseBackend {
                     MoveEvent::Total(_) => {}
                 }
             }
-            scu.join()
-                .unwrap_or_else(|_| Err(BackendError("C-MOVE: SCU thread panicked".to_owned())))
+            let mut end = scu
+                .join()
+                .unwrap_or_else(|_| Err(BackendError("C-MOVE: SCU thread panicked".to_owned())))?;
+            if delivered == 0 {
+                end.add_delivery_hint(&self.move_aet, self.move_port);
+            }
+            Ok(end)
         })
     }
 
@@ -615,15 +668,17 @@ impl DimseBackend {
                             }
                         }
                         s => {
-                            if MoveEnd::Status(s).is_failure() {
-                                error!(
-                                    "{}",
-                                    dimse_failure(&format!("C-MOVE {level}"), s, &cmd_bytes)
-                                );
+                            let detail = status_detail(s, &cmd_bytes);
+                            if is_failure_status(s) {
+                                error!("C-MOVE {level} failed: {detail}");
                             } else if s != 0x0000 {
-                                warn!("C-MOVE {level} warning status: 0x{s:04X}");
+                                warn!("C-MOVE {level} warning: {detail}");
                             }
-                            break MoveEnd::Status(s);
+                            break MoveEnd::Status {
+                                status: s,
+                                detail,
+                                failed_subops: final_failed_subops(&cmd_bytes),
+                            };
                         }
                     }
                 }
@@ -647,6 +702,13 @@ impl DimseBackend {
 /// remaining, completed, failed and warning counters. `None` when the archive
 /// leaves the counters out (they are optional in Pending responses) or states
 /// zero.
+/// Number of Failed Sub-operations of a final C-MOVE-RSP; 0 when absent.
+fn final_failed_subops(cmd_bytes: &[u8]) -> u16 {
+    decode_implicit_le(cmd_bytes)
+        .map(|cmd| get_u16(&cmd, tags::NUMBER_OF_FAILED_SUBOPERATIONS))
+        .unwrap_or(0)
+}
+
 fn pending_total(cmd_bytes: &[u8]) -> Option<usize> {
     let cmd = decode_implicit_le(cmd_bytes).ok()?;
     cmd.element(tags::NUMBER_OF_REMAINING_SUBOPERATIONS).ok()?;
@@ -1070,11 +1132,16 @@ mod tests {
     }
 
     /// How the fake archive answers one C-MOVE-RQ.
+    #[derive(Default)]
     struct Answer {
         /// SOP Instance UIDs pushed to the move destination.
         push: Vec<&'static str>,
         /// Status of the final C-MOVE-RSP.
         status: u16,
+        /// Error Comment of the final C-MOVE-RSP, if any.
+        error_comment: Option<&'static str>,
+        /// Number of Failed Sub-operations stated by the final C-MOVE-RSP.
+        failed: Option<u16>,
     }
 
     /// What the fake archive observed.
@@ -1157,10 +1224,15 @@ mod tests {
                     decode_dataset(&identifier, &find_pc_ts(&pcs, rq_pc).unwrap()).unwrap();
                 rq.level = get_str(&identifier, tags::QUERY_RETRIEVE_LEVEL);
                 rq.sop_uid = get_str(&identifier, tags::SOP_INSTANCE_UID);
-                let Answer { push, status } = answer(&rq);
+                let Answer {
+                    push,
+                    status,
+                    error_comment,
+                    failed,
+                } = answer(&rq);
                 saw.requests.push(rq.clone());
 
-                let rsp = |status: u16, remaining: Option<u16>| {
+                let rsp = |status: u16, remaining: Option<u16>, final_rsp: bool| {
                     let mut elements = vec![
                         (
                             tags::AFFECTED_SOP_CLASS_UID,
@@ -1192,6 +1264,22 @@ mod tests {
                             (tags::NUMBER_OF_WARNING_SUBOPERATIONS, VR::US, encode_u16(0)),
                         ]);
                     }
+                    if final_rsp {
+                        if let Some(comment) = error_comment {
+                            let mut lo = comment.as_bytes().to_vec();
+                            if lo.len() % 2 == 1 {
+                                lo.push(b' ');
+                            }
+                            elements.push((tags::ERROR_COMMENT, VR::LO, lo));
+                        }
+                        if let Some(failed) = failed {
+                            elements.push((
+                                tags::NUMBER_OF_FAILED_SUBOPERATIONS,
+                                VR::US,
+                                encode_u16(failed),
+                            ));
+                        }
+                    }
                     Pdu::PData {
                         data: vec![PDataValue {
                             presentation_context_id: rq_pc,
@@ -1203,7 +1291,9 @@ mod tests {
                 };
 
                 if !push.is_empty() {
-                    assoc.send(&rsp(0xFF00, Some(push.len() as u16))).unwrap();
+                    assoc
+                        .send(&rsp(0xFF00, Some(push.len() as u16), false))
+                        .unwrap();
                     push_instances(
                         move_port,
                         &rq.move_destination,
@@ -1215,7 +1305,7 @@ mod tests {
                         saw.streamed = delivered.recv_timeout(Duration::from_secs(5)).is_ok();
                     }
                 }
-                assoc.send(&rsp(status, None)).unwrap();
+                assoc.send(&rsp(status, None, true)).unwrap();
                 if let Ok(Pdu::ReleaseRQ) = assoc.receive() {
                     let _ = assoc.send(&Pdu::ReleaseRP);
                 }
@@ -1395,6 +1485,7 @@ mod tests {
             |_| Answer {
                 push: vec!["1.2.3.4"],
                 status: 0x0000,
+                ..Answer::default()
             },
             None,
             0,
@@ -1432,6 +1523,7 @@ mod tests {
             |_| Answer {
                 push: vec!["1.2.3.4", "1.2.3.5"],
                 status: 0x0000,
+                ..Answer::default()
             },
             Some(delivered_rx),
             0,
@@ -1477,10 +1569,12 @@ mod tests {
                 "IMAGE" => Answer {
                     push: vec![],
                     status: 0x0000,
+                    ..Answer::default()
                 },
                 _ => Answer {
                     push: vec!["1.2.3.4", "1.2.3.9"],
                     status: 0x0000,
+                    ..Answer::default()
                 },
             },
             None,
@@ -1502,6 +1596,70 @@ mod tests {
         assert_eq!(levels, ["IMAGE", "SERIES", "SERIES"], "{saw:?}");
     }
 
+    /// ARIA's answer when it cannot connect back to the move destination:
+    /// 0xC001 with an Error Comment and one failed sub-operation. The error
+    /// the caller sees carries the comment and points at the listener's AE
+    /// title and port — not just a bare status code.
+    #[test]
+    fn a_move_the_archive_cannot_deliver_explains_itself() {
+        let move_port = free_port();
+        let (addr, archive) = scripted_archive(
+            move_port,
+            2, // IMAGE level, then the SERIES-level retry
+            |_| Answer {
+                status: 0xC001,
+                error_comment: Some("Failed associating to \"BROWSER_MOVE\""),
+                failed: Some(1),
+                ..Answer::default()
+            },
+            None,
+            0,
+        );
+        let backend = cmove_backend(addr, move_port);
+
+        let err = backend
+            .get_instance_object("1.2.3", "1.2.3.1", "1.2.3.4", CT_IMAGE)
+            .expect_err("nothing was delivered");
+        archive.join().expect("fake archive");
+
+        let msg = err.to_string();
+        assert!(msg.contains("0xC001 (unable to process)"), "{msg}");
+        assert!(
+            msg.contains("Failed associating to \"BROWSER_MOVE\""),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(&format!("AE \"{MOVE_AET}\", port {move_port}")),
+            "{msg}"
+        );
+    }
+
+    /// An unknown move destination (0xA801) says which AE title to register.
+    #[test]
+    fn an_unknown_move_destination_names_the_ae_title() {
+        let mut end = MoveEnd::Status {
+            status: 0xA801,
+            detail: "status 0xA801 (move destination unknown)".to_owned(),
+            failed_subops: 0,
+        };
+        end.add_delivery_hint("DICOMBROWSER", 1040);
+        let msg = end.describe();
+        assert!(
+            msg.contains("does not know the move destination \"DICOMBROWSER\""),
+            "{msg}"
+        );
+        assert!(msg.contains("port 1040"), "{msg}");
+
+        // A failure that is not about delivery gets no hint.
+        let mut end = MoveEnd::Status {
+            status: 0xC000,
+            detail: "status 0xC000 (unable to process)".to_owned(),
+            failed_subops: 0,
+        };
+        end.add_delivery_hint("DICOMBROWSER", 1040);
+        assert_eq!(end.describe(), "status 0xC000 (unable to process)");
+    }
+
     /// A batch naming every instance of a series (the archive says it holds 2)
     /// is one SERIES-level move instead of one move per image. Anything the
     /// archive sends beyond what the batch asked for is dropped.
@@ -1514,6 +1672,7 @@ mod tests {
             |_| Answer {
                 push: vec!["1.2.3.4", "1.2.3.5", "1.2.3.6"],
                 status: 0x0000,
+                ..Answer::default()
             },
             None,
             2,
