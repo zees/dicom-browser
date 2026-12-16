@@ -9,8 +9,7 @@ use base64::Engine as _;
 use chrono::{DateTime, SecondsFormat, Utc};
 
 use super::event::{
-    AlertSubject, AuditEvent, Code, ID_NODE_ID, ID_URI, ROLE_APPLICATION,
-    ROLE_APPLICATION_LAUNCHER,
+    AlertSubject, AuditEvent, Code, ID_NODE_ID, ID_URI, ROLE_APPLICATION, ROLE_APPLICATION_LAUNCHER,
 };
 
 /// The local application's name: ActiveParticipant UserID and syslog
@@ -85,7 +84,10 @@ pub fn to_xml(event: &AuditEvent, ctx: &Context, at: DateTime<Utc>) -> String {
     w.open(
         "AuditSourceIdentification",
         &[
-            ("AuditEnterpriseSiteID", ctx.site_id.as_deref().unwrap_or("")),
+            (
+                "AuditEnterpriseSiteID",
+                ctx.site_id.as_deref().unwrap_or(""),
+            ),
             ("AuditSourceID", &ctx.source_id),
         ],
     );
@@ -346,7 +348,10 @@ mod tests {
         // Alert participants carry no role code.
         assert!(!xml.contains("RoleIDCode"));
         let obj = root.last_element_child().unwrap();
-        assert_eq!(obj.attribute("ParticipantObjectID"), Some("pacs.example:2762"));
+        assert_eq!(
+            obj.attribute("ParticipantObjectID"),
+            Some("pacs.example:2762")
+        );
         assert_eq!(obj.attribute("ParticipantObjectTypeCode"), Some("2"));
         assert_eq!(
             children(obj),

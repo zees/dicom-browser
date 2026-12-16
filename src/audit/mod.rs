@@ -211,9 +211,7 @@ impl Shared {
         if lock(&self.queue).is_none() && !self.queue_path.exists() {
             return None;
         }
-        self.queue()
-            .map_err(|e| warn!("[AUDIT] {e}"))
-            .ok()
+        self.queue().map_err(|e| warn!("[AUDIT] {e}")).ok()
     }
 
     fn context(&self, settings: &AtnaSettings) -> xml::Context {
@@ -398,9 +396,7 @@ pub fn emit(event: AuditEvent) {
 }
 
 pub fn is_enabled() -> bool {
-    AUDIT
-        .get()
-        .is_some_and(|s| lock(&s.settings).enabled)
+    AUDIT.get().is_some_and(|s| lock(&s.settings).enabled)
 }
 
 /// The audit trail's state for the UI; `None` before [`init`].
@@ -438,10 +434,19 @@ fn changed_fields(old: &AtnaSettings, new: &AtnaSettings) -> Vec<&'static str> {
     check(old.arr_host != new.arr_host, "repository host");
     check(old.arr_port != new.arr_port, "repository port");
     check(old.transport != new.transport, "transport");
-    check(old.tls_client_cert != new.tls_client_cert, "client certificate");
+    check(
+        old.tls_client_cert != new.tls_client_cert,
+        "client certificate",
+    );
     check(old.tls_client_key != new.tls_client_key, "client key");
-    check(old.audit_source_id != new.audit_source_id, "audit source ID");
-    check(old.enterprise_site_id != new.enterprise_site_id, "enterprise site ID");
+    check(
+        old.audit_source_id != new.audit_source_id,
+        "audit source ID",
+    );
+    check(
+        old.enterprise_site_id != new.enterprise_site_id,
+        "enterprise site ID",
+    );
     check(old.msgid != new.msgid, "syslog MSGID");
     check(old.audit_viewing != new.audit_viewing, "audit viewing");
     check(old.queue_cap != new.queue_cap, "queue limit");

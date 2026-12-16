@@ -36,7 +36,10 @@ pub(super) enum Link {
 impl Link {
     /// Open a link as `settings` describe. A TLS link has completed its
     /// handshake when this returns, so certificate problems surface here.
-    pub(super) fn connect(settings: &AtnaSettings, tls_config: &TlsConfigFn) -> Result<Self, String> {
+    pub(super) fn connect(
+        settings: &AtnaSettings,
+        tls_config: &TlsConfigFn,
+    ) -> Result<Self, String> {
         let (host, port) = settings
             .arr_address()
             .ok_or("no Audit Record Repository is configured")?;
@@ -95,12 +98,10 @@ impl Link {
     /// message written just before the peer drops the connection can be lost.
     pub(super) fn send(&mut self, message: &[u8]) -> Result<(), String> {
         match self {
-            Self::Tls(stream) => {
-                stream
-                    .write_all(&syslog::octet_counted(message))
-                    .and_then(|()| stream.flush())
-                    .map_err(|e| format!("write: {e}"))
-            }
+            Self::Tls(stream) => stream
+                .write_all(&syslog::octet_counted(message))
+                .and_then(|()| stream.flush())
+                .map_err(|e| format!("write: {e}")),
             Self::Udp(socket) => {
                 if message.len() > UDP_COMFORT_BYTES {
                     debug!(

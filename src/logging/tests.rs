@@ -100,15 +100,18 @@ fn rust_log_replaces_the_file_filter() {
 #[test]
 fn lines_carry_level_target_and_span_context() {
     let out = file_output(None, || {
-        let _task = tracing::info_span!(target: "dicom_browser::app", "task", kind = "series")
-            .entered();
+        let _task =
+            tracing::info_span!(target: "dicom_browser::app", "task", kind = "series").entered();
         tracing::info!(target: "dicom_browser::app", "LOADED");
     });
     let line = out.lines().find(|l| l.contains("LOADED")).expect("written");
     assert!(line.contains("INFO"), "{line}");
     assert!(line.contains("task{kind=\"series\"}"), "{line}");
     assert!(line.contains("dicom_browser::app"), "{line}");
-    assert!(!line.contains('\x1b'), "no colour codes in the file: {line}");
+    assert!(
+        !line.contains('\x1b'),
+        "no colour codes in the file: {line}"
+    );
 }
 
 #[test]

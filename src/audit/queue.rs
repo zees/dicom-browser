@@ -212,7 +212,9 @@ mod tests {
 
     fn msg(n: u8) -> NewMessage {
         NewMessage {
-            created: Utc.timestamp_millis_opt(1_700_000_000_000 + n as i64).unwrap(),
+            created: Utc
+                .timestamp_millis_opt(1_700_000_000_000 + n as i64)
+                .unwrap(),
             event_id: "110100".to_owned(),
             event_type: "110120".to_owned(),
             action: "E".to_owned(),

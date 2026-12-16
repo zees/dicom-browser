@@ -73,8 +73,11 @@ pub fn init(level: LogLevel) -> Option<PathBuf> {
     let rust_log = std::env::var("RUST_LOG")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let (file, rust_log_rejected) =
-        file_layer(Mutex::new(file), level.to_level_filter(), rust_log.as_deref());
+    let (file, rust_log_rejected) = file_layer(
+        Mutex::new(file),
+        level.to_level_filter(),
+        rust_log.as_deref(),
+    );
     let mut layers = vec![file];
     // In debug builds also echo Warn+ to stderr so issues are visible in the
     // terminal without having to tail the log file.

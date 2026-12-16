@@ -85,19 +85,21 @@ fn roots(pki: &Pki) -> Arc<RootCertStore> {
 /// and the user's pinned certificates).
 fn test_tls(pki: &Pki) -> TlsConfigFn {
     let roots = roots(pki);
-    Arc::new(move |identity: Option<crate::backend::tls::ClientIdentity>| {
-        let builder = rustls::ClientConfig::builder_with_provider(provider())
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-            .with_root_certificates(Arc::clone(&roots));
-        let config = match identity {
-            Some(id) => builder
-                .with_client_auth_cert(id.cert_chain, id.key)
-                .map_err(|e| e.to_string())?,
-            None => builder.with_no_client_auth(),
-        };
-        Ok(Arc::new(config))
-    })
+    Arc::new(
+        move |identity: Option<crate::backend::tls::ClientIdentity>| {
+            let builder = rustls::ClientConfig::builder_with_provider(provider())
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?
+                .with_root_certificates(Arc::clone(&roots));
+            let config = match identity {
+                Some(id) => builder
+                    .with_client_auth_cert(id.cert_chain, id.key)
+                    .map_err(|e| e.to_string())?,
+                None => builder.with_no_client_auth(),
+            };
+            Ok(Arc::new(config))
+        },
+    )
 }
 
 /// A TLS syslog repository on `port` that requires a client certificate
@@ -124,7 +126,8 @@ fn repository(pki: &Pki, listener: TcpListener, stop: Arc<AtomicBool>) -> Receiv
                 continue;
             };
             tcp.set_nonblocking(false).unwrap();
-            tcp.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
             let conn = ServerConnection::new(Arc::clone(&config)).unwrap();
             let mut stream = StreamOwned::new(conn, tcp);
             // Octet counting: "LEN SP MSG".
@@ -227,10 +230,17 @@ fn messages_arrive_framed_and_in_order() {
         note: None,
     });
     shared.emit(&alert(AlertKind::SecurityConfiguration, Outcome::Success));
-    shared.emit(&alert(AlertKind::NodeAuthentication, Outcome::SeriousFailure));
+    shared.emit(&alert(
+        AlertKind::NodeAuthentication,
+        Outcome::SeriousFailure,
+    ));
 
     let msgs: Vec<String> = (0..3)
-        .map(|_| received.recv_timeout(Duration::from_secs(20)).expect("message"))
+        .map(|_| {
+            received
+                .recv_timeout(Duration::from_secs(20))
+                .expect("message")
+        })
         .collect();
     let types: Vec<&str> = msgs
         .iter()
@@ -245,9 +255,7 @@ fn messages_arrive_framed_and_in_order() {
     assert!(msgs[0].starts_with("<85>1 "), "{}", msgs[0]);
     assert!(msgs[2].starts_with("<84>1 "), "a failure is a warning");
     assert!(msgs[0].contains(" dicom_browser ") && msgs[0].contains(" IHE+RFC-3881 - <?xml"));
-    wait_for("the queue to empty", || {
-        lock(&shared.status).backlog == 0
-    });
+    wait_for("the queue to empty", || lock(&shared.status).backlog == 0);
     assert_eq!(lock(&shared.status).link, LinkState::Connected);
 
     stop(&shared, done);
@@ -302,9 +310,7 @@ fn the_backlog_drains_when_the_repository_comes_up_late() {
             .recv_timeout(Duration::from_secs(20))
             .expect("queued message sent once the repository is up");
     }
-    wait_for("the queue to empty", || {
-        lock(&shared.status).backlog == 0
-    });
+    wait_for("the queue to empty", || lock(&shared.status).backlog == 0);
 
     stop(&shared, done);
     halt.store(true, Ordering::SeqCst);
@@ -368,7 +374,9 @@ fn switching_the_mode_and_changing_settings_are_audited() {
         .and_then(|n| n.attribute("value"))
         .unwrap();
     use base64::Engine as _;
-    let text = base64::engine::general_purpose::STANDARD.decode(value).unwrap();
+    let text = base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .unwrap();
     assert_eq!(
         String::from_utf8(text).unwrap(),
         "Audit settings changed: repository host"
