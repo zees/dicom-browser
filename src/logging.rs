@@ -3,11 +3,67 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use simplelog::{
-    ColorChoice, CombinedLogger, ConfigBuilder, LevelFilter, SharedLogger, TermLogger,
+    ColorChoice, CombinedLogger, Config, ConfigBuilder, LevelFilter, SharedLogger, TermLogger,
     TerminalMode, WriteLogger,
 };
 
 use crate::config::{LogLevel, log_dir};
+
+/// Log targets of this workspace: the app and its crates. Logged at the
+/// configured level.
+const OWN_TARGETS: [&str; 3] = ["dicom_browser", "dicom_trace", "phantom"];
+/// Target prefix of the dicom-rs crates (`dicom_ul`, `dicom_object`, …). They
+/// emit through `tracing`, whose `log` feature forwards to `log` while no
+/// subscriber is installed. They get Warn rather than the Error other
+/// dependencies get: their warnings (association, TLS, parsing) explain
+/// failures the app itself only sees as an error string.
+const DICOM_RS_PREFIX: &str = "dicom_";
+const DICOM_RS_LEVEL: LevelFilter = LevelFilter::Warn;
+
+/// Allows only this workspace's targets.
+fn own_targets(b: &mut ConfigBuilder) -> &mut ConfigBuilder {
+    for t in OWN_TARGETS {
+        b.add_filter_allow_str(t);
+    }
+    b
+}
+
+/// Allows only dicom-rs targets (`dicom_*` minus this workspace's).
+fn dicom_rs_targets(b: &mut ConfigBuilder) -> &mut ConfigBuilder {
+    b.add_filter_allow_str(DICOM_RS_PREFIX);
+    for t in OWN_TARGETS {
+        b.add_filter_ignore_str(t);
+    }
+    b
+}
+
+/// Allows every target the two filters above do not, so no record is written
+/// twice.
+fn other_targets(b: &mut ConfigBuilder) -> &mut ConfigBuilder {
+    b.add_filter_ignore_str(DICOM_RS_PREFIX);
+    for t in OWN_TARGETS {
+        b.add_filter_ignore_str(t);
+    }
+    b
+}
+
+/// The loggers that share the session file, as (level, filter): this
+/// workspace at the configured level, dicom-rs at Warn, everything else at
+/// Error. The filters are disjoint, so a record is written at most once.
+/// Errors from other dependencies matter: some are the only trace a crash
+/// leaves (wgpu logs its validation error right before panicking).
+fn file_routes(level: LevelFilter) -> [(LevelFilter, Config); 3] {
+    let new = || {
+        let mut b = ConfigBuilder::new();
+        b.set_time_format_rfc3339();
+        b
+    };
+    [
+        (level, own_targets(&mut new()).build()),
+        (DICOM_RS_LEVEL, dicom_rs_targets(&mut new()).build()),
+        (LevelFilter::Error, other_targets(&mut new()).build()),
+    ]
+}
 
 /// Log files whose mtime is older than this are eligible for deletion.
 const LOG_MAX_AGE_SECS: u64 = 28 * 24 * 60 * 60;
@@ -36,25 +92,17 @@ pub fn init(level: LogLevel) -> Option<std::path::PathBuf> {
         }
     };
 
-    let file_cfg = ConfigBuilder::new()
-        .set_time_format_rfc3339()
-        .add_filter_allow_str("dicom_browser")
-        .build();
-    // Errors from dependencies (wgpu, eframe, …) go to the same file. The
-    // allow-filter above would drop them, and some are the only trace a
-    // crash leaves: wgpu logs its validation error right before panicking.
-    let deps_file = file.try_clone();
-    let mut loggers: Vec<Box<dyn SharedLogger>> =
-        vec![WriteLogger::new(level.to_level_filter(), file_cfg, file)];
-    match deps_file {
-        Ok(deps_file) => {
-            let deps_cfg = ConfigBuilder::new()
-                .set_time_format_rfc3339()
-                .add_filter_ignore_str("dicom_browser")
-                .build();
-            loggers.push(WriteLogger::new(LevelFilter::Error, deps_cfg, deps_file));
+    let mut loggers: Vec<Box<dyn SharedLogger>> = Vec::new();
+    for (route_level, cfg) in file_routes(level.to_level_filter()) {
+        match file.try_clone() {
+            Ok(f) => loggers.push(WriteLogger::new(route_level, cfg, f)),
+            Err(e) => eprintln!("[LOG] cannot share log file {}: {e}", log_path.display()),
         }
-        Err(e) => eprintln!("[LOG] cannot share log file for dependency errors: {e}"),
+    }
+    drop(file);
+    if loggers.is_empty() {
+        init_stderr_fallback(level);
+        return None;
     }
 
     // In debug builds also echo Warn+ to stderr so issues are visible in the
@@ -108,6 +156,17 @@ fn install_panic_hook() {
         log::logger().flush();
         previous(info);
     }));
+}
+
+/// Logger for the command-line modes: stderr only, this workspace's targets at
+/// `level`, dicom-rs at Warn, everything else dropped.
+pub fn init_cli(level: LevelFilter) {
+    let own = own_targets(&mut ConfigBuilder::new()).build();
+    let dicom_rs = dicom_rs_targets(&mut ConfigBuilder::new()).build();
+    let _ = CombinedLogger::init(vec![
+        TermLogger::new(level, own, TerminalMode::Stderr, ColorChoice::Never),
+        TermLogger::new(DICOM_RS_LEVEL, dicom_rs, TerminalMode::Stderr, ColorChoice::Never),
+    ]);
 }
 
 fn init_stderr_fallback(level: LogLevel) {
@@ -188,6 +247,59 @@ fn select_logs_to_delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `Write` that several loggers can share and the test can read back.
+    #[derive(Clone, Default)]
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// How many times a record with `target`/`level` is written by the file
+    /// loggers `init` installs (configured level: Info).
+    fn written(target: &str, level: log::Level) -> usize {
+        let sink = Sink::default();
+        let loggers: Vec<_> = file_routes(LevelFilter::Info)
+            .into_iter()
+            .map(|(lvl, cfg)| WriteLogger::new(lvl, cfg, sink.clone()))
+            .collect();
+        for l in &loggers {
+            log::Log::log(
+                l.as_ref(),
+                &log::Record::builder()
+                    .target(target)
+                    .level(level)
+                    .args(format_args!("MARKER"))
+                    .build(),
+            );
+        }
+        String::from_utf8_lossy(&sink.0.lock().unwrap())
+            .matches("MARKER")
+            .count()
+    }
+
+    #[test]
+    fn file_routes_send_each_target_once_at_its_level() {
+        use log::Level::*;
+        // This workspace: the configured level (Info).
+        for t in ["dicom_browser::app", "dicom_trace::store", "phantom::ct"] {
+            assert_eq!(written(t, Info), 1, "{t} info");
+            assert_eq!(written(t, Debug), 0, "{t} debug");
+        }
+        // dicom-rs: Warn, not only Error.
+        assert_eq!(written("dicom_ul::association::client", Warn), 1);
+        assert_eq!(written("dicom_ul::association::client", Error), 1);
+        assert_eq!(written("dicom_pixeldata", Info), 0);
+        // Other dependencies: Error only.
+        assert_eq!(written("wgpu_core::device", Error), 1);
+        assert_eq!(written("wgpu_core::device", Warn), 0);
+    }
 
     fn ago(now: SystemTime, secs: u64) -> SystemTime {
         now - Duration::from_secs(secs)

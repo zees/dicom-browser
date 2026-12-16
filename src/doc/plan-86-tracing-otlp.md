@@ -1,6 +1,6 @@
 # Plan 86 — `tracing` as the logging bus, optional OTLP export
 
-Status: **proposed** (2026-12-16).
+Status: **proposed** (2026-12-16). Step 0 (the stopgap) is implemented.
 
 ## Goal
 

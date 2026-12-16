@@ -1307,6 +1307,7 @@ dependencies = [
  "simplelog",
  "tiny_http",
  "toml",
+ "tracing",
  "trash",
  "uuid",
  "walkdir",

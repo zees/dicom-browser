@@ -651,16 +651,11 @@ fn image_files(paths: &[PathBuf], skip: &[&Path]) -> Result<Vec<PathBuf>, String
 }
 
 fn init_stderr_logging(verbose: bool) {
-    use simplelog::{ColorChoice, ConfigBuilder, LevelFilter, TermLogger, TerminalMode};
-    let level = if verbose {
-        LevelFilter::Debug
+    crate::logging::init_cli(if verbose {
+        simplelog::LevelFilter::Debug
     } else {
-        LevelFilter::Warn
-    };
-    let cfg = ConfigBuilder::new()
-        .add_filter_allow_str("dicom_browser")
-        .build();
-    let _ = TermLogger::init(level, cfg, TerminalMode::Stderr, ColorChoice::Never);
+        simplelog::LevelFilter::Warn
+    });
 }
 
 /// A release build is a Windows GUI program: started from a terminal it has
