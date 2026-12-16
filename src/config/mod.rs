@@ -1,11 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+mod atna;
 mod connections;
 mod enums;
 mod send_destinations;
 mod settings;
 
+pub use atna::*;
 pub use connections::*;
 pub use enums::*;
 pub use send_destinations::*;
@@ -201,7 +203,28 @@ impl Config {
         }
         let text = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(path, text)
+        // Saved for many reasons (open tabs, layout); only a change to the
+        // connection list is a Network Configuration event (plan-70 §5).
+        let before = crate::audit::is_enabled().then(|| {
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| toml::from_str::<Config>(&s).ok())
+                .map(|c| c.connections)
+                .unwrap_or_default()
+        });
+        std::fs::write(path, text)?;
+        if let Some(before) = before
+            && let Some(description) = connection_changes(&before, &self.connections)
+        {
+            use crate::audit::{AlertKind, AlertSubject, AuditEvent, Outcome};
+            crate::audit::emit(AuditEvent::security_alert(
+                AlertKind::NetworkConfiguration,
+                Outcome::Success,
+                AlertSubject::config_file("connections.toml"),
+                description,
+            ));
+        }
+        Ok(())
     }
 
     /// Return the address string for the last-used connection, if any.
@@ -278,4 +301,59 @@ fn settings_path() -> PathBuf {
 
 pub fn log_dir() -> PathBuf {
     config_dir().join("logs")
+}
+
+/// What changed between two connection lists, by name (the address for an
+/// unnamed one), for the audit trail; `None` when nothing did.
+fn connection_changes(before: &[Connection], after: &[Connection]) -> Option<String> {
+    let key = |c: &Connection| c.name().unwrap_or(c.address()).to_owned();
+    let find = |list: &[Connection], k: &str| list.iter().find(|c| key(c) == k).cloned();
+    let mut added = Vec::new();
+    let mut changed = Vec::new();
+    for c in after {
+        match find(before, &key(c)) {
+            None => added.push(key(c)),
+            Some(old) if old != *c => changed.push(key(c)),
+            Some(_) => {}
+        }
+    }
+    let removed: Vec<String> = before
+        .iter()
+        .filter(|c| find(after, &key(c)).is_none())
+        .map(key)
+        .collect();
+    let parts: Vec<String> = [("added", added), ("changed", changed), ("removed", removed)]
+        .into_iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(what, names)| format!("{what}: {}", names.join(", ")))
+        .collect();
+    (!parts.is_empty()).then(|| format!("Connections {}", parts.join("; ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dimse(name: &str, address: &str) -> Connection {
+        let mut c = DimseConfig::new(address.to_owned());
+        c.name = Some(name.to_owned());
+        Connection::Dimse(c)
+    }
+
+    #[test]
+    fn connection_changes_by_name() {
+        let a = dimse("PACS", "PACS@pacs:104");
+        let b = dimse("Lab", "LAB@lab:11112");
+        let same = std::slice::from_ref(&a);
+        assert_eq!(connection_changes(same, same), None);
+        let a2 = dimse("PACS", "PACS@pacs2:104");
+        assert_eq!(
+            connection_changes(&[a.clone(), b.clone()], &[a2]).as_deref(),
+            Some("Connections changed: PACS; removed: Lab")
+        );
+        assert_eq!(
+            connection_changes(&[], &[b]).as_deref(),
+            Some("Connections added: Lab")
+        );
+    }
 }

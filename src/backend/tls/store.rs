@@ -20,9 +20,25 @@ pub fn count_trusted_certs() -> Result<usize, String> {
 pub fn clear_trusted_certs() -> Result<(), String> {
     let path = trusted_certs_path();
     if path.exists() {
+        let count = load_custom_certs().map(|c| c.len()).unwrap_or(0);
         std::fs::remove_file(path).map_err(|e| e.to_string())?;
+        audit_trust_change(format!(
+            "Trusted certificate list cleared ({count} certificate(s) removed)"
+        ));
     }
     Ok(())
+}
+
+/// Pinning or unpinning changes who this node accepts as a peer: a Security
+/// Configuration alert (plan-70 §5).
+fn audit_trust_change(description: String) {
+    use crate::audit::{AlertKind, AlertSubject, AuditEvent, Outcome};
+    crate::audit::emit(AuditEvent::security_alert(
+        AlertKind::SecurityConfiguration,
+        Outcome::Success,
+        AlertSubject::config_file("trusted_certs.pem"),
+        description,
+    ));
 }
 
 pub fn import_pem_file(path: &Path) -> Result<usize, String> {
@@ -44,9 +60,17 @@ pub fn import_pem_data(data: &[u8]) -> Result<usize, String> {
         existing.into_iter().map(|c| c.as_ref().to_vec()).collect();
 
     let mut blocks_to_append: Vec<String> = Vec::new();
+    let mut added: Vec<String> = Vec::new();
     for cert in &certs {
         if !existing_set.contains(cert.as_ref()) {
             blocks_to_append.push(pem_block(cert.as_ref()));
+            let subject = super::diagnostics::parse_cert_info(cert.as_ref())
+                .map(|i| i.subject)
+                .unwrap_or_else(|_| "unparsable certificate".to_owned());
+            added.push(format!(
+                "{subject} (SHA-256 {})",
+                hex::encode(cert_fingerprint(cert))
+            ));
         }
     }
 
@@ -77,6 +101,10 @@ pub fn import_pem_data(data: &[u8]) -> Result<usize, String> {
         file.write_all(b"\n").map_err(|e| e.to_string())?;
     }
 
+    audit_trust_change(format!(
+        "Certificate(s) added to the trusted list: {}",
+        added.join("; ")
+    ));
     Ok(blocks_to_append.len())
 }
 

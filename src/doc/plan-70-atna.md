@@ -1,7 +1,9 @@
 # Plan 70 — IHE ATNA: audit trail and node authentication
 
-Status: **proposed** (2026-10-27; updated 2026-12-16: OTLP audit transport,
-decision 11, building on [plan 86](plan-86-tracing-otlp.md)).
+Status: **in progress** (proposed 2026-10-27; updated 2026-12-16: OTLP audit
+transport, decision 11, building on [plan 86](plan-86-tracing-otlp.md)).
+Steps 1 and 2 are implemented (2026-12-16), apart from the parts moved to
+step 3. See *Implementation notes* at the end.
 
 ## Goal
 
@@ -191,8 +193,8 @@ attributes off objects.
   (machine name) or 2 (IP address) depending on the form.
 - `syslog.rs` covers RFC 5424 framing: PRI `<85>` (facility 10, severity 5, per
   ITI TF-2 §3.20.6), HOSTNAME = `workstation_name()`,
-  APP-NAME = `dicom_browser`, PROCID = the process ID, a UTF-8 BOM before the
-  message, and RFC 5425 octet-counting (`LEN SP MSG`). MSGID is
+  APP-NAME = `dicom_browser`, PROCID = the process ID, no UTF-8 BOM (see
+  *Implementation notes*), and RFC 5425 octet-counting (`LEN SP MSG`). MSGID is
   `IHE+RFC-3881` by default and can be configured, because the current ITI text
   and some older ARRs disagree on the value. Check the current TF-2 edition
   before choosing the default.
@@ -377,6 +379,72 @@ Not emitted, with the reason:
     options (decision 11), with an example collector pipeline: an OTLP
     receiver, then a syslog exporter over TLS toward the ARR.
 - User documentation for the settings page and the banner.
+
+## Implementation notes (steps 1 and 2, 2026-12-16)
+
+The code values and element order were checked against the current PS3.15
+A.5 / PS3.16 CID 400–405. The syslog values were checked against ITI TF-2
+rev. 20.2 §3.20.4.1.2. These corrections apply to the plan text above:
+
+- **No UTF-8 BOM.** ITI calls it "discouraged, but acceptable".
+- **MSGID stays `IHE+RFC-3881`.** ITI still prescribes it, "retained for
+  backward compatibility".
+- **PRI is `<85>`, or `<84>` for a failed outcome.** ITI allows severity 4
+  for warnings.
+- **Schema details the writer follows:**
+  - `originalText` is required on every coded value.
+  - `ParticipantObjectDetail/@value` is base64, so the Security Alert's
+    "Alert Description" is base64 text.
+  - `SOPClass`, `ParticipantObjectContainsStudy` and `Anonymized` are
+    children of `ParticipantObjectDescription` (this matters in step 3).
+  - `MediaType` sits inside `MediaIdentifier`.
+  - Export uses action `R`, and CID 405 Email is 110157.
+  - DICOM Instances Transferred states its action from the receiver's
+    perspective: a sender that cannot know uses `R`. This corrects §4's "R
+    for store" reasoning; the value stays the same.
+- **AuditSourceTypeCode is 1 (End-user interface).**
+- **Patient and URI ID types.** The numeric ParticipantObjectIDTypeCodes (2
+  Patient Number, 12 URI) have no coding scheme in PS3.15. They are written
+  with `codeSystemName="RFC-3881"`.
+- **TLS 1.3 client-certificate rejection.** The server judges the client
+  certificate after the client's side of the handshake has completed. The
+  sender therefore listens briefly for an alert or a close:
+  - after the handshake (400 ms);
+  - after each batch, before acknowledging it (100 ms).
+
+  Without this, a rejected sender would write, acknowledge and lose
+  messages. Delivery is at-least-once: a batch whose link fails afterwards
+  is sent again.
+- **Moved to step 3:**
+  - **Export.** A download is a Trans-Move into a filesystem *backend*: its
+    files are written by `store_instance*` calls, not by a worker that knows
+    it is exporting. It gets the same decorator as `AuditingBackend`, in an
+    export mode for filesystem targets. The ZIP, `.dwz` and anonymizer call
+    sites come with it.
+  - **Node Authentication for HTTPS.** DICOMweb and FHIR certificate failures
+    surface at about 15 request sites, not one. They are audited when step 3
+    instruments the HTTP wire layer. DIMSE has a single chokepoint
+    (`establish_dimse_assoc_for`) and is audited now.
+- **Not in the UI yet:** `audit_viewing`. The setting exists but stays off
+  until the viewing event is implemented.
+- **The `rt2seg` CLI is not audited.** It exits before the GUI starts the
+  audit trail. Its STOW-RS sends belong to step 3's transfer events.
+- **The audit identity is PEM-only.** The Windows store identity (plan 24)
+  is not implemented for any connection yet.
+- **Where things are:**
+  - the module: `src/audit/` (`event`, `xml`, `syslog`, `queue`, `sender`,
+    `mod`);
+  - the settings: `src/config/atna.rs`;
+  - the settings page: `src/ui/settings_dialog/atna.rs`;
+  - the status bar badge: `app/shell/frame.rs`;
+  - Application Start and Stop: around `run_native` in `main.rs` (after it
+    returns, not in an `on_exit`).
+
+  The Security Alerts are emitted from these chokepoints:
+  - trusted certificate pins and clears: `backend/tls/store.rs`;
+  - connection list changes: `Config::save`;
+  - ATNA mode switched and audit settings changed: `audit::reconfigure`;
+  - queue overflow: the sender.
 
 ## Out of scope (explicitly)
 

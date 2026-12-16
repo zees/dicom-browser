@@ -10,6 +10,44 @@ use super::super::DicomBrowserApp;
 use super::super::types::TabContent;
 use crate::config::AppSettings;
 
+/// The audit trail in the status bar (plan-70 decision 4): quiet while all is
+/// well, orange while messages wait for an unreachable repository, red once
+/// any were dropped. Nothing at all while ATNA mode is off and the queue is
+/// empty.
+fn audit_badge(ui: &mut egui::Ui) {
+    let Some(st) = crate::audit::status() else {
+        return;
+    };
+    if !st.enabled && st.backlog == 0 && st.dropped == 0 {
+        return;
+    }
+    let (text, color) = if st.dropped > 0 {
+        (
+            format!("Audit: {} dropped", st.dropped),
+            Color32::from_rgb(230, 90, 80),
+        )
+    } else if st.needs_attention() {
+        (
+            format!("Audit: {} queued", st.backlog),
+            Color32::from_rgb(230, 160, 60),
+        )
+    } else {
+        ("Audit".to_owned(), Color32::from_gray(120))
+    };
+    let detail = match &st.link {
+        crate::audit::LinkState::Failing(e) => format!("Repository unreachable: {e}"),
+        crate::audit::LinkState::NotConfigured => "No repository configured".to_owned(),
+        crate::audit::LinkState::Connected => "Connected to the repository".to_owned(),
+        crate::audit::LinkState::Idle => "Nothing to send".to_owned(),
+    };
+    ui.add_space(12.0);
+    ui.label(RichText::new(text).small().color(color))
+        .on_hover_text(format!(
+            "ATNA audit trail — {detail}; {} message(s) queued. Settings → ATNA / Audit.",
+            st.backlog
+        ));
+}
+
 impl DicomBrowserApp {
     /// Per-frame work that draws nothing: results from workers, FHIR and
     /// folder-watch pumps, keyboard shortcuts, the fullscreen sync.
@@ -351,6 +389,7 @@ impl DicomBrowserApp {
                                     open_notifs = true;
                                 }
                             }
+                            audit_badge(ui);
                         });
                     });
                 });

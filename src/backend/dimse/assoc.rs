@@ -320,6 +320,7 @@ pub(super) fn establish_dimse_assoc_for(
                 error!(
                     "{operation}: TLS association to {connect_address} (server_name={server_name}) failed: {e}{hint}"
                 );
+                audit_node_authentication_failure(&connect_address, &text);
                 EstablishError {
                     class: classify_establish_error(&e),
                     peer_rejected: is_peer_rejection(&e),
@@ -345,6 +346,22 @@ pub(super) fn establish_dimse_assoc_for(
         debug!("{operation}: plain association established to {connect_address}");
         Ok(DimseClientAssociation::Plain(assoc))
     }
+}
+
+/// A TLS association that failed on a certificate — the peer's, or ours as
+/// the peer judged it — is a Node Authentication alert (plan-70 §5). Other
+/// failures (refused, timed out, rejected association) are not.
+fn audit_node_authentication_failure(peer: &str, error: &str) {
+    if !(tls::looks_like_certificate_error(error) || tls::looks_like_client_cert_required(error)) {
+        return;
+    }
+    use crate::audit::{AlertKind, AlertSubject, AuditEvent, Outcome};
+    crate::audit::emit(AuditEvent::security_alert(
+        AlertKind::NodeAuthentication,
+        Outcome::SeriousFailure,
+        AlertSubject::Node(peer.to_owned()),
+        format!("DIMSE TLS association failed: {error}"),
+    ));
 }
 
 /// Load the configured mutual-TLS client identity, if any. `Ok(None)` means no

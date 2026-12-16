@@ -25,7 +25,10 @@ enum Tab {
     Dose,
     ThreeD,
     TextColors,
+    Atna,
 }
+
+mod atna;
 
 /// A pending structural edit to the VR-rules table, applied after the table
 /// closure returns so row indices stay valid while it's building.
@@ -185,6 +188,8 @@ pub struct SettingsDialog {
     instance_cache_saved: bool,
     instance_cache_dir_saved: Option<String>,
     instance_cache_stats: Option<crate::instance_cache::InstanceCacheStats>,
+    /// The ATNA / Audit page (plan-70).
+    atna: atna::AtnaPage,
 }
 
 fn vr_row_texts_from(rules: &[VrColorRule]) -> Vec<String> {
@@ -258,6 +263,7 @@ impl Default for SettingsDialog {
             instance_cache_saved: false,
             instance_cache_dir_saved: None,
             instance_cache_stats: None,
+            atna: atna::AtnaPage::default(),
         }
     }
 }
@@ -313,6 +319,7 @@ impl SettingsDialog {
         self.instance_cache_saved = s.instance_cache;
         self.instance_cache_dir_saved = s.instance_cache_dir.clone();
         self.instance_cache_stats = None;
+        self.atna.load(&s.atna);
         self.log_dir = crate::config::log_dir();
         self.dirty = false;
         self.log_level_changed = false;
@@ -345,7 +352,7 @@ impl SettingsDialog {
             .resizable(true)
             .default_size([560.0, 420.0])
             .show(ctx, |ui| {
-                const TABS: [(Tab, &str); 10] = [
+                const TABS: [(Tab, &str); 11] = [
                     (Tab::General, "General"),
                     (Tab::Downloads, "Downloads"),
                     (Tab::Query, "Query"),
@@ -356,6 +363,7 @@ impl SettingsDialog {
                     (Tab::Dose, "Dose"),
                     (Tab::ThreeD, "3D"),
                     (Tab::TextColors, "Text Colors"),
+                    (Tab::Atna, "ATNA / Audit"),
                 ];
                 self.active_tab = dialog_pages(ui, self.active_tab, &TABS, |ui, tab| match tab {
                     Tab::General => self.show_general_tab(ui),
@@ -368,6 +376,11 @@ impl SettingsDialog {
                     Tab::Dose => self.show_dose_tab(ui),
                     Tab::ThreeD => self.show_3d_tab(ui),
                     Tab::TextColors => self.show_text_colors_tab(ui),
+                    Tab::Atna => {
+                        if self.atna.show(ui) {
+                            self.dirty = true;
+                        }
+                    }
                 });
 
                 ui.add_space(4.0);
@@ -1630,6 +1643,10 @@ The next connect to each archive queries it in full.",
 
     pub fn applied_text_colors(&self) -> TextColors {
         self.text_colors.clone()
+    }
+
+    pub fn applied_atna(&self) -> crate::config::AtnaSettings {
+        self.atna.settings.clone()
     }
 
     pub fn applied_log_level(&self) -> LogLevel {

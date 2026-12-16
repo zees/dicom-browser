@@ -74,10 +74,13 @@ impl DicomBrowserApp {
         if s.disable_splash {
             self.splash_start = None;
         }
+        s.atna = self.settings_dialog.applied_atna();
         let image_interp_changed = self.settings_dialog.image_interpolation_changed();
         if let Err(e) = s.save() {
             self.status = format!("Failed to save settings: {e}");
         } else {
+            // Live once saved, so the running trail matches settings.toml.
+            crate::audit::reconfigure(&s.atna);
             self.status = format!(
                 "Log level set to {}. Takes effect on next startup.",
                 s.log_level.label()

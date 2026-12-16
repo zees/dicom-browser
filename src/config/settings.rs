@@ -206,6 +206,9 @@ pub struct AppSettings {
     /// the settings UI; the capture toolbar remembers them.
     #[serde(default)]
     pub trace_live: TraceLiveSettings,
+    /// IHE ATNA: audit trail and node authentication (plan-70).
+    #[serde(default)]
+    pub atna: super::AtnaSettings,
 }
 
 /// The fields of the DICOM Trace live-capture toolbar.
@@ -428,6 +431,7 @@ impl Default for AppSettings {
             download_dir: None,
             confirm_folder_drops: default_confirm_folder_drops(),
             trace_live: TraceLiveSettings::default(),
+            atna: super::AtnaSettings::default(),
         }
     }
 }

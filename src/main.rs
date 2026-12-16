@@ -2,6 +2,7 @@
 
 mod app;
 mod archive_tree_cache;
+mod audit;
 mod backend;
 mod cli;
 pub mod config;
@@ -231,9 +232,12 @@ fn main() -> eframe::Result<()> {
             log::warn!("[APP] single-instance setup unavailable: {message}");
         }
     }
-    let _log_file = logging::init(config::AppSettings::load_or_default().log_level);
+    let settings = config::AppSettings::load_or_default();
+    let _log_file = logging::init(settings.log_level);
     // Prune stale log files off the hot path so startup is never delayed.
     std::thread::spawn(logging::clean_old_logs);
+    // Before anything can emit; records Application Start in ATNA mode.
+    audit::init(&settings.atna);
 
     let _single_instance_guard = single_instance_guard;
 
@@ -259,6 +263,8 @@ fn main() -> eframe::Result<()> {
         "DICOM Browser",
         native_options,
         Box::new(move |cc| {
+            let repaint = cc.egui_ctx.clone();
+            audit::set_repaint(move || repaint.request_repaint());
             configure_fonts(&cc.egui_ctx);
             cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
             cc.egui_ctx
@@ -297,6 +303,13 @@ fn main() -> eframe::Result<()> {
             }
         }),
     );
+    // An orderly exit: the window closed. A crash records no stop, which is
+    // what a repository expects to see for one.
+    audit::emit(audit::AuditEvent::ApplicationActivity {
+        start: false,
+        note: None,
+    });
+    audit::shutdown(std::time::Duration::from_secs(3));
     if RESTART_ON_EXIT.load(Ordering::Relaxed) {
         restart();
     }
