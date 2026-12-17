@@ -14,6 +14,34 @@ use dicom_object::open_file as dicom_open_file;
 use super::DicomBrowserApp;
 use super::types::{DiffSelection, DiffSource};
 
+/// What a local-file send lists for one file (and the drop import's scan,
+/// plan-85 §5.1, so the two can't drift).
+pub(super) struct LocalFileFields {
+    pub modality: String,
+    /// InstanceNumber, `"1"` when absent: progress display only.
+    pub instance_number: String,
+}
+
+impl LocalFileFields {
+    pub(super) fn of(obj: &dicom_object::InMemDicomObject) -> Self {
+        use crate::dicomhelper::read::{prim_str, str_at};
+        use dicom_dictionary_std::tags;
+        Self {
+            modality: prim_str(obj, tags::MODALITY),
+            instance_number: str_at(obj, tags::INSTANCE_NUMBER).unwrap_or_else(|| "1".to_owned()),
+        }
+    }
+}
+
+/// A local series' label in the transfer dialog: `[CT] label`.
+pub(super) fn local_series_label(modality: &str, label: &str) -> String {
+    if modality.is_empty() {
+        label.to_owned()
+    } else {
+        format!("[{modality}] {label}")
+    }
+}
+
 /// Status line when a transfer is asked for while the dialog's one transfer
 /// slot is taken (plan-81 §7).
 pub(super) const TRANSFER_BUSY: &str =
@@ -66,24 +94,11 @@ impl DicomBrowserApp {
         let obj = dicom_open_file(path)
             .map_err(|e| format!("Could not parse local DICOM file {}: {e}", path.display()))?;
 
-        let instance_number = obj
-            .element_by_name("InstanceNumber")
-            .ok()
-            .and_then(|e| e.to_str().ok())
-            .map(|s| s.into_owned())
-            .unwrap_or_else(|| "1".to_owned());
-        let modality = obj
-            .element_by_name("Modality")
-            .ok()
-            .and_then(|e| e.to_str().ok())
-            .map(|s| s.into_owned())
-            .unwrap_or_default();
-
-        let series_label = if modality.is_empty() {
-            label.to_owned()
-        } else {
-            format!("[{modality}] {label}")
-        };
+        let LocalFileFields {
+            modality,
+            instance_number,
+        } = LocalFileFields::of(&obj);
+        let series_label = local_series_label(&modality, label);
 
         Ok((
             TransMoveSpec {

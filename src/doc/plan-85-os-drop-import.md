@@ -10,7 +10,18 @@ This plan adds that: when the browsed tab can receive DICOM, a drop asks
 **Open** (today's behaviour) or **Import into ‹tab›**. It is the follow-up
 plan-81 left out of scope ("dropping OS files into a pane (import)").
 
-**Status:** proposed.
+**Status:** implemented (phases 1–3), pending manual test. Deviations:
+- §2 / §4: the candidate targets are the pane tabs only (focused, then the
+  other pane's in a split), not every connected tab in the strip.
+- §4: `import_verdict` gets only the paths read in place (folders, files); a
+  zip is read from its temporary extract, so it is never "already in" a folder.
+- §6: no `ZipPurpose`. The scan worker extracts the zips itself and reports
+  the extracts (`TaskResult::DropImportExtracted`), which *Open* reuses;
+  `start_zip_extraction` / `ZipExtracted` are unchanged.
+- §5.2: `CopySource::Files` also carries the in-place paths (for the
+  re-check at start) and the extracts' guards (`keep`, held by the relay).
+- Phase 3 is two entries, *Import Files…* / *Import Folder… into This Tab*
+  (a native picker can't pick files and folders at once).
 
 ## 0. Principles
 

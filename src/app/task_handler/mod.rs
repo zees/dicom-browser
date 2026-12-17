@@ -147,6 +147,15 @@ impl DicomBrowserApp {
                     done,
                     errors,
                 } => self.on_drop_copied(target_browser_id, &scopes, done, errors, ui.ctx()),
+                TaskResult::DropImportProgress { id, phase, files } => {
+                    self.on_drop_import_progress(id, phase, files)
+                }
+                TaskResult::DropImportExtracted { id, extracted } => {
+                    self.on_drop_import_extracted(id, extracted)
+                }
+                TaskResult::DropImportScanned { id, result } => {
+                    self.on_drop_import_scanned(id, result)
+                }
                 TaskResult::CachedTreeLoaded {
                     browser_id,
                     query_gen,

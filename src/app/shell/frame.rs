@@ -54,6 +54,8 @@ impl DicomBrowserApp {
     pub(super) fn frame_housekeeping(&mut self, ui: &mut egui::Ui) {
         self.handle_os_drop(ui.ctx());
         self.process_background_results(ui);
+        // Before the panes, so its Enter / Esc are not taken by the tree.
+        self.show_drop_import(ui.ctx());
         self.sync_phantom_export_grid();
         self.guard_unsaved_edits_on_close(ui.ctx());
 
@@ -148,6 +150,42 @@ impl DicomBrowserApp {
                         {
                             if let Some(path) = FileDialog::new().pick_folder() {
                                 self.open_metaimage_folder(path);
+                            }
+                            ui.close();
+                        }
+                        ui.separator();
+                        // Plan-85 phase 3: the drop dialog's import without a
+                        // drag, into the focused (or other) pane's tab.
+                        let can_import = self.can_import_into_pane();
+                        let import_hover = "Copy files into the archive or folder this \
+                                            tab browses (asks first, like a drop)";
+                        let no_import = "Focus a tab connected to an archive or folder \
+                                         that can receive DICOM";
+                        if ui
+                            .add_enabled(
+                                can_import,
+                                egui::Button::new("Import Files into This Tab..."),
+                            )
+                            .on_hover_text(import_hover)
+                            .on_disabled_hover_text(no_import)
+                            .clicked()
+                        {
+                            if let Some(paths) = FileDialog::new().pick_files() {
+                                self.import_picked_paths(paths);
+                            }
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                can_import,
+                                egui::Button::new("Import Folder into This Tab..."),
+                            )
+                            .on_hover_text(import_hover)
+                            .on_disabled_hover_text(no_import)
+                            .clicked()
+                        {
+                            if let Some(path) = FileDialog::new().pick_folder() {
+                                self.import_picked_paths(vec![path]);
                             }
                             ui.close();
                         }

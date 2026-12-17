@@ -59,7 +59,7 @@ impl DicomBrowserApp {
         }
     }
 
-    pub(super) fn on_zip_extracted(
+    pub(in crate::app) fn on_zip_extracted(
         &mut self,
         temp_guard: std::sync::Arc<crate::app::TempDirGuard>,
         zip_name: String,

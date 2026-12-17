@@ -15,6 +15,7 @@ mod delete_worker;
 mod dicom_export;
 mod diff;
 mod dose_worker;
+mod drop_import;
 mod extract_data_worker;
 pub(crate) mod fhir_state;
 pub(crate) mod folder_watch;
@@ -114,6 +115,8 @@ pub struct DicomBrowserApp {
     // with whether a transfer was running: computed once per hover, since it
     // canonicalises folder paths.
     drop_hover: Option<tree_drop::DropHover>,
+    // OS files dropped on the window, waiting for Open or Import (plan-85).
+    drop_import: Option<drop_import::DropImport>,
 
     // Panel visibility (toggled via View menu)
     show_browser: bool,
@@ -420,6 +423,7 @@ impl DicomBrowserApp {
             tree_split_layout,
             pending_drop: None,
             drop_hover: None,
+            drop_import: None,
             show_browser,
             show_structure_view,
             show_viewer: preload_file.is_some(),

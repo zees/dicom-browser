@@ -377,8 +377,9 @@ impl DicomBrowserApp {
     }
 
     pub(super) fn handle_os_drop(&mut self, ctx: &egui::Context) {
-        let hovered_files = ctx.input(|i| i.raw.hovered_files.clone());
-        if !hovered_files.is_empty() {
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if hovering {
+            self.show_os_drop_overlay(ctx);
             ctx.request_repaint();
         }
 
@@ -398,7 +399,12 @@ impl DicomBrowserApp {
             ctx.request_repaint();
             return;
         }
-        self.process_local_paths(dropped_paths);
+        // Onto a tab that can receive DICOM, the drop asks: open or import
+        // (plan-85). Otherwise — or when nothing dropped is importable — it
+        // opens, as it always has.
+        if self.offer_drop_import(dropped_paths.clone()).is_err() {
+            self.process_local_paths(dropped_paths);
+        }
         ctx.request_repaint();
     }
 

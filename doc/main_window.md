@@ -104,6 +104,19 @@ While the view is split, drag a patient, study, series or instance from one pane
 - A series or study that is still loading in the tree is copied whole: the archive is asked for its full list, not just the part shown so far.
 - Afterwards the target tree catches up by itself: a watched folder through its folder watcher, a DICOMweb server with a change feed through its feed, and any other archive is asked about the studies just copied. A folder that is not watched shows the **●** marker instead; press **⟳** to see the copies.
 
+#### Importing files from Explorer / Finder
+
+Files, folders and `.zip` archives dropped on the window normally **open** (a file in its viewer, two files in a comparison, a folder or zip in a new tree tab). When the focused tree tab — or, in the split view, the other pane's tab — is connected to an archive or folder that can receive DICOM, the drop asks first:
+
+- While you drag over the window, it says what a drop will do: *Drop to open*, or *Drop to open or import into ‹tab›*. The window can't tell which pane the pointer is over, so the import goes to the **focused** tab; pick the other pane's tab in the dialog.
+- The dialog scans what you dropped in the background and shows what it found: *412 DICOM instances · 2 patients · 3 studies · 9 series · 17 other files skipped*. More than one patient is shown in the warning colour — check it before sending to a PACS. A zip is extracted first (*Extracting…*).
+- **Open** (or **Enter**) does what the drop did before; its label says which (*Open in new tree tab*, *Open in viewer*, *Compare*). A drop the old rules can't open (three files, a folder and a file) has Open disabled.
+- **Import** (or **Alt+I**) copies the instances into the tab chosen under **Import into**, once the scan has finished. It runs in the Copy window like a pane-to-pane drop and the target tree catches up the same way. Into a folder, the files are filed by that folder's own layout. Nothing dropped is moved or changed.
+- A tab is offered but greyed, with the reason, when it can't take the import: not connected, FHIR, a temporary zip extract, a folder that already contains what you dropped (*Already in this folder*), a folder inside what you dropped, or while another transfer runs.
+- **Cancel** or **Esc** closes the dialog and stops the scan. Dropping again replaces the dialog.
+- Packet captures and MetaImage files are never imported: dropped alone they open as before, without asking. Non-DICOM files and `DICOMDIR` are skipped; an instance dropped twice is copied once.
+- The same import without dragging: **File → Import Files into This Tab…** or **File → Import Folder into This Tab…**.
+
 ### Loading Indicators
 
 A small animated spinner appears next to a study or series node while its children are being fetched from the backend. The browser fetches lazily — series are loaded when a study is first expanded, and instances when a series is first expanded. A spinner on a **patient** row means that patient is being reloaded (see below).

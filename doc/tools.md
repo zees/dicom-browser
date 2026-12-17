@@ -71,6 +71,8 @@ Opened from **Create Zip file…** on any tree node (patient, study, series, or 
 
 Drop a `.zip` file that contains DICOM objects onto the application window. The archive is extracted to a temporary folder and the first DICOM file found is opened automatically; the status bar shows *"Extracting …"* while this happens. You can then browse the archive's contents like any filesystem source.
 
+When the focused tree tab can receive DICOM, the drop asks first whether to open the zip or import its contents into that tab (see *Importing files from Explorer / Finder* in the main window documentation).
+
 ---
 
 ## Modify / Anonymize

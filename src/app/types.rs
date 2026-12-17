@@ -145,6 +145,24 @@ pub(super) enum TaskResult {
         done: usize,
         errors: usize,
     },
+    /// The scan of files dropped to import (plan-85 §5.1) has got this far.
+    /// `id` names the scan; a result for any but the open dialog's is dropped.
+    DropImportProgress {
+        id: u64,
+        phase: super::drop_import::ScanPhase,
+        files: usize,
+    },
+    /// The dropped zips are extracted (plan-85 §6): *Open* can use them
+    /// without a second extraction.
+    DropImportExtracted {
+        id: u64,
+        extracted: Vec<super::drop_import::Extracted>,
+    },
+    /// The scan of dropped files finished.
+    DropImportScanned {
+        id: u64,
+        result: Result<Box<super::drop_import::ImportScan>, String>,
+    },
     /// This archive's stored patient/study snapshot, read off disk at connect
     /// (plan-46 §4.3).
     ///

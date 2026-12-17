@@ -22,13 +22,14 @@ use egui::{Color32, RichText};
 
 use crate::backend::reference_closure::ResolvedClosure;
 use crate::backend::trans_move::{
-    TransMoveSource, TransMoveSpec, TransMoveTransport, TransMoveUpdate,
+    LocalTransMoveSeries, TransMoveSource, TransMoveSpec, TransMoveTransport, TransMoveUpdate,
 };
 use crate::backend::watch::ChangedScope;
 use crate::config::{AppSettings, Connection, WatchMode};
 use crate::ui::scope_tree::RowNote;
 
 use super::DicomBrowserApp;
+use super::TempDirGuard;
 use super::browser_tab::BrowserTab;
 use super::reference_selection_worker::{ClosureTarget, spawn_reference_closure};
 use super::search_results::{picked_tree, reference_tree};
@@ -53,6 +54,31 @@ pub(super) struct TreeDragPayload {
     /// SOP Instance UIDs a Shift-drop collects the references of (§5.4): the
     /// dragged instance or the picks. Empty for a patient, study or series.
     pub ref_seeds: Vec<String>,
+}
+
+/// Where a copy into a tab reads from (plan-85 §5.2).
+pub(super) enum CopySource {
+    /// Another browser tab (plan-81), by `BrowserTab::id`, resolved at start.
+    Tab(u64),
+    /// Files dropped from the OS, scanned into series (plan-85).
+    Files {
+        series: Vec<LocalTransMoveSeries>,
+        /// The dropped paths read in place, for the verdict's nesting checks.
+        in_place: Vec<PathBuf>,
+        /// Temporary extracts the files live in: held until the copy ends.
+        keep: Vec<Arc<TempDirGuard>>,
+    },
+}
+
+/// A copy into a tab, as [`DicomBrowserApp::start_copy`] takes it.
+pub(super) struct CopyJob {
+    pub source: CopySource,
+    /// Studies to copy from a tab; empty for files (they are in the source).
+    pub spec: TransMoveSpec,
+    /// The studies the copy touches, for refreshing the target (§6).
+    pub scopes: Vec<ChangedScope>,
+    /// What the status line calls it.
+    pub label: String,
 }
 
 /// A drop waiting for the user's confirmation (§5.3).
@@ -157,6 +183,69 @@ impl<'a> DropEnd<'a> {
     }
 }
 
+/// Whether `target` can receive a copy at all (plan-85 §4): connected, not
+/// FHIR, not a zip / `.dwz` extract — and, last, no transfer running.
+/// The target half of [`drop_verdict`] and [`import_verdict`].
+pub(super) fn target_verdict(target: &DropEnd<'_>, transfer_running: bool) -> DropVerdict {
+    match target_connection(target) {
+        Err(reason) => DropVerdict::Refuse(reason),
+        Ok(_) if transfer_running => DropVerdict::Refuse("A transfer is running"),
+        Ok(_) => DropVerdict::Accept,
+    }
+}
+
+/// The target checks without the transfer slot: the target's connection, or
+/// why it can't receive. The running transfer is checked last by every
+/// verdict, so a more specific reason wins.
+fn target_connection<'a>(target: &DropEnd<'a>) -> Result<&'a Connection, &'static str> {
+    let (Some(target_conn), true) = (target.connection, target.connected) else {
+        return Err("Connect this tab first");
+    };
+    if matches!(target_conn, Connection::Fhir(_)) {
+        return Err("This connection cannot receive DICOM");
+    }
+    if target.zip {
+        return Err("Read-only: a temporary extract");
+    }
+    Ok(target_conn)
+}
+
+/// OS paths dropped onto a tab, to import (plan-85 §4): the target half,
+/// then — into a folder — the dropped paths against its root. `paths` are
+/// the ones read in place (folders and files; a zip is read from its
+/// temporary extract, so it isn't nested in anything).
+pub(super) fn import_verdict(
+    paths: &[PathBuf],
+    target: &DropEnd<'_>,
+    transfer_running: bool,
+) -> DropVerdict {
+    let target_conn = match target_connection(target) {
+        Ok(conn) => conn,
+        Err(reason) => return DropVerdict::Refuse(reason),
+    };
+    if let Some(root) = fs_root(target_conn) {
+        let dropped: Vec<PathBuf> = paths.iter().map(|p| canonical(p)).collect();
+        if dropped
+            .iter()
+            .any(|p| crate::backend::watch::is_within_root(p, &root))
+        {
+            return DropVerdict::Refuse("Already in this folder");
+        }
+        // The copy would write into the tree being read, and the target's
+        // watcher would index half-written files.
+        if dropped
+            .iter()
+            .any(|p| crate::backend::watch::is_within_root(&root, p))
+        {
+            return DropVerdict::Refuse("This folder is inside what was dropped");
+        }
+    }
+    if transfer_running {
+        return DropVerdict::Refuse("A transfer is running");
+    }
+    DropVerdict::Accept
+}
+
 /// The refusal table of plan-81 §5.2 (and §5.4 for Shift), in order.
 /// `transfer_running`: the one transfer slot is taken (Phase 2 runs one
 /// transfer at a time).
@@ -169,15 +258,10 @@ pub(super) fn drop_verdict(
     if source.id == target.id {
         return DropVerdict::Ignore;
     }
-    let (Some(target_conn), true) = (target.connection, target.connected) else {
-        return DropVerdict::Refuse("Connect this tab first");
+    let target_conn = match target_connection(target) {
+        Ok(conn) => conn,
+        Err(reason) => return DropVerdict::Refuse(reason),
     };
-    if matches!(target_conn, Connection::Fhir(_)) {
-        return DropVerdict::Refuse("This connection cannot receive DICOM");
-    }
-    if target.zip {
-        return DropVerdict::Refuse("Read-only: a temporary extract");
-    }
     let Some(source_conn) = source.connection else {
         return DropVerdict::Refuse("The source tab is not connected");
     };
@@ -220,11 +304,16 @@ fn fs_root(conn: &Connection) -> Option<PathBuf> {
     let Connection::FileSystem(cfg) = conn else {
         return None;
     };
-    let raw = cfg.address.trim();
-    let path = std::fs::canonicalize(raw).unwrap_or_else(|_| PathBuf::from(raw));
+    Some(canonical(std::path::Path::new(cfg.address.trim())))
+}
+
+/// `path` canonical when it exists, lowercase on Windows: the spelling
+/// [`fs_root`] compares in.
+fn canonical(path: &std::path::Path) -> PathBuf {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     #[cfg(windows)]
     let path = PathBuf::from(path.to_string_lossy().to_lowercase());
-    Some(path)
+    path
 }
 
 /// How the target tree learns about what a drop copied into it (§6).
@@ -807,22 +896,69 @@ impl DicomBrowserApp {
     /// changed while the confirmation was up), then the Trans-Move worker on
     /// the two live backends, Direct, with the dialog as progress view.
     fn start_drop_copy(&mut self, payload: &TreeDragPayload, target_id: u64, ctx: &egui::Context) {
-        let (Some(si), Some(ti)) = (
-            self.browser_idx_by_id(payload.browser_id),
-            self.browser_idx_by_id(target_id),
-        ) else {
-            self.status =
-                "Copy cancelled: the tab dragged from or dropped on was closed.".to_owned();
+        self.start_copy(
+            CopyJob {
+                source: CopySource::Tab(payload.browser_id),
+                spec: payload.spec.clone(),
+                scopes: payload.scopes.clone(),
+                label: payload.label.clone(),
+            },
+            target_id,
+            ctx,
+        );
+    }
+
+    /// Start a copy into tab `target_id` (plan-81 §7, plan-85 §5.2): from a
+    /// tab or from dropped files, the verdict re-checked, then the Trans-Move
+    /// worker (Direct) with the dialog as progress view, and the relay that
+    /// refreshes the target when it ends.
+    pub(super) fn start_copy(&mut self, job: CopyJob, target_id: u64, ctx: &egui::Context) {
+        let CopyJob {
+            source,
+            spec,
+            scopes,
+            label,
+        } = job;
+        let Some(ti) = self.browser_idx_by_id(target_id) else {
+            self.status = match source {
+                CopySource::Tab(_) => "Copy cancelled: the tab dropped on was closed.",
+                CopySource::Files { .. } => "Import cancelled: the tab to import into was closed.",
+            }
+            .to_owned();
             return;
         };
         let running = self.trans_move_dialog.is_running();
-        // The references, if any, are already collected into `payload`.
-        match drop_verdict(
-            &DropEnd::of(&self.browser_tabs[si]),
-            &DropEnd::of(&self.browser_tabs[ti]),
-            WithRefs::No,
-            running,
-        ) {
+        let target_end = DropEnd::of(&self.browser_tabs[ti]);
+        let (verdict, trans_source, keep) = match source {
+            CopySource::Tab(source_id) => {
+                let Some(si) = self.browser_idx_by_id(source_id) else {
+                    self.status = "Copy cancelled: the tab dragged from was closed.".to_owned();
+                    return;
+                };
+                // The references, if any, are already collected into `spec`.
+                let verdict = drop_verdict(
+                    &DropEnd::of(&self.browser_tabs[si]),
+                    &target_end,
+                    WithRefs::No,
+                    running,
+                );
+                let source = self.browser_tabs[si]
+                    .backend
+                    .clone()
+                    .map(TransMoveSource::Backend);
+                (verdict, source, Vec::new())
+            }
+            CopySource::Files {
+                series,
+                in_place,
+                keep,
+            } => (
+                import_verdict(&in_place, &target_end, running),
+                Some(TransMoveSource::LocalFiles(series)),
+                keep,
+            ),
+        };
+        match verdict {
             DropVerdict::Accept => {}
             DropVerdict::Refuse(_) if running => {
                 self.trans_move_dialog.open = true;
@@ -835,19 +971,16 @@ impl DicomBrowserApp {
             }
             DropVerdict::Ignore => return,
         }
-        let (Some(source), Some(target)) = (
-            self.browser_tabs[si].backend.clone(),
-            self.browser_tabs[ti].backend.clone(),
-        ) else {
+        let (Some(source), Some(target)) = (trans_source, self.browser_tabs[ti].backend.clone())
+        else {
             return;
         };
         let target_label = self.browser_tabs[ti].label();
 
-        if !self.trans_move_dialog.open_for_copy(
-            payload.spec.clone(),
-            TransMoveSource::Backend(Arc::clone(&source)),
-            target_label.clone(),
-        ) {
+        if !self
+            .trans_move_dialog
+            .open_for_copy(spec.clone(), source.clone(), target_label.clone())
+        {
             self.status = TRANSFER_BUSY.to_owned();
             return;
         }
@@ -858,9 +991,9 @@ impl DicomBrowserApp {
             .mark_running(dialog_rx, Arc::clone(&cancel));
 
         spawn_trans_move_worker(
-            TransMoveSource::Backend(source),
+            source,
             Some(target),
-            payload.spec.clone(),
+            spec,
             TransMoveTransport::Direct,
             cancel,
             worker_tx,
@@ -869,9 +1002,10 @@ impl DicomBrowserApp {
 
         // The relay (§7): progress goes on to the dialog; the outcome, to the
         // task handler, which refreshes the target tree. It ends when the
-        // worker drops its sender.
-        let scopes = payload.scopes.clone();
+        // worker drops its sender — and only then drops `keep`, so a zip's
+        // temporary extract outlives the transfer and no longer.
         spawn_stream("drop-copy-relay", self.worker(), move |w| {
+            let _keep = keep;
             let (mut done, mut errors) = (0, 0);
             for update in worker_rx {
                 if let TransMoveUpdate::Done {
@@ -891,7 +1025,7 @@ impl DicomBrowserApp {
             });
         });
 
-        self.status = format!("Copying {} to {target_label}…", payload.label);
+        self.status = format!("Copying {label} to {target_label}…");
     }
 
     /// A drop's copy finished (§6): bring the target tree up to date by the
@@ -1120,6 +1254,99 @@ mod tests {
         assert_eq!(
             drop_verdict(&end(1, Some(&a)), &end(2, Some(&web)), WithRefs::No, true),
             DropVerdict::Refuse("A transfer is running")
+        );
+    }
+
+    #[test]
+    fn the_target_half_refuses_what_cannot_receive() {
+        let a = fs("/data/a");
+        let web = Connection::DicomWeb(DicomWebConfig::new("http://pacs.example/dicom-web"));
+        let fhir = Connection::Fhir(FhirConfig::new("http://fhir.example/r4"));
+        assert_eq!(
+            target_verdict(&end(1, Some(&a)), false),
+            DropVerdict::Accept
+        );
+        assert_eq!(
+            target_verdict(&end(1, Some(&web)), false),
+            DropVerdict::Accept
+        );
+        assert_eq!(
+            target_verdict(&end(1, None), false),
+            DropVerdict::Refuse("Connect this tab first")
+        );
+        let mut disconnected = end(1, Some(&a));
+        disconnected.connected = false;
+        assert_eq!(
+            target_verdict(&disconnected, false),
+            DropVerdict::Refuse("Connect this tab first")
+        );
+        assert_eq!(
+            target_verdict(&end(1, Some(&fhir)), false),
+            DropVerdict::Refuse("This connection cannot receive DICOM")
+        );
+        let mut zip = end(1, Some(&a));
+        zip.zip = true;
+        assert_eq!(
+            target_verdict(&zip, false),
+            DropVerdict::Refuse("Read-only: a temporary extract")
+        );
+        assert_eq!(
+            target_verdict(&end(1, Some(&a)), true),
+            DropVerdict::Refuse("A transfer is running")
+        );
+        // A more specific reason wins over the busy slot.
+        assert_eq!(
+            target_verdict(&end(1, Some(&fhir)), true),
+            DropVerdict::Refuse("This connection cannot receive DICOM")
+        );
+    }
+
+    #[test]
+    fn an_import_refuses_paths_nested_with_the_target_folder() {
+        let archive = fs("/data/archive");
+        let target = end(2, Some(&archive));
+        let inside = [PathBuf::from("/data/archive/new/case17")];
+        assert_eq!(
+            import_verdict(&inside, &target, false),
+            DropVerdict::Refuse("Already in this folder")
+        );
+        let parent = [PathBuf::from("/data")];
+        assert_eq!(
+            import_verdict(&parent, &target, false),
+            DropVerdict::Refuse("This folder is inside what was dropped")
+        );
+        let elsewhere = [
+            PathBuf::from("/exports/case17"),
+            PathBuf::from("/data/archive2/x.dcm"),
+        ];
+        assert_eq!(
+            import_verdict(&elsewhere, &target, false),
+            DropVerdict::Accept
+        );
+        assert_eq!(
+            import_verdict(&elsewhere, &target, true),
+            DropVerdict::Refuse("A transfer is running")
+        );
+        // Not a folder target: no path checks, only the target half.
+        let web = Connection::DicomWeb(DicomWebConfig::new("http://pacs.example/dicom-web"));
+        assert_eq!(
+            import_verdict(&inside, &end(2, Some(&web)), false),
+            DropVerdict::Accept
+        );
+        let fhir = Connection::Fhir(FhirConfig::new("http://fhir.example/r4"));
+        assert_eq!(
+            import_verdict(&elsewhere, &end(2, Some(&fhir)), false),
+            DropVerdict::Refuse("This connection cannot receive DICOM")
+        );
+        let mut zip = end(2, Some(&archive));
+        zip.zip = true;
+        assert_eq!(
+            import_verdict(&elsewhere, &zip, false),
+            DropVerdict::Refuse("Read-only: a temporary extract")
+        );
+        assert_eq!(
+            import_verdict(&elsewhere, &end(2, None), false),
+            DropVerdict::Refuse("Connect this tab first")
         );
     }
 
