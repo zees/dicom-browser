@@ -75,6 +75,8 @@ impl DicomBrowserApp {
             self.splash_start = None;
         }
         s.atna = self.settings_dialog.applied_atna();
+        // Read at startup only, like the log level (plan-86 decision 4).
+        s.telemetry = self.settings_dialog.applied_telemetry();
         let image_interp_changed = self.settings_dialog.image_interpolation_changed();
         if let Err(e) = s.save() {
             self.status = format!("Failed to save settings: {e}");

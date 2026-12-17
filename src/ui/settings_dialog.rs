@@ -26,9 +26,11 @@ enum Tab {
     ThreeD,
     TextColors,
     Atna,
+    Telemetry,
 }
 
 mod atna;
+mod telemetry;
 
 /// A pending structural edit to the VR-rules table, applied after the table
 /// closure returns so row indices stay valid while it's building.
@@ -190,6 +192,7 @@ pub struct SettingsDialog {
     instance_cache_stats: Option<crate::instance_cache::InstanceCacheStats>,
     /// The ATNA / Audit page (plan-70).
     atna: atna::AtnaPage,
+    telemetry: telemetry::TelemetryPage,
 }
 
 fn vr_row_texts_from(rules: &[VrColorRule]) -> Vec<String> {
@@ -264,6 +267,7 @@ impl Default for SettingsDialog {
             instance_cache_dir_saved: None,
             instance_cache_stats: None,
             atna: atna::AtnaPage::default(),
+            telemetry: telemetry::TelemetryPage::default(),
         }
     }
 }
@@ -320,6 +324,7 @@ impl SettingsDialog {
         self.instance_cache_dir_saved = s.instance_cache_dir.clone();
         self.instance_cache_stats = None;
         self.atna.load(&s.atna);
+        self.telemetry.load(&s.telemetry);
         self.log_dir = crate::config::log_dir();
         self.dirty = false;
         self.log_level_changed = false;
@@ -352,7 +357,7 @@ impl SettingsDialog {
             .resizable(true)
             .default_size([560.0, 420.0])
             .show(ctx, |ui| {
-                const TABS: [(Tab, &str); 11] = [
+                const TABS: [(Tab, &str); 12] = [
                     (Tab::General, "General"),
                     (Tab::Downloads, "Downloads"),
                     (Tab::Query, "Query"),
@@ -364,6 +369,7 @@ impl SettingsDialog {
                     (Tab::ThreeD, "3D"),
                     (Tab::TextColors, "Text Colors"),
                     (Tab::Atna, "ATNA / Audit"),
+                    (Tab::Telemetry, "Telemetry"),
                 ];
                 self.active_tab = dialog_pages(ui, self.active_tab, &TABS, |ui, tab| match tab {
                     Tab::General => self.show_general_tab(ui),
@@ -378,6 +384,11 @@ impl SettingsDialog {
                     Tab::TextColors => self.show_text_colors_tab(ui),
                     Tab::Atna => {
                         if self.atna.show(ui) {
+                            self.dirty = true;
+                        }
+                    }
+                    Tab::Telemetry => {
+                        if self.telemetry.show(ui) {
                             self.dirty = true;
                         }
                     }
@@ -1647,6 +1658,10 @@ The next connect to each archive queries it in full.",
 
     pub fn applied_atna(&self) -> crate::config::AtnaSettings {
         self.atna.settings.clone()
+    }
+
+    pub fn applied_telemetry(&self) -> crate::config::TelemetrySettings {
+        self.telemetry.settings.clone()
     }
 
     pub fn applied_log_level(&self) -> LogLevel {

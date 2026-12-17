@@ -331,3 +331,10 @@ Retrieved instances are not otherwise written to disk, except for temporary fold
 ### 8.7.4 Other Security Features
 
 The browser logs all outbound association events, DIMSE commands, and HTTP requests with the peer address and relevant UIDs at the configured log level. Deletion (5.3.4.1, and deleting local files) always requires explicit confirmation in the UI.
+
+**Diagnostics export (optional).** When a collector is configured (6.1, `[telemetry]`), the browser additionally sends its log records and operation spans to that OpenTelemetry collector over OTLP/HTTP. This is an outbound data flow from the workstation:
+
+- **What it carries.** Log messages are sent as written, so anything the log file contains at the export's level also reaches the collector, including UIDs. Span attributes carry only connection names, hosts, AE titles, operation names, counts, SOP classes and status codes; no patient demographics and no study, series or instance UIDs. Every record names the application, its version, the workstation's host name and a random per-process ID; it never names the operating-system user.
+- **Transport.** TLS is required (`https://`), with the same certificate trust as connections (8.2) and an optional client certificate; plain `http://` is accepted only for a collector on the same machine. Configured extra headers are stored in plain text in `settings.toml`.
+- **Reliability.** The export is best-effort: records are held in bounded memory queues and dropped when the collector is unreachable or slow, and at exit the browser waits at most 2 seconds for them. The log file remains the complete record.
+- **Not audit.** Audit messages (ATNA) never travel on this path.

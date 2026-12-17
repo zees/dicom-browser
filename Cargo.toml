@@ -51,6 +51,15 @@ log = "0.4"
 # `log::` records reach it through `LogTracer` (the `tracing-log` feature).
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "registry", "std", "tracing-log"] }
+# Optional OTLP export of logs and spans (plan-86 step 3). One release set:
+# upgrade every `opentelemetry*` crate and `tracing-opentelemetry` together.
+# OTLP/HTTP with protobuf through our own reqwest 0.13 blocking client (the
+# same TLS setup as every connection); no async runtime, no gRPC.
+opentelemetry = { version = "0.33", default-features = false, features = ["trace", "logs"], optional = true }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "logs", "internal-logs"], optional = true }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace", "logs", "internal-logs"], optional = true }
+opentelemetry-appender-tracing = { version = "0.33", optional = true }
+tracing-opentelemetry = { version = "0.34", default-features = false, optional = true }
 rustls = "0.23"
 rustls-native-certs = "0.8"
 # ATNA audit messages (plan-70): ParticipantObjectDetail values are base64.
@@ -70,6 +79,18 @@ pdf-writer = "0.15"
 hayro = "0.9"
 gethostname = "1.1"
 
+[features]
+default = ["otlp"]
+# OTLP export of diagnostics (plan-86 decision 11). Without it the
+# `[telemetry]` settings are ignored with one warning.
+otlp = [
+    "dep:opentelemetry",
+    "dep:opentelemetry_sdk",
+    "dep:opentelemetry-otlp",
+    "dep:opentelemetry-appender-tracing",
+    "dep:tracing-opentelemetry",
+]
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
@@ -82,6 +103,9 @@ winresource = "0.1"
 rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs", "pem"] }
 # The logging tests send `log` records through a `LogTracer` without installing it.
 tracing-log = "0.2"
+# The OTLP tests decode what their test collector receives.
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace", "logs"] }
+prost = "0.14"
 
 # Full debug info made every test binary 700–800 MB and filled the disk within
 # days; line tables keep file:line in backtraces at a fraction of the size.

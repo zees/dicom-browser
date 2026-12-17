@@ -243,7 +243,7 @@ fn show_status(ui: &mut egui::Ui) {
 }
 
 /// A path field with a Browse button; empty means `None`.
-fn path_row(ui: &mut egui::Ui, id: &str, value: &mut Option<String>) -> bool {
+pub(super) fn path_row(ui: &mut egui::Ui, id: &str, value: &mut Option<String>) -> bool {
     let mut changed = false;
     ui.push_id(id, |ui| {
         ui.horizontal(|ui| {
@@ -262,7 +262,7 @@ fn path_row(ui: &mut egui::Ui, id: &str, value: &mut Option<String>) -> bool {
 }
 
 /// A text field for an optional setting: blank stores `None`.
-fn optional_text(ui: &mut egui::Ui, value: &mut Option<String>, hint: &str) -> bool {
+pub(super) fn optional_text(ui: &mut egui::Ui, value: &mut Option<String>, hint: &str) -> bool {
     let mut text = value.clone().unwrap_or_default();
     let resp = ui.add(
         TextEdit::singleline(&mut text)

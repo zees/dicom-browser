@@ -209,6 +209,9 @@ pub struct AppSettings {
     /// IHE ATNA: audit trail and node authentication (plan-70).
     #[serde(default)]
     pub atna: super::AtnaSettings,
+    /// Optional OTLP export of diagnostics (plan-86).
+    #[serde(default)]
+    pub telemetry: super::TelemetrySettings,
 }
 
 /// The fields of the DICOM Trace live-capture toolbar.
@@ -432,6 +435,7 @@ impl Default for AppSettings {
             confirm_folder_drops: default_confirm_folder_drops(),
             trace_live: TraceLiveSettings::default(),
             atna: super::AtnaSettings::default(),
+            telemetry: super::TelemetrySettings::default(),
         }
     }
 }

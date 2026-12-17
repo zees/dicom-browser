@@ -6,12 +6,14 @@ mod connections;
 mod enums;
 mod send_destinations;
 mod settings;
+mod telemetry;
 
 pub use atna::*;
 pub use connections::*;
 pub use enums::*;
 pub use send_destinations::*;
 pub use settings::*;
+pub use telemetry::*;
 
 // ---------------------------------------------------------------------------
 // Manufacturer / organization root UIDs

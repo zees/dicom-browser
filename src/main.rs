@@ -233,7 +233,7 @@ fn main() -> eframe::Result<()> {
         }
     }
     let settings = config::AppSettings::load_or_default();
-    let _log_file = logging::init(settings.log_level);
+    let logging = logging::init(settings.log_level, &settings.telemetry);
     // Prune stale log files off the hot path so startup is never delayed.
     std::thread::spawn(logging::clean_old_logs);
     // Before anything can emit; records Application Start in ATNA mode.
@@ -312,6 +312,9 @@ fn main() -> eframe::Result<()> {
         note: None,
     });
     audit::shutdown(std::time::Duration::from_secs(3));
+    // Flush the OTLP export last, so it carries the exit itself (plan-86
+    // decision 10); bounded, so an unreachable collector cannot hold exit.
+    logging.shutdown(std::time::Duration::from_secs(2));
     if RESTART_ON_EXIT.load(Ordering::Relaxed) {
         restart();
     }

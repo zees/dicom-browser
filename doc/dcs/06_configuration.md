@@ -16,6 +16,16 @@ Global settings (in `settings.toml`) that affect DICOM behaviour:
 | FHIR webhook port | `webhook_bind_port` | integer | `9090` | Local port of the FHIR rest-hook listener (8.3) |
 | Download layout | `download_store_layout` | string | `patient_study_series` | Folder layout for the tree's "Download…" action |
 
+Optional export of diagnostics (log records and spans) to an OpenTelemetry collector, in the `[telemetry]` table of `settings.toml` (Settings → Telemetry). Like the log level, a change takes effect at the next start. It carries diagnostics only, never audit messages (see 8.7.4):
+
+| Parameter | Config Key | Type | Default | Description |
+|-----------|------------|------|---------|-------------|
+| Collector | `otlp_endpoint` | string | — | Base URL of an OTLP/HTTP (protobuf) receiver, e.g. `https://otel.site.example:4318`. Records go to `/v1/logs` and `/v1/traces` under it. Must be `https://`; plain `http://` is accepted only for `localhost`. Unset: nothing is exported |
+| Export log records / spans | `export_logs`, `export_traces` | bool | `true`, `true` | Which signals are sent |
+| Level | `level` | string | `"info"` | Level for the application's own records; dicom-rs at Warn and other libraries at Error, as in the log file |
+| Client certificate / key | `tls_client_cert`, `tls_client_key` | string | — | PEM files for mutual TLS toward the collector, as for connections |
+| HTTP headers | `headers` | table | — | Extra headers on every export request (e.g. a tenant or API key). Stored in plain text |
+
 Connection settings common to DIMSE, DICOMweb, FHIR and file system connections:
 
 | Parameter | Config Key | Type | Default | Description |
@@ -114,4 +124,4 @@ Not implemented.
 
 ## 6.6 Configuration of Audit Trail – Syslog
 
-Not implemented. Logging is performed to a file in the `logs/` folder of the configuration directory through the `tracing` framework (debug builds also echo warnings to stderr). The `RUST_LOG` environment variable, when set, replaces the configured log level with a per-target filter (e.g. `RUST_LOG=dicom_ul=debug`). Log entries include timestamps, log level, operation name, peer address, and relevant UIDs. They are not in the PS3.15 Audit Message format and are not sent to a syslog server.
+Not implemented. Logging is performed to a file in the `logs/` folder of the configuration directory through the `tracing` framework (debug builds also echo warnings to stderr). The `RUST_LOG` environment variable, when set, replaces the configured log level with a per-target filter (e.g. `RUST_LOG=dicom_ul=debug`). Log entries include timestamps, log level, operation name, peer address, and relevant UIDs. They are not in the PS3.15 Audit Message format and are not sent to a syslog server. With a collector configured (6.1, `[telemetry]`), the same records and the operation spans are also exported over OTLP/HTTP; the export is best-effort and drops records when the collector cannot keep up.

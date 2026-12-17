@@ -133,6 +133,12 @@ the UI thread on network/disk.
   stays free of dicom-rs.
 - egui: mutate state only after closures return (snapshot + deferred-changes pattern)
   to avoid borrow conflicts; stable widget ids via `id_salt`/`make_persistent_id`.
+- Logging (plan-86): `tracing` is the bus (`src/logging/`); new code uses `tracing::`
+  macros, existing `log::` calls reach it through the bridge. Span fields may carry
+  connection names, hosts, AE titles, counts, SOP classes and status codes — never
+  patient demographics or study/series/instance UIDs (logs and the optional OTLP
+  export get shared). Spawn worker threads through `app/spawn.rs`, and carry the
+  context into a thread pool with `logging::TraceContext`, so spans propagate.
 
 ## Workflow
 

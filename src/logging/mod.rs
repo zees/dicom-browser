@@ -4,6 +4,7 @@
 
 mod context;
 mod filter;
+pub mod otlp;
 
 pub use context::TraceContext;
 
@@ -14,13 +15,15 @@ use std::time::{Duration, SystemTime};
 
 use tracing::level_filters::LevelFilter;
 use tracing::{Subscriber, error, info, warn};
+#[cfg(feature = "otlp")]
+use tracing_subscriber::Registry;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer, fmt};
 
-use crate::config::{LogLevel, log_dir};
+use crate::config::{LogLevel, TelemetrySettings, log_dir};
 
 /// Log files whose mtime is older than this are eligible for deletion.
 const LOG_MAX_AGE_SECS: u64 = 28 * 24 * 60 * 60;
@@ -70,12 +73,57 @@ where
     }
 }
 
+/// What [`init`] set up. Keep it for the process lifetime and call
+/// [`shutdown`](Self::shutdown) at exit.
+pub struct LoggingHandle {
+    /// This session's log file; `None` when logging fell back to stderr.
+    #[allow(dead_code)]
+    pub log_path: Option<PathBuf>,
+    #[cfg(feature = "otlp")]
+    otel: Option<otlp::OtelProviders>,
+}
+
+impl LoggingHandle {
+    fn without_export(log_path: Option<PathBuf>) -> Self {
+        Self {
+            log_path,
+            #[cfg(feature = "otlp")]
+            otel: None,
+        }
+    }
+
+    /// Flush and stop the OTLP export within `timeout` (plan-86 decision 10).
+    /// The file needs nothing: it is unbuffered.
+    pub fn shutdown(&self, timeout: Duration) {
+        #[cfg(feature = "otlp")]
+        if let Some(otel) = &self.otel {
+            otel.shutdown(timeout);
+        }
+        #[cfg(not(feature = "otlp"))]
+        let _ = timeout;
+    }
+}
+
+/// The OTLP layers for `telemetry`, or why there are none. `Ok(None)` when no
+/// export is configured.
+#[cfg(feature = "otlp")]
+type OtelSetup = Result<Option<(otlp::OtelProviders, Vec<BoxedLayer<Registry>>)>, String>;
+
+#[cfg(feature = "otlp")]
+fn otel_setup(telemetry: &TelemetrySettings) -> OtelSetup {
+    if !telemetry.is_active() {
+        return Ok(None);
+    }
+    otlp::layers::<Registry>(telemetry).map(Some)
+}
+
 /// Initialise the global subscriber. Call once before `eframe::run_native`.
 ///
 /// Creates `{config_dir}/logs/` and opens a timestamped log file for this
-/// session. Returns the path on success so the Settings dialog can display it.
-/// Falls back to stderr-only logging on any I/O error.
-pub fn init(level: LogLevel) -> Option<PathBuf> {
+/// session; its path is in the handle. Falls back to stderr-only logging on
+/// any I/O error. With a collector configured in `telemetry`, logs and spans
+/// are also exported over OTLP (plan-86 step 3).
+pub fn init(level: LogLevel, telemetry: &TelemetrySettings) -> LoggingHandle {
     let dir = log_dir();
     let _ = fs::create_dir_all(&dir);
 
@@ -87,7 +135,7 @@ pub fn init(level: LogLevel) -> Option<PathBuf> {
         Err(e) => {
             eprintln!("[LOG] cannot create log file {}: {e}", log_path.display());
             init_stderr_fallback(level);
-            return None;
+            return LoggingHandle::without_export(None);
         }
     };
 
@@ -111,9 +159,18 @@ pub fn init(level: LogLevel) -> Option<PathBuf> {
                 .boxed(),
         );
     }
+    #[cfg(feature = "otlp")]
+    let (otel, otel_problem) = match otel_setup(telemetry) {
+        Ok(Some((providers, otel_layers))) => {
+            layers.extend(otel_layers);
+            (Some(providers), None)
+        }
+        Ok(None) => (None, None),
+        Err(e) => (None, Some(e)),
+    };
     if let Err(e) = tracing_subscriber::registry().with(layers).try_init() {
         eprintln!("[LOG] cannot install the logger: {e}");
-        return None;
+        return LoggingHandle::without_export(None);
     }
     install_panic_hook();
 
@@ -128,8 +185,45 @@ pub fn init(level: LogLevel) -> Option<PathBuf> {
             rust_log.unwrap_or_default()
         );
     }
+    log_export_state(telemetry, {
+        #[cfg(feature = "otlp")]
+        {
+            otel_problem
+        }
+        #[cfg(not(feature = "otlp"))]
+        {
+            None
+        }
+    });
 
-    Some(log_path)
+    LoggingHandle {
+        log_path: Some(log_path),
+        #[cfg(feature = "otlp")]
+        otel,
+    }
+}
+
+/// One line on what the OTLP export does this session. The endpoint is a
+/// site URL, not personal data.
+fn log_export_state(telemetry: &TelemetrySettings, problem: Option<String>) {
+    let Some(endpoint) = telemetry.endpoint().filter(|_| telemetry.is_active()) else {
+        return;
+    };
+    if !cfg!(feature = "otlp") {
+        warn!("[OTLP] this build has no OTLP export; the [telemetry] settings are ignored");
+    } else if let Some(problem) = problem {
+        warn!("[OTLP] export to {endpoint} not started: {problem}");
+    } else {
+        let signals = match (telemetry.export_logs, telemetry.export_traces) {
+            (true, true) => "logs and spans",
+            (true, false) => "logs",
+            _ => "spans",
+        };
+        info!(
+            "[OTLP] exporting {signals} at level {} to {endpoint}",
+            telemetry.level.label()
+        );
+    }
 }
 
 /// Route panics into the log file. Release builds use the Windows GUI

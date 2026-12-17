@@ -1,8 +1,8 @@
 # Plan 86 — `tracing` as the logging bus, optional OTLP export
 
-Status: **in progress** (2026-12-16). Steps 0, 1 and 2 are implemented
-(step 2 together with plan 70 step 3, 2026-12-17); see *Implementation
-notes* at the end.
+Status: **implemented** (2026-12-17). Steps 0 to 3 are done (step 2
+together with plan 70 step 3). Step 4, the OTLP audit transport, is plan 70
+step 6. See *Implementation notes* at the end.
 
 ## Goal
 
@@ -391,6 +391,85 @@ Recommended order:
   builders), `fs.scan`.
 - The audit queue's trace and span ID columns stay empty until step 3 adds
   OpenTelemetry IDs.
+
+## Implementation notes (step 3, 2026-12-17)
+
+- **Release set:** `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-otlp`,
+  `opentelemetry-appender-tracing` 0.33 with `tracing-opentelemetry` 0.34,
+  all behind the default-on cargo feature `otlp` (decision 11, see *Cost*
+  below).
+  - `opentelemetry-otlp` is built with `http-proto`,
+    `reqwest-blocking-client`, `trace`, `logs` and `internal-logs`.
+    `http-proto` pulls in `metrics` as well; no metrics are produced.
+  - It uses reqwest 0.13, the same as the app, so the exporters get **our**
+    blocking client (`with_http_client`): `build_http_client` with the
+    telemetry identity. Pinned certificates, system roots and mutual TLS
+    behave as for any connection.
+  - No async runtime: the SDK's batch processors run on their own threads.
+- **Code:**
+  - `logging/otlp/mod.rs` (always compiled): `otlp_endpoint_policy(endpoint,
+    allow_loopback_http)` (plan 70 passes `false`), `signal_url`,
+    `http_client` (an unusable identity is an error here), and `probe` for the
+    Test button.
+  - `logging/otlp/export.rs` (feature `otlp`): the exporters, the providers,
+    the resource and the two layers (`OpenTelemetryTracingBridge`,
+    `tracing_opentelemetry::layer`), each filtered by `filter::otlp(level)`.
+  - `logging::init(level, &TelemetrySettings) -> LoggingHandle`. `main.rs`
+    calls `handle.shutdown(2 s)` after the audit trail's shutdown.
+  - Settings: `config/telemetry.rs` (`[telemetry]`).
+- **Filters (decision 7):**
+  - `filter::otlp` is the file's rules at the export level, with these
+    targets OFF: `opentelemetry*`, `tracing_opentelemetry`, `reqwest`,
+    `hyper`, `hyper_util`, `h2` and `rustls`. The HTTP stack the exporter
+    sends with is excluded too, so its errors cannot feed back either.
+  - The file takes `opentelemetry*` at Warn.
+- **Endpoint:** the exporters use the endpoint exactly as given (no
+  `OTEL_EXPORTER_OTLP_*` variables apply), so the code passes
+  `{base}/v1/logs` and `{base}/v1/traces` and keeps any path prefix of the
+  base.
+- **Trace correlation works:** a log record emitted inside a span carries
+  that span's trace and span IDs. The tests assert it.
+- **Deviations:**
+  - **A *Telemetry* settings page** of its own, next to *ATNA / Audit*,
+    instead of a group beside the log level. The General page was already
+    full.
+  - **The Test button** sends an *empty* export request to each enabled
+    signal rather than one record and one span. An empty request is valid
+    OTLP, so a 2xx proves the URL, TLS, identity and headers without adding
+    data. Unlike the batch exporter, which only logs failures, it returns the
+    HTTP status or the TLS error chain.
+  - **`headers`** are stored in `settings.toml` in plain text, like the JWT
+    tokens in `connections.toml`.
+  - **In ATNA mode,** every HTTP client is built `https_only` (plan 70
+    step 4), so a loopback `http://` collector receives nothing there.
+- **Exit:** the providers are shut down after `run_native` returns, beside the
+  audit shutdown, not in `on_exit`. The effect is the same, and it runs after
+  the Application Stop message is queued.
+- **Tests** (`logging/otlp/tests.rs`):
+  - the endpoint policy, signal URLs, the filter exclusions, and the probe's
+    errors;
+  - with the feature: a `tiny_http` collector decodes the requests with
+    `opentelemetry-proto`. Checked: the resource (no user), the headers, a
+    log record, a span with its fields, the exclusion of the SDK's own
+    records, the export level, and trace correlation;
+  - shutdown with a refused port returns within 3 s;
+  - a refused configuration names its reason.
+- **Cost (decision 11):** measured with clean release builds in separate
+  target folders, one after the other (Windows, 2026-12-17):
+
+  | Build | Time | Binary | Crates compiled |
+  |---|---|---|---|
+  | `--no-default-features` | 674 s | 72.97 MB | 462 |
+  | default (`otlp`) | 716 s | 72.38 MB | 479 |
+
+  - **17 extra crates:** the five OTel crates, `opentelemetry-http`,
+    `opentelemetry-proto`, `prost` and `prost-derive`, `async-trait`, two
+    `futures` crates, and `rand` with its helpers.
+  - About +6 % clean build time.
+  - **No measurable size cost:** the build with the feature even came out
+    0.6 MB smaller, which is link-order noise.
+  - The cost is not significant. The feature stays default-on, and
+    `--no-default-features` remains for a lean build.
 
 ## 7. Out of scope
 
