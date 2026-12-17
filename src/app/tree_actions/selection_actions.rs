@@ -1,5 +1,5 @@
 //! *Select instances…* (plan-67 §4): open the query-only selection tab, and
-//! hand its checked set on to Trans-Move, Zip or Anonymize. The search
+//! hand its checked set on to Trans-Move, Download, Zip or Anonymize. The search
 //! panel's *Show results* opens the same tab on the hits (§5), and the main
 //! tree's Ctrl/Shift-click picks on exactly those instances (§7).
 
@@ -271,12 +271,14 @@ impl DicomBrowserApp {
         self.show_viewer = true;
     }
 
-    /// A selection tab's *Trans-Move…*, *Create Zip file…* or *Modify /
-    /// Anonymize…*. Everything acts on the backend the tab was opened on.
+    /// A selection tab's *Trans-Move…*, *Download…*, *Create Zip file…* or
+    /// *Modify / Anonymize…*. Everything acts on the backend the tab was
+    /// opened on.
     pub(in crate::app) fn handle_selection_request(
         &mut self,
         tab_idx: usize,
         request: SelectionRequest,
+        ctx: &egui::Context,
     ) {
         if request == SelectionRequest::RecollectReferences {
             self.recollect_references(tab_idx);
@@ -317,6 +319,14 @@ impl DicomBrowserApp {
                 ) {
                     self.status = super::super::trans_move::TRANSFER_BUSY.to_owned();
                 }
+            }
+            SelectionRequest::Download => {
+                let spec = viewer.tree().to_trans_move_spec(format!(
+                    "{} — selection from {}",
+                    backend.name(),
+                    viewer.context_label
+                ));
+                self.pick_folder_and_download(spec, TransMoveSource::Backend(backend), ctx);
             }
             SelectionRequest::CreateZip => {
                 let salt = crate::ui::create_zip_tab::SCOPE_TREE_SALT;

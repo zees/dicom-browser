@@ -3,8 +3,8 @@
 //! Opened from the tree-view context menu on a patient, study or series. It
 //! shows the scope as a checkbox tree, filled by a query-only scope fetch —
 //! nothing is downloaded — and hands the checked set on to *Trans-Move…*,
-//! *Create Zip file…* or *Modify / Anonymize…*. Only the last two retrieve
-//! anything, and only the checked instances.
+//! *Download…*, *Create Zip file…* or *Modify / Anonymize…*. Each moves or
+//! retrieves only the checked instances.
 //!
 //! The search panel's *Show results* opens the same tab on the hits
 //! (plan-67 §5), with a tree built from the browser model and no fetch.
@@ -36,6 +36,7 @@ const WARN_COLOR: Color32 = Color32::from_rgb(220, 180, 80);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionRequest {
     TransMove,
+    Download,
     CreateZip,
     Anonymize,
     /// *Complete image series* was toggled: collect the closure again with
@@ -311,6 +312,11 @@ impl SelectionTab {
                     "➡ Trans-Move…",
                     "Send the checked instances to another archive",
                     SelectionRequest::TransMove,
+                ),
+                (
+                    "⬇ Download…",
+                    "Download only the checked instances into a folder",
+                    SelectionRequest::Download,
                 ),
                 (
                     "📦 Create Zip file…",

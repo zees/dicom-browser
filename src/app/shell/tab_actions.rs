@@ -210,7 +210,7 @@ impl DicomBrowserApp {
                     self.start_tab_delete(tab_idx, request, ui.ctx());
                 }
                 TabAction::Selection { tab_idx, request } => {
-                    self.handle_selection_request(tab_idx, request);
+                    self.handle_selection_request(tab_idx, request, ui.ctx());
                 }
                 TabAction::StartAnonymize { tab_idx, request } => {
                     self.start_tab_anonymize(tab_idx, request, ui.ctx());

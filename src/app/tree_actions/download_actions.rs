@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::backend::trans_move::TransMoveSource;
+use crate::backend::trans_move::{TransMoveSource, TransMoveSpec};
 use crate::config::AppSettings;
 
 use super::super::DicomBrowserApp;
@@ -33,6 +33,17 @@ impl DicomBrowserApp {
             return;
         };
 
+        self.pick_folder_and_download(spec, source, ctx);
+    }
+
+    /// Ask for a target folder and download `spec` into it. Shared by the
+    /// tree's *Download…* and the selection tab's (plan-78).
+    pub(super) fn pick_folder_and_download(
+        &mut self,
+        spec: TransMoveSpec,
+        source: TransMoveSource,
+        ctx: &egui::Context,
+    ) {
         // Before the picker: a folder picked for a download that cannot start
         // is a question asked for nothing.
         if self.trans_move_dialog.is_running() {
