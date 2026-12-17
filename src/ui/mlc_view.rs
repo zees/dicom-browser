@@ -1431,8 +1431,10 @@ pub(crate) fn paint_mlc_aperture(
 
     let to_screen =
         move |u_mm: f32, v_mm: f32| -> Pos2 { Pos2::new(cx + u_mm * scale, cy - v_mm * scale) };
+    // The one collimator rotation, shared with the RT Image set viewer.
     let to_screen_bld = move |u_bld: f32, v_bld: f32| -> Pos2 {
-        to_screen(u_bld * cos_c - v_bld * sin_c, u_bld * sin_c + v_bld * cos_c)
+        let [u, v] = crate::model::rotate_cs(cos_c, sin_c, [u_bld, v_bld]);
+        to_screen(u, v)
     };
     let from_screen =
         move |pos: Pos2| -> (f32, f32) { ((pos.x - cx) / scale, -(pos.y - cy) / scale) };

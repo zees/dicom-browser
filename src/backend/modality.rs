@@ -139,6 +139,9 @@ pub enum SeriesViewer {
     KeyObject,
     /// RTPLAN: MLC leaves and dose references (one instance, two entries).
     RtPlan,
+    /// RTIMAGE: independent projection images (DRR, portal, …), each with its
+    /// own beam geometry. Never a stack, so never the MPR (plan-87).
+    RtImageSet,
 }
 
 /// The viewer a series of this modality opens, or `None` when there is no
@@ -152,7 +155,12 @@ pub enum SeriesViewer {
 pub fn series_viewer(modality: &str) -> Option<SeriesViewer> {
     // RTIMAGE is an image SOP class, it is only kept out of `is_image_modality`
     // because that predicate also drives ImagePositionPatient-based sorting.
-    if is_image_modality(modality) || is_rtimage(modality) {
+    // Its images are projections with a geometry each, not slices of one
+    // volume, so it has a viewer of its own (plan-87).
+    if is_rtimage(modality) {
+        return Some(SeriesViewer::RtImageSet);
+    }
+    if is_image_modality(modality) {
         return Some(SeriesViewer::ImageStack);
     }
     if is_segmentation(modality) {
@@ -270,8 +278,15 @@ mod tests {
 
     #[test]
     fn image_modalities_view_as_stack() {
-        for m in ["CT", "MR", "pt", "US", "DX", "SC", "RTIMAGE", "rtimage"] {
+        for m in ["CT", "MR", "pt", "US", "DX", "SC"] {
             assert_eq!(series_viewer(m), Some(SeriesViewer::ImageStack), "{m}");
+        }
+    }
+
+    #[test]
+    fn rt_images_are_an_image_set_not_a_stack() {
+        for m in ["RTIMAGE", "rtimage", "RtImage"] {
+            assert_eq!(series_viewer(m), Some(SeriesViewer::RtImageSet), "{m}");
         }
     }
 

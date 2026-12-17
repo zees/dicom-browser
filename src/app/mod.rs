@@ -40,6 +40,7 @@ mod recent_items;
 mod reference_selection_worker;
 mod reg_worker;
 mod rt_bundle_worker;
+mod rt_image_set_worker;
 mod rtimage_worker;
 mod rtplan_worker;
 pub(crate) mod rtstruct_to_seg;

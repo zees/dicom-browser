@@ -27,6 +27,7 @@ pub mod query_tab;
 pub mod radial_viewer;
 pub mod recent_dialog;
 pub mod rt_bundle_viewer;
+pub mod rt_image_viewer;
 pub mod scope_tree;
 pub mod selection_tab;
 pub mod series_overview;

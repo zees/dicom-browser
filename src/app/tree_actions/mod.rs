@@ -37,7 +37,7 @@ pub(super) fn per_instance_view_action(
 ) -> Option<TreeAction> {
     use crate::backend::SeriesViewer;
     match viewer {
-        SeriesViewer::ImageStack | SeriesViewer::Segmentation => None,
+        SeriesViewer::ImageStack | SeriesViewer::Segmentation | SeriesViewer::RtImageSet => None,
         SeriesViewer::StructureSet => Some(TreeAction::ViewRtStructureSet(pi, si, ri, ii)),
         SeriesViewer::Dose => Some(TreeAction::ViewDose { pi, si, ri, ii }),
         SeriesViewer::Registration => Some(TreeAction::ViewRegistration(pi, si, ri, ii)),

@@ -11,16 +11,15 @@ use super::spawn::{WorkerCtx, spawn_stream};
 use crate::app::types::TabId;
 use std::sync::Arc;
 
-use dicom_core::Tag;
 use dicom_object::DefaultDicomObject;
 use dicom_pixeldata::PixelDecoder;
 use log::{debug, warn};
 
 use crate::backend::DicomBackend;
-use crate::model::{BundleRtImage, RawFrame, RtImage2d, RtImagePlane};
+use crate::dicomhelper::rt::image::parse_rt_image_header;
+use crate::model::{BundleRtImage, RawFrame, RtImage2d};
 
 use super::types::TaskResult;
-use crate::dicomhelper::read::{float_at, prim_str};
 use dicom_dictionary_std::tags;
 
 impl super::DicomBrowserApp {
@@ -73,7 +72,7 @@ pub(super) fn load_rt_images(
                 Ok(image) => {
                     debug!(
                         "[rtimage_worker] {} loaded: {}×{}, gantry {:?}",
-                        img.sop_uid, image.cols, image.rows, image.gantry_angle_deg
+                        img.sop_uid, image.cols, image.rows, image.header.gantry_angle_deg
                     );
                     TaskResult::RtImageReady {
                         tab_id,
@@ -97,27 +96,12 @@ pub(super) fn load_rt_images(
     });
 }
 
-fn pair_at(obj: &DefaultDicomObject, tag: Tag) -> Option<[f32; 2]> {
-    let values: Vec<f32> = obj
-        .element_opt(tag)
-        .ok()
-        .flatten()?
-        .strings()
-        .ok()?
-        .iter()
-        .flat_map(|s| s.split('\\'))
-        .filter_map(|s| s.trim().parse::<f32>().ok())
-        .collect();
-    (values.len() >= 2).then(|| [values[0], values[1]])
-}
-
-/// A float read as the geometry wants it: `f32`, and only when finite.
-fn finite_f32(v: Option<f64>) -> Option<f32> {
-    v.map(|v| v as f32).filter(|v| v.is_finite())
-}
-
-/// Frame 1 and the geometry of one RT Image object.
-fn rt_image_from_object(sop_uid: &str, obj: &DefaultDicomObject) -> Result<RtImage2d, String> {
+/// Frame 1 and the header of one RT Image object. Shared by the MLC pane's
+/// DRR loader (plan-53) and the RT Image set viewer (plan-87).
+pub(super) fn rt_image_from_object(
+    sop_uid: &str,
+    obj: &DefaultDicomObject,
+) -> Result<RtImage2d, String> {
     let decoded = obj
         .decode_pixel_data_frame(0)
         .map_err(|e| format!("could not decode pixel data: {e}"))?;
@@ -147,17 +131,6 @@ fn rt_image_from_object(sop_uid: &str, obj: &DefaultDicomObject) -> Result<RtIma
         ),
     };
 
-    let plane = match prim_str(obj, tags::RT_IMAGE_PLANE)
-        .to_ascii_uppercase()
-        .as_str()
-    {
-        "NON_NORMAL" => RtImagePlane::NonNormal,
-        "NORMAL" | "" => RtImagePlane::Normal,
-        other => {
-            warn!("[rtimage_worker] {sop_uid}: unknown RT Image Plane {other:?}, taken as NORMAL");
-            RtImagePlane::Normal
-        }
-    };
     let window =
         super::frame_decode::window_from_header(obj).unwrap_or_else(|| percentile_window(&pixels));
     // −1: higher values mean less beam intensity. Applied on top of the
@@ -171,21 +144,12 @@ fn rt_image_from_object(sop_uid: &str, obj: &DefaultDicomObject) -> Result<RtIma
 
     Ok(RtImage2d {
         sop_uid: sop_uid.to_owned(),
-        label: prim_str(obj, tags::RT_IMAGE_LABEL),
         rows,
         cols,
         pixels,
-        gantry_angle_deg: finite_f32(float_at(obj, tags::GANTRY_ANGLE)),
-        patient_support_angle_deg: finite_f32(float_at(obj, tags::PATIENT_SUPPORT_ANGLE)),
-        plane,
-        position_mm: pair_at(obj, tags::RT_IMAGE_POSITION),
-        pixel_spacing_mm: pair_at(obj, tags::IMAGE_PLANE_PIXEL_SPACING),
-        sid_mm: finite_f32(float_at(obj, tags::RT_IMAGE_SID)),
-        sad_mm: finite_f32(float_at(obj, tags::RADIATION_MACHINE_SAD)),
-        receptor_angle_deg: finite_f32(float_at(obj, tags::X_RAY_IMAGE_RECEPTOR_ANGLE))
-            .unwrap_or(0.0),
         window,
         invert: monochrome1 ^ negative_sign,
+        header: parse_rt_image_header(obj),
     })
 }
 

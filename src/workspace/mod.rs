@@ -189,6 +189,12 @@ pub struct TabRecipe {
     /// but ignores an unknown field, and opens the attribute tab instead.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pdf_preview: bool,
+    /// A `Series` tab that was shown in the RT Image set viewer (plan-87),
+    /// with that viewer's state. Saved as a field, not as a kind of its own,
+    /// for the reason given at `pdf_preview`: an older build then opens the
+    /// series in the MPR instead of rejecting the whole workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rt_images: Option<crate::ui::rt_image_viewer::RtImagesState>,
 }
 
 /// Saved patient demographics of a viewer tab (see `TabRecipe::patient`).
@@ -582,6 +588,7 @@ mod tests {
                 sex: "F".to_owned(),
             }),
             pdf_preview: false,
+            rt_images: None,
         });
 
         ws.tabs.push(TabRecipe {
@@ -612,6 +619,7 @@ mod tests {
             // A cross-patient diff belongs to no single patient.
             patient: None,
             pdf_preview: false,
+            rt_images: None,
         });
 
         let json = serde_json::to_string_pretty(&ws).expect("serialize");
@@ -694,6 +702,48 @@ mod tests {
                 .unwrap()
                 .contains("pdf_preview")
         );
+    }
+
+    /// An RT Image set tab is a series recipe plus its viewer state (plan-87
+    /// §6): an older build ignores the field and opens the series in the MPR.
+    /// The field is left out of every other tab.
+    #[test]
+    fn rt_images_is_a_series_tab_with_its_viewer_state() {
+        use crate::ui::rt_image_viewer::{RtImageSort, RtImagesState};
+        let json = r#"{
+            "connection_address": "dicomweb://localhost:5136/dicomweb",
+            "kind": "series",
+            "study_uid": "1.2",
+            "series_uid": "1.2.3",
+            "label": "Eclipse DRRs",
+            "rt_images": { "selected_sop_uid": "1.2.3.4", "sort": "gantry" }
+        }"#;
+        let recipe: TabRecipe = serde_json::from_str(json).expect("deserialize");
+        assert_eq!(recipe.kind, TabKind::Series);
+        let state = recipe.rt_images.as_ref().expect("rt_images");
+        assert_eq!(state.selected_sop_uid.as_deref(), Some("1.2.3.4"));
+        assert_eq!(state.sort, RtImageSort::Gantry);
+        assert!(state.show_field, "absent means on");
+
+        let saved = TabRecipe {
+            rt_images: Some(RtImagesState {
+                selected_sop_uid: None,
+                sort: RtImageSort::Series,
+                show_field: false,
+            }),
+            ..recipe.clone()
+        };
+        let back: TabRecipe =
+            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        let state = back.rt_images.expect("round trip");
+        assert_eq!(state.sort, RtImageSort::Series);
+        assert!(!state.show_field);
+
+        let plain = TabRecipe {
+            rt_images: None,
+            ..recipe
+        };
+        assert!(!serde_json::to_string(&plain).unwrap().contains("rt_images"));
     }
 
     #[test]

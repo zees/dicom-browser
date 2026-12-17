@@ -122,8 +122,8 @@ impl MprViewer {
                     if !image_shown_at(
                         beam,
                         cp_idx,
-                        img.gantry_angle_deg,
-                        img.patient_support_angle_deg,
+                        img.header.gantry_angle_deg,
+                        img.header.patient_support_angle_deg,
                     ) {
                         continue;
                     }

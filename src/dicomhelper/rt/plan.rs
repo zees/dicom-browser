@@ -861,7 +861,7 @@ fn split_mlc_type(device_type: &str) -> Option<(char, Option<u32>)> {
 /// Unlike the pre-plan-28 reader this does not stop at the first MLC: a
 /// dual-layer machine writes two (`MLCX1` and `MLCX2`), and taking one device's
 /// boundaries with the other's positions silently misdraws the aperture.
-fn parse_classic_mlc(
+pub(super) fn parse_classic_mlc(
     obj: &InMemDicomObject,
     beam_name: &str,
 ) -> Option<(RtMlcDefinition, HashMap<String, usize>)> {
@@ -1419,11 +1419,11 @@ pub(crate) fn item_str(obj: &InMemDicomObject, tag: Tag) -> String {
         .unwrap_or_default()
 }
 
-fn item_i32(obj: &InMemDicomObject, tag: Tag) -> Option<i32> {
+pub(super) fn item_i32(obj: &InMemDicomObject, tag: Tag) -> Option<i32> {
     obj.element_opt(tag).ok().flatten()?.to_int::<i32>().ok()
 }
 
-fn item_f32(obj: &InMemDicomObject, tag: Tag) -> Option<f32> {
+pub(super) fn item_f32(obj: &InMemDicomObject, tag: Tag) -> Option<f32> {
     obj.element_opt(tag).ok().flatten()?.to_float32().ok()
 }
 
@@ -1434,7 +1434,7 @@ fn item_f32(obj: &InMemDicomObject, tag: Tag) -> Option<f32> {
 /// `ParallelRTBeamDelimiterBoundaries` and `ParallelRTBeamDelimiterPositions`
 /// are **FD**. Reading only the string form silently yields an empty vector for
 /// the enhanced encoding, which reads downstream as "this device has no leaves".
-fn item_float_values(obj: &InMemDicomObject, tag: Tag) -> Vec<f32> {
+pub(super) fn item_float_values(obj: &InMemDicomObject, tag: Tag) -> Vec<f32> {
     let Some(elem) = obj.element_opt(tag).ok().flatten() else {
         return Vec::new();
     };
@@ -1447,7 +1447,7 @@ fn item_float_values(obj: &InMemDicomObject, tag: Tag) -> Vec<f32> {
     elem.to_multi_float32().unwrap_or_default()
 }
 
-fn item_vec3(obj: &InMemDicomObject, tag: Tag) -> Option<[f32; 3]> {
+pub(super) fn item_vec3(obj: &InMemDicomObject, tag: Tag) -> Option<[f32; 3]> {
     let values = item_float_values(obj, tag);
     if values.len() < 3 {
         return None;
@@ -1455,7 +1455,7 @@ fn item_vec3(obj: &InMemDicomObject, tag: Tag) -> Option<[f32; 3]> {
     Some([values[0], values[1], values[2]])
 }
 
-fn sorted_pair(a: f32, b: f32) -> [f32; 2] {
+pub(super) fn sorted_pair(a: f32, b: f32) -> [f32; 2] {
     if a <= b { [a, b] } else { [b, a] }
 }
 

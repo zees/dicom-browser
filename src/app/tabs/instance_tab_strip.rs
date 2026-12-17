@@ -773,6 +773,8 @@ fn tab_is_loading(tab: &ViewerTab) -> bool {
         TabContent::Mpr { loading, .. } => *loading,
         // Radial tabs are only created once every frame is decoded.
         TabContent::Radial { .. } => false,
+        // The filmstrip shows its own progress; the tab stays usable.
+        TabContent::RtImages { viewer, .. } => viewer.is_loading(),
         TabContent::Diff { loading, .. } => *loading,
         TabContent::StructuredReport { loading, .. }
         | TabContent::EncapsulatedPdf { loading, .. } => *loading,
@@ -829,6 +831,9 @@ fn tab_hover_base(tab: &ViewerTab) -> String {
         } => {
             format!("{}\n{}", viewer.summary(), series_uid)
         }
+        TabContent::RtImages {
+            series_uid, viewer, ..
+        } => format!("{}\n{}", viewer.summary(), series_uid),
         TabContent::Diff {
             left_sop_uid,
             right_sop_uid,

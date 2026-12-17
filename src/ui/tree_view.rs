@@ -785,11 +785,11 @@ fn series_view_entries(
     };
     match viewer {
         // Whole-series viewers: the dispatcher routes ViewSeries by modality.
-        SeriesViewer::ImageStack | SeriesViewer::Segmentation => {
-            let label = if viewer == SeriesViewer::Segmentation {
-                "View Segmentation"
-            } else {
-                "View Series"
+        SeriesViewer::ImageStack | SeriesViewer::Segmentation | SeriesViewer::RtImageSet => {
+            let label = match viewer {
+                SeriesViewer::Segmentation => "View Segmentation",
+                SeriesViewer::RtImageSet => "View RT Images",
+                _ => "View Series",
             };
             if ui.button(label).clicked() {
                 actions.push(TreeAction::ViewSeries(pi, si, ri));

@@ -454,8 +454,10 @@ impl DicomBrowserApp {
         {
             // Seed the MPR patient pane too — a restored viewer would otherwise
             // show empty demographics until the user re-opens the series.
-            if let TabContent::Mpr { viewer, .. } = &mut tab.content {
-                viewer.patient = patient_info_from_tag(&tag);
+            match &mut tab.content {
+                TabContent::Mpr { viewer, .. } => viewer.patient = patient_info_from_tag(&tag),
+                TabContent::RtImages { viewer, .. } => viewer.patient = patient_info_from_tag(&tag),
+                _ => {}
             }
             tab.group = TabGroup::of(tag);
         }
@@ -516,6 +518,10 @@ impl DicomBrowserApp {
         let study = recipe.study_uid.clone().unwrap_or_default();
         let series = recipe.series_uid.clone()?;
         match recipe.kind {
+            // A series that was in the RT Image set viewer (plan-87).
+            TabKind::Series if recipe.rt_images.is_some() => {
+                Some(self.ws_open_rt_images(recipe, backend, study, series))
+            }
             TabKind::Series => Some(self.ws_open_series(backend, study, series, &recipe.label)),
             TabKind::Seg => Some(self.ws_open_seg(backend, study, series, &recipe.label)),
             _ => self.ws_open_instance_kind(recipe, backend, study, series),
@@ -595,6 +601,31 @@ impl DicomBrowserApp {
         spawn_stream("decode_series_frames", self.worker(), move |w| {
             super::series_worker::decode_series_frames(backend, study_uid, series_uid, tab_id, w);
         });
+        tab_id
+    }
+
+    fn ws_open_rt_images(
+        &mut self,
+        recipe: &TabRecipe,
+        backend: Arc<dyn DicomBackend>,
+        study_uid: String,
+        series_uid: String,
+    ) -> TabId {
+        let tab_id = self.open_rt_image_set_tab(super::rt_image_set_worker::RtImageSetOpen {
+            backend,
+            group: TabGroup::Unresolved,
+            patient: PatientInfo::default(),
+            study_uid,
+            series_uid,
+            label: recipe.label.clone(),
+            description: Some(recipe.label.clone()).filter(|l| !l.is_empty()),
+        });
+        if let Some(state) = recipe.rt_images.as_ref()
+            && let Some(tab) = self.tab_by_id_mut(tab_id)
+            && let TabContent::RtImages { viewer, .. } = &mut tab.content
+        {
+            viewer.restore_state(state);
+        }
         tab_id
     }
 

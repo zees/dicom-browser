@@ -297,6 +297,39 @@ impl DicomBrowserApp {
                     diff: None,
                     patient: None,
                     pdf_preview: false,
+                    rt_images: None,
+                })
+            }
+
+            // A series recipe that names its viewer: restoring it opens the
+            // RT Image set viewer again, with the saved selection, sort and
+            // field toggle (plan-87 §6).
+            TabContent::RtImages {
+                series_uid,
+                study_uid,
+                viewer,
+            } => {
+                if origin.is_empty() {
+                    log::debug!(
+                        "[WORKSPACE] skipping RT Image tab '{}' with no archive",
+                        tab.label
+                    );
+                    return None;
+                }
+                Some(TabRecipe {
+                    connection_address: origin,
+                    kind: TabKind::Series,
+                    study_uid: Some(study_uid.clone()),
+                    series_uid: Some(series_uid.clone()),
+                    sop_uid: None,
+                    sop_class_uid: None,
+                    reg_sop_uid: None,
+                    label: tab.label.clone(),
+                    mpr: None,
+                    diff: None,
+                    patient: None,
+                    pdf_preview: false,
+                    rt_images: Some(viewer.capture_state()),
                 })
             }
 
@@ -330,6 +363,7 @@ impl DicomBrowserApp {
                 diff: None,
                 patient: None,
                 pdf_preview: false,
+                rt_images: None,
             }),
 
             TabContent::Diff { left, right, .. } => {
@@ -359,6 +393,7 @@ impl DicomBrowserApp {
                     diff: Some(DiffRecipe { left, right }),
                     patient: None,
                     pdf_preview: false,
+                    rt_images: None,
                 })
             }
 
@@ -482,6 +517,7 @@ impl DicomBrowserApp {
             diff: None,
             patient: None,
             pdf_preview: false,
+            rt_images: None,
         })
     }
 }
@@ -509,6 +545,7 @@ fn remote_recipe(
             diff: None,
             patient: None,
             pdf_preview: false,
+            rt_images: None,
         }),
         DiffSource::Local { .. } => None,
     }
@@ -595,6 +632,7 @@ mod tests {
                 sex: "F".to_owned(),
             }),
             pdf_preview: false,
+            rt_images: None,
         });
         let recipe_src = dir.join(BUNDLE_RECIPE);
         crate::workspace::save_to_path(&ws, &recipe_src).unwrap();

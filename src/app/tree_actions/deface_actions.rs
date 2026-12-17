@@ -63,10 +63,9 @@ impl DicomBrowserApp {
             total_instances,
         } = head;
 
-        // Deduplicate by series UID
-        let already_open = self.instance_tabs.iter().position(
-            |t| matches!(&t.content, TabContent::Mpr { series_uid: u, .. } if *u == series_uid),
-        );
+        // Deduplicate by series UID, across every viewer a series can be in:
+        // a series converted to the radial viewer is still that series.
+        let already_open = self.series_tab_open(&series_uid);
         if let Some(idx) = already_open {
             self.active_tab = idx;
             self.show_viewer = true;

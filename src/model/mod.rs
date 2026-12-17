@@ -73,7 +73,9 @@ pub use rt_bundle_detail::{
 };
 pub use rt_dose_ref::{BeamDoseContribution, DoseReferenceEntry, DoseReferenceOverview};
 pub use rt_image::{
-    ImageToBeamMap, RtImage2d, RtImagePlane, image_shown_at, rt_image_to_iso_plane,
+    BeamToImageMap, ImageToBeamMap, RtImage2d, RtImageBld, RtImageExposure, RtImageHeader,
+    RtImageKind, RtImageMlc, RtImagePlane, bld_to_gantry, field_outline, image_shown_at,
+    magnification_to_iso, rotate_cs, rt_image_to_iso_plane,
 };
 pub use rt_plan::{
     BeamTrajectory, DosimeterUnit, LEAF_MOVE_EPS_MM, MetersetSource, MetersetUnit, MlcEncoding,

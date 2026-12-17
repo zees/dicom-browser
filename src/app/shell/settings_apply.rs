@@ -108,8 +108,14 @@ impl DicomBrowserApp {
         }
         if image_interp_changed {
             for tab in &mut self.instance_tabs {
-                if let crate::app::types::TabContent::Mpr { viewer, .. } = &mut tab.content {
-                    viewer.set_image_interpolation(s.image_interpolation);
+                match &mut tab.content {
+                    crate::app::types::TabContent::Mpr { viewer, .. } => {
+                        viewer.set_image_interpolation(s.image_interpolation);
+                    }
+                    crate::app::types::TabContent::RtImages { viewer, .. } => {
+                        viewer.set_image_interpolation(s.image_interpolation);
+                    }
+                    _ => {}
                 }
             }
             log::info!("Image interpolation set to {:?}", s.image_interpolation);

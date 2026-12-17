@@ -3,6 +3,7 @@
 //! retrieve, call these, then materialize the result in MPR-local mm.
 
 pub mod dose;
+pub mod image;
 pub mod plan;
 pub mod seg;
 pub mod structure_set;

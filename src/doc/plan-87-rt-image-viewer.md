@@ -1,6 +1,7 @@
 # Plan 87 — RT Image set viewer
 
-Status: **proposed**.
+Status: **implemented (v1)**. Where the build departs from this plan, it is
+marked *As built*.
 
 ## Goal
 
@@ -243,28 +244,33 @@ pattern), and ids come from `id_salt` keyed by SOP UID.
 
 ## 6. Workspaces
 
-New `TabKind::RtImages` (serde `rt_images`). A recipe holds the study and series
-UID; it does not need a SOP UID. Restore calls the same `open_rt_image_set` path.
-`TabKind::Series` cannot be reused: restore does not know the modality, so it
-would start the MPR. Saved view state: the selected SOP UID, the sort and the
-overlay toggle. A selected UID that is missing on restore falls back to the
-first image. An older build that reads a workspace with this kind skips that
-tab. Check that this is what serde does with an unknown variant in the recipe
-list; if not, make the field `#[serde(other)]`-tolerant.
+*As built:* **no new `TabKind`.** The check this section asked for came out
+the other way. serde rejects an unknown variant, and with it the **whole**
+workspace, so an older build could not open any of it. Plan-63 met the same
+problem for the PDF preview and solved it with a field. This plan does the
+same: the tab is saved as `kind: series` plus
+`rt_images: { selected_sop_uid, sort, show_field }` (`TabRecipe::rt_images`,
+`RtImagesState`). Restore sees the field and calls `open_rt_image_set_tab`
+instead of the MPR. An older build ignores the field and opens the series in
+the MPR. That is a degraded view, but the workspace still loads.
+
+The recipe holds the study and series UID; it does not need a SOP UID. A saved
+selection is applied when that image arrives. Until then, and when it never
+arrives, the first image that arrived stays selected.
 
 ## 7. Where the code goes
 
 | Piece | Location |
 |---|---|
 | `SeriesViewer::RtImageSet`, routing | `src/backend/modality.rs` |
-| `open_rt_image_set`, `series_tab_open` dedup helper | `src/app/tree_actions/viewer_open.rs` (dedup used by `deface_actions::open_mpr_on` too) |
-| `TabContent::RtImages { series_uid, provenance, viewer }` | `src/app/types.rs`; wiring in `tabs/tab_content_view.rs`, `instance_tab_strip.rs`, `workspace_ops.rs` |
-| Worker + `TaskResult::RtImageSet*` | new `src/app/rt_image_set_worker.rs`, `src/app/types.rs`, `src/app/task_handler/` |
+| `open_rt_image_set`, `open_rt_image_set_tab`, `series_tab_open` dedup helper, worker, `on_rt_image_set_*` | new `src/app/rt_image_set_worker.rs` (*as built*: all in one file; `view_series` routes there, and `deface_actions::open_mpr_on` dedups through `series_tab_open`) |
+| `TabContent::RtImages { series_uid, study_uid, viewer }` | `src/app/types.rs`; wiring in `tabs/tab_content_view.rs`, `instance_tab_strip.rs`, `task_handler/attr_saved.rs`, `shell/settings_apply.rs` (image interpolation) |
+| `TaskResult::RtImageSet{Total,Item,Failed,Done}` | `src/app/types.rs`, dispatched in `src/app/task_handler/mod.rs`. The worker holds a `CancelOnDrop` flag, so closing the tab stops the decoding. |
 | `parse_rt_image_header`, exposure/BLD parsing | new `src/dicomhelper/rt/image.rs` (shared helpers from `rt/plan.rs`) |
-| `RtImageHeader`, `RtImageKind`, `RtImageExposure`, `RtImageBld`; `ImageToBeamMap::inverse`, `bld_to_gantry`, aperture outline in pixel coords | `src/model/rt_image.rs` |
+| `RtImageHeader`, `RtImageKind`, `RtImageExposure`, `RtImageBld`, `RtImageMlc`; `ImageToBeamMap::inverse` (`BeamToImageMap`), `rotate_cs` / `bld_to_gantry`, `field_outline` (polylines in BLD mm; the viewer maps each vertex), `magnification_to_iso` | `src/model/rt_image.rs`. `ui/mlc_view.rs` rotates through `rotate_cs` too. |
 | `rt_image_from_object` slimmed to decode + header | `src/app/rtimage_worker.rs` |
-| Viewer | new `src/ui/rt_image_viewer.rs` (pure ordering / label / outline helpers at the top, unit-tested) |
-| `TabKind::RtImages` | `src/workspace/mod.rs`, `src/app/workspace_restore.rs` |
+| Viewer | new `src/ui/rt_image_viewer.rs` (pure ordering and label helpers at the bottom, unit-tested). `rt_image_color` moved here and is shared with the MLC pane. |
+| `TabRecipe::rt_images` (*as built*, see §6) | `src/workspace/mod.rs`, `src/app/workspace_ops.rs`, `src/app/workspace_restore.rs` |
 
 ## 8. Tests (unit, machine-independent)
 
@@ -289,9 +295,11 @@ Synthetic objects built in memory, as the `rt/plan.rs` tests do:
 - **Order:** beam → kind (DRR before PORTAL) → InstanceNumber; no-beam images
   last; gantry sort wraps sensibly (by angle 0…360); series order = InstanceNumber.
 - **Dedup:** `series_tab_open` finds `Mpr`, `Radial` and `RtImages` tabs by
-  series UID.
-- **Workspace:** `TabKind::RtImages` recipe round-trip; a stale selected UID
-  falls back to the first image.
+  series UID. *As built:* no unit test, because it needs the whole app;
+  manual checklist item 10 covers it.
+- **Workspace:** a `rt_images` recipe round-trip; the field is left out of
+  other tabs; a saved selection is taken when it arrives, and one that never
+  arrives leaves the first image.
 - **Regression:** the plan-53 tests (`rt_image_to_iso_plane`, `image_shown_at`)
   pass unchanged after `RtImage2d` grows its `header`.
 

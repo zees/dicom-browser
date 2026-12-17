@@ -241,7 +241,9 @@ impl DicomBrowserApp {
                 continue;
             }
             let affected = match &tab.content {
-                TabContent::Mpr { series_uid, .. } | TabContent::Radial { series_uid, .. } => {
+                TabContent::Mpr { series_uid, .. }
+                | TabContent::Radial { series_uid, .. }
+                | TabContent::RtImages { series_uid, .. } => {
                     touched_series.contains(series_uid.as_str())
                 }
                 TabContent::Attribute { sop_uid, .. }

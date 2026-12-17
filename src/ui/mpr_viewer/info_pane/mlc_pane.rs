@@ -383,22 +383,10 @@ fn paint_rt_image(
     painter.add(egui::Shape::Mesh(Arc::new(mesh)));
 }
 
-/// The image windowed to grey, inverted where its photometric interpretation
-/// and intensity sign say so.
+/// The image in its own window — the same mapping the RT Image set viewer
+/// uses.
 fn rt_image_color(img: &RtImage2d) -> egui::ColorImage {
-    let (center, width) = img.window;
-    let lo = center - width / 2.0;
-    let width = width.max(1e-6);
-    let gray: Vec<u8> = img
-        .pixels
-        .iter()
-        .map(|&p| {
-            let g = ((p as f64 - lo) / width).clamp(0.0, 1.0);
-            let g = if img.invert { 1.0 - g } else { g };
-            (g * 255.0).round() as u8
-        })
-        .collect();
-    egui::ColorImage::from_gray([img.cols, img.rows], &gray)
+    crate::ui::rt_image_viewer::rt_image_color(img, img.window)
 }
 
 pub(super) fn render_mlc_view(
@@ -761,12 +749,12 @@ pub(super) fn render_mlc_view(
     match &rt_image {
         BeamRtImage::None => {}
         BeamRtImage::Show(img) => {
-            let label = if img.label.is_empty() {
+            let label = if img.header.label.is_empty() {
                 "RT Image"
             } else {
-                img.label.as_str()
+                img.header.label.as_str()
             };
-            match img.gantry_angle_deg {
+            match img.header.gantry_angle_deg {
                 Some(g) => overlay.push_str(&format!(" | RT Image: {label} (G {g:.1}°)")),
                 None => overlay.push_str(&format!(" | RT Image: {label}")),
             }

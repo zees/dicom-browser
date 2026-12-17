@@ -18,6 +18,7 @@ use crate::ui::{
     extract_data_tab::ExtractDataTab,
     mpr_viewer::{LoadedInstanceRef, MprViewer},
     radial_viewer::RadialViewer,
+    rt_image_viewer::{RtImageSetItem, RtImageViewer},
     sr_viewer::SrViewer,
 };
 
@@ -526,6 +527,29 @@ pub(super) enum TaskResult {
         sop_uid: String,
         error:   String,
     },
+    /// The number of instances an RT Image set tab will receive (plan-87).
+    RtImageSetTotal {
+        tab_id: TabId,
+        total:  usize,
+    },
+    /// One decoded RT Image of an RT Image set tab, with its thumbnail.
+    RtImageSetItem {
+        tab_id: TabId,
+        item:   Box<RtImageSetItem>,
+    },
+    /// One RT Image of the set could not be decoded. A row in the filmstrip,
+    /// never the tab's error.
+    RtImageSetFailed {
+        tab_id:  TabId,
+        sop_uid: String,
+        error:   String,
+    },
+    /// The RT Image set worker finished; `error` when nothing could be
+    /// retrieved at all.
+    RtImageSetDone {
+        tab_id: TabId,
+        error:  Option<String>,
+    },
     /// Intermediate status message while loading.
     RegViewerStatus {
         tab_id: TabId,
@@ -981,6 +1005,16 @@ pub(super) enum TabContent {
         /// here.
         provenance: Option<LoadedInstanceRef>,
         viewer: Box<RadialViewer>,
+    },
+    /// An RT Image series (plan-87): independent projections, each with its
+    /// own beam geometry, in a filmstrip and one large view. Never a volume.
+    RtImages {
+        /// Series Instance UID — the same dedup key as `Mpr` and `Radial`, so
+        /// a series is open at most once whichever viewer holds it.
+        series_uid: String,
+        /// For the workspace recipe.
+        study_uid: String,
+        viewer: Box<RtImageViewer>,
     },
     Diff {
         left_sop_uid: String,

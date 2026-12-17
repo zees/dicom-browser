@@ -396,6 +396,20 @@ impl DicomBrowserApp {
                     sop_uid,
                     error,
                 } => self.on_rt_image_loaded(tab_id, sop_uid, Err(error)),
+                TaskResult::RtImageSetTotal { tab_id, total } => {
+                    self.on_rt_image_set_total(tab_id, total)
+                }
+                TaskResult::RtImageSetItem { tab_id, item } => {
+                    self.on_rt_image_set_item(tab_id, *item)
+                }
+                TaskResult::RtImageSetFailed {
+                    tab_id,
+                    sop_uid,
+                    error,
+                } => self.on_rt_image_set_failed(tab_id, sop_uid, error),
+                TaskResult::RtImageSetDone { tab_id, error } => {
+                    self.on_rt_image_set_done(tab_id, error)
+                }
                 TaskResult::RegViewerError { tab_id, error } => {
                     self.on_reg_viewer_error(tab_id, error)
                 }

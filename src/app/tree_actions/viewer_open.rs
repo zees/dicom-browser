@@ -534,6 +534,11 @@ impl DicomBrowserApp {
         });
         match crate::backend::series_viewer(&series_modality) {
             Some(crate::backend::SeriesViewer::ImageStack) => {}
+            // Independent projections, never a stack (plan-87).
+            Some(crate::backend::SeriesViewer::RtImageSet) => {
+                self.open_rt_image_set(pi, si, ri);
+                return;
+            }
             Some(crate::backend::SeriesViewer::Segmentation) => {
                 // A Segmentation series is not a plain image stack —
                 // decoding its frames as images yields garbage. The
