@@ -13,7 +13,7 @@ use dicom_core::value::PrimitiveValue;
 use dicom_core::{DataElement, Tag, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU16};
 use std::sync::{Arc, Condvar, Mutex};
@@ -29,7 +29,7 @@ use crate::dicomhelper::qr_keys::{self, InfoModel, QrLevel, TemplateKind};
 use crate::dicomhelper::raw_bytes::{RawInstance, Transport};
 use assoc::aet_implied_port;
 use attr::{collect_attributes, get_str};
-use cmove::{SharedCmoveScp, run_shared_cmove_scp};
+use cmove::{ScpTls, SharedCmoveScp, run_shared_cmove_scp};
 use pdu::STUDY_ROOT_FIND;
 
 pub use echo::echo;
@@ -185,8 +185,16 @@ impl DimseBackend {
                     let scp_thread = Arc::clone(&scp);
                     let aet = move_aet.clone();
                     let max_pdu = config.effective_transfer_pdu_length();
+                    // A TLS connection's listener also takes TLS associations
+                    // (plan-70 step 5), presenting the connection's certificate.
+                    let tls = ScpTls::for_connection(&config).transpose().map(|t| {
+                        if let Err(e) = &t {
+                            warn!("[C-MOVE SCP] port {move_port} cannot offer TLS: {e}");
+                        }
+                        Arc::new(t)
+                    });
                     std::thread::spawn(move || {
-                        run_shared_cmove_scp(listener, aet, max_pdu, scp_thread, stop_rx);
+                        run_shared_cmove_scp(listener, aet, max_pdu, scp_thread, tls, stop_rx);
                     });
                     (Some(scp), Some(stop_tx))
                 }

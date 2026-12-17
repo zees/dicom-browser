@@ -2,7 +2,7 @@
 
 ## 8.1 Introduction
 
-The DICOM Browser supports encrypted transport for all network connections using TLS. DICOM-TLS (PS3.15) is supported for DIMSE connections; HTTPS is supported for DICOMweb connections. Both use the `rustls` library (memory-safe Rust, no OpenSSL). Mutual TLS (client certificate authentication) is supported per connection for DIMSE, DICOMweb and FHIR. The transient C-MOVE SCP and the FHIR webhook listener accept plain connections only (8.3).
+The DICOM Browser supports encrypted transport for all network connections using TLS. DICOM-TLS (PS3.15) is supported for DIMSE connections; HTTPS is supported for DICOMweb connections. Both use the `rustls` library (memory-safe Rust, no OpenSSL). Mutual TLS (client certificate authentication) is supported per connection for DIMSE, DICOMweb and FHIR. The transient C-MOVE SCP of a TLS connection accepts DICOM-TLS as well as plain associations (8.3); the FHIR webhook listener accepts plain connections only.
 
 **ATNA mode** (Settings → ATNA / Audit, 6.6) makes the browser an IHE ATNA Secure Application: it records an audit trail of PHI access and sends it to an Audit Record Repository (8.4.6), and it admits only mutually authenticated TLS connections (8.4.2). The claim is detailed in the IHE Integration Statement (`doc/ihe-integration-statement.md`).
 
@@ -23,14 +23,16 @@ By default, the browser listens only on a loopback port used to hand files to an
 
 | Interface | Bound to | Port | When open | Configurable |
 |-----------|----------|------|-----------|--------------|
-| Transient C-MOVE SCP (DICOM, plain TCP) | `0.0.0.0` | `move_port`, else derived from `move_aet` (`RET<port>`), else 11112 | While a DIMSE connection with `retrieve_method = "c_move"` is open | Yes (`move_port`, `move_aet`) |
+| Transient C-MOVE SCP (DICOM; also DICOM-TLS for a TLS connection) | `0.0.0.0` | `move_port`, else derived from `move_aet` (`RET<port>`), else 11112 | While a DIMSE connection with `retrieve_method = "c_move"` is open | Yes (`move_port`, `move_aet`) |
 | FHIR rest-hook listener (HTTP, plain) | `0.0.0.0` | `webhook_bind_port` (default 9090) | While at least one FHIR subscription is monitored | Yes (`webhook_bind_port`) |
 | Single-instance IPC (Windows) | `127.0.0.1` | ephemeral | Always | No |
 | All outbound connections | — | Peer's port | — | Via address field |
 
-Neither network listener uses TLS or authenticates the caller. They should only be reachable from the peers that need them (the PACS that performs the C-MOVE, and the FHIR server that sends notifications).
+The FHIR webhook listener does not use TLS and does not authenticate the caller. The C-MOVE SCP of a connection without TLS does neither. Both should only be reachable from the peers that need them (the PACS that performs the C-MOVE, and the FHIR server that sends notifications).
 
-In ATNA mode neither network listener is opened: a DIMSE connection that retrieves with C-MOVE is refused (use C-GET), and FHIR subscriptions are not monitored. Switching ATNA mode on closes a running webhook listener. Only the loopback single-instance port remains.
+**C-MOVE SCP over TLS.** For a connection with DICOM-TLS and a client certificate, the C-MOVE SCP accepts both kinds of association on the same port, telling them apart by the first byte the archive sends. On a TLS association it presents the connection's own certificate (which must therefore also be valid for server authentication) and asks for the archive's. A certificate the archive sends is verified like a server certificate (8.4.2): it must chain to the OS trust store or a pinned CA, or be pinned itself, and be within its validity period. Outside ATNA mode the archive need not send one, and plain associations are still accepted, so an archive configured to push without TLS keeps working.
+
+In ATNA mode the C-MOVE SCP accepts only DICOM-TLS with a valid client certificate; plain associations and TLS without a certificate are refused and audited (Node Authentication). This applies from the next association after the mode is switched. The FHIR webhook listener is not opened, and switching ATNA mode on closes a running one.
 
 ## 8.4 DICOM Security Profiles Support
 
@@ -324,7 +326,7 @@ Not applicable (media services not implemented).
 
 ### 8.7.2 Network Security
 
-No AE title or IP allowlisting. The browser connects only to explicitly configured peers. The transient C-MOVE SCP and the FHIR webhook listener accept connections from any remote address (8.3); in ATNA mode neither is opened.
+No AE title or IP allowlisting. The browser connects only to explicitly configured peers. The transient C-MOVE SCP and the FHIR webhook listener accept connections from any remote address (8.3). In ATNA mode the C-MOVE SCP admits only archives with a valid client certificate, and the webhook listener is not opened.
 
 No firewall rules are configured by the browser; port access control is the responsibility of the operating system and network infrastructure.
 

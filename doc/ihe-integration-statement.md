@@ -37,7 +37,7 @@ sent; the message names the setting that causes it
 |---|---|
 | DIMSE (C-ECHO, C-FIND, C-GET, C-STORE) | DICOM TLS (`use_tls` or a `dimses://` address) and a client certificate |
 | DICOMweb (QIDO-RS, WADO-RS, STOW-RS), FHIR | An `https://` URL and a client certificate; every HTTP client is built HTTPS-only, so a redirect to plain HTTP is not followed |
-| C-MOVE retrieval | Refused: the transient C-MOVE SCP does not support TLS yet. Use C-GET. A send-only DIMSE destination is not affected |
+| C-MOVE retrieval (inbound C-STORE to the transient C-MOVE SCP) | DICOM TLS with a client certificate from the archive. Plain associations are refused. The SCP presents the connection's own certificate as its server certificate, so that certificate must also be valid for server authentication |
 | FHIR rest-hook listener | Not opened: it cannot authenticate the FHIR server |
 | Audit Record Repository | Syslog over TLS with a client certificate, or UDP (see 3) |
 
@@ -51,8 +51,13 @@ sent; the message names the setting that causes it
 - **Client identity.** PEM files (certificate chain and unencrypted key) per
   connection, and one for the audit link. The Windows certificate store is
   not supported.
-- A certificate failure on an outbound connection is audited as a Security
-  Alert (Node Authentication), at most once per peer per minute.
+- **Client certificates** presented to the C-MOVE SCP are verified like
+  server certificates: they must chain to the operating system's trust
+  store or a pinned CA certificate, or be pinned themselves, and be within
+  their validity period.
+- A certificate failure on an outbound connection, and an inbound
+  association the C-MOVE SCP refuses, are audited as a Security Alert (Node
+  Authentication), at most once per peer per minute.
 
 ## 3 Record Audit Event [ITI-20]
 
@@ -89,7 +94,7 @@ sent; the message names the setting that causes it
 | Query | 110112 | Each C-FIND, QIDO-RS query and FHIR search, after the answer. A C-FIND identifier is recorded encoded in Explicit VR Little Endian; an HTTP query as its URL |
 | DICOM Instances Transferred | 110104 | Instances retrieved (C-GET, WADO-RS) or stored (C-STORE, STOW-RS). One message per patient, peer and direction, sent after 5 s without a further instance or every 1 000 instances |
 | Export | 110106 | Instances written to a local folder (Download, Trans-Move into a folder), a ZIP archive or workspace archive, or de-identified copies written by the anonymizer (which names the source patient, Anonymized = true) |
-| Security Alert | 110113 / 110126 Node Authentication | Outbound TLS failure with a certificate cause (DIMSE, DICOMweb, FHIR) |
+| Security Alert | 110113 / 110126 Node Authentication | Outbound TLS failure with a certificate cause (DIMSE, DICOMweb, FHIR); an inbound association refused by the C-MOVE SCP |
 | | 110113 / 110129 Security Configuration | A trusted certificate pinned, or the pins cleared; audit settings changed |
 | | 110113 / 110128 Network Configuration | A connection added, changed or removed |
 | | 110113 / 110134 Audit Recording Started, 110133 Audit Recording Stopped | ATNA mode switched on or off; queue overflow (see 3) |
@@ -112,7 +117,6 @@ Not audited:
 - **Legacy cipher suite.** `TLS_RSA_WITH_AES_128_CBC_SHA` is not offered,
   because `rustls` does not implement it. An ATNA peer that offers only that
   suite cannot connect.
-- **C-MOVE** retrieval is unavailable in ATNA mode (2).
 - **No Windows certificate store** for client identities (2).
 - **Deletions, edits and viewing** are not audited yet (4).
 

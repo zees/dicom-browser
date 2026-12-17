@@ -81,7 +81,7 @@ Not applicable.
 | Max associations | `max_associations` | integer | `10` | Max concurrent outbound associations per connection |
 | C-STORE batch size | `cstore_chunk_size` | integer | `25` | Max C-STORE operations per association in Trans-Move direct sends |
 | JWT token | `jwt_token` | string | — | Token for User Identity Negotiation |
-| Use TLS | `use_tls` | bool | `false` | Enable DICOM-TLS on outbound associations (also implied by a `dimses://` address) |
+| Use TLS | `use_tls` | bool | `false` | Enable DICOM-TLS on outbound associations (also implied by a `dimses://` address). With a client certificate, the transient C-MOVE SCP also accepts DICOM-TLS, presenting that certificate (8.3) |
 | TLS server name | `tls_server_name` | string | — | SNI hostname for DICOM-TLS (derived from address host when absent) |
 | Client certificate | `tls_client_cert` | string | — | Path to a PEM certificate chain (leaf first) presented for mutual TLS |
 | Client key | `tls_client_key` | string | — | Path to the PEM private key for `tls_client_cert` (absent = key is in the certificate file) |

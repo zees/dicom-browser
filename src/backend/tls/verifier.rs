@@ -90,7 +90,7 @@ pub fn build_rustls_client_config(
     Ok(Arc::new(build_pinned_client_config(identity)?))
 }
 
-fn default_crypto_provider() -> CryptoProvider {
+pub(super) fn default_crypto_provider() -> CryptoProvider {
     if let Some(p) = CryptoProvider::get_default() {
         return (**p).clone();
     }
@@ -100,7 +100,10 @@ fn default_crypto_provider() -> CryptoProvider {
 /// Whether `now` lies within the certificate's validity period. The error
 /// names both times, so the certificate prompt shows why a trusted
 /// certificate was refused.
-fn check_validity_period(cert: &CertificateDer<'_>, now: UnixTime) -> Result<(), rustls::Error> {
+pub(super) fn check_validity_period(
+    cert: &CertificateDer<'_>,
+    now: UnixTime,
+) -> Result<(), rustls::Error> {
     use rustls::CertificateError;
     use x509_parser::prelude::{FromDer, X509Certificate};
 

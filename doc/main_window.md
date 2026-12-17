@@ -393,7 +393,7 @@ Opened from **File → Settings…**. Application-level settings, grouped in tab
 
 For sites that run an IHE ATNA audit trail. With **ATNA mode** ticked, the browser records who queried, retrieved, stored or exported which patient's data, and sends these audit messages to the site's Audit Record Repository. It also connects only to archives over mutually authenticated TLS:
 
-- a DIMSE connection needs *DIMSE over TLS* and a client certificate, and must retrieve with C-GET (C-MOVE is refused);
+- a DIMSE connection needs *DIMSE over TLS* and a client certificate. With C-MOVE, the archive must also push its instances over TLS with a client certificate of its own; the browser's listener presents this connection's certificate to it, so that certificate must be valid for server authentication too;
 - a DICOMweb or FHIR connection needs an `https://` address and a client certificate;
 - FHIR subscriptions are not monitored (the webhook listener stays closed).
 

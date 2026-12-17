@@ -138,7 +138,7 @@ pub(super) fn cert_fingerprint(cert: &CertificateDer<'_>) -> [u8; 32] {
     fp
 }
 
-fn load_custom_certs() -> std::io::Result<Vec<CertificateDer<'static>>> {
+pub(super) fn load_custom_certs() -> std::io::Result<Vec<CertificateDer<'static>>> {
     let path = trusted_certs_path();
     if !path.exists() {
         return Ok(Vec::new());

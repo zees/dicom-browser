@@ -15,25 +15,30 @@
 
 use super::BackendError;
 use super::DimseBackend;
-use super::assoc::{base_assoc_opts, establish_dimse_assoc, with_read_timeout};
+use super::assoc::{
+    base_assoc_opts, establish_dimse_assoc, is_dimse_tls_enabled, with_read_timeout,
+};
 use super::attr::{find_pc_ts, get_str, get_u16};
-use super::pdu::decode_implicit_le;
 use super::pdu::{
     CF_C_STORE_RQ, IMPLICIT_VR_LE, NO_DATASET, STORAGE_CLASSES, STUDY_ROOT_MOVE, build_cmove_rq,
     build_cstore_rsp, encode_dataset, parse_as_dcm_object, parse_command_field_status,
     split_command_data, status_detail,
 };
+use super::pdu::{decode_implicit_le, error_chain};
 use crate::backend::{
     CMovePushCapable, CMovePushProgress, CMovePushScope, DicomBackend, InstanceRef, RetrieveOutcome,
 };
-use crate::config::RetrieveMode;
+use crate::config::{DimseConfig, RetrieveMode};
 use dicom_core::{DataElement, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
+use dicom_ul::association::CloseSocket;
 use dicom_ul::association::server::{ServerAssociation, ServerAssociationOptions};
 use dicom_ul::pdu::{PDataValue, PDataValueType, Pdu};
 use log::{debug, error, info, warn};
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -916,9 +921,65 @@ impl CMovePushCapable for super::DimseBackend {
 
 // ── Persistent C-MOVE SCP ────────────────────────────────────────────────────
 
+/// The listener's TLS setup, for a connection that uses TLS (plan-70 §3,
+/// step 5). It presents the connection's own certificate.
+pub(super) struct ScpTls {
+    /// Outside ATNA mode: a client certificate is verified when the archive
+    /// sends one, not required.
+    optional: Arc<rustls::ServerConfig>,
+    /// In ATNA mode: a client certificate is required. An error when no
+    /// trust anchor exists to verify one against.
+    required: Result<Arc<rustls::ServerConfig>, String>,
+}
+
+impl ScpTls {
+    /// `None` for a connection without TLS. `Err` when it uses TLS but its
+    /// certificate cannot serve as the listener's: TLS associations are then
+    /// refused with that reason.
+    pub(super) fn for_connection(config: &DimseConfig) -> Result<Option<Self>, String> {
+        if !is_dimse_tls_enabled(config) {
+            return Ok(None);
+        }
+        let non_blank = |s: &Option<String>| {
+            s.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let cert = non_blank(&config.tls_client_cert)
+            .ok_or("the connection has no certificate, which the C-MOVE listener would present")?;
+        let key = non_blank(&config.tls_client_key);
+        let load = || {
+            crate::backend::tls::load_client_identity(&cert, key.as_deref())
+                .map_err(|e| format!("certificate: {e}"))
+        };
+        let build = crate::backend::tls::build_rustls_server_config;
+        Ok(Some(Self {
+            optional: build(load()?, false)?,
+            required: load().and_then(|id| build(id, true)),
+        }))
+    }
+}
+
+/// The first byte of a TLS handshake record. A plain association starts
+/// with an A-ASSOCIATE-RQ PDU (type 0x01).
+const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+/// How long a peer may take to send its first byte.
+const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Whether the peer opens with a TLS handshake; `None` when it closed or
+/// sent nothing in time.
+fn opens_with_tls(stream: &TcpStream) -> Option<bool> {
+    stream.set_read_timeout(Some(FIRST_BYTE_TIMEOUT)).ok()?;
+    let mut first = [0u8; 1];
+    let n = stream.peek(&mut first).ok()?;
+    stream.set_read_timeout(None).ok()?;
+    (n == 1).then_some(first[0] == TLS_HANDSHAKE_RECORD)
+}
+
 /// Receive data PDVs from a `ServerAssociation` until `is_last = true`.
-fn collect_scp_data_pdus(
-    assoc: &mut ServerAssociation<std::net::TcpStream>,
+fn collect_scp_data_pdus<S: Read + Write + CloseSocket>(
+    assoc: &mut ServerAssociation<S>,
     initial: Vec<u8>,
 ) -> Result<Vec<u8>, BackendError> {
     let mut all: Vec<u8> = initial;
@@ -958,6 +1019,30 @@ pub(super) fn run_shared_cmove_scp(
     move_aet: String,
     max_pdu: u32,
     scp: Arc<SharedCmoveScp>,
+    tls: Option<Arc<Result<ScpTls, String>>>,
+    stop_rx: std::sync::mpsc::Receiver<()>,
+) {
+    accept_cmove_scp_connections(
+        listener,
+        move_aet,
+        max_pdu,
+        scp,
+        tls,
+        crate::audit::is_enabled,
+        stop_rx,
+    );
+}
+
+/// [`run_shared_cmove_scp`] with the ATNA-mode switch given (the tests'
+/// own, since the real one is process-wide). It is asked per connection, so
+/// switching ATNA mode on takes effect at the next association.
+fn accept_cmove_scp_connections(
+    listener: std::net::TcpListener,
+    move_aet: String,
+    max_pdu: u32,
+    scp: Arc<SharedCmoveScp>,
+    tls: Option<Arc<Result<ScpTls, String>>>,
+    atna_mode: fn() -> bool,
     stop_rx: std::sync::mpsc::Receiver<()>,
 ) {
     loop {
@@ -970,8 +1055,10 @@ pub(super) fn run_shared_cmove_scp(
                 }
                 let scp = Arc::clone(&scp);
                 let aet = move_aet.clone();
+                let tls = tls.clone();
+                let atna = atna_mode();
                 std::thread::spawn(move || {
-                    handle_cmove_scp_connection(stream, aet, max_pdu, scp);
+                    handle_cmove_scp_connection(stream, aet, max_pdu, scp, tls.as_deref(), atna);
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -989,15 +1076,35 @@ pub(super) fn run_shared_cmove_scp(
     }
 }
 
-/// Handle one incoming C-STORE connection from a remote SCU executing a C-MOVE.
-/// Routes each C-STORE-RQ to the correct `do_cmove` caller via
-/// `MoveOriginatorMessageID` (0000,1031).
+/// Handle one incoming connection from a remote SCU executing a C-MOVE: plain
+/// or TLS, as the peer opens it. In ATNA mode only TLS with a client
+/// certificate is accepted (plan-70 §3); a refusal is audited as a Node
+/// Authentication failure.
 fn handle_cmove_scp_connection(
-    stream: std::net::TcpStream,
+    stream: TcpStream,
     move_aet: String,
     max_pdu: u32,
     scp: Arc<SharedCmoveScp>,
+    tls: Option<&Result<ScpTls, String>>,
+    atna: bool,
 ) {
+    let peer = stream
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|_| "unknown peer".to_owned());
+    let refuse = |why: String| {
+        warn!("[C-MOVE SCP] refused an association from {peer}: {why}");
+        crate::backend::tls::audit_node_authentication_failure(
+            &peer,
+            "Inbound DIMSE association (C-MOVE)",
+            &why,
+        );
+    };
+    let Some(wants_tls) = opens_with_tls(&stream) else {
+        debug!("[C-MOVE SCP] {peer} sent nothing");
+        return;
+    };
+
     let mut scp_opts = ServerAssociationOptions::new()
         .ae_title(move_aet.as_str())
         .accept_any()
@@ -1007,14 +1114,51 @@ fn handle_cmove_scp_connection(
         scp_opts = scp_opts.with_abstract_syntax(sc);
     }
 
-    let mut scp_assoc = match scp_opts.establish(stream) {
-        Ok(a) => a,
-        Err(e) => {
-            error!("[C-MOVE SCP] establish failed: {e}");
-            return;
+    if !wants_tls {
+        if atna {
+            return refuse(
+                "ATNA mode requires TLS with a client certificate; the peer opened a plain \
+                 association"
+                    .to_owned(),
+            );
         }
-    };
+        match scp_opts.establish(stream) {
+            Ok(assoc) => serve_cmove_scp_association(assoc, &scp),
+            Err(e) => error!("[C-MOVE SCP] establish failed: {}", error_chain(&e)),
+        }
+        return;
+    }
 
+    let config = match tls {
+        None => {
+            return refuse(
+                "the peer opened TLS, but this connection does not use TLS (enable DIMSE over \
+                 TLS)"
+                    .to_owned(),
+            );
+        }
+        Some(Err(e)) => return refuse(format!("TLS is not available: {e}")),
+        Some(Ok(t)) if atna => match &t.required {
+            Ok(c) => Arc::clone(c),
+            Err(e) => return refuse(format!("TLS is not available: {e}")),
+        },
+        Some(Ok(t)) => Arc::clone(&t.optional),
+    };
+    match scp_opts.tls_config(config).establish_tls(stream) {
+        Ok(assoc) => {
+            info!("[C-MOVE SCP] TLS association from {peer}");
+            serve_cmove_scp_association(assoc, &scp);
+        }
+        Err(e) => refuse(format!("TLS association failed: {}", error_chain(&e))),
+    }
+}
+
+/// Serve one established association: route each C-STORE-RQ to the waiting
+/// `do_cmove` call via `MoveOriginatorMessageID` (0000,1031).
+fn serve_cmove_scp_association<S: Read + Write + CloseSocket>(
+    mut scp_assoc: ServerAssociation<S>,
+    scp: &SharedCmoveScp,
+) {
     'conn: loop {
         match scp_assoc.receive() {
             Ok(Pdu::PData { data }) => {
@@ -1119,6 +1263,9 @@ fn handle_cmove_scp_connection(
         }
     }
 }
+
+#[cfg(test)]
+mod tls_tests;
 
 #[cfg(test)]
 mod tests {

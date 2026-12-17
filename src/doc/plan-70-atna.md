@@ -4,8 +4,8 @@ Status: **in progress** (proposed 2026-10-27; updated 2026-12-16: OTLP audit
 transport, decision 11, building on [plan 86](plan-86-tracing-otlp.md)).
 Steps 1 and 2 are implemented (2026-12-16). Step 3 is implemented together
 with plan 86 step 2 (2026-12-17), apart from the events listed as still
-open. Steps 4, 6 and 7 are implemented (2026-12-17). Step 5 (C-MOVE SCP
-over TLS) is open: until it lands, ATNA mode refuses C-MOVE retrieval. See
+open. Steps 4 to 7 are implemented (2026-12-17). Still open: the events
+listed under step 3 (Study Deleted, attribute edits, viewing). See
 *Implementation notes* at the end.
 
 ## Goal
@@ -634,7 +634,7 @@ Transferred) and A.5.3.10 (Query), and against CID 402/404/405.
   with `retrieve_method = "c_move"` was admitted, and its transient SCP
   accepts plain TCP. `Connection::atna_violation` now refuses it (a
   send-only destination never retrieves and passes), as §3 foresaw for a
-  blocked step 5. Step 5 lifts the rule once the SCP speaks TLS.
+  blocked step 5. Step 5 lifted the rule again the same day.
 - **Syslog exporter names confirmed.** The collector-contrib syslog exporter
   README lists the attributes the OTLP records carry (`appname`, `hostname`,
   `msg_id`, `priority`, `proc_id`, `version`) and takes MSG from a `message`
@@ -648,6 +648,50 @@ Transferred) and A.5.3.10 (Query), and against CID 402/404/405.
   badge).
 - **Vendor** in the Integration Statement is left for the publisher to fill
   in.
+
+## Implementation notes (step 5, 2026-12-17)
+
+- **The dicom-ul check passed.** dicom-ul 0.10.1 with `sync-tls` (already
+  enabled) has `ServerAssociationOptions::tls_config(Arc<ServerConfig>)` and
+  `establish_tls(TcpStream)`, returning `ServerAssociation<StreamOwned<…>>`.
+  No wrapping and no dicom-ul change were needed. The C-MOVE receive loop is
+  now generic over the stream (`serve_cmove_scp_association`,
+  `collect_scp_data_pdus`).
+- **One port, both kinds.** A TLS connection's listener peeks at the first
+  byte of each accepted connection: `0x16` (TLS handshake record) or an
+  A-ASSOCIATE-RQ. Outside ATNA mode it serves both, so an archive set up to
+  push plain to a TLS connection's move port keeps working; this deviates
+  from §3's "TLS when `use_tls`". In ATNA mode a plain association is
+  refused. A listener of a connection without TLS refuses TLS associations.
+- **Client verification** (`backend/tls/server.rs`,
+  `build_rustls_server_config`): `WebPkiClientVerifier` over the system
+  roots plus the pinned certificates as anchors, behind the same "pinned
+  replaces the chain, not the validity period" rule as the client side
+  (decision 10). Two configurations are built per listener, with the client
+  certificate optional and required. ATNA mode is read per connection, so
+  switching it takes effect at the next association.
+- **Server identity** is the connection's client certificate, as §3 says.
+  rustls does not check its own certificate's EKU; an archive that does
+  needs a certificate with serverAuth. The docs say so. A TLS connection
+  without a usable certificate gets a listener that refuses TLS
+  associations, with the reason in the log.
+- **Audit.** A refused inbound association (plain in ATNA mode, a failed
+  handshake, TLS to a listener without TLS) goes through
+  `tls::audit_node_authentication_failure`, with the peer IP as the node.
+- **The ATNA C-MOVE refusal from step 7 is removed.**
+- **Tests** (`dimse/cmove/tls_tests.rs`, test CA via
+  `tls::server_config_with`, ATNA switch injected through
+  `accept_cmove_scp_connections`):
+  - outside ATNA mode: plain, TLS without and with a client certificate;
+  - in ATNA mode: plain, no certificate and an untrusted certificate are
+    refused, mutual TLS is accepted;
+  - a pinned self-signed client certificate is accepted, an expired pinned
+    one refused;
+  - a listener without TLS refuses TLS;
+  - `ScpTls::for_connection`;
+  - `#[ignore]`d: dcmtk `storescu +tls` against the listener in ATNA mode
+    (§Testing asked for `movescu +tls`; the archive's side of the push is a
+    `storescu`). Not run here: dcmtk is not installed on this machine.
 
 ## Out of scope (explicitly)
 
