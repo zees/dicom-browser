@@ -48,7 +48,14 @@ struct Group {
 }
 
 impl Group {
-    fn add(&mut self, patient: &PatientRef, study_uid: &str, sop_class: &str, ok: bool, now: Instant) {
+    fn add(
+        &mut self,
+        patient: &PatientRef,
+        study_uid: &str,
+        sop_class: &str,
+        ok: bool,
+        now: Instant,
+    ) {
         if !self.patients.contains(patient) {
             self.patients.insert(patient.clone());
         }
@@ -139,7 +146,11 @@ impl Pending {
         let due: Vec<Key> = self
             .groups
             .iter()
-            .filter(|(_, g)| all || g.last.is_none_or(|t| now.saturating_duration_since(t) >= IDLE))
+            .filter(|(_, g)| {
+                all || g
+                    .last
+                    .is_none_or(|t| now.saturating_duration_since(t) >= IDLE)
+            })
             .map(|(k, _)| k.clone())
             .collect();
         let events = due
@@ -310,9 +321,8 @@ mod tests {
 
     fn studies(e: &AuditEvent) -> Vec<StudyRef> {
         match e {
-            AuditEvent::InstancesTransferred { studies, .. } | AuditEvent::Export { studies, .. } => {
-                studies.clone()
-            }
+            AuditEvent::InstancesTransferred { studies, .. }
+            | AuditEvent::Export { studies, .. } => studies.clone(),
             _ => panic!("not a transfer"),
         }
     }
@@ -365,13 +375,15 @@ mod tests {
         add(&mut p, media(), "P1", "1.2.3", "CT", true, t0);
         add(&mut p, media(), "P2", "9.9", "MR", true, t0);
         let (events, _) = p.take_due(t0, true);
-        let [AuditEvent::Export {
-            destination,
-            patients,
-            studies,
-            anonymized,
-            outcome,
-        }] = &events[..]
+        let [
+            AuditEvent::Export {
+                destination,
+                patients,
+                studies,
+                anonymized,
+                outcome,
+            },
+        ] = &events[..]
         else {
             panic!("one export: {events:?}")
         };
@@ -400,7 +412,11 @@ mod tests {
         assert_eq!(outcome(&[true, true]).0, Outcome::Success);
         let (o, classes) = outcome(&[true, false]);
         assert_eq!(o, Outcome::MinorFailure);
-        assert_eq!(classes, [("CT".to_owned(), 1)], "only what moved is counted");
+        assert_eq!(
+            classes,
+            [("CT".to_owned(), 1)],
+            "only what moved is counted"
+        );
         assert_eq!(outcome(&[false]).0, Outcome::SeriousFailure);
     }
 }

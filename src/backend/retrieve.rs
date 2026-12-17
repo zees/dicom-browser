@@ -152,14 +152,16 @@ pub fn run_batch_with<T, F>(
             let result_tx = result_tx.clone();
             let next = &next;
             scope.spawn(move || {
-                trace.in_scope(|| loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(index) else {
-                        return;
-                    };
-                    // A closed receiver means the consumer gave up; stop.
-                    if result_tx.send((index, fetch(item))).is_err() {
-                        return;
+                trace.in_scope(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(index) else {
+                            return;
+                        };
+                        // A closed receiver means the consumer gave up; stop.
+                        if result_tx.send((index, fetch(item))).is_err() {
+                            return;
+                        }
                     }
                 })
             });

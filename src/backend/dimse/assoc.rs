@@ -284,6 +284,9 @@ pub(super) fn establish_dimse_assoc_for(
         no_presentation_context: false,
         error,
     };
+    if let Some(reason) = crate::backend::atna_gate::dimse_refusal(config) {
+        return Err(permanent(BackendError(format!("{operation}: {reason}"))));
+    }
     let connect_address = normalize_dimse_connect_address(&config.address);
     if is_dimse_tls_enabled(config) {
         let server_name = dimse_server_name(config, &connect_address).ok_or_else(|| {

@@ -243,7 +243,10 @@ mod tests {
             recv(&rx);
         });
         let out = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
-        let line = out.lines().find(|l| l.contains("WORKER-EVENT")).expect("logged");
+        let line = out
+            .lines()
+            .find(|l| l.contains("WORKER-EVENT"))
+            .expect("logged");
         assert!(
             line.contains("open_series{tab=7}:task{kind=\"test-span\"}"),
             "{line}"

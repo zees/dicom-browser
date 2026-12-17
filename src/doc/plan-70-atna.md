@@ -2,9 +2,10 @@
 
 Status: **in progress** (proposed 2026-10-27; updated 2026-12-16: OTLP audit
 transport, decision 11, building on [plan 86](plan-86-tracing-otlp.md)).
-Steps 1 and 2 are implemented (2026-12-16), and step 3 is implemented
-together with plan 86 step 2 (2026-12-17), apart from the events listed as
-still open. See *Implementation notes* at the end.
+Steps 1 and 2 are implemented (2026-12-16). Step 3 is implemented together
+with plan 86 step 2 (2026-12-17), apart from the events listed as still
+open. Step 4 is implemented (2026-12-17). See *Implementation notes* at the
+end.
 
 ## Goal
 
@@ -518,6 +519,49 @@ Transferred) and A.5.3.10 (Query), and against CID 402/404/405.
   once per peer per 60 s.
 - **Still open:** Study Deleted (110105), attribute edits (Instances Accessed,
   action U) and viewing (`audit_viewing`).
+
+## Implementation notes (step 4, 2026-12-17)
+
+- **The policy** is `Connection::atna_violation()` in `config/connections.rs`.
+  It is pure: the caller checks ATNA mode. It refuses:
+  - DIMSE without TLS (neither the checkbox nor `dimses://`);
+  - a DICOMweb or FHIR URL that is not `https://`;
+  - a network connection without a client certificate.
+
+  The message names the setting: "Refused by ATNA mode (Settings → ATNA /
+  Audit): …". It deviates from §3 in two ways: the function is a method,
+  not the free `atna_connection_policy`, and the ATNA check lives in
+  `backend/atna_gate.rs`, because `config` must not depend on `audit`.
+- **Enforcement** (`backend/atna_gate.rs`):
+  - `refusal()` applies the policy and also loads the identity, because an
+    HTTP client would carry on without a broken one. `build_backend`
+    returns a `RefusedBackend` (every call fails with the reason, no side
+    handles, so no probe or change feed reaches the server either).
+    `echo_connection` returns the reason as its error.
+  - **Wire backstops** for paths that never call `build_backend` (the
+    Trans-Move ad-hoc C-MOVE destination, FHIR subscription calls, the FHIR
+    server's discovered DICOMweb endpoint):
+    - `establish_dimse_assoc_for` refuses with a permanent error;
+    - every HTTP client is built `https_only` in ATNA mode, which also
+      stops a redirect to plain http.
+  - Tabs already connected when ATNA mode is switched on keep their backend
+    until they reconnect.
+- **The connection dialog** shows the same message above the edit form
+  while ATNA mode is on.
+- **Pinned certificates** (decision 10, `tls/verifier.rs`): a pin replaces
+  the chain-of-trust check, not the validity period. The leaf, and the
+  pinned certificate when it is not the leaf, must be valid now, in every
+  mode. The rustls `ExpiredContext` and `NotValidYetContext` errors name
+  both times, and `looks_like_certificate_error` still matches them, so the
+  existing certificate prompt opens. Re-pinning does not help there: the
+  server needs a new certificate.
+- **The FHIR webhook** stays closed in ATNA mode (`app/fhir_state.rs`):
+  - `ensure_listener` refuses, so *Subscribe* reports why in the dialog's
+    status;
+  - the startup discovery, which reactivates subscriptions, is skipped;
+  - switching ATNA mode on in the settings closes a running listener.
+- **Audit link policy:** UDP is already labelled as unprotected (step 1). The
+  OTLP rule in §3 comes with the OTLP transport (step 6).
 
 ## Out of scope (explicitly)
 

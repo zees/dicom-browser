@@ -65,7 +65,12 @@ impl From<&FhirConfig> for HttpAuth {
 }
 
 pub(crate) fn build_http_client(timeout: Duration, auth: &HttpAuth) -> Client {
-    let mut builder = Client::builder().timeout(timeout);
+    // ATNA mode's backstop (plan-70 §3): no plain-http request, whichever
+    // path built the client and wherever a redirect points. The readable
+    // refusal comes earlier, from `atna_gate::refusal`.
+    let mut builder = Client::builder()
+        .timeout(timeout)
+        .https_only(crate::audit::is_enabled());
 
     if let Some(token) = auth.token() {
         let mut headers = reqwest::header::HeaderMap::new();
@@ -110,6 +115,7 @@ pub(crate) fn build_http_client(timeout: Duration, auth: &HttpAuth) -> Client {
             error!("HTTP client build failed, falling back to defaults: {e:?}");
             Client::builder()
                 .timeout(timeout)
+                .https_only(crate::audit::is_enabled())
                 .build()
                 .unwrap_or_else(|_| Client::new())
         }

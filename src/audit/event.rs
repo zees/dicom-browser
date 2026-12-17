@@ -238,7 +238,10 @@ pub struct StudyRef {
 pub enum QueryRecord {
     /// A C-FIND: the FIND SOP Class and the identifier, encoded in
     /// [`QUERY_TRANSFER_SYNTAX`].
-    Dimse { sop_class: String, identifier: Vec<u8> },
+    Dimse {
+        sop_class: String,
+        identifier: Vec<u8>,
+    },
     /// A QIDO-RS or FHIR search: the request URL, query string included
     /// ("the query in the format of the protocol used").
     Http { url: String },

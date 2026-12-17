@@ -341,7 +341,11 @@ impl Writer {
     fn patient(&mut self, patient: &PatientRef) {
         let or_unknown = |s: &str| {
             let s = s.trim();
-            if s.is_empty() { UNKNOWN.to_owned() } else { s.to_owned() }
+            if s.is_empty() {
+                UNKNOWN.to_owned()
+            } else {
+                s.to_owned()
+            }
         };
         self.object_start(&or_unknown(&patient.id), "1", "1", ID_PATIENT_NUMBER);
         self.text_element("ParticipantObjectName", &or_unknown(&patient.name));
@@ -653,9 +657,17 @@ mod tests {
         assert_eq!(
             participants(&doc),
             [
-                ("dicom_browser".into(), "false".into(), Some("110153".into())),
+                (
+                    "dicom_browser".into(),
+                    "false".into(),
+                    Some("110153".into())
+                ),
                 (r"DOMAIN\alice".into(), "true".into(), None),
-                ("PACS@10.0.0.5:11112".into(), "false".into(), Some("110152".into())),
+                (
+                    "PACS@10.0.0.5:11112".into(),
+                    "false".into(),
+                    Some("110152".into())
+                ),
             ]
         );
         let peer = doc
@@ -795,7 +807,10 @@ mod tests {
             ]
         );
         assert_eq!(patient_obj.attribute("ParticipantObjectID"), Some("P-7"));
-        assert_eq!(patient_obj.attribute("ParticipantObjectTypeCode"), Some("1"));
+        assert_eq!(
+            patient_obj.attribute("ParticipantObjectTypeCode"),
+            Some("1")
+        );
         assert_eq!(
             patient_obj.attribute("ParticipantObjectTypeCodeRole"),
             Some("1")

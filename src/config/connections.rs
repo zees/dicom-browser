@@ -555,6 +555,48 @@ impl Connection {
         }
     }
 
+    /// The configured mutual-TLS identity: the certificate path and, when the
+    /// key is in a separate file, the key path. `None` when no certificate is
+    /// set, and always for a filesystem connection.
+    pub fn client_identity_paths(&self) -> Option<(&str, Option<&str>)> {
+        let (cert, key) = match self {
+            Connection::Dimse(c) => (&c.tls_client_cert, &c.tls_client_key),
+            Connection::DicomWeb(c) => (&c.tls_client_cert, &c.tls_client_key),
+            Connection::Fhir(c) => (&c.tls_client_cert, &c.tls_client_key),
+            Connection::FileSystem(_) => return None,
+        };
+        Some((non_blank(cert)?, non_blank(key)))
+    }
+
+    /// What ATNA mode refuses about this connection (plan-70 §3, ITI-19), as
+    /// the message the user sees, or `None` when it may connect. Pure: the
+    /// caller decides whether ATNA mode is on. A filesystem connection is no
+    /// network node and always passes.
+    pub fn atna_violation(&self) -> Option<String> {
+        let reason = match self {
+            Connection::FileSystem(_) => return None,
+            Connection::Dimse(c) if !(c.use_tls || c.address.trim().starts_with("dimses://")) => {
+                "it needs TLS: switch on \"DIMSE over TLS\" for this connection"
+            }
+            Connection::DicomWeb(DicomWebConfig { address, .. })
+            | Connection::Fhir(FhirConfig { address, .. })
+                if !address
+                    .trim()
+                    .get(..8)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("https://")) =>
+            {
+                "it needs TLS: the URL must start with https://"
+            }
+            _ if self.client_identity_paths().is_none() => {
+                "it needs a client certificate (mutual TLS): set one for this connection"
+            }
+            _ => return None,
+        };
+        Some(format!(
+            "Refused by ATNA mode (Settings → ATNA / Audit): {reason}."
+        ))
+    }
+
     /// Human-readable backend type, e.g. for tab hover tooltips.
     pub fn kind_label(&self) -> &'static str {
         match self {
@@ -599,6 +641,10 @@ impl Connection {
             }
         }
     }
+}
+
+fn non_blank(s: &Option<String>) -> Option<&str> {
+    s.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
 
 fn derive_dimse_name(address: &str) -> String {
@@ -930,6 +976,65 @@ mod tests {
             assert_eq!(parsed.connections, vec![conn]);
             assert!(parsed.connections[0].send_only());
         }
+    }
+
+    // ── ATNA connection policy (plan-70 §3) ────────────────────────────
+
+    #[test]
+    fn atna_mode_admits_only_mutual_tls_network_nodes() {
+        let cert = Some("/pki/client.pem".to_owned());
+
+        let mut dimse = DimseConfig::new("PACS@host:2762");
+        let refused = |c: Connection| c.atna_violation();
+        assert!(
+            refused(Connection::Dimse(dimse.clone()))
+                .unwrap()
+                .contains("DIMSE over TLS")
+        );
+        dimse.use_tls = true;
+        assert!(
+            refused(Connection::Dimse(dimse.clone()))
+                .unwrap()
+                .contains("client certificate")
+        );
+        dimse.tls_client_cert = cert.clone();
+        assert_eq!(refused(Connection::Dimse(dimse.clone())), None);
+        // The scheme switches TLS on as well as the checkbox does.
+        let mut by_scheme = DimseConfig::new("dimses://PACS@host:2762");
+        by_scheme.tls_client_cert = cert.clone();
+        assert_eq!(refused(Connection::Dimse(by_scheme)), None);
+        // A blank path is no identity.
+        dimse.tls_client_cert = Some("  ".to_owned());
+        assert!(refused(Connection::Dimse(dimse)).is_some());
+
+        let mut web = DicomWebConfig::new("http://pacs/dicom-web");
+        web.tls_client_cert = cert.clone();
+        assert!(
+            refused(Connection::DicomWeb(web.clone()))
+                .unwrap()
+                .contains("https://")
+        );
+        web.address = "HTTPS://pacs/dicom-web".to_owned();
+        assert_eq!(refused(Connection::DicomWeb(web.clone())), None);
+        web.tls_client_cert = None;
+        assert!(
+            refused(Connection::DicomWeb(web))
+                .unwrap()
+                .contains("client certificate")
+        );
+
+        let mut fhir = FhirConfig::new("https://fhir/r4");
+        assert!(refused(Connection::Fhir(fhir.clone())).is_some());
+        fhir.tls_client_cert = cert;
+        assert_eq!(refused(Connection::Fhir(fhir)), None);
+
+        assert_eq!(
+            refused(Connection::FileSystem(FileSystemConfig::new("/data"))),
+            None
+        );
+        // Every refusal names the switch that causes it.
+        let msg = refused(Connection::Dimse(DimseConfig::new("A@h:1"))).unwrap();
+        assert!(msg.contains("ATNA / Audit"), "{msg}");
     }
 
     #[test]

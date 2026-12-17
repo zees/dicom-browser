@@ -81,6 +81,11 @@ impl DicomBrowserApp {
         } else {
             // Live once saved, so the running trail matches settings.toml.
             crate::audit::reconfigure(&s.atna);
+            // Switching ATNA mode on closes the webhook at once (plan-70 §3);
+            // tabs already connected keep their backend until reconnected.
+            if s.atna.enabled {
+                self.fhir_state.close_listener_for_atna();
+            }
             self.status = format!(
                 "Log level set to {}. Takes effect on next startup.",
                 s.log_level.label()

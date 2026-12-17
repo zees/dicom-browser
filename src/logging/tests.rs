@@ -119,7 +119,10 @@ fn lines_start_with_local_time_and_its_offset() {
     let out = file_output(None, || {
         tracing::info!(target: "dicom_browser::app", "STAMPED");
     });
-    let line = out.lines().find(|l| l.contains("STAMPED")).expect("written");
+    let line = out
+        .lines()
+        .find(|l| l.contains("STAMPED"))
+        .expect("written");
     let stamp = line.split_whitespace().next().expect("a timestamp");
     let parsed = chrono::DateTime::parse_from_rfc3339(stamp).expect(stamp);
     let local_offset = chrono::Local::now().offset().local_minus_utc();

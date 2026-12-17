@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod atna_gate;
 pub mod auditing_backend;
 pub mod caching_backend;
 pub mod delete;
@@ -84,6 +85,20 @@ pub struct BuiltBackend {
 /// per-variant construction that was previously duplicated across navigation
 /// and trans-move (and is now also used by the workspace loader).
 pub fn build_backend(connection: Connection) -> BuiltBackend {
+    // ATNA mode refuses unauthenticated nodes (plan-70 §3): the tab gets a
+    // backend that fails every call with the reason, and no side handles, so
+    // no probe or feed reaches the server either.
+    if let Some(reason) = atna_gate::refusal(&connection) {
+        return BuiltBackend {
+            backend: Arc::new(atna_gate::RefusedBackend::new(&connection, reason)),
+            reference: None,
+            delete: None,
+            watch: None,
+            changes: None,
+            delta: None,
+            edit: None,
+        };
+    }
     // A connection whose archive may not be remembered at all gets no probe:
     // every probe's answer is only meaningful against a stored snapshot and a
     // stored probe state, and `Off` says there is neither (plan-46 §6.3).
@@ -701,6 +716,9 @@ pub trait DicomBackend: Send + Sync {
 /// for any configured connection, returning a human-readable success message or
 /// error. Dispatches to the per-transport `echo` in each backend submodule.
 pub fn echo_connection(conn: &Connection) -> Result<String, String> {
+    if let Some(reason) = atna_gate::refusal(conn) {
+        return Err(reason);
+    }
     match conn {
         Connection::Dimse(cfg) => dimse::echo(cfg).map(|_| "C-ECHO OK".to_owned()),
         Connection::DicomWeb(cfg) => dicomweb::echo(cfg),

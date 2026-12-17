@@ -392,26 +392,32 @@ impl DimseBackend {
                 let tx = tx.clone();
                 let (next, units) = (&next, &units);
                 scope.spawn(move || {
-                    trace.in_scope(|| loop {
-                        let Some(unit) = units.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                            return;
-                        };
-                        match unit {
-                            MoveUnit::Instance(index) => {
-                                let item = &items[*index];
-                                let object = self.do_cmove_instance(
-                                    &item.study_uid,
-                                    &item.series_uid,
-                                    &item.sop_uid,
-                                );
-                                if tx.send((*index, object)).is_err() {
-                                    return;
+                    trace.in_scope(|| {
+                        loop {
+                            let Some(unit) = units.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                                return;
+                            };
+                            match unit {
+                                MoveUnit::Instance(index) => {
+                                    let item = &items[*index];
+                                    let object = self.do_cmove_instance(
+                                        &item.study_uid,
+                                        &item.series_uid,
+                                        &item.sop_uid,
+                                    );
+                                    if tx.send((*index, object)).is_err() {
+                                        return;
+                                    }
                                 }
-                            }
-                            MoveUnit::Series(indices) => {
-                                self.cmove_series_subset(items, indices, &mut |index, object| {
-                                    let _ = tx.send((index, object));
-                                });
+                                MoveUnit::Series(indices) => {
+                                    self.cmove_series_subset(
+                                        items,
+                                        indices,
+                                        &mut |index, object| {
+                                            let _ = tx.send((index, object));
+                                        },
+                                    );
+                                }
                             }
                         }
                     })

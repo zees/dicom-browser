@@ -37,6 +37,10 @@ use crate::config::FhirConfig;
 use crate::ui::fhir_notifications_view::{FhirInbox, PatientRequest};
 use crate::ui::fhir_subscriptions_dialog::{FhirSubscriptionOp, FhirSubscriptionsView};
 
+/// Why there are no FHIR notifications in ATNA mode.
+const WEBHOOK_OFF_IN_ATNA_MODE: &str = "the FHIR webhook listener is not opened in ATNA mode \
+     (Settings → ATNA / Audit): it cannot authenticate the server that calls it";
+
 struct WebhookServer {
     port: u16,
     shutdown: Arc<AtomicBool>,
@@ -259,6 +263,12 @@ impl FhirState {
         if connections.is_empty() {
             return;
         }
+        // Reactivating subscriptions would point servers at a listener ATNA
+        // mode never opens.
+        if crate::audit::is_enabled() {
+            info!("FHIR subscription discovery skipped: {WEBHOOK_OFF_IN_ATNA_MODE}");
+            return;
+        }
         let client_id = self.client_id.clone();
         let tx = self.discovery_tx.clone();
         thread::spawn(move || {
@@ -291,6 +301,13 @@ impl FhirState {
     /// that port. Retries briefly to cover tiny_http's async socket release on
     /// Windows when rebinding.
     fn ensure_listener(&mut self, port: u16) -> Result<(), String> {
+        // The listener cannot authenticate the FHIR server that calls it
+        // (tiny_http verifies no client certificate), so ATNA mode keeps it
+        // closed (plan-70 §3).
+        if crate::audit::is_enabled() {
+            self.stop_listener();
+            return Err(format!("Cannot subscribe: {WEBHOOK_OFF_IN_ATNA_MODE}."));
+        }
         if let Some(ws) = &self.webhook_server {
             if ws.port == port {
                 return Ok(());
@@ -338,6 +355,15 @@ impl FhirState {
         });
         self.update_rx = Some(rx);
         Ok(())
+    }
+
+    /// Close the listener because ATNA mode was switched on.
+    pub fn close_listener_for_atna(&mut self) {
+        if self.webhook_server.is_some() {
+            info!("Closing {WEBHOOK_OFF_IN_ATNA_MODE}");
+            self.stop_listener();
+            self.status = format!("Notifications stopped: {WEBHOOK_OFF_IN_ATNA_MODE}.");
+        }
     }
 
     fn stop_listener(&mut self) {

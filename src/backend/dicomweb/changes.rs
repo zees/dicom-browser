@@ -206,13 +206,17 @@ impl ChangeFeed for DicomwebBackend {
             }
         }
 
-        let resp = self.client.get(request_url).send_traced("change feed").map_err(|e| {
-            // Transient: keep the cursor and retry on the next interval.
-            BackendError(format!(
-                "change feed request failed: {}",
-                reqwest_error_chain(&e)
-            ))
-        })?;
+        let resp = self
+            .client
+            .get(request_url)
+            .send_traced("change feed")
+            .map_err(|e| {
+                // Transient: keep the cursor and retry on the next interval.
+                BackendError(format!(
+                    "change feed request failed: {}",
+                    reqwest_error_chain(&e)
+                ))
+            })?;
 
         let status = resp.status();
         if !status.is_success() {

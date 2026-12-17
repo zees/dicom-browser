@@ -909,6 +909,13 @@ impl ConnectionSettingsDialog {
                 })
                 .strong(),
             );
+            // The same check that refuses the connection on open (plan-70 §3),
+            // so the operator sees why before trying it.
+            if crate::audit::is_enabled()
+                && let Some(why) = self.buffer.to_connection().atna_violation()
+            {
+                ui.colored_label(egui::Color32::from_rgb(230, 140, 0), format!("⚠ {why}"));
+            }
             ui.add_space(4.0);
 
             Grid::new("edit_form")

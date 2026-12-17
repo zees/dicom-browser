@@ -117,7 +117,11 @@ pub fn audit_export(destination: &Path, source: &Path, anonymized: bool, ok: boo
         return;
     }
     if let Some(moved) = Moved::read_file(source) {
-        audit::exported(&audit::file_uri(destination), anonymized, &moved.instance(ok));
+        audit::exported(
+            &audit::file_uri(destination),
+            anonymized,
+            &moved.instance(ok),
+        );
     }
 }
 
@@ -500,19 +504,19 @@ impl DicomBackend for AuditingBackend {
                 .or_default()
                 .push_back(moved);
         });
-        let result =
-            self.inner
-                .store_shard(sop_class_uid, proposed_ts, &mut tapped, &mut |out| {
-                    let moved = handed
-                        .borrow_mut()
-                        .get_mut(&out.number)
-                        .and_then(VecDeque::pop_front)
-                        .flatten();
-                    if let Some(moved) = moved {
-                        self.report(Direction::Sent, moved, out.error.is_none());
-                    }
-                    on_result(out);
-                });
+        let result = self
+            .inner
+            .store_shard(sop_class_uid, proposed_ts, &mut tapped, &mut |out| {
+                let moved = handed
+                    .borrow_mut()
+                    .get_mut(&out.number)
+                    .and_then(VecDeque::pop_front)
+                    .flatten();
+                if let Some(moved) = moved {
+                    self.report(Direction::Sent, moved, out.error.is_none());
+                }
+                on_result(out);
+            });
         // A fatal shard error: the instances handed over but not reported
         // were not stored. A retryable one comes before any instance moved,
         // and the caller sends the shard again.

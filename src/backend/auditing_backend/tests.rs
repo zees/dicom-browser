@@ -196,6 +196,10 @@ fn a_cache_hit_is_not_a_transfer() {
     cached
         .get_instance_object(STUDY, SERIES, "1", CT_IMAGE)
         .unwrap();
-    assert_eq!(seen(&r).len(), 1, "only the first retrieve crossed the wire");
+    assert_eq!(
+        seen(&r).len(),
+        1,
+        "only the first retrieve crossed the wire"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
