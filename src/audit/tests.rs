@@ -416,3 +416,379 @@ fn changed_fields_names_each_difference() {
         ["repository port", "client certificate", "syslog MSGID"]
     );
 }
+
+/// The OTLP transport (plan-70 decision 11) against an in-process collector.
+#[cfg(feature = "otlp")]
+mod otlp_transport {
+    use chrono::TimeZone as _;
+    use opentelemetry_proto::tonic::collector::logs::v1::{
+        ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
+    };
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+    use opentelemetry_proto::tonic::logs::v1::LogRecord;
+    use prost::Message as _;
+
+    use super::*;
+    use crate::audit::otlp;
+    use crate::audit::queue::QueuedMessage;
+
+    /// How the collector answers.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Reply {
+        Ok,
+        Unavailable,
+        /// 200, but `partial_success` rejects one record.
+        RejectOne,
+    }
+
+    struct Request {
+        reply: Reply,
+        path: String,
+        body: ExportLogsServiceRequest,
+    }
+
+    struct Collector {
+        url: String,
+        reply: Arc<Mutex<Reply>>,
+        received: Arc<Mutex<Vec<Request>>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Collector {
+        fn start(reply: Reply) -> Self {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let port = server.server_addr().to_ip().unwrap().port();
+            let reply = Arc::new(Mutex::new(reply));
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (mode, got, done) = (Arc::clone(&reply), Arc::clone(&received), Arc::clone(&stop));
+            thread::spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    let Ok(Some(mut req)) = server.recv_timeout(Duration::from_millis(20)) else {
+                        continue;
+                    };
+                    let mut body = Vec::new();
+                    let _ = req.as_reader().read_to_end(&mut body);
+                    let reply = *lock(&mode);
+                    lock(&got).push(Request {
+                        reply,
+                        path: req.url().to_owned(),
+                        body: ExportLogsServiceRequest::decode(body.as_slice()).unwrap(),
+                    });
+                    let response = match reply {
+                        Reply::Ok => tiny_http::Response::from_data(Vec::new()),
+                        Reply::Unavailable => {
+                            tiny_http::Response::from_data(Vec::new()).with_status_code(503)
+                        }
+                        Reply::RejectOne => tiny_http::Response::from_data(
+                            ExportLogsServiceResponse {
+                                partial_success: Some(ExportLogsPartialSuccess {
+                                    rejected_log_records: 1,
+                                    error_message: "record too large".to_owned(),
+                                }),
+                            }
+                            .encode_to_vec(),
+                        ),
+                    };
+                    let _ = req.respond(response);
+                }
+            });
+            Self {
+                url: format!("http://127.0.0.1:{port}"),
+                reply,
+                received,
+                stop,
+            }
+        }
+
+        fn requests_with(&self, reply: Reply) -> usize {
+            lock(&self.received)
+                .iter()
+                .filter(|r| r.reply == reply)
+                .count()
+        }
+    }
+
+    impl Drop for Collector {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn otlp_settings(url: &str, pki: &Pki) -> AtnaSettings {
+        AtnaSettings {
+            enabled: true,
+            transport: AuditTransport::Otlp,
+            otlp_endpoint: Some(url.to_owned()),
+            tls_client_cert: Some(pki.client_cert.display().to_string()),
+            tls_client_key: Some(pki.client_key.display().to_string()),
+            ..AtnaSettings::default()
+        }
+    }
+
+    fn text(v: &Option<AnyValue>) -> Option<&str> {
+        match v.as_ref()?.value.as_ref()? {
+            any_value::Value::StringValue(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn int(v: &Option<AnyValue>) -> Option<i64> {
+        match v.as_ref()?.value.as_ref()? {
+            any_value::Value::IntValue(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn attr<'a>(attrs: &'a [KeyValue], key: &str) -> Option<&'a Option<AnyValue>> {
+        attrs.iter().find(|kv| kv.key == key).map(|kv| &kv.value)
+    }
+
+    fn row(id: i64, outcome: u8, trace: Option<(&str, &str)>) -> QueuedMessage {
+        QueuedMessage {
+            id,
+            created: Utc.timestamp_millis_opt(1_800_000_000_123).unwrap(),
+            event_id: "110114".to_owned(),
+            event_type: if id == 1 {
+                String::new()
+            } else {
+                "110122".to_owned()
+            },
+            action: "E".to_owned(),
+            outcome,
+            trace_id: trace.map(|t| t.0.to_owned()),
+            span_id: trace.map(|t| t.1.to_owned()),
+            xml: format!("<AuditMessage n=\"{id}\"/>"),
+        }
+    }
+
+    fn context() -> otlp::Context {
+        otlp::Context {
+            source_id: "ws-audit".to_owned(),
+            header: syslog::Header {
+                hostname: "ws-01".to_owned(),
+                app_name: "dicom_browser".to_owned(),
+                procid: "4242".to_owned(),
+                msgid: "IHE+RFC-3881".to_owned(),
+            },
+        }
+    }
+
+    fn records(req: &ExportLogsServiceRequest) -> Vec<&LogRecord> {
+        req.resource_logs
+            .iter()
+            .flat_map(|r| &r.scope_logs)
+            .flat_map(|s| &s.log_records)
+            .collect()
+    }
+
+    #[test]
+    fn a_record_carries_the_xml_the_event_columns_and_the_syslog_header() {
+        let trace = ("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331");
+        let batch = [
+            row(1, 0, None),
+            row(2, 4, Some(trace)),
+            row(3, 8, None),
+            row(4, 12, None),
+        ];
+        let now = Utc.timestamp_millis_opt(1_800_000_009_000).unwrap();
+        let req = otlp::request(&batch, &context(), now);
+
+        let rl = &req.resource_logs[0];
+        let resource = &rl.resource.as_ref().unwrap().attributes;
+        assert_eq!(
+            text(attr(resource, "service.name").unwrap()),
+            Some("dicom_browser")
+        );
+        assert!(attr(resource, "service.instance.id").is_some());
+        let scope = rl.scope_logs[0].scope.as_ref().unwrap();
+        assert_eq!(scope.name, "dicom_browser.audit");
+
+        let recs = records(&req);
+        assert_eq!(recs.len(), 4);
+        let r = recs[1];
+        // The body is exactly the XML the syslog transport would carry.
+        assert_eq!(text(&r.body), Some(batch[1].xml.as_str()));
+        let syslog_msg = syslog::message(&context().header, &batch[1].xml, batch[1].created, 4);
+        assert!(
+            String::from_utf8(syslog_msg)
+                .unwrap()
+                .ends_with(&batch[1].xml)
+        );
+        assert_eq!(r.event_name, "dicom.audit");
+        assert_eq!(r.time_unix_nano, 1_800_000_000_123_000_000, "EventDateTime");
+        assert_eq!(r.observed_time_unix_nano, 1_800_000_009_000_000_000);
+        let a = &r.attributes;
+        assert_eq!(
+            text(attr(a, "dicom.audit.event_id").unwrap()),
+            Some("110114")
+        );
+        assert_eq!(
+            text(attr(a, "dicom.audit.event_type").unwrap()),
+            Some("110122")
+        );
+        assert_eq!(text(attr(a, "dicom.audit.action").unwrap()), Some("E"));
+        assert_eq!(int(attr(a, "dicom.audit.outcome").unwrap()), Some(4));
+        assert_eq!(
+            text(attr(a, "dicom.audit.source_id").unwrap()),
+            Some("ws-audit")
+        );
+        assert_eq!(text(attr(a, "appname").unwrap()), Some("dicom_browser"));
+        assert_eq!(text(attr(a, "hostname").unwrap()), Some("ws-01"));
+        assert_eq!(text(attr(a, "proc_id").unwrap()), Some("4242"));
+        assert_eq!(text(attr(a, "msg_id").unwrap()), Some("IHE+RFC-3881"));
+        assert_eq!(
+            int(attr(a, "priority").unwrap()),
+            Some(84),
+            "the syslog PRI"
+        );
+        assert_eq!(
+            int(attr(recs[0].attributes.as_slice(), "priority").unwrap()),
+            Some(85)
+        );
+        assert!(
+            attr(&recs[0].attributes, "dicom.audit.event_type").is_none(),
+            "no EventTypeCode, no attribute"
+        );
+
+        // Trace and span IDs only where the row has them.
+        assert_eq!(hex::encode(&r.trace_id), trace.0);
+        assert_eq!(hex::encode(&r.span_id), trace.1);
+        for r in [recs[0], recs[2], recs[3]] {
+            assert!(r.trace_id.is_empty() && r.span_id.is_empty());
+        }
+
+        let severities: Vec<(i32, &str)> = recs
+            .iter()
+            .map(|r| (r.severity_number, r.severity_text.as_str()))
+            .collect();
+        assert_eq!(
+            severities,
+            [(9, "INFO"), (13, "WARN"), (17, "ERROR"), (17, "ERROR")],
+            "outcome 0 / 4 / 8 / 12"
+        );
+    }
+
+    #[test]
+    fn a_partial_success_that_rejects_records_is_not_an_acknowledgement() {
+        let encode = |rejected, message: &str| {
+            ExportLogsServiceResponse {
+                partial_success: Some(ExportLogsPartialSuccess {
+                    rejected_log_records: rejected,
+                    error_message: message.to_owned(),
+                }),
+            }
+            .encode_to_vec()
+        };
+        assert!(
+            otlp::accepted(&[], 3).is_ok(),
+            "an empty body is full success"
+        );
+        assert!(
+            otlp::accepted(&encode(0, "slow down"), 3).is_ok(),
+            "a warning only"
+        );
+        let e = otlp::accepted(&encode(2, "too large"), 3).unwrap_err();
+        assert!(
+            e.contains("rejected 2 of 3") && e.contains("too large"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn the_collector_link_needs_https_and_a_client_identity() {
+        let dir = temp_dir();
+        let pki = pki(&dir);
+        let s = otlp_settings("http://127.0.0.1:4318", &pki);
+        let e = otlp::Exporter::new(&s, false).err().unwrap();
+        assert!(e.contains("https"), "{e}");
+        assert!(
+            otlp::Exporter::new(&s, true).is_ok(),
+            "the tests' loopback exception"
+        );
+        let mut s = otlp_settings("https://otel.example:4318", &pki);
+        s.tls_client_cert = None;
+        let e = otlp::Exporter::new(&s, false).err().unwrap();
+        assert!(e.contains("client certificate"), "{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batches_are_kept_until_the_collector_takes_them_all() {
+        let dir = temp_dir();
+        let pki = pki(&dir);
+        let collector = Collector::start(Reply::Unavailable);
+        let mut shared = Shared::new(otlp_settings(&collector.url, &pki), dir.join(QUEUE_FILE));
+        shared.otlp_loopback_http = true;
+        let shared = Arc::new(shared);
+        let (tx, done) = channel();
+        let s = Arc::clone(&shared);
+        thread::spawn(move || sender::run(s, tx));
+
+        shared.emit(&alert(AlertKind::SecurityConfiguration, Outcome::Success));
+        shared.emit(&alert(
+            AlertKind::NodeAuthentication,
+            Outcome::SeriousFailure,
+        ));
+        wait_for("a 503", || collector.requests_with(Reply::Unavailable) > 0);
+        wait_for("the link to fail", || {
+            matches!(lock(&shared.status).link, LinkState::Failing(_))
+        });
+        assert_eq!(lock(&shared.status).backlog, 2, "kept after a 503");
+
+        *lock(&collector.reply) = Reply::RejectOne;
+        shared.notify(); // skip the backoff
+        wait_for("a partial rejection", || {
+            collector.requests_with(Reply::RejectOne) > 0
+        });
+        wait_for(
+            "the failure to be reported",
+            || matches!(&lock(&shared.status).link, LinkState::Failing(e) if e.contains("rejected")),
+        );
+        assert_eq!(
+            lock(&shared.status).backlog,
+            2,
+            "kept after a partial rejection"
+        );
+
+        *lock(&collector.reply) = Reply::Ok;
+        shared.notify();
+        wait_for("the backlog to drain", || lock(&shared.status).backlog == 0);
+        assert_eq!(lock(&shared.status).link, LinkState::Connected);
+
+        let received = lock(&collector.received);
+        let last = received.iter().rfind(|r| r.reply == Reply::Ok).unwrap();
+        assert_eq!(last.path, "/v1/logs");
+        let recs = records(&last.body);
+        assert_eq!(recs.len(), 2, "both messages in one request");
+        assert!(text(&recs[0].body).unwrap().contains("csd-code=\"110129\""));
+        assert_eq!(recs[1].severity_text, "ERROR");
+        drop(received);
+
+        stop(&shared, done);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_test_button_sends_one_record_to_the_collector() {
+        let dir = temp_dir();
+        let pki = pki(&dir);
+        let collector = Collector::start(Reply::Ok);
+        let mut shared = Shared::new(otlp_settings(&collector.url, &pki), PathBuf::new());
+        shared.otlp_loopback_http = true;
+        let msg = send_test_with(&shared).unwrap();
+        assert!(
+            msg.contains("accepted") && msg.contains("/v1/logs"),
+            "{msg}"
+        );
+        let received = lock(&collector.received);
+        assert_eq!(received.len(), 1);
+        assert_eq!(records(&received[0].body).len(), 1);
+        drop(received);
+
+        *lock(&collector.reply) = Reply::Unavailable;
+        let e = send_test_with(&shared).unwrap_err();
+        assert!(e.contains("503"), "{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

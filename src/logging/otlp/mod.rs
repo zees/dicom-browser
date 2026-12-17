@@ -68,6 +68,46 @@ pub(crate) fn signal_url(base: &Url, signal: &str) -> String {
     format!("{}/v1/{signal}", base.as_str().trim_end_matches('/'))
 }
 
+/// The resource every OTLP export of this process carries (decision 8): the
+/// diagnostics and plan 70's audit transport, so one `service.instance.id`
+/// ties an audit record to the logs and spans of the same run. The OS user is
+/// deliberately absent: personal data, and no use for diagnostics.
+#[cfg(feature = "otlp")]
+pub(crate) fn resource_attributes() -> Vec<(&'static str, String)> {
+    static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let instance = INSTANCE.get_or_init(|| uuid::Uuid::new_v4().to_string());
+    let os_type = match std::env::consts::OS {
+        // The semantic conventions' spelling.
+        "macos" => "darwin",
+        other => other,
+    };
+    vec![
+        ("service.name", "dicom_browser".to_owned()),
+        ("service.version", env!("CARGO_PKG_VERSION").to_owned()),
+        ("host.name", crate::os_identity::workstation_name()),
+        ("service.instance.id", instance.clone()),
+        ("os.type", os_type.to_owned()),
+    ]
+}
+
+/// The trace and span IDs (lowercase hex) of the current span, while the
+/// span export is on; `None` otherwise. Plan 70 stores them with each audit
+/// message so its OTLP record links to the trace of the work that caused it.
+pub(crate) fn current_trace_ids() -> Option<(String, String)> {
+    #[cfg(feature = "otlp")]
+    {
+        use opentelemetry::trace::TraceContextExt as _;
+        use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+        let cx = tracing::Span::current().context();
+        let span = cx.span();
+        let sc = span.span_context();
+        sc.is_valid()
+            .then(|| (sc.trace_id().to_string(), sc.span_id().to_string()))
+    }
+    #[cfg(not(feature = "otlp"))]
+    None
+}
+
 /// The HTTP client toward a collector: the same TLS setup as every connection
 /// (pinned certificates, system roots, mutual TLS with the given identity).
 /// Unlike a connection's client, an unusable identity is an error here, not a

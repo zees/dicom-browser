@@ -4,8 +4,8 @@ Status: **in progress** (proposed 2026-10-27; updated 2026-12-16: OTLP audit
 transport, decision 11, building on [plan 86](plan-86-tracing-otlp.md)).
 Steps 1 and 2 are implemented (2026-12-16). Step 3 is implemented together
 with plan 86 step 2 (2026-12-17), apart from the events listed as still
-open. Step 4 is implemented (2026-12-17). See *Implementation notes* at the
-end.
+open. Steps 4 and 6 are implemented (2026-12-17). See *Implementation notes*
+at the end.
 
 ## Goal
 
@@ -562,6 +562,65 @@ Transferred) and A.5.3.10 (Query), and against CID 402/404/405.
   - switching ATNA mode on in the settings closes a running listener.
 - **Audit link policy:** UDP is already labelled as unprotected (step 1). The
   OTLP rule in §3 comes with the OTLP transport (step 6).
+
+## Implementation notes (step 6, 2026-12-17)
+
+- **Shape.** `audit/otlp.rs` builds the `ExportLogsServiceRequest` from queue
+  rows and POSTs it. The sender's `Link` gains an `Otlp` variant holding the
+  checked configuration and its HTTP client: "connecting" checks the policy
+  and loads the identity, and the first request is the real test. Batches
+  hold up to 100 rows (syslog keeps 50).
+- **Acknowledgement** is all or nothing: a non-2xx, or a 2xx whose
+  `partial_success` rejects any record, leaves the whole batch queued and
+  backs off as syslog does; the status shows the reason. A 2xx with an
+  unreadable body counts as accepted, with a warning: OTLP defines the 2xx
+  as the acknowledgement, and refusing it would resend forever. A record
+  the collector always rejects therefore blocks the queue until someone
+  fixes the collector. That is deliberate: there is no dead-letter, because
+  quietly dropping an audit record is worse than a visible stall.
+- **Record.** Body, `event_name`, scope, timestamp, severity and the
+  `dicom.audit.*` attributes are as decision 11 has them.
+  `dicom.audit.event_type` is left out for an event without an
+  EventTypeCode. `observed_time_unix_nano` is the send time. The syslog
+  header fields use the names the collector-contrib syslog receiver writes
+  and its syslog exporter reads: `appname`, `hostname`, `proc_id`, `msg_id`,
+  `priority` (the PRI syslog would send, `syslog::pri`) and `version` (1).
+  That exporter takes MSG from a `message` attribute, not from the body. A
+  collector pipeline therefore needs a transform processor
+  (`set(attributes["message"], body)`); the record does not carry the XML
+  twice. The names are from the collector-contrib documentation as known
+  while implementing; check them against the current syslog exporter README
+  in step 7, when writing the example pipeline.
+- **Correlation** (`logging::otlp::current_trace_ids`, `None` unless plan
+  86's span export is on): `emit` stores the current span's IDs. The
+  transfer aggregator sends from its own thread, outside the retrieve's
+  span, so each group keeps the trace of its first instance and sends with
+  that (`audit::emit_traced`). The settings-change alerts take the current
+  span. The overflow alert, sent from the sender thread, has none.
+- **Resource.** `logging::otlp::resource_attributes()` is now shared with
+  plan 86's export, with one `service.instance.id` per process, so an audit
+  record and the diagnostics of the same run carry the same instance.
+- **Policy.** `otlp::Exporter::new` always requires `https://` (loopback
+  `http` refused) and a client certificate, not only while ATNA mode is on:
+  the queue only ever holds messages written in ATNA mode. `problems()`
+  reports the same on the settings page. The tests use a plain-http
+  collector through `Shared.otlp_loopback_http`, which nothing else sets.
+- **Settings.** `transport = "otlp"` and `otlp_endpoint` load in every build.
+  `opentelemetry-proto` and `prost` are optional dependencies under the
+  `otlp` cargo feature; without it the transport fails with the reason. The
+  ATNA page puts *Transport* first and then shows either host and port or
+  the collector endpoint. *Test* sends one record through the same exporter.
+  `AuditTransport::default_port()` now returns an `Option`.
+- **Tests** (`audit/tests.rs`, `otlp_transport`, against a `tiny_http`
+  collector):
+  - the record mapping: body equal to the syslog XML, attributes, severity
+    0/4/8/12, timestamps, trace IDs only where the row has them, resource
+    and scope;
+  - `partial_success` handling;
+  - the https and identity rule;
+  - one sender run: kept after a 503, kept after a 200 rejecting a record,
+    drained in one request once the collector accepts;
+  - the Test path.
 
 ## Out of scope (explicitly)
 

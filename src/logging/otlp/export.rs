@@ -19,7 +19,7 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::registry::LookupSpan;
 
 use super::super::{BoxedLayer, filter};
-use super::{EXPORT_TIMEOUT, http_client, otlp_endpoint_policy, signal_url};
+use super::{EXPORT_TIMEOUT, http_client, otlp_endpoint_policy, resource_attributes, signal_url};
 use crate::config::TelemetrySettings;
 
 /// The running providers. Kept for the process lifetime and shut down at
@@ -119,24 +119,13 @@ where
     Ok((providers, layers))
 }
 
-/// What every exported record says about its source (decision 8). The OS
-/// user is deliberately absent: personal data, and no use for diagnostics.
+/// What every exported record says about its source (decision 8).
 fn resource() -> Resource {
     Resource::builder()
-        .with_service_name("dicom_browser")
-        .with_attributes([
-            KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
-            KeyValue::new("host.name", crate::os_identity::workstation_name()),
-            KeyValue::new("service.instance.id", uuid::Uuid::new_v4().to_string()),
-            KeyValue::new("os.type", os_type()),
-        ])
+        .with_attributes(
+            resource_attributes()
+                .into_iter()
+                .map(|(k, v)| KeyValue::new(k, v)),
+        )
         .build()
-}
-
-/// `os.type` in the semantic conventions' spelling.
-fn os_type() -> &'static str {
-    match std::env::consts::OS {
-        "macos" => "darwin",
-        other => other,
-    }
 }

@@ -23,8 +23,7 @@ pub struct Header {
 /// One RFC 5424 message carrying `xml`. `outcome` is the event's
 /// EventOutcomeIndicator: a failure is sent at severity 4 (warning).
 pub fn message(header: &Header, xml: &str, at: DateTime<Utc>, outcome: u8) -> Vec<u8> {
-    let severity = if outcome == 0 { 5 } else { 4 };
-    let pri = FACILITY * 8 + severity;
+    let pri = pri(outcome);
     format!(
         "<{pri}>1 {} {} {} {} {} - {xml}",
         super::xml::timestamp(at),
@@ -34,6 +33,13 @@ pub fn message(header: &Header, xml: &str, at: DateTime<Utc>, outcome: u8) -> Ve
         field(&header.msgid, 32),
     )
     .into_bytes()
+}
+
+/// The PRI of a message whose EventOutcomeIndicator is `outcome`: facility
+/// 10, severity 5 (notice), or 4 (warning) for a failure.
+pub fn pri(outcome: u8) -> u8 {
+    let severity = if outcome == 0 { 5 } else { 4 };
+    FACILITY * 8 + severity
 }
 
 /// RFC 5425 §4.3 octet-counting: `MSG-LEN SP SYSLOG-MSG`, the length in

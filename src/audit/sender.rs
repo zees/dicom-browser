@@ -1,5 +1,6 @@
-//! The links to the Audit Record Repository, and the thread that drains the
-//! queue over them (plan-70 §1 `sender.rs`).
+//! The links to the Audit Record Repository (syslog over TLS or UDP) or to an
+//! OTLP collector, and the thread that drains the queue over them (plan-70 §1
+//! `sender.rs`, decision 11).
 
 use std::io::Write as _;
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
@@ -10,13 +11,15 @@ use log::{debug, info, warn};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
-use super::{LinkState, Shared, TlsConfigFn, syslog};
+use super::{LinkState, Shared, syslog};
 use crate::backend::tls;
 use crate::config::{AtnaSettings, AuditTransport};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const BATCH: usize = 50;
+/// Messages per OTLP request (plan-70 decision 11).
+const OTLP_BATCH: usize = 100;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Larger UDP datagrams risk truncation (ITI TF-2 §3.20.4.1.2.1.2: the ARR
 /// "may truncate messages longer than 1024 bytes or the MTU size").
@@ -31,20 +34,25 @@ const BATCH_SETTLE: Duration = Duration::from_millis(100);
 pub(super) enum Link {
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
     Udp(UdpSocket),
+    /// OTLP is request/response: nothing stays open, this is the checked
+    /// configuration and its HTTP client.
+    #[cfg(feature = "otlp")]
+    Otlp(super::otlp::Exporter),
 }
 
 impl Link {
     /// Open a link as `settings` describe. A TLS link has completed its
-    /// handshake when this returns, so certificate problems surface here.
-    pub(super) fn connect(
-        settings: &AtnaSettings,
-        tls_config: &TlsConfigFn,
-    ) -> Result<Self, String> {
-        let (host, port) = settings
-            .arr_address()
-            .ok_or("no Audit Record Repository is configured")?;
+    /// handshake when this returns, so certificate problems surface here; an
+    /// OTLP one has only been checked, and fails at its first request.
+    pub(super) fn connect(settings: &AtnaSettings, shared: &Shared) -> Result<Self, String> {
+        let syslog_address = || {
+            settings
+                .arr_address()
+                .ok_or("no Audit Record Repository is configured")
+        };
         match settings.transport {
             AuditTransport::Tls => {
+                let (host, port) = syslog_address()?;
                 let identity = match settings.client_cert() {
                     Some(cert) => Some(
                         tls::load_client_identity(cert, settings.client_key())
@@ -52,7 +60,7 @@ impl Link {
                     ),
                     None => None,
                 };
-                let config = tls_config(identity)?;
+                let config = (shared.tls_config)(identity)?;
                 let name = ServerName::try_from(host.to_owned())
                     .map_err(|e| format!("invalid TLS server name {host:?}: {e}"))?;
                 let tcp = connect_tcp(host, port)?;
@@ -74,6 +82,7 @@ impl Link {
                 Ok(link)
             }
             AuditTransport::Udp => {
+                let (host, port) = syslog_address()?;
                 let addr = (host, port)
                     .to_socket_addrs()
                     .map_err(|e| format!("cannot resolve {host}: {e}"))?
@@ -89,6 +98,15 @@ impl Link {
                     .connect(addr)
                     .map_err(|e| format!("UDP to {addr}: {e}"))?;
                 Ok(Self::Udp(socket))
+            }
+            #[cfg(feature = "otlp")]
+            AuditTransport::Otlp => Ok(Self::Otlp(super::otlp::Exporter::new(
+                settings,
+                shared.otlp_loopback_http,
+            )?)),
+            #[cfg(not(feature = "otlp"))]
+            AuditTransport::Otlp => {
+                Err("this build has no OTLP support (cargo feature \"otlp\")".to_owned())
             }
         }
     }
@@ -114,6 +132,8 @@ impl Link {
                     .map(|_| ())
                     .map_err(|e| format!("send: {e}"))
             }
+            #[cfg(feature = "otlp")]
+            Self::Otlp(_) => Err("an OTLP link sends whole batches".to_owned()),
         }
     }
 
@@ -155,6 +175,8 @@ impl Link {
                 format!("{version}, mutual authentication as configured")
             }
             Self::Udp(_) => "UDP, unprotected".to_owned(),
+            #[cfg(feature = "otlp")]
+            Self::Otlp(exporter) => exporter.describe(),
         }
     }
 }
@@ -208,7 +230,12 @@ pub(super) fn run(shared: Arc<Shared>, done: std::sync::mpsc::Sender<()>) {
         };
         shared.refresh_counts(&queue);
 
-        let batch = match queue.peek(BATCH) {
+        let batch_size = if settings.transport == AuditTransport::Otlp {
+            OTLP_BATCH
+        } else {
+            BATCH
+        };
+        let batch = match queue.peek(batch_size) {
             Ok(b) => b,
             Err(e) => {
                 warn!("[AUDIT] cannot read the audit queue: {e}");
@@ -226,7 +253,7 @@ pub(super) fn run(shared: Arc<Shared>, done: std::sync::mpsc::Sender<()>) {
             shared.wait(None);
             continue;
         }
-        if settings.arr_address().is_none() {
+        if !settings.destination_configured() {
             shared.set_link(LinkState::NotConfigured);
             if deadline.is_some() {
                 break;
@@ -236,7 +263,7 @@ pub(super) fn run(shared: Arc<Shared>, done: std::sync::mpsc::Sender<()>) {
         }
 
         if link.is_none() {
-            match Link::connect(&settings, &shared.tls_config) {
+            match Link::connect(&settings, &shared) {
                 Ok(l) => {
                     info!(
                         "[AUDIT] connected to the audit repository ({})",
@@ -265,19 +292,38 @@ pub(super) fn run(shared: Arc<Shared>, done: std::sync::mpsc::Sender<()>) {
 
         let header = shared.syslog_header(&settings);
         let mut sent = Vec::with_capacity(batch.len());
-        if let Some(l) = link.as_mut() {
-            for m in &batch {
-                let bytes = syslog::message(&header, &m.xml, m.created, m.outcome);
-                match l.send(&bytes) {
-                    Ok(()) => sent.push(m.id),
-                    Err(e) => {
-                        warn!("[AUDIT] audit repository link failed: {e}");
-                        shared.set_link(LinkState::Failing(e));
-                        link = None;
-                        break;
+        let failure = match link.as_mut() {
+            #[cfg(feature = "otlp")]
+            Some(Link::Otlp(exporter)) => {
+                let ctx = super::otlp::Context {
+                    source_id: shared.context(&settings).source_id,
+                    header,
+                };
+                // All or nothing: a refused batch stays queued and goes again.
+                match exporter.export(&batch, &ctx) {
+                    Ok(()) => {
+                        sent.extend(batch.iter().map(|m| m.id));
+                        None
                     }
+                    Err(e) => Some(format!("audit collector did not take the batch: {e}")),
                 }
             }
+            Some(l) => batch.iter().find_map(|m| {
+                let bytes = syslog::message(&header, &m.xml, m.created, m.outcome);
+                match l.send(&bytes) {
+                    Ok(()) => {
+                        sent.push(m.id);
+                        None
+                    }
+                    Err(e) => Some(format!("audit repository link failed: {e}")),
+                }
+            }),
+            None => None,
+        };
+        if let Some(e) = failure {
+            warn!("[AUDIT] {e}");
+            shared.set_link(LinkState::Failing(e));
+            link = None;
         }
         // A peer that closed on us while we wrote: the batch is not taken as
         // delivered, it is sent again on the next link.

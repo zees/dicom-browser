@@ -1,6 +1,6 @@
 //! IHE ATNA audit trail (plan-70): typed audit events, written as DICOM
 //! PS3.15 A.5 XML into a durable queue, sent to an Audit Record Repository
-//! over syslog by one background thread.
+//! over syslog (or OTLP, decision 11) by one background thread.
 //!
 //! `emit` is the only call a feature needs. It is a no-op while ATNA mode is
 //! off, and otherwise one local SQLite insert, cheap enough for any thread.
@@ -10,6 +10,8 @@
 //! UI-independent: no egui here (the status badge polls [`status`]).
 
 mod event;
+#[cfg(feature = "otlp")]
+mod otlp;
 mod queue;
 mod sender;
 mod syslog;
@@ -70,6 +72,10 @@ impl Status {
 
 type Repaint = Box<dyn Fn() + Send + Sync>;
 
+/// A trace and span ID (lowercase hex), stored with a message for the OTLP
+/// transport (decision 11).
+pub(crate) type Trace = (String, String);
+
 /// Builds the TLS client configuration for the repository link from the
 /// configured identity. The real one trusts the OS roots and the pinned
 /// certificates; tests substitute one that trusts their own CA.
@@ -99,6 +105,10 @@ pub(crate) struct Shared {
     repaint: Mutex<Option<Repaint>>,
     done: Mutex<Option<Receiver<()>>>,
     pub(crate) tls_config: TlsConfigFn,
+    /// Let the OTLP transport use plain `http://` to this machine. Only the
+    /// tests set it: audit messages name patients (plan-70 §3).
+    #[cfg_attr(not(feature = "otlp"), allow(dead_code))]
+    pub(crate) otlp_loopback_http: bool,
 }
 
 #[derive(Default)]
@@ -127,15 +137,20 @@ impl Shared {
             repaint: Mutex::new(None),
             done: Mutex::new(None),
             tls_config: default_tls_config(),
+            otlp_loopback_http: false,
         }
     }
 
-    /// Record `event` if ATNA mode is on.
+    /// Record `event` if ATNA mode is on, linked to the current span.
     fn emit(&self, event: &AuditEvent) {
+        self.emit_traced(event, crate::logging::otlp::current_trace_ids());
+    }
+
+    fn emit_traced(&self, event: &AuditEvent, trace: Option<Trace>) {
         if !lock(&self.settings).enabled {
             return;
         }
-        if let Err(e) = self.enqueue(event) {
+        if let Err(e) = self.enqueue(event, trace) {
             error!("[AUDIT] cannot record {}: {e}", event.summary());
         }
     }
@@ -150,7 +165,7 @@ impl Shared {
         let result = match (old.enabled, new.enabled) {
             (true, false) => {
                 // Queued while still configured, so it goes out like any other.
-                let r = self.enqueue(&AuditEvent::security_alert(
+                let r = self.enqueue_here(&AuditEvent::security_alert(
                     AlertKind::AuditRecordingStopped,
                     Outcome::Success,
                     subject(),
@@ -161,7 +176,7 @@ impl Shared {
             }
             (false, true) => {
                 set();
-                self.enqueue(&AuditEvent::security_alert(
+                self.enqueue_here(&AuditEvent::security_alert(
                     AlertKind::AuditRecordingStarted,
                     Outcome::Success,
                     subject(),
@@ -170,7 +185,7 @@ impl Shared {
             }
             (true, true) => {
                 set();
-                self.enqueue(&AuditEvent::security_alert(
+                self.enqueue_here(&AuditEvent::security_alert(
                     AlertKind::SecurityConfiguration,
                     Outcome::Success,
                     subject(),
@@ -253,20 +268,10 @@ impl Shared {
     /// Write `event` to the queue, whether or not ATNA mode is on: the gate
     /// is in [`emit`]. Used directly for the messages that must go out while
     /// switching off (Audit Recording Stopped).
-    fn enqueue(&self, event: &AuditEvent) -> Result<(), String> {
+    fn enqueue(&self, event: &AuditEvent, trace: Option<Trace>) -> Result<(), String> {
         let settings = self.settings();
         let now = Utc::now();
-        let xml = xml::to_xml(event, &self.context(&settings), now);
-        let msg = NewMessage {
-            created: now,
-            event_id: event.event_id().code.to_owned(),
-            event_type: event.event_type().map_or("", |c| c.code).to_owned(),
-            action: event.action().code().to_owned(),
-            outcome: event.outcome().code(),
-            trace_id: None,
-            span_id: None,
-            xml,
-        };
+        let msg = self.message(event, &settings, now, trace);
         let queue = self.queue()?;
         let dropped = queue.push(&msg, settings.queue_cap)?;
         if dropped > 0 {
@@ -276,6 +281,33 @@ impl Shared {
         self.refresh_counts(&queue);
         self.notify();
         Ok(())
+    }
+
+    /// `event` as a queue row, written at `now`.
+    fn message(
+        &self,
+        event: &AuditEvent,
+        settings: &AtnaSettings,
+        now: chrono::DateTime<Utc>,
+        trace: Option<Trace>,
+    ) -> NewMessage {
+        // Only the OTLP transport uses them; A.5 has no field for them.
+        let (trace_id, span_id) = trace.unzip();
+        NewMessage {
+            created: now,
+            event_id: event.event_id().code.to_owned(),
+            event_type: event.event_type().map_or("", |c| c.code).to_owned(),
+            action: event.action().code().to_owned(),
+            outcome: event.outcome().code(),
+            trace_id,
+            span_id,
+            xml: xml::to_xml(event, &self.context(settings), now),
+        }
+    }
+
+    /// [`Self::enqueue`], linked to the current span.
+    fn enqueue_here(&self, event: &AuditEvent) -> Result<(), String> {
+        self.enqueue(event, crate::logging::otlp::current_trace_ids())
     }
 
     fn notify(&self) {
@@ -346,7 +378,7 @@ impl Shared {
                  {cap} while the audit repository could not be reached"
             ),
         );
-        match self.enqueue(&event) {
+        match self.enqueue(&event, None) {
             Ok(()) => {
                 if let Err(e) = queue.forget_dropped(n) {
                     warn!("[AUDIT] {e}");
@@ -398,6 +430,14 @@ pub fn init(settings: &AtnaSettings) {
 pub fn emit(event: AuditEvent) {
     if let Some(shared) = AUDIT.get() {
         shared.emit(&event);
+    }
+}
+
+/// [`emit`] for a message sent outside the span of the work it records (the
+/// transfer aggregator), with that work's trace.
+pub(crate) fn emit_traced(event: AuditEvent, trace: Option<Trace>) {
+    if let Some(shared) = AUDIT.get() {
+        shared.emit_traced(&event, trace);
     }
 }
 
@@ -455,6 +495,7 @@ fn changed_fields(old: &AtnaSettings, new: &AtnaSettings) -> Vec<&'static str> {
     check(old.arr_host != new.arr_host, "repository host");
     check(old.arr_port != new.arr_port, "repository port");
     check(old.transport != new.transport, "transport");
+    check(old.otlp_endpoint != new.otlp_endpoint, "OTLP endpoint");
     check(
         old.tls_client_cert != new.tls_client_cert,
         "client certificate",
@@ -485,21 +526,21 @@ pub fn shutdown(timeout: Duration) {
     }
 }
 
-/// Send one Application Activity message straight to the repository that
-/// `settings` describe (not through the queue): the settings page's Test
-/// button. Blocking; run it off the UI thread.
+/// Send one Application Activity message straight to the repository (or
+/// collector) that `settings` describe, not through the queue: the settings
+/// page's Test button. Blocking; run it off the UI thread.
 pub fn send_test(settings: &AtnaSettings) -> Result<String, String> {
-    let shared = Shared::new(settings.clone(), PathBuf::new());
+    send_test_with(&Shared::new(settings.clone(), PathBuf::new()))
+}
+
+fn send_test_with(shared: &Shared) -> Result<String, String> {
+    let settings = &shared.settings();
     let now = Utc::now();
     let event = AuditEvent::ApplicationActivity {
         start: true,
         note: Some("Connection test from the DICOM Browser settings".to_owned()),
     };
-    let xml = xml::to_xml(&event, &shared.context(settings), now);
-    let message = syslog::message(&shared.syslog_header(settings), &xml, now, 0);
-    let (host, port) = settings
-        .arr_address()
-        .ok_or("No Audit Record Repository host and port.")?;
+    let row = shared.message(&event, settings, now, None);
     let hint = |e: String| {
         if crate::backend::tls::looks_like_certificate_error(&e) {
             format!(
@@ -510,13 +551,45 @@ pub fn send_test(settings: &AtnaSettings) -> Result<String, String> {
             e
         }
     };
-    let mut link = sender::Link::connect(settings, &shared.tls_config).map_err(hint)?;
+    if settings.transport == crate::config::AuditTransport::Otlp {
+        return send_test_otlp(shared, settings, row).map_err(hint);
+    }
+    let message = syslog::message(&shared.syslog_header(settings), &row.xml, now, 0);
+    let (host, port) = settings
+        .arr_address()
+        .ok_or("No Audit Record Repository host and port.")?;
+    let mut link = sender::Link::connect(settings, shared).map_err(hint)?;
     link.send(&message)?;
     Ok(format!(
         "Test message sent to {host}:{port} ({}, {} bytes)",
         link.describe(),
         message.len()
     ))
+}
+
+#[cfg(feature = "otlp")]
+fn send_test_otlp(
+    shared: &Shared,
+    settings: &AtnaSettings,
+    row: NewMessage,
+) -> Result<String, String> {
+    let exporter = otlp::Exporter::new(settings, shared.otlp_loopback_http)?;
+    let bytes = row.xml.len();
+    let row = row.queued(0);
+    let ctx = otlp::Context {
+        source_id: shared.context(settings).source_id,
+        header: shared.syslog_header(settings),
+    };
+    exporter.export(std::slice::from_ref(&row), &ctx)?;
+    Ok(format!(
+        "Test message accepted ({}, {bytes} bytes of audit XML)",
+        exporter.describe()
+    ))
+}
+
+#[cfg(not(feature = "otlp"))]
+fn send_test_otlp(_: &Shared, _: &AtnaSettings, _: NewMessage) -> Result<String, String> {
+    Err("This build has no OTLP support (cargo feature \"otlp\").".to_owned())
 }
 
 #[cfg(test)]

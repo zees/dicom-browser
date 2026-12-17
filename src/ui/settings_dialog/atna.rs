@@ -1,5 +1,6 @@
-//! The *ATNA / Audit* settings page (plan-70 §2): repository, identity,
-//! audit source, a Test button and the live status of the audit trail.
+//! The *ATNA / Audit* settings page (plan-70 §2): repository or OTLP
+//! collector, identity, audit source, a Test button and the live status of
+//! the audit trail.
 
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
@@ -38,7 +39,7 @@ impl AtnaPage {
         ui.label(
             RichText::new(
                 "Sends DICOM audit messages (PS3.15 A.5) to an Audit Record Repository over \
-                 syslog. Messages are kept in audit_queue.db in the configuration folder \
+                 syslog, or to an OpenTelemetry collector over OTLP. Messages are kept in audit_queue.db in the configuration folder \
                  until the repository has them; the file names patients.",
             )
             .small()
@@ -50,43 +51,56 @@ impl AtnaPage {
             .num_columns(2)
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Repository host:");
-                changed |= ui
-                    .add(TextEdit::singleline(&mut s.arr_host).desired_width(260.0))
-                    .changed();
-                ui.end_row();
-
                 ui.label("Transport:");
                 let before = s.transport;
                 ComboBox::from_id_salt("atna_transport_combo")
                     .selected_text(s.transport.label())
                     .show_ui(ui, |ui| {
-                        for t in [AuditTransport::Tls, AuditTransport::Udp] {
+                        for t in [
+                            AuditTransport::Tls,
+                            AuditTransport::Udp,
+                            AuditTransport::Otlp,
+                        ] {
                             ui.selectable_value(&mut s.transport, t, t.label());
                         }
                     });
                 if s.transport != before {
                     // Follow the transport's well-known port unless the user
                     // chose another one.
-                    if s.arr_port == before.default_port() {
-                        s.arr_port = s.transport.default_port();
-                        self.port_text = s.arr_port.to_string();
+                    let well_known = [AuditTransport::Tls, AuditTransport::Udp]
+                        .iter()
+                        .any(|t| t.default_port() == Some(s.arr_port));
+                    if well_known && let Some(port) = s.transport.default_port() {
+                        s.arr_port = port;
+                        self.port_text = port.to_string();
                     }
                     changed = true;
                 }
                 ui.end_row();
 
-                ui.label("Port:");
-                if ui
-                    .add(TextEdit::singleline(&mut self.port_text).desired_width(80.0))
-                    .changed()
-                    && let Ok(p) = self.port_text.trim().parse::<u16>()
-                    && p != 0
-                {
-                    s.arr_port = p;
-                    changed = true;
+                if s.transport.is_syslog() {
+                    ui.label("Repository host:");
+                    changed |= ui
+                        .add(TextEdit::singleline(&mut s.arr_host).desired_width(260.0))
+                        .changed();
+                    ui.end_row();
+
+                    ui.label("Port:");
+                    if ui
+                        .add(TextEdit::singleline(&mut self.port_text).desired_width(80.0))
+                        .changed()
+                        && let Ok(p) = self.port_text.trim().parse::<u16>()
+                        && p != 0
+                    {
+                        s.arr_port = p;
+                        changed = true;
+                    }
+                    ui.end_row();
+                } else {
+                    ui.label("Collector endpoint:");
+                    changed |= optional_text(ui, &mut s.otlp_endpoint, "https://collector:4318");
+                    ui.end_row();
                 }
-                ui.end_row();
 
                 ui.label("Client certificate:");
                 changed |= path_row(ui, "atna_cert", &mut s.tls_client_cert);
@@ -137,6 +151,17 @@ impl AtnaPage {
                 ui.colored_label(Color32::from_rgb(230, 120, 80), p);
             }
         }
+        if s.transport == AuditTransport::Otlp {
+            ui.label(
+                RichText::new(
+                    "Records go to {endpoint}/v1/logs over https with the client certificate \
+                     above; the collector forwards them (for example to an ARR over syslog). \
+                     OTLP is not an ITI-20 transport: a site-specific alternative.",
+                )
+                .small()
+                .color(Color32::from_gray(160)),
+            );
+        }
         if s.transport == AuditTransport::Udp {
             ui.label(
                 RichText::new(
@@ -173,12 +198,13 @@ impl AtnaPage {
             let running = self.test.is_some();
             if ui
                 .add_enabled(
-                    !running && self.settings.arr_address().is_some(),
+                    !running && self.settings.destination_configured(),
                     egui::Button::new("Test"),
                 )
                 .on_hover_text(
-                    "Send one Application Activity message to the repository with the \
-                     settings above (applied or not). It does not go through the queue.",
+                    "Send one Application Activity message to the repository (or collector) \
+                     with the settings above (applied or not). It does not go through the \
+                     queue.",
                 )
                 .clicked()
             {

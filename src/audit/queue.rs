@@ -44,12 +44,38 @@ pub struct NewMessage {
     pub xml: String,
 }
 
-/// A queued message, as the sender sees it.
+impl NewMessage {
+    /// This message as if it had been queued as row `id` (the Test button
+    /// sends without queueing).
+    #[cfg_attr(not(feature = "otlp"), allow(dead_code))]
+    pub fn queued(self, id: i64) -> QueuedMessage {
+        QueuedMessage {
+            id,
+            created: self.created,
+            event_id: self.event_id,
+            event_type: self.event_type,
+            action: self.action,
+            outcome: self.outcome,
+            trace_id: self.trace_id,
+            span_id: self.span_id,
+            xml: self.xml,
+        }
+    }
+}
+
+/// A queued message, as the sender sees it. The event and trace columns are
+/// for the OTLP transport only.
 #[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "otlp"), allow(dead_code))]
 pub struct QueuedMessage {
     pub id: i64,
     pub created: DateTime<Utc>,
+    pub event_id: String,
+    pub event_type: String,
+    pub action: String,
     pub outcome: u8,
+    pub trace_id: Option<String>,
+    pub span_id: Option<String>,
     pub xml: String,
 }
 
@@ -147,7 +173,10 @@ impl Queue {
     pub fn peek(&self, n: usize) -> Result<Vec<QueuedMessage>, String> {
         let conn = self.conn();
         let mut stmt = conn
-            .prepare_cached("SELECT id, created_ms, outcome, xml FROM queue ORDER BY id LIMIT ?1")
+            .prepare_cached(
+                "SELECT id, created_ms, event_id, event_type, action, outcome, trace_id, \
+                 span_id, xml FROM queue ORDER BY id LIMIT ?1",
+            )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([n as i64], |r| {
@@ -155,8 +184,13 @@ impl Queue {
                 Ok(QueuedMessage {
                     id: r.get(0)?,
                     created: Utc.timestamp_millis_opt(ms).single().unwrap_or_default(),
-                    outcome: r.get(2)?,
-                    xml: r.get(3)?,
+                    event_id: r.get(2)?,
+                    event_type: r.get(3)?,
+                    action: r.get(4)?,
+                    outcome: r.get(5)?,
+                    trace_id: r.get(6)?,
+                    span_id: r.get(7)?,
+                    xml: r.get(8)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -237,6 +271,15 @@ mod tests {
             ["<m0/>", "<m1/>", "<m2/>"]
         );
         assert_eq!(batch[1].outcome, 4);
+        assert_eq!(
+            (
+                batch[0].event_id.as_str(),
+                batch[0].event_type.as_str(),
+                batch[0].action.as_str()
+            ),
+            ("110100", "110120", "E")
+        );
+        assert_eq!(batch[0].trace_id, None);
         assert_eq!(batch[0].created.timestamp_millis(), 1_700_000_000_000);
         q.ack(&batch.iter().map(|m| m.id).collect::<Vec<_>>())
             .unwrap();

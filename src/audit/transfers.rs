@@ -14,7 +14,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::Trace;
 use super::event::{AuditEvent, Direction, Outcome, PatientRef, Peer, StudyRef};
+
+/// A group's message, with the trace of the work that started the group.
+type Traced = (AuditEvent, Option<Trace>);
 
 /// A group with no new instance for this long is sent.
 const IDLE: Duration = Duration::from_secs(5);
@@ -45,6 +49,9 @@ struct Group {
     studies: BTreeMap<String, BTreeMap<String, (usize, usize)>>,
     total: usize,
     last: Option<Instant>,
+    /// The trace of the group's first instance (plan-70 decision 11): the
+    /// message is sent later, from another thread, outside that span.
+    trace: Option<Trace>,
 }
 
 impl Group {
@@ -74,7 +81,8 @@ impl Group {
         self.last = Some(now);
     }
 
-    fn into_event(self, key: Key) -> AuditEvent {
+    fn into_event(self, key: Key) -> Traced {
+        let trace = self.trace;
         let (mut done, mut failed) = (0, 0);
         let studies = self
             .studies
@@ -97,7 +105,7 @@ impl Group {
             (0, _) => Outcome::SeriousFailure,
             _ => Outcome::MinorFailure,
         };
-        match key {
+        let event = match key {
             Key::Peer {
                 direction,
                 peer,
@@ -119,7 +127,8 @@ impl Group {
                 anonymized,
                 outcome,
             },
-        }
+        };
+        (event, trace)
     }
 }
 
@@ -130,8 +139,17 @@ struct Pending {
 
 impl Pending {
     /// Add one instance; returns the group's message when it is full.
-    fn add(&mut self, key: Key, one: &Instance<'_>, now: Instant) -> Option<AuditEvent> {
+    fn add(
+        &mut self,
+        key: Key,
+        one: &Instance<'_>,
+        now: Instant,
+        trace: Option<Trace>,
+    ) -> Option<Traced> {
         let group = self.groups.entry(key.clone()).or_default();
+        if group.total == 0 {
+            group.trace = trace;
+        }
         group.add(one.patient, one.study_uid, one.sop_class, one.ok, now);
         if group.total < MAX_INSTANCES {
             return None;
@@ -142,7 +160,7 @@ impl Pending {
 
     /// The messages of every group idle since `now - IDLE` (all of them
     /// with `all`), and how long until the next one is due.
-    fn take_due(&mut self, now: Instant, all: bool) -> (Vec<AuditEvent>, Option<Duration>) {
+    fn take_due(&mut self, now: Instant, all: bool) -> (Vec<Traced>, Option<Duration>) {
         let due: Vec<Key> = self
             .groups
             .iter()
@@ -199,7 +217,7 @@ fn flush_loop(a: &'static Aggregator) {
         if !events.is_empty() {
             // Not while holding the lock: emitting writes the queue.
             drop(pending);
-            events.into_iter().for_each(super::emit);
+            events.into_iter().for_each(emit);
             pending = a.pending.lock().unwrap_or_else(|p| p.into_inner());
             continue;
         }
@@ -255,13 +273,14 @@ fn record(key: Key, one: &Instance<'_>) {
     if !super::is_enabled() {
         return;
     }
+    let trace = crate::logging::otlp::current_trace_ids();
     let a = aggregator();
     let full = {
         let mut pending = a.pending.lock().unwrap_or_else(|p| p.into_inner());
-        pending.add(key, one, Instant::now())
+        pending.add(key, one, Instant::now(), trace)
     };
     match full {
-        Some(event) => super::emit(event),
+        Some(traced) => emit(traced),
         // The flushing thread may be waiting with no deadline.
         None => a.wake.notify_one(),
     }
@@ -277,7 +296,11 @@ pub fn flush_transfers() {
         let mut pending = a.pending.lock().unwrap_or_else(|p| p.into_inner());
         pending.take_due(Instant::now(), true).0
     };
-    events.into_iter().for_each(super::emit);
+    events.into_iter().for_each(emit);
+}
+
+fn emit((event, trace): Traced) {
+    super::emit_traced(event, trace);
 }
 
 #[cfg(test)]
@@ -316,7 +339,13 @@ mod tests {
             sop_class: class,
             ok,
         };
-        p.add(key, &one, at)
+        p.add(key, &one, at, None).map(|(e, _)| e)
+    }
+
+    /// `Pending::take_due` without the traces.
+    fn take_due(p: &mut Pending, now: Instant, all: bool) -> (Vec<AuditEvent>, Option<Duration>) {
+        let (events, next) = p.take_due(now, all);
+        (events.into_iter().map(|(e, _)| e).collect(), next)
     }
 
     fn studies(e: &AuditEvent) -> Vec<StudyRef> {
@@ -338,7 +367,7 @@ mod tests {
         }
         assert_eq!(full.len(), 1, "the 1000th instance sends the group");
         assert_eq!(studies(&full[0])[0].sop_classes, [("CT".to_owned(), 1000)]);
-        let (rest, _) = p.take_due(t0 + Duration::from_secs(60), false);
+        let (rest, _) = take_due(&mut p, t0 + Duration::from_secs(60), false);
         assert_eq!(rest.len(), 1);
         assert_eq!(studies(&rest[0])[0].sop_classes, [("CT".to_owned(), 200)]);
     }
@@ -351,15 +380,15 @@ mod tests {
         add(&mut p, key("P1"), "P1", "1.2.4", "RTSTRUCT", true, t0);
         let t3 = t0 + Duration::from_secs(3);
         add(&mut p, key("P2"), "P2", "9.9", "MR", true, t3);
-        let (none, next) = p.take_due(t0 + Duration::from_secs(4), false);
+        let (none, next) = take_due(&mut p, t0 + Duration::from_secs(4), false);
         assert!(none.is_empty());
         assert_eq!(next, Some(Duration::from_secs(1)));
-        let (due, next) = p.take_due(t0 + Duration::from_secs(5), false);
+        let (due, next) = take_due(&mut p, t0 + Duration::from_secs(5), false);
         assert_eq!(due.len(), 1, "P1 is idle, P2 is not");
         let uids: Vec<_> = studies(&due[0]).into_iter().map(|s| s.uid).collect();
         assert_eq!(uids, ["1.2.3", "1.2.4"], "two studies of one patient");
         assert_eq!(next, Some(Duration::from_secs(3)));
-        let (all, next) = p.take_due(t0 + Duration::from_secs(5), true);
+        let (all, next) = take_due(&mut p, t0 + Duration::from_secs(5), true);
         assert_eq!(all.len(), 1);
         assert_eq!(next, None);
     }
@@ -374,7 +403,7 @@ mod tests {
         };
         add(&mut p, media(), "P1", "1.2.3", "CT", true, t0);
         add(&mut p, media(), "P2", "9.9", "MR", true, t0);
-        let (events, _) = p.take_due(t0, true);
+        let (events, _) = take_due(&mut p, t0, true);
         let [
             AuditEvent::Export {
                 destination,
@@ -402,7 +431,7 @@ mod tests {
             for &ok in oks {
                 add(&mut p, key("P1"), "P1", "1.2.3", "CT", ok, t0);
             }
-            match p.take_due(t0, true).0.remove(0) {
+            match take_due(&mut p, t0, true).0.remove(0) {
                 AuditEvent::InstancesTransferred {
                     outcome, studies, ..
                 } => (outcome, studies[0].sop_classes.clone()),
