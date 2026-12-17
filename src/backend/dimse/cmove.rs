@@ -386,12 +386,13 @@ impl DimseBackend {
         let next = AtomicUsize::new(0);
         let (tx, rx) =
             std::sync::mpsc::channel::<(usize, Result<DefaultDicomObject, BackendError>)>();
+        let trace = &crate::logging::TraceContext::current();
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 let tx = tx.clone();
                 let (next, units) = (&next, &units);
                 scope.spawn(move || {
-                    loop {
+                    trace.in_scope(|| loop {
                         let Some(unit) = units.get(next.fetch_add(1, Ordering::Relaxed)) else {
                             return;
                         };
@@ -413,7 +414,7 @@ impl DimseBackend {
                                 });
                             }
                         }
-                    }
+                    })
                 });
             }
             // Close the last sender so the loop below ends once all workers finish.
@@ -551,14 +552,17 @@ impl DimseBackend {
         );
         let registration = MoveRegistration { scp, msg_id };
 
+        let trace = crate::logging::TraceContext::current();
         std::thread::scope(|scope| {
             let scu = scope.spawn(move || {
                 // Both dropped when the exchange ends, however it ends — which
                 // closes the channel once in-flight sub-operations are in.
                 let _registration = registration;
                 let tx = tx;
-                self.cmove_exchange(study_uid, series_uid, sop_uid, msg_id, &mut |total| {
-                    let _ = tx.send(MoveEvent::Total(total));
+                trace.in_scope(|| {
+                    self.cmove_exchange(study_uid, series_uid, sop_uid, msg_id, &mut |total| {
+                        let _ = tx.send(MoveEvent::Total(total));
+                    })
                 })
             });
 
@@ -591,6 +595,11 @@ impl DimseBackend {
     /// The SCU side of one C-MOVE: send the C-MOVE-RQ and read C-MOVE-RSPs
     /// until the final one. `on_total` gets the sub-operation count from the
     /// first Pending response that carries the counters.
+    #[tracing::instrument(
+        name = "dimse.op",
+        skip_all,
+        fields(op = "C-MOVE", level = if sop_uid.is_some() { "IMAGE" } else { "SERIES" })
+    )]
     fn cmove_exchange(
         &self,
         study_uid: &str,

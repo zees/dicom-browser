@@ -45,6 +45,7 @@ use sdf_contour::{MAX_SDF_VOXELS, build_sdf_with_budget};
 ///
 /// `ct_spacing` is `(dz, dy, dx)` — the SDF grid uses the in-plane spacings
 /// directly and oversamples along z to recover sub-slice smoothness.
+#[tracing::instrument(name = "structure.mesh", skip_all, fields(source = "contours"))]
 pub(super) fn build_structure_mesh(
     resolved: &[ResolvedContourSampling],
     ct_spacing: (f32, f32, f32),
@@ -55,6 +56,7 @@ pub(super) fn build_structure_mesh(
 
 /// Build a smoothed triangle mesh for one DICOM Segmentation segment from its
 /// binary voxel occupancy grid.
+#[tracing::instrument(name = "structure.mesh", skip_all, fields(source = "mask"))]
 pub(super) fn build_structure_mesh_from_mask(mask: &SegMask) -> Option<StructureMesh> {
     let sdf = build_sdf_from_mask(mask)?;
     mesh_from_sdf(sdf)

@@ -1,5 +1,6 @@
 //! WADO-RS instance retrieval, as Part-10 or as DICOM JSON plus bulk data.
 
+use crate::backend::dicomweb::http::SendTraced as _;
 use std::time::Instant;
 
 use dicom_object::{DefaultDicomObject, OpenFileOptions, file::ReadPreamble};
@@ -127,7 +128,7 @@ impl DicomwebBackend {
             .client
             .get(url.clone())
             .header("Accept", "application/dicom+json")
-            .send()
+            .send_traced("WADO-RS metadata")
             .map_err(|e| {
                 let detail = reqwest_error_chain(&e);
                 error!("WADO-RS request failed for {url}: {detail}");
@@ -194,7 +195,7 @@ impl DicomwebBackend {
             .client
             .get(url.clone())
             .header("Accept", accept)
-            .send()
+            .send_traced("WADO-RS bulk data")
             .map_err(|e| {
                 BackendError(format!(
                     "WADO-RS bulk request failed for {url}: {}",
@@ -286,7 +287,7 @@ impl DicomwebBackend {
             .client
             .get(url.clone())
             .header("Accept", "application/dicom")
-            .send()
+            .send_traced("WADO-RS instance")
             .map_err(|e| {
                 let detail = reqwest_error_chain(&e);
                 error!("WADO-RS request failed for {url}: {detail}");

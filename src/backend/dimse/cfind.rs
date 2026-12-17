@@ -114,6 +114,11 @@ impl DimseBackend {
     /// A failure status is `Err`: a refused query must not pass for one that
     /// matched nothing, or a caller diffing the answer against a cache would
     /// read every cached row as gone.
+    #[tracing::instrument(
+        name = "dimse.op",
+        skip_all,
+        fields(op = "C-FIND", sop_class = sop_class_uid, status = tracing::field::Empty)
+    )]
     pub(super) fn do_cfind_stream_cancellable(
         &self,
         sop_class_uid: &str,
@@ -123,11 +128,28 @@ impl DimseBackend {
     ) -> Result<(), BackendError> {
         let _permit = self.acquire_assoc_permit();
         let assoc = self.establish_cfind(sop_class_uid)?;
+        // From here on the query reached the peer: it is audited however it
+        // ends.
+        let result = self.cfind_answer(sop_class_uid, &identifier, cancel, assoc, on_dataset);
+        self.audit_query(sop_class_uid, &identifier, result.is_ok());
+        result
+    }
+
+    /// The rest of [`Self::do_cfind_stream_cancellable`] once the
+    /// association stands.
+    fn cfind_answer(
+        &self,
+        sop_class_uid: &str,
+        identifier: &InMemDicomObject,
+        cancel: &QueryCancel,
+        assoc: DimseClientAssociation,
+        on_dataset: &mut dyn FnMut(InMemDicomObject),
+    ) -> Result<(), BackendError> {
         let end = cfind_exchange(
             assoc,
             sop_class_uid,
             0,
-            &identifier,
+            identifier,
             cancel,
             OnCancel::Abort,
             &mut |_status, ds| match ds {
@@ -136,6 +158,9 @@ impl DimseBackend {
                 None => {}
             },
         )?;
+        if let CFindEnd::Final { status, .. } = &end {
+            tracing::Span::current().record("status", format_args!("0x{status:04X}"));
+        }
         match end {
             CFindEnd::Final { status: 0, .. } => Ok(()),
             CFindEnd::Final {
@@ -159,6 +184,28 @@ impl DimseBackend {
         }
     }
 
+    /// Query audit for a C-FIND that reached the peer (plan-70 §4): the
+    /// identifier as sent, re-encoded in the audit's transfer syntax. Encoded
+    /// only while the audit trail is on.
+    pub(super) fn audit_query(&self, sop_class_uid: &str, identifier: &InMemDicomObject, ok: bool) {
+        if !crate::audit::is_enabled() {
+            return;
+        }
+        let encoded = encode_dataset(identifier, crate::audit::QUERY_TRANSFER_SYNTAX)
+            .unwrap_or_else(|e| {
+                warn!("C-FIND audit: cannot encode the identifier: {e}");
+                Vec::new()
+            });
+        crate::audit::query(
+            crate::audit::Peer::dimse(&self.config.address),
+            crate::audit::QueryRecord::Dimse {
+                sop_class: sop_class_uid.to_owned(),
+                identifier: encoded,
+            },
+            ok,
+        );
+    }
+
     /// An association proposing `sop_class_uid` only.
     fn establish_cfind(
         &self,
@@ -179,6 +226,7 @@ impl DimseBackend {
 
     /// [`DicomBackend::raw_find`](crate::backend::DicomBackend::raw_find),
     /// waiting `grace` for an answer to a C-CANCEL-RQ.
+    #[tracing::instrument(name = "dimse.op", skip_all, fields(op = "C-FIND raw"))]
     pub(super) fn raw_find_with_grace(
         &self,
         req: &RawFindRequest,
@@ -238,7 +286,11 @@ impl DimseBackend {
                     elapsed: start.elapsed(),
                 });
             },
-        )?;
+        );
+        // Answered means a final status that is not a failure.
+        let answered = matches!(&end, Ok(CFindEnd::Final { status, .. }) if status & 0xF000 == 0);
+        self.audit_query(sop_class, &req.identifier, answered);
+        let end = end?;
         let elapsed = start.elapsed();
         let event = match end {
             CFindEnd::Final {

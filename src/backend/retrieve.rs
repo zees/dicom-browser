@@ -142,6 +142,8 @@ pub fn run_batch_with<T, F>(
     let next = AtomicUsize::new(0);
     let (result_tx, result_rx) = std::sync::mpsc::channel::<(usize, Result<T, BackendError>)>();
     let fetch = &fetch;
+    // The pool's events belong to the caller's span (plan-86 §3.4).
+    let trace = &crate::logging::TraceContext::current();
 
     // Scoped threads borrow `items` and `fetch` directly — no raw pointers, no
     // `unsafe`; the scope guarantees every worker joins before this returns.
@@ -150,7 +152,7 @@ pub fn run_batch_with<T, F>(
             let result_tx = result_tx.clone();
             let next = &next;
             scope.spawn(move || {
-                loop {
+                trace.in_scope(|| loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(item) = items.get(index) else {
                         return;
@@ -159,7 +161,7 @@ pub fn run_batch_with<T, F>(
                     if result_tx.send((index, fetch(item))).is_err() {
                         return;
                     }
-                }
+                })
             });
         }
         // Close the last sender so the loop below ends once all workers finish.

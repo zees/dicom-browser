@@ -43,7 +43,30 @@ pub enum ZipResult {
 
 /// Write `entries` into a new zip archive at `dest`, sending progress on `tx`
 /// and calling `notify` after every message. Intended to run on its own thread.
+///
+/// Every instance written is recorded as exported to `dest` (plan-70 §5).
 pub fn run_zip(entries: Vec<ZipEntry>, dest: PathBuf, tx: Sender<ZipResult>, notify: impl Fn()) {
+    run_zip_with(entries, dest, true, tx, notify);
+}
+
+/// [`run_zip`], recording the export only with `audit`: a caller whose
+/// entries are de-identified copies records their originals itself.
+pub fn run_zip_with(
+    entries: Vec<ZipEntry>,
+    dest: PathBuf,
+    audit: bool,
+    tx: Sender<ZipResult>,
+    notify: impl Fn(),
+) {
+    // The sources of the entries written; recorded once the archive's fate
+    // is known, since a failed archive exported nothing usable.
+    let mut written: Vec<PathBuf> = Vec::new();
+    let audit = audit && crate::audit::is_enabled();
+    let report = |written: &[PathBuf], ok: bool| {
+        for source in written {
+            crate::backend::auditing_backend::audit_export(&dest, source, false, ok);
+        }
+    };
     let total = entries.len();
     let file = match std::fs::File::create(&dest) {
         Ok(f) => f,
@@ -72,12 +95,17 @@ pub fn run_zip(entries: Vec<ZipEntry>, dest: PathBuf, tx: Sender<ZipResult>, not
         if let Err(e) = zip.start_file(archive_path.as_str(), opts) {
             let _ = tx.send(ZipResult::Error(format!("Zip entry {archive_path}: {e}")));
             notify();
+            report(&written, false);
             return;
         }
         if let Err(e) = zip.write_all(&bytes) {
             let _ = tx.send(ZipResult::Error(format!("Write {archive_path}: {e}")));
             notify();
+            report(&written, false);
             return;
+        }
+        if audit {
+            written.push(source);
         }
         let _ = tx.send(ZipResult::Progress {
             done: idx + 1,
@@ -88,9 +116,11 @@ pub fn run_zip(entries: Vec<ZipEntry>, dest: PathBuf, tx: Sender<ZipResult>, not
 
     match zip.finish() {
         Ok(_) => {
-            let _ = tx.send(ZipResult::Done(dest));
+            report(&written, true);
+            let _ = tx.send(ZipResult::Done(dest.clone()));
         }
         Err(e) => {
+            report(&written, false);
             let _ = tx.send(ZipResult::Error(format!("Finalize archive: {e}")));
         }
     }

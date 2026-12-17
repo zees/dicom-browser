@@ -1,5 +1,6 @@
 //! Archive change feed (plan-41) and the connect-time delta probe (plan-46).
 
+use crate::backend::dicomweb::http::SendTraced as _;
 use std::sync::atomic::Ordering;
 
 use log::{debug, info, warn};
@@ -128,7 +129,7 @@ impl DicomwebBackend {
             .client
             .request(reqwest::Method::OPTIONS, &self.base_url)
             .header("Accept", "application/dicom+json")
-            .send()
+            .send_traced("change feed discovery")
         {
             Ok(resp) => resp
                 .json::<CapabilitiesBody>()
@@ -205,7 +206,7 @@ impl ChangeFeed for DicomwebBackend {
             }
         }
 
-        let resp = self.client.get(request_url).send().map_err(|e| {
+        let resp = self.client.get(request_url).send_traced("change feed").map_err(|e| {
             // Transient: keep the cursor and retry on the next interval.
             BackendError(format!(
                 "change feed request failed: {}",

@@ -1,6 +1,7 @@
 //! HTTP plumbing for the FHIR backend: client construction, JSON GET
 //! helpers, and CapabilityStatement probing for `_include` support.
 
+use crate::backend::dicomweb::http::SendTraced as _;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -59,15 +60,33 @@ impl FhirBackend {
             }
         }
         debug!("FHIR GET {request_url}");
+        let result = self.get_json_at(&url, &request_url);
+        // A search (it has parameters) is a query; a read of the
+        // CapabilityStatement or of one resource is not (plan-70 §4).
+        if !params.is_empty() {
+            crate::audit::query(
+                crate::audit::Peer::http(&self.base_url),
+                crate::audit::QueryRecord::Http {
+                    url: request_url.to_string(),
+                },
+                result.is_ok(),
+            );
+        }
+        result
+    }
+
+    /// The request behind [`Self::get_json`]; `url` is the endpoint without
+    /// the query string, for messages.
+    fn get_json_at(&self, url: &str, request_url: &reqwest::Url) -> Result<Value, BackendError> {
         let request = self
             .client
             .get(request_url.clone())
             .header("Accept", "application/fhir+json");
-        let resp = request.send().map_err(|e| {
+        let resp = request.send_traced("FHIR GET").map_err(|e| {
             error!("FHIR request failed for {request_url}: {e}");
             BackendError(format!(
                 "FHIR request failed for {url}: {e}{}",
-                https_mismatch_hint(&url, &e)
+                https_mismatch_hint(url, &e)
             ))
         })?;
 
@@ -93,7 +112,7 @@ impl FhirBackend {
             .client
             .get(url)
             .header("Accept", "application/fhir+json");
-        let resp = request.send().map_err(|e| {
+        let resp = request.send_traced("FHIR GET").map_err(|e| {
             BackendError(format!(
                 "FHIR request failed for {url}: {e}{}",
                 https_mismatch_hint(url, &e)
@@ -184,7 +203,7 @@ pub fn echo(config: &FhirConfig) -> Result<String, String> {
     match client
         .get(&url)
         .header("Accept", "application/fhir+json")
-        .send()
+        .send_traced("FHIR metadata")
     {
         Ok(resp) => {
             let status = resp.status();

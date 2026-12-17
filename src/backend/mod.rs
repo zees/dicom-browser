@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod auditing_backend;
 pub mod caching_backend;
 pub mod delete;
 pub mod delta;
@@ -87,9 +88,15 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
     // every probe's answer is only meaningful against a stored snapshot and a
     // stored probe state, and `Off` says there is neither (plan-46 §6.3).
     let probes = connection.archive_cache() != crate::config::ArchiveCacheMode::Off;
+    // Network transfers are audited (plan-70 §4); the side handles never
+    // move instances. The filesystem backend is no network node.
+    let audited = auditing_backend::AuditingBackend::wrap;
     match connection {
         Connection::Dimse(cfg) => BuiltBackend {
-            backend: Arc::new(dimse::DimseBackend::new(cfg)),
+            backend: audited(
+                Arc::new(dimse::DimseBackend::new(cfg.clone())),
+                crate::audit::Peer::dimse(&cfg.address),
+            ),
             reference: None,
             delete: None,
             watch: None,
@@ -98,19 +105,23 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
             edit: None,
         },
         Connection::DicomWeb(cfg) => {
+            let peer = crate::audit::Peer::http(&cfg.address);
             let dw = Arc::new(dicomweb::DicomwebBackend::new(cfg));
             BuiltBackend {
                 delete: Some(Arc::clone(&dw) as Arc<dyn DeleteCapable>),
                 changes: Some(Arc::clone(&dw) as Arc<dyn ChangeFeed>),
                 delta: probes.then(|| Arc::clone(&dw) as Arc<dyn DeltaProbe>),
-                backend: dw as Arc<dyn DicomBackend>,
+                backend: audited(dw, peer),
                 reference: None,
                 watch: None,
                 edit: None,
             }
         }
         Connection::Fhir(cfg) => BuiltBackend {
-            backend: Arc::new(fhir::FhirBackend::new(cfg)),
+            backend: audited(
+                Arc::new(fhir::FhirBackend::new(cfg.clone())),
+                crate::audit::Peer::http(&cfg.address),
+            ),
             reference: None,
             delete: None,
             watch: None,
@@ -121,6 +132,7 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
         Connection::FileSystem(cfg) => {
             // One index per root (plan-84 §2).
             let db_path = filesystem::index_files::index_path_for_root(&cfg.address);
+            let root = PathBuf::from(&cfg.address);
             let fs = Arc::new(filesystem::FilesystemBackend::new(cfg, db_path));
             BuiltBackend {
                 reference: Some(Arc::clone(&fs) as Arc<dyn ReferenceQueryable>),
@@ -129,7 +141,8 @@ pub fn build_backend(connection: Connection) -> BuiltBackend {
                 edit: Some(Arc::clone(&fs) as Arc<dyn EditableStore>),
                 changes: None,
                 delta: None,
-                backend: fs as Arc<dyn DicomBackend>,
+                // What is stored into a folder leaves the archives: an Export.
+                backend: auditing_backend::AuditingBackend::wrap_folder(fs, &root),
             }
         }
     }

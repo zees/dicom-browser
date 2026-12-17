@@ -147,6 +147,53 @@ fn redirect_stays_on_host(previous: Option<&reqwest::Url>, next: &reqwest::Url) 
         .is_some_and(|(prev, next)| prev.eq_ignore_ascii_case(next))
 }
 
+/// `send` for every DICOMweb and FHIR request, which makes it the one place
+/// that:
+///
+/// - opens the `http.request` span (plan-86 §3.4). `route` names the
+///   service and resource ("QIDO-RS", "WADO-RS instance"), never the
+///   expanded URL: span fields carry no UIDs (plan-86 decision 9);
+/// - records a certificate failure as a Node Authentication alert
+///   (plan-70 §5).
+pub(crate) trait SendTraced {
+    fn send_traced(self, route: &'static str) -> reqwest::Result<reqwest::blocking::Response>;
+}
+
+impl SendTraced for reqwest::blocking::RequestBuilder {
+    fn send_traced(self, route: &'static str) -> reqwest::Result<reqwest::blocking::Response> {
+        let (client, request) = self.build_split();
+        let request = request?;
+        let peer = peer_of(request.url());
+        let span = tracing::info_span!(
+            "http.request",
+            method = %request.method(),
+            route,
+            peer = %peer,
+            status = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        match client.execute(request) {
+            Ok(resp) => {
+                span.record("status", resp.status().as_u16());
+                Ok(resp)
+            }
+            Err(e) => {
+                tls::audit_node_authentication_failure(&peer, "HTTPS request", &error_chain(&e));
+                Err(e)
+            }
+        }
+    }
+}
+
+/// `host:port` of a request URL, the port defaulted by scheme.
+fn peer_of(url: &reqwest::Url) -> String {
+    let host = url.host_str().unwrap_or("");
+    match url.port_or_known_default() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    }
+}
+
 pub(crate) fn reqwest_error_chain(e: &reqwest::Error) -> String {
     error_chain(e)
 }

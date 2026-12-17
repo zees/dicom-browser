@@ -1,5 +1,6 @@
 //! SEND-RS: ask the server to forward instances to another destination.
 
+use crate::backend::dicomweb::http::SendTraced as _;
 use log::{debug, error, info};
 
 use super::DicomwebBackend;
@@ -45,7 +46,7 @@ impl SendRsCapable for DicomwebBackend {
             .post(req_url.clone())
             .header("Accept", "application/dicom+json")
             .header("Content-Length", "0")
-            .send()
+            .send_traced("SEND-RS")
             .map_err(|e| BackendError(format!("SEND-RS POST failed for {url_str}: {e}")))?;
 
         let http_status = resp.status().as_u16();
@@ -89,7 +90,7 @@ impl SendRsCapable for DicomwebBackend {
             .client
             .get(&url_str)
             .header("Accept", "application/dicom+json")
-            .send()
+            .send_traced("SEND-RS status")
             .map_err(|e| BackendError(format!("SEND-RS GET failed for {url_str}: {e}")))?;
 
         let http_status = resp.status().as_u16();

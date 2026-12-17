@@ -27,6 +27,7 @@ struct NegotiatedPc {
 
 impl DimseBackend {
     #[allow(dead_code)]
+    #[tracing::instrument(name = "dimse.op", skip_all, fields(op = "C-STORE"))]
     pub(super) fn do_cstore(&self, file_path: &std::path::Path) -> Result<(), BackendError> {
         use dicom_object::open_file as dicom_open_file;
 
@@ -126,6 +127,7 @@ impl DimseBackend {
     }
 
     /// C-STORE SCU: send an in-memory DICOM object to the remote SCP (no disk I/O).
+    #[tracing::instrument(name = "dimse.op", skip_all, fields(op = "C-STORE"))]
     pub(super) fn do_cstore_object(&self, obj: &DefaultDicomObject) -> Result<(), BackendError> {
         let _permit = self.acquire_assoc_permit();
         let meta = obj.meta();
@@ -227,6 +229,7 @@ impl DimseBackend {
     /// A transient establish rejection (A-ASSOCIATE-RJ rejected-transient, TCP
     /// refusal/reset/timeout) returns [`StoreShardError::Retryable`] before any
     /// outcome is reported, so the caller can reschedule the whole shard.
+    #[tracing::instrument(name = "dimse.op", skip_all, fields(op = "C-STORE", sop_class = sop_class_uid))]
     pub(super) fn do_cstore_shard(
         &self,
         sop_class_uid: &str,

@@ -304,7 +304,9 @@ fn main() -> eframe::Result<()> {
         }),
     );
     // An orderly exit: the window closed. A crash records no stop, which is
-    // what a repository expects to see for one.
+    // what a repository expects to see for one. Transfers still being
+    // aggregated go first, so Stop is the last message.
+    audit::flush_transfers();
     audit::emit(audit::AuditEvent::ApplicationActivity {
         start: false,
         note: None,

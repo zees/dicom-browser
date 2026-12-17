@@ -121,6 +121,7 @@ impl ImageVolume {
     /// missing slice's place. The slice axis then takes its spacing from those
     /// positions rather than from `spacing_mm.0`, and [`Self::slice_source`]
     /// records the layout. A complete stack is unaffected.
+    #[tracing::instrument(name = "volume.build", skip_all, fields(frames = frames.len()))]
     pub fn build(
         frames: &[RawFrame],
         spacing_mm: Option<(f32, f32, f32)>,

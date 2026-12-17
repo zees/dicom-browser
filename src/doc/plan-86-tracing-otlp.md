@@ -1,7 +1,8 @@
 # Plan 86 — `tracing` as the logging bus, optional OTLP export
 
-Status: **in progress** (2026-12-16). Steps 0 and 1 are implemented; see
-*Implementation notes* at the end.
+Status: **in progress** (2026-12-16). Steps 0, 1 and 2 are implemented
+(step 2 together with plan 70 step 3, 2026-12-17); see *Implementation
+notes* at the end.
 
 ## Goal
 
@@ -355,8 +356,10 @@ Recommended order:
   `tracing-subscriber` is built without default features
   (`env-filter`, `fmt`, `registry`, `std`, `tracing-log`), so no `ansi`: the
   debug-build stderr echo is uncoloured.
-- The line format is the fmt default: RFC 3339 UTC time with microseconds,
-  level, span context, target, message.
+- The line format is the fmt default (level, span context, target,
+  message), except for the time: RFC 3339 *local* time with microseconds and
+  its UTC offset (`logging::LocalTime`, via chrono). It matches the user's clock
+  and stays unambiguous across a DST change.
 - An invalid `RUST_LOG` falls back to the configured level and logs one
   warning after start-up.
 - `cli.rs` calls `logging::init_cli(verbose)`; `init_stderr_logging` is gone.
@@ -364,6 +367,30 @@ Recommended order:
   installed, inside a scoped subscriber, so the test needs no separate
   binary. `tracing-log` is a dev-dependency for that.
 - The panic hook no longer flushes: the file layer is unbuffered.
+
+## Implementation notes (step 2, 2026-12-17)
+
+- **Context across threads.** `logging::TraceContext` (`context.rs`) captures
+  the current dispatcher *and* span. Capturing the span alone is not enough
+  under a scoped (`with_default`) subscriber, which is thread-local.
+  - `app/spawn.rs` opens a `task{kind}` span for every worker it spawns, and
+    runs the worker inside it.
+  - The scoped pools in `backend/retrieve.rs` and `dimse/cmove.rs` re-enter
+    the caller's context.
+- **DIMSE spans:**
+  - `dimse.assoc` (op, peer, tls);
+  - C-GET, C-MOVE, C-STORE (single, object, shard) and C-FIND (streamed and
+    raw). Only C-FIND records `status`.
+- **HTTP spans.** `dicomweb/http.rs` `SendTraced::send_traced(route)` replaces
+  `.send()` at all 23 DICOMweb and FHIR sites. It opens `http.request`
+  (method, route, peer, status). It also raises plan 70's HTTPS Node
+  Authentication alert. `route` is an operation label ("QIDO-RS", "WADO-RS
+  instance"), not a path template: no UIDs go into fields. `update_check.rs`
+  is left alone.
+- **Heavy compute spans:** `volume.build`, `dvh`, `structure.mesh` (both
+  builders), `fs.scan`.
+- The audit queue's trace and span ID columns stay empty until step 3 adds
+  OpenTelemetry IDs.
 
 ## 7. Out of scope
 

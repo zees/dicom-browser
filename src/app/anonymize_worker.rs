@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use crate::backend::DicomBackend;
-use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip};
+use crate::backend::zip_writer::{ZipEntry, ZipResult, run_zip_with};
 use crate::config::StoreLayout;
 use crate::dicomhelper::deident::report_dicom::{self, ReportInstance};
 use crate::dicomhelper::deident::{
@@ -39,6 +39,15 @@ use dicom_dictionary_std::tags;
 /// Layout used for a folder or zip destination — the same one the ZIP export
 /// produces, so an anonymized folder looks like every other export.
 const OUTPUT_LAYOUT: StoreLayout = StoreLayout::PatientStudySeries;
+
+/// Record a folder or zip run as exported to `destination`: each original,
+/// de-identified, written (`ok`) or not, and nothing if `archived` is false
+/// (the zip failed, so nothing usable left).
+fn audit_exports(destination: &Path, originals: &[(PathBuf, bool)], archived: bool) {
+    for (source, ok) in originals {
+        crate::backend::auditing_backend::audit_export(destination, source, true, *ok && archived);
+    }
+}
 
 pub(super) fn run_anonymize_worker(
     backend: Arc<dyn DicomBackend>,
@@ -136,9 +145,17 @@ pub(super) fn run_anonymize_worker(
     // Per (new) study, in the order the studies first appear, what its report
     // instance is built from (plan-64 §4).
     let mut studies: Vec<StudySources> = Vec::new();
+    // The originals of what a folder or zip run wrote (or failed to), for
+    // the Export audit (plan-70 decision 8: it names the source patient).
+    // Replacing the originals exports nothing.
+    let mut exported: Vec<(PathBuf, bool)> = Vec::new();
 
     for (idx, item) in request.items.iter().enumerate() {
-        match anonymize_one(&engine, item, out_root.as_deref(), originals.as_ref()) {
+        let result = anonymize_one(&engine, item, out_root.as_deref(), originals.as_ref());
+        if out_root.is_some() {
+            exported.push((item.path.clone(), result.is_ok()));
+        }
+        match result {
             Ok(outcome) => {
                 if let Some((original, written)) = &outcome.replaced {
                     rewritten_paths.push(original.clone());
@@ -204,9 +221,14 @@ pub(super) fn run_anonymize_worker(
     }
 
     // ── Zip, if that is the destination ───────────────────────────────────
+    if let Destination::Folder(root) = &request.destination {
+        audit_exports(root, &exported, true);
+    }
     if let Some(dest) = zip_dest {
         let (zip_tx, zip_rx) = std::sync::mpsc::channel::<ZipResult>();
-        run_zip(zip_entries, dest, zip_tx, notify);
+        // The entries are de-identified copies: the originals are recorded
+        // below instead.
+        run_zip_with(zip_entries, dest.clone(), false, zip_tx, notify);
         // `run_zip` is synchronous here, so its messages are all waiting.
         let mut zip_error = None;
         while let Ok(msg) = zip_rx.try_recv() {
@@ -214,6 +236,7 @@ pub(super) fn run_anonymize_worker(
                 zip_error = Some(e);
             }
         }
+        audit_exports(&dest, &exported, zip_error.is_none());
         // The report instance the tab shows outlives the stage in the tab's
         // temp folder, so *View DICOM attributes* on its preview still finds
         // a file while the tab is open.

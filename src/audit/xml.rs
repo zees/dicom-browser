@@ -1,15 +1,18 @@
-//! DICOM PS3.15 A.5 audit message XML (plan-70 §1 `xml.rs`).
+//! DICOM PS3.15 A.5 audit message XML (plan-70 Â§1 `xml.rs`).
 //!
 //! Hand-written: the schema is small and fixed. Element order follows the
 //! schema's sequences (A.5.1.1). A.5.2: "Audit Messages shall not contain
 //! empty elements and shall not contain attributes with a value of the empty
-//! string" — the writer drops empty attributes and optional empty elements.
+//! string" â€” the writer drops empty attributes and optional empty elements.
 
 use base64::Engine as _;
 use chrono::{DateTime, SecondsFormat, Utc};
 
 use super::event::{
-    AlertSubject, AuditEvent, Code, ID_NODE_ID, ID_URI, ROLE_APPLICATION, ROLE_APPLICATION_LAUNCHER,
+    AlertSubject, AuditEvent, Code, Direction, ID_NODE_ID, ID_PATIENT_NUMBER, ID_SOP_CLASS_UID,
+    ID_STUDY_UID, ID_URI, MEDIA_URI, PatientRef, Peer, QUERY_TRANSFER_SYNTAX, QueryRecord,
+    ROLE_APPLICATION, ROLE_APPLICATION_LAUNCHER, ROLE_DESTINATION, ROLE_DESTINATION_MEDIA,
+    ROLE_SOURCE, StudyRef,
 };
 
 /// The local application's name: ActiveParticipant UserID and syslog
@@ -46,7 +49,9 @@ pub fn to_xml(event: &AuditEvent, ctx: &Context, at: DateTime<Utc>) -> String {
         ],
     );
     w.code("EventID", event.event_id());
-    w.code("EventTypeCode", event.event_type());
+    if let Some(event_type) = event.event_type() {
+        w.code("EventTypeCode", event_type);
+    }
     if let AuditEvent::ApplicationActivity {
         note: Some(note), ..
     } = event
@@ -57,12 +62,21 @@ pub fn to_xml(event: &AuditEvent, ctx: &Context, at: DateTime<Utc>) -> String {
 
     // The application, and the person running it. Application Activity
     // gives them roles (A.5.3.1); a Security Alert lists them as the
-    // reporting process and person (A.5.3.11), which have no role code.
+    // reporting process and person (A.5.3.11), which have no role code. In
+    // the data events the application is the source or destination process
+    // and the person is the requestor, without a role.
     let (app_role, user_role) = match event {
         AuditEvent::ApplicationActivity { .. } => {
             (Some(ROLE_APPLICATION), Some(ROLE_APPLICATION_LAUNCHER))
         }
         AuditEvent::SecurityAlert { .. } => (None, None),
+        AuditEvent::InstancesTransferred {
+            direction: Direction::Received,
+            ..
+        } => (Some(ROLE_DESTINATION), None),
+        AuditEvent::Query { .. }
+        | AuditEvent::Export { .. }
+        | AuditEvent::InstancesTransferred { .. } => (Some(ROLE_SOURCE), None),
     };
     let pid = ctx.pid.to_string();
     w.participant(
@@ -80,6 +94,34 @@ pub fn to_xml(event: &AuditEvent, ctx: &Context, at: DateTime<Utc>) -> String {
         &[("UserID", &ctx.user), ("UserIsRequestor", "true")],
         user_role,
     );
+    match event {
+        // A.5.3.10: the responding process.
+        AuditEvent::Query { peer, .. } => w.peer(peer, ROLE_DESTINATION),
+        // A.5.3.7: the other end of the transfer.
+        AuditEvent::InstancesTransferred {
+            direction, peer, ..
+        } => w.peer(
+            peer,
+            match direction {
+                Direction::Received => ROLE_SOURCE,
+                Direction::Sent => ROLE_DESTINATION,
+            },
+        ),
+        // A.5.3.4: the media written to. A local file or folder is named by
+        // its `file:` URI; no network access point, so MediaType is required.
+        AuditEvent::Export { destination, .. } => {
+            w.open(
+                "ActiveParticipant",
+                &[("UserID", destination), ("UserIsRequestor", "false")],
+            );
+            w.code("RoleIDCode", ROLE_DESTINATION_MEDIA);
+            w.open("MediaIdentifier", &[]);
+            w.code("MediaType", MEDIA_URI);
+            w.close("MediaIdentifier");
+            w.close("ActiveParticipant");
+        }
+        AuditEvent::ApplicationActivity { .. } | AuditEvent::SecurityAlert { .. } => {}
+    }
 
     w.open(
         "AuditSourceIdentification",
@@ -98,6 +140,32 @@ pub fn to_xml(event: &AuditEvent, ctx: &Context, at: DateTime<Utc>) -> String {
     );
     w.close("AuditSourceIdentification");
 
+    match event {
+        AuditEvent::Query { query, .. } => w.query(query),
+        AuditEvent::InstancesTransferred {
+            patient, studies, ..
+        } => {
+            for study in studies {
+                w.study(study, false);
+            }
+            w.patient(patient);
+        }
+        AuditEvent::Export {
+            patients,
+            studies,
+            anonymized,
+            ..
+        } => {
+            for study in studies {
+                w.study(study, *anonymized);
+            }
+            for patient in patients {
+                w.patient(patient);
+            }
+        }
+        AuditEvent::ApplicationActivity { .. } | AuditEvent::SecurityAlert { .. } => {}
+    }
+
     if let AuditEvent::SecurityAlert {
         subject,
         description,
@@ -109,22 +177,9 @@ pub fn to_xml(event: &AuditEvent, ctx: &Context, at: DateTime<Utc>) -> String {
             AlertSubject::Uri(id) => (id, ID_URI),
         };
         // A.5.3.11: 2 = System Object; role 13 = Security Resource.
-        w.open(
-            "ParticipantObjectIdentification",
-            &[
-                ("ParticipantObjectID", id),
-                ("ParticipantObjectTypeCode", "2"),
-                ("ParticipantObjectTypeCodeRole", "13"),
-            ],
-        );
-        w.code("ParticipantObjectIDTypeCode", id_type);
-        // The schema types ValuePair/@value as base64Binary.
+        w.object_start(id, "2", "13", id_type);
         if !description.is_empty() {
-            let value = base64::engine::general_purpose::STANDARD.encode(description);
-            w.empty(
-                "ParticipantObjectDetail",
-                &[("type", "Alert Description"), ("value", &value)],
-            );
+            w.detail("Alert Description", description.as_bytes());
         }
         w.close("ParticipantObjectIdentification");
     }
@@ -210,6 +265,132 @@ impl Writer {
             None => self.empty("ActiveParticipant", attrs),
         }
     }
+
+    /// A remote process, at the host it was reached on.
+    fn peer(&mut self, peer: &Peer, role: Code) {
+        self.participant(
+            &[
+                ("UserID", &peer.id),
+                ("UserIsRequestor", "false"),
+                ("NetworkAccessPointID", &peer.host),
+                (
+                    "NetworkAccessPointTypeCode",
+                    if peer.host.is_empty() {
+                        ""
+                    } else {
+                        access_point_type(&peer.host)
+                    },
+                ),
+            ],
+            Some(role),
+        );
+    }
+
+    /// A.5.3.10: the SOP Class queried and the query; or, for an HTTP
+    /// query, its URL ("the query in the format of the protocol used",
+    /// Note 2: non-DICOM queries may be recorded).
+    fn query(&mut self, query: &QueryRecord) {
+        let (id, id_type, payload, transfer_syntax) = match query {
+            QueryRecord::Dimse {
+                sop_class,
+                identifier,
+            } => (
+                sop_class.as_str(),
+                ID_SOP_CLASS_UID,
+                identifier.as_slice(),
+                Some(QUERY_TRANSFER_SYNTAX),
+            ),
+            QueryRecord::Http { url } => (url_without_query(url), ID_URI, url.as_bytes(), None),
+        };
+        self.object_start(id, "2", "3", id_type);
+        self.text_element("ParticipantObjectQuery", &b64(payload));
+        if let Some(ts) = transfer_syntax {
+            self.detail("TransferSyntax", ts.as_bytes());
+        }
+        self.close("ParticipantObjectIdentification");
+    }
+
+    /// A study: System Object (2), role Report (3), by Study Instance UID,
+    /// with its instance count per SOP class. The schema needs a name or a
+    /// query; the trail knows neither for a transfer, so the name repeats the
+    /// UID rather than leaving the element out.
+    fn study(&mut self, study: &StudyRef, anonymized: bool) {
+        self.object_start(&study.uid, "2", "3", ID_STUDY_UID);
+        self.text_element("ParticipantObjectName", &study.uid);
+        if !study.sop_classes.is_empty() || anonymized {
+            self.open("ParticipantObjectDescription", &[]);
+            for (uid, count) in &study.sop_classes {
+                self.empty(
+                    "SOPClass",
+                    &[("UID", uid), ("NumberOfInstances", &count.to_string())],
+                );
+            }
+            if anonymized {
+                self.open("Anonymized", &[]);
+                self.raw("true");
+                self.close("Anonymized");
+            }
+            self.close("ParticipantObjectDescription");
+        }
+        self.close("ParticipantObjectIdentification");
+    }
+
+    /// A patient: Person (1), role Patient (1), by Patient Number. Both the
+    /// ID and the name are required; a missing one is written as
+    /// [`UNKNOWN`] rather than as an empty attribute or element.
+    fn patient(&mut self, patient: &PatientRef) {
+        let or_unknown = |s: &str| {
+            let s = s.trim();
+            if s.is_empty() { UNKNOWN.to_owned() } else { s.to_owned() }
+        };
+        self.object_start(&or_unknown(&patient.id), "1", "1", ID_PATIENT_NUMBER);
+        self.text_element("ParticipantObjectName", &or_unknown(&patient.name));
+        self.close("ParticipantObjectIdentification");
+    }
+
+    fn object_start(&mut self, id: &str, type_code: &str, role: &str, id_type: Code) {
+        self.open(
+            "ParticipantObjectIdentification",
+            &[
+                ("ParticipantObjectID", id),
+                ("ParticipantObjectTypeCode", type_code),
+                ("ParticipantObjectTypeCodeRole", role),
+            ],
+        );
+        self.code("ParticipantObjectIDTypeCode", id_type);
+    }
+
+    /// ValuePair: the schema types `value` as base64Binary.
+    fn detail(&mut self, kind: &str, value: &[u8]) {
+        self.empty(
+            "ParticipantObjectDetail",
+            &[("type", kind), ("value", &b64(value))],
+        );
+    }
+}
+
+/// Stands in for a patient ID or name the instances did not carry.
+const UNKNOWN: &str = "UNKNOWN";
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// A.5.1.1 NetworkAccessPointTypeCode: 2 for an IP address, 1 for a machine
+/// name.
+fn access_point_type(host: &str) -> &'static str {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.parse::<std::net::IpAddr>().is_ok() {
+        "2"
+    } else {
+        "1"
+    }
+}
+
+/// The URL up to its query string: the query object's ID. The whole URL is
+/// its ParticipantObjectQuery.
+fn url_without_query(url: &str) -> &str {
+    url.split_once('?').map_or(url, |(base, _)| base)
 }
 
 /// The one escaping function. Characters XML 1.0 does not allow at all
@@ -321,7 +502,7 @@ mod tests {
             AlertKind::NodeAuthentication,
             Outcome::SeriousFailure,
             AlertSubject::Node("pacs.example:2762".to_owned()),
-            "certificate expired \u{1}— \"x\" & 'y'",
+            "certificate expired \u{1}â€” \"x\" & 'y'",
         );
         let xml = to_xml(&event, &ctx(), at());
         let doc = parse(&xml);
@@ -364,7 +545,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             String::from_utf8(decoded).unwrap(),
-            "certificate expired \u{1}— \"x\" & 'y'",
+            "certificate expired \u{1}â€” \"x\" & 'y'",
             "the description is carried intact, base64 needs no escaping"
         );
     }
@@ -387,7 +568,7 @@ mod tests {
     #[test]
     fn escaping_round_trips_and_drops_invalid_characters() {
         let mut c = ctx();
-        c.user = "Müller^Hans <\"&'>\t\n\u{7}\u{FFFF}李".to_owned();
+        c.user = "MÃ¼ller^Hans <\"&'>\t\n\u{7}\u{FFFF}æŽ".to_owned();
         c.site_id = None;
         let event = AuditEvent::ApplicationActivity {
             start: true,
@@ -399,7 +580,7 @@ mod tests {
             .descendants()
             .find(|n| n.attribute("UserIsRequestor") == Some("true"))
             .unwrap();
-        assert_eq!(user.attribute("UserID"), Some("Müller^Hans <\"&'>\t\n李"));
+        assert_eq!(user.attribute("UserID"), Some("MÃ¼ller^Hans <\"&'>\t\næŽ"));
         let note = doc
             .descendants()
             .find(|n| n.has_tag_name("EventOutcomeDescription"))
@@ -408,6 +589,281 @@ mod tests {
         assert!(
             !xml.contains("AuditEnterpriseSiteID"),
             "no empty-string attributes"
+        );
+    }
+
+    fn peer() -> Peer {
+        Peer {
+            id: "PACS@10.0.0.5:11112".to_owned(),
+            host: "10.0.0.5".to_owned(),
+        }
+    }
+
+    /// `(UserID, UserIsRequestor, role code)` of every ActiveParticipant.
+    fn participants(doc: &roxmltree::Document<'_>) -> Vec<(String, String, Option<String>)> {
+        doc.root_element()
+            .children()
+            .filter(|n| n.has_tag_name("ActiveParticipant"))
+            .map(|n| {
+                (
+                    n.attribute("UserID").unwrap().to_owned(),
+                    n.attribute("UserIsRequestor").unwrap().to_owned(),
+                    n.children()
+                        .find(|c| c.has_tag_name("RoleIDCode"))
+                        .and_then(|c| c.attribute("csd-code"))
+                        .map(str::to_owned),
+                )
+            })
+            .collect()
+    }
+
+    fn objects<'a>(doc: &'a roxmltree::Document<'a>) -> Vec<roxmltree::Node<'a, 'a>> {
+        doc.root_element()
+            .children()
+            .filter(|n| n.has_tag_name("ParticipantObjectIdentification"))
+            .collect()
+    }
+
+    fn child<'a>(node: roxmltree::Node<'a, 'a>, name: &str) -> roxmltree::Node<'a, 'a> {
+        node.children()
+            .find(|c| c.has_tag_name(name))
+            .unwrap_or_else(|| panic!("no <{name}>"))
+    }
+
+    fn unb64(s: &str) -> Vec<u8> {
+        base64::engine::general_purpose::STANDARD.decode(s).unwrap()
+    }
+
+    #[test]
+    fn dimse_query() {
+        let event = AuditEvent::Query {
+            peer: peer(),
+            query: QueryRecord::Dimse {
+                sop_class: "1.2.840.10008.5.1.4.1.2.2.1".to_owned(),
+                identifier: vec![8, 0, 0x52, 0, 2, 0, 0, 0],
+            },
+            outcome: Outcome::Success,
+        };
+        let xml = to_xml(&event, &ctx(), at());
+        let doc = parse(&xml);
+        let ev = doc.root_element().first_element_child().unwrap();
+        assert_eq!(ev.attribute("EventActionCode"), Some("E"));
+        assert_eq!(child(ev, "EventID").attribute("csd-code"), Some("110112"));
+        assert_eq!(children(ev), ["EventID"], "no EventTypeCode");
+        assert_eq!(
+            participants(&doc),
+            [
+                ("dicom_browser".into(), "false".into(), Some("110153".into())),
+                (r"DOMAIN\alice".into(), "true".into(), None),
+                ("PACS@10.0.0.5:11112".into(), "false".into(), Some("110152".into())),
+            ]
+        );
+        let peer = doc
+            .descendants()
+            .find(|n| n.attribute("UserID") == Some("PACS@10.0.0.5:11112"))
+            .unwrap();
+        assert_eq!(peer.attribute("NetworkAccessPointTypeCode"), Some("2"));
+        let [query] = objects(&doc)[..] else {
+            panic!("one object")
+        };
+        assert_eq!(
+            query.attribute("ParticipantObjectID"),
+            Some("1.2.840.10008.5.1.4.1.2.2.1")
+        );
+        assert_eq!(query.attribute("ParticipantObjectTypeCode"), Some("2"));
+        assert_eq!(query.attribute("ParticipantObjectTypeCodeRole"), Some("3"));
+        assert_eq!(
+            children(query),
+            [
+                "ParticipantObjectIDTypeCode",
+                "ParticipantObjectQuery",
+                "ParticipantObjectDetail"
+            ]
+        );
+        assert_eq!(
+            child(query, "ParticipantObjectIDTypeCode").attribute("csd-code"),
+            Some("110181")
+        );
+        assert_eq!(
+            unb64(child(query, "ParticipantObjectQuery").text().unwrap()),
+            [8, 0, 0x52, 0, 2, 0, 0, 0]
+        );
+        let ts = child(query, "ParticipantObjectDetail");
+        assert_eq!(ts.attribute("type"), Some("TransferSyntax"));
+        assert_eq!(
+            unb64(ts.attribute("value").unwrap()),
+            b"1.2.840.10008.1.2.1"
+        );
+    }
+
+    #[test]
+    fn http_query_is_recorded_by_url() {
+        let url = "https://pacs.example/dicomweb/studies?PatientID=12%2634&limit=10";
+        let event = AuditEvent::Query {
+            peer: Peer {
+                id: "https://pacs.example/dicomweb".to_owned(),
+                host: "pacs.example".to_owned(),
+            },
+            query: QueryRecord::Http {
+                url: url.to_owned(),
+            },
+            outcome: Outcome::SeriousFailure,
+        };
+        let xml = to_xml(&event, &ctx(), at());
+        let doc = parse(&xml);
+        assert!(xml.contains(r#"NetworkAccessPointTypeCode="1""#));
+        let [query] = objects(&doc)[..] else {
+            panic!("one object")
+        };
+        assert_eq!(
+            query.attribute("ParticipantObjectID"),
+            Some("https://pacs.example/dicomweb/studies")
+        );
+        assert_eq!(
+            child(query, "ParticipantObjectIDTypeCode").attribute("csd-code"),
+            Some("12")
+        );
+        assert_eq!(
+            unb64(child(query, "ParticipantObjectQuery").text().unwrap()),
+            url.as_bytes()
+        );
+        assert_eq!(
+            children(query),
+            ["ParticipantObjectIDTypeCode", "ParticipantObjectQuery"],
+            "a transfer syntax only for a DICOM data set"
+        );
+    }
+
+    fn ct_study() -> StudyRef {
+        StudyRef {
+            uid: "1.2.3.4".to_owned(),
+            sop_classes: vec![
+                ("1.2.840.10008.5.1.4.1.1.2".to_owned(), 120),
+                ("1.2.840.10008.5.1.4.1.1.481.3".to_owned(), 1),
+            ],
+        }
+    }
+
+    #[test]
+    fn instances_received_and_sent() {
+        let patient = PatientRef {
+            id: "P-7".to_owned(),
+            name: "MÃ¼ller^Anna".to_owned(),
+        };
+        let received = AuditEvent::InstancesTransferred {
+            direction: Direction::Received,
+            peer: peer(),
+            patient: patient.clone(),
+            studies: vec![ct_study()],
+            outcome: Outcome::Success,
+        };
+        let xml = to_xml(&received, &ctx(), at());
+        let doc = parse(&xml);
+        let ev = doc.root_element().first_element_child().unwrap();
+        assert_eq!(ev.attribute("EventActionCode"), Some("C"));
+        assert_eq!(child(ev, "EventID").attribute("csd-code"), Some("110104"));
+        let roles: Vec<_> = participants(&doc).into_iter().map(|p| p.2).collect();
+        assert_eq!(roles, [Some("110152".into()), None, Some("110153".into())]);
+
+        let [study, patient_obj] = objects(&doc)[..] else {
+            panic!("a study and a patient")
+        };
+        assert_eq!(study.attribute("ParticipantObjectID"), Some("1.2.3.4"));
+        assert_eq!(
+            children(study),
+            [
+                "ParticipantObjectIDTypeCode",
+                "ParticipantObjectName",
+                "ParticipantObjectDescription"
+            ]
+        );
+        let classes: Vec<_> = child(study, "ParticipantObjectDescription")
+            .children()
+            .filter(|n| n.has_tag_name("SOPClass"))
+            .map(|n| {
+                (
+                    n.attribute("UID").unwrap(),
+                    n.attribute("NumberOfInstances").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            classes,
+            [
+                ("1.2.840.10008.5.1.4.1.1.2", "120"),
+                ("1.2.840.10008.5.1.4.1.1.481.3", "1")
+            ]
+        );
+        assert_eq!(patient_obj.attribute("ParticipantObjectID"), Some("P-7"));
+        assert_eq!(patient_obj.attribute("ParticipantObjectTypeCode"), Some("1"));
+        assert_eq!(
+            patient_obj.attribute("ParticipantObjectTypeCodeRole"),
+            Some("1")
+        );
+        assert_eq!(
+            child(patient_obj, "ParticipantObjectName").text(),
+            Some("MÃ¼ller^Anna")
+        );
+
+        let sent = AuditEvent::InstancesTransferred {
+            direction: Direction::Sent,
+            peer: peer(),
+            patient,
+            studies: vec![ct_study()],
+            outcome: Outcome::MinorFailure,
+        };
+        let xml = to_xml(&sent, &ctx(), at());
+        let doc = parse(&xml);
+        let ev = doc.root_element().first_element_child().unwrap();
+        assert_eq!(ev.attribute("EventActionCode"), Some("R"));
+        assert_eq!(ev.attribute("EventOutcomeIndicator"), Some("4"));
+        let roles: Vec<_> = participants(&doc).into_iter().map(|p| p.2).collect();
+        assert_eq!(roles, [Some("110153".into()), None, Some("110152".into())]);
+    }
+
+    #[test]
+    fn export_names_the_media_and_marks_de_identification() {
+        let event = AuditEvent::Export {
+            destination: "file:///D:/export/case 1".to_owned(),
+            patients: vec![PatientRef::default()],
+            studies: vec![ct_study()],
+            anonymized: true,
+            outcome: Outcome::Success,
+        };
+        let xml = to_xml(&event, &ctx(), at());
+        let doc = parse(&xml);
+        let ev = doc.root_element().first_element_child().unwrap();
+        assert_eq!(ev.attribute("EventActionCode"), Some("R"));
+        assert_eq!(child(ev, "EventID").attribute("csd-code"), Some("110106"));
+        let media = doc
+            .root_element()
+            .children()
+            .find(|n| n.attribute("UserID") == Some("file:///D:/export/case 1"))
+            .unwrap();
+        assert_eq!(media.attribute("UserIsRequestor"), Some("false"));
+        assert_eq!(children(media), ["RoleIDCode", "MediaIdentifier"]);
+        assert_eq!(
+            child(media, "RoleIDCode").attribute("csd-code"),
+            Some("110154")
+        );
+        assert_eq!(
+            child(child(media, "MediaIdentifier"), "MediaType").attribute("csd-code"),
+            Some("110037")
+        );
+        let [study, patient] = objects(&doc)[..] else {
+            panic!("a study and a patient")
+        };
+        let description = child(study, "ParticipantObjectDescription");
+        assert_eq!(
+            children(description),
+            ["SOPClass", "SOPClass", "Anonymized"]
+        );
+        assert_eq!(child(description, "Anonymized").text(), Some("true"));
+        // No empty attribute or element for an unknown patient.
+        assert_eq!(patient.attribute("ParticipantObjectID"), Some("UNKNOWN"));
+        assert_eq!(
+            child(patient, "ParticipantObjectName").text(),
+            Some("UNKNOWN")
         );
     }
 

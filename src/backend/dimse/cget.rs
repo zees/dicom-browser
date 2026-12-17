@@ -62,6 +62,11 @@ impl DimseBackend {
     /// unmetered read keeps them: a streamed read never holds the whole data
     /// set.
     #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(
+        name = "dimse.op",
+        skip_all,
+        fields(op = "C-GET", level = "IMAGE", sop_class = sop_class_uid)
+    )]
     pub(super) fn do_cget_with(
         &self,
         study_uid: &str,
@@ -487,6 +492,7 @@ impl DimseBackend {
     /// Perform a SERIES-level C-GET, receiving all instances in one association.
     /// Calls `on_instance` for each received object as it arrives, enabling
     /// the caller to start decoding in parallel while retrieval is still in progress.
+    #[tracing::instrument(name = "dimse.op", skip_all, fields(op = "C-GET", level = "SERIES"))]
     pub(super) fn do_cget_series(
         &self,
         study_uid: &str,

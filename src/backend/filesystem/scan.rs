@@ -140,6 +140,7 @@ impl FilesystemBackend {
 
     /// Scan the root path, update the cache, and return all cached records.
     /// Reachable from `backend_impl.rs` (`query_studies*`).
+    #[tracing::instrument(name = "fs.scan", skip_all)]
     pub(super) fn scan_and_sync(
         &self,
         conn: &rusqlite::Connection,

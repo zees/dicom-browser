@@ -13,7 +13,10 @@ mod event;
 mod queue;
 mod sender;
 mod syslog;
+mod transfers;
 mod xml;
+
+pub use transfers::{Instance, exported, flush_transfers, transferred};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,7 +27,10 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use log::{error, info, warn};
 
-pub use event::{AlertKind, AlertSubject, AuditEvent, Outcome};
+pub use event::{
+    AlertKind, AlertSubject, AuditEvent, Direction, Outcome, PatientRef, Peer,
+    QUERY_TRANSFER_SYNTAX, QueryRecord, file_uri,
+};
 
 use crate::config::AtnaSettings;
 use queue::{NewMessage, Queue};
@@ -254,7 +260,7 @@ impl Shared {
         let msg = NewMessage {
             created: now,
             event_id: event.event_id().code.to_owned(),
-            event_type: event.event_type().code.to_owned(),
+            event_type: event.event_type().map_or("", |c| c.code).to_owned(),
             action: event.action().code().to_owned(),
             outcome: event.outcome().code(),
             trace_id: None,
@@ -393,6 +399,21 @@ pub fn emit(event: AuditEvent) {
     if let Some(shared) = AUDIT.get() {
         shared.emit(&event);
     }
+}
+
+/// Record a query this application sent to `peer` (plan-70 §4): `ok` when
+/// it was answered, not when it failed or was refused. Callers that would
+/// have to encode the query first check [`is_enabled`] before doing so.
+pub fn query(peer: Peer, query: QueryRecord, ok: bool) {
+    emit(AuditEvent::Query {
+        peer,
+        query,
+        outcome: if ok {
+            Outcome::Success
+        } else {
+            Outcome::SeriousFailure
+        },
+    });
 }
 
 pub fn is_enabled() -> bool {

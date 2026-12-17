@@ -70,6 +70,14 @@ impl PatientAttrs {
         }
     }
 
+    /// Read the patient module off a local Part-10 file, header only (it
+    /// stops just past Patient Sex), so it is cheap enough to run on every
+    /// instance retrieved as a bare file path.
+    pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
+        crate::dicomhelper::open::open_lenient_until(path, PATIENT_STOP_TAG)
+            .map(|obj| Self::from_object(&obj))
+    }
+
     /// Grouping identity: PatientID + PatientName, both trimmed.
     pub fn key(&self) -> (&str, &str) {
         (self.id.trim(), self.name.trim())
@@ -231,8 +239,8 @@ impl RecordingBackend {
         sop_class_uid: &str,
         path: &std::path::Path,
     ) {
-        let patient = match crate::dicomhelper::open::open_lenient_until(path, PATIENT_STOP_TAG) {
-            Ok(obj) => Some(PatientAttrs::from_object(&obj)),
+        let patient = match PatientAttrs::from_file(path) {
+            Ok(patient) => Some(patient),
             Err(e) => {
                 log::warn!(
                     "[RECORD] patient unknown for {sop_uid} ({}): {e}",

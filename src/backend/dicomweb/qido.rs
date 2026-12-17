@@ -1,5 +1,6 @@
 //! QIDO-RS request plumbing and the study query.
 
+use crate::backend::dicomweb::http::SendTraced as _;
 use std::collections::{BTreeMap, HashSet};
 
 use dicom_core::header::Header;
@@ -35,12 +36,30 @@ impl DicomwebBackend {
             }
         }
         debug!("QIDO-RS GET {request_url}");
+        let result = self.query_json(&url, &request_url);
+        crate::audit::query(
+            crate::audit::Peer::http(&self.base_url),
+            crate::audit::QueryRecord::Http {
+                url: request_url.to_string(),
+            },
+            result.is_ok(),
+        );
+        result
+    }
+
+    /// The request behind [`Self::send_json_query`]; `url` is the endpoint
+    /// without the query string, for messages.
+    fn query_json(
+        &self,
+        url: &str,
+        request_url: &reqwest::Url,
+    ) -> Result<Vec<Value>, BackendError> {
         let request = self.client.get(request_url.clone());
-        let resp = request.send().map_err(|e| {
+        let resp = request.send_traced("QIDO-RS").map_err(|e| {
             error!("QIDO-RS request failed for {request_url}: {e}");
             BackendError(format!(
                 "DICOMweb request failed for {url}: {e}{}",
-                https_mismatch_hint(&url, &e)
+                https_mismatch_hint(url, &e)
             ))
         })?;
 

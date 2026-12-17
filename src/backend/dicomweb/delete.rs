@@ -10,6 +10,7 @@
 //! [`plan_delete_requests`] coalesces the checked instances into the fewest,
 //! highest-level requests the selection allows.
 
+use crate::backend::dicomweb::http::SendTraced as _;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -109,7 +110,7 @@ impl DicomwebBackend {
             .client
             .delete(&url)
             .timeout(DELETE_TIMEOUT)
-            .send()
+            .send_traced("DELETE")
             .map_err(|e| format!("request failed: {}", reqwest_error_chain(&e)))?;
         let status = resp.status();
         if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {

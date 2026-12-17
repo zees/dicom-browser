@@ -5,6 +5,7 @@
 //! with [`FindEvent::HttpDone`], never `Err`; `Err` is for a request that did
 //! not get an HTTP answer at all.
 
+use crate::backend::dicomweb::http::SendTraced as _;
 use std::time::{Duration, Instant};
 
 use log::{debug, info};
@@ -70,17 +71,24 @@ impl DicomwebBackend {
             return Ok(());
         }
         let request = format!("GET {url}");
-        let resp = self
+        let sent = self
             .client
             .get(url.clone())
             .header("Accept", "application/dicom+json")
-            .send()
-            .map_err(|e| {
-                BackendError(format!(
-                    "DICOMweb request failed: {e}{}",
-                    https_mismatch_hint(url.as_str(), &e)
-                ))
-            })?;
+            .send_traced("QIDO-RS raw");
+        crate::audit::query(
+            crate::audit::Peer::http(&self.base_url),
+            crate::audit::QueryRecord::Http {
+                url: url.to_string(),
+            },
+            sent.as_ref().is_ok_and(|r| r.status().is_success()),
+        );
+        let resp = sent.map_err(|e| {
+            BackendError(format!(
+                "DICOMweb request failed: {e}{}",
+                https_mismatch_hint(url.as_str(), &e)
+            ))
+        })?;
         let status = resp.status();
         let warnings: Vec<String> = resp
             .headers()

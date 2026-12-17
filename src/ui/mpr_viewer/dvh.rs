@@ -361,6 +361,7 @@ fn empty_dvh() -> Dvh {
     }
 }
 
+#[tracing::instrument(name = "dvh", skip_all)]
 pub(super) fn compute_dvh_with_params(
     mesh: &StructureMesh,
     dose: &ImageVolume,

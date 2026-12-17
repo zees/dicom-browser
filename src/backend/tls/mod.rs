@@ -1,3 +1,4 @@
+mod audit;
 mod diagnostics;
 mod identity;
 mod store;
@@ -5,6 +6,7 @@ mod trust;
 mod types;
 mod verifier;
 
+pub use audit::audit_node_authentication_failure;
 pub use diagnostics::{
     diagnose_dimse_certificate, diagnose_https_certificate, looks_like_certificate_error,
     looks_like_client_cert_required, looks_like_tls_handshake_error,

@@ -16,6 +16,7 @@ use std::sync::mpsc::Sender;
 use log::error;
 
 use super::types::TaskResult;
+use crate::logging::TraceContext;
 
 /// What a worker needs to report back: the app's channel and the context to
 /// wake. Cheap to clone; one per worker.
@@ -70,10 +71,18 @@ pub(super) fn spawn_stream<F>(name: &'static str, wctx: WorkerCtx, f: F)
 where
     F: FnOnce(&WorkerCtx) + Send + 'static,
 {
+    let task = task_context(name);
     std::thread::Builder::new()
         .name(name.to_owned())
-        .spawn(move || run_guarded(name, &wctx, f))
+        .spawn(move || task.in_scope(|| run_guarded(name, &wctx, f)))
         .expect("spawn worker thread");
+}
+
+/// The `task` span a worker runs in (plan-86 §3.4), a child of the span that
+/// was current where it was started, so its events nest under the action that
+/// started it. A thread does not inherit the spawner's span by itself.
+fn task_context(kind: &'static str) -> TraceContext {
+    TraceContext::with_span(tracing::info_span!("task", kind))
 }
 
 /// Run `f` on a thread named `name`, reporting nothing: housekeeping (cache
@@ -87,15 +96,18 @@ pub(super) fn spawn_detached<F>(name: &'static str, f: F)
 where
     F: FnOnce() + Send + 'static,
 {
+    let task = task_context(name);
     std::thread::Builder::new()
         .name(name.to_owned())
         .spawn(move || {
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
-                error!(
-                    "[worker] '{name}' panicked: {}",
-                    panic_message(payload.as_ref())
-                );
-            }
+            task.in_scope(|| {
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
+                    error!(
+                        "[worker] '{name}' panicked: {}",
+                        panic_message(payload.as_ref())
+                    );
+                }
+            })
         })
         .expect("spawn worker thread");
 }
@@ -205,6 +217,48 @@ mod tests {
         );
         // A panic stays on its thread: caught, logged, nothing else happens.
         spawn_detached("test-detached-panic", || panic!("ignored"));
+    }
+
+    /// An event on the worker thread carries the `task` span and, above it,
+    /// the span that was current where the worker was started.
+    #[test]
+    fn a_worker_runs_inside_the_spawners_span() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sink = std::sync::Arc::clone(&lines);
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(move || SinkWriter(std::sync::Arc::clone(&sink))),
+        );
+        // Scoped to this thread: the worker sees it only because spawning
+        // carries the dispatcher along with the span.
+        let (w, rx) = worker();
+        tracing::subscriber::with_default(subscriber, || {
+            let _open = tracing::info_span!("open_series", tab = 7).entered();
+            spawn_task("test-span", w, || {
+                tracing::info!("WORKER-EVENT");
+                TaskResult::TraceStatus("done".into())
+            });
+            recv(&rx);
+        });
+        let out = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
+        let line = out.lines().find(|l| l.contains("WORKER-EVENT")).expect("logged");
+        assert!(
+            line.contains("open_series{tab=7}:task{kind=\"test-span\"}"),
+            "{line}"
+        );
+    }
+
+    struct SinkWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for SinkWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]

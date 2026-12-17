@@ -1,5 +1,6 @@
 //! STOW-RS store with transport-level retries.
 
+use crate::backend::dicomweb::http::SendTraced as _;
 use std::time::{Duration, Instant};
 
 use dicom_object::DefaultDicomObject;
@@ -183,7 +184,7 @@ impl DicomwebBackend {
             .header("Content-Type", payload.content_type.as_str())
             .timeout(STOW_TIMEOUT)
             .body(body)
-            .send()
+            .send_traced("STOW-RS")
             .map_err(|e| {
                 // Log the whole source chain — reqwest's own Display stops at
                 // "error sending request for url (…)" and drops the reason

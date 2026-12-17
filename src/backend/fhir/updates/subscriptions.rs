@@ -1,3 +1,4 @@
+use crate::backend::dicomweb::http::SendTraced as _;
 use std::time::Duration;
 
 use log::debug;
@@ -24,7 +25,7 @@ pub fn fetch_patient_blocking(base: &str, auth: &HttpAuth, reference: &str) -> P
     let resp = match client
         .get(&url)
         .header("Accept", "application/fhir+json")
-        .send()
+        .send_traced("FHIR GET")
     {
         Ok(r) => r,
         Err(e) => {
@@ -72,7 +73,7 @@ pub fn create_subscription(
         .post(&post_url)
         .header("Content-Type", "application/fhir+json")
         .json(&body)
-        .send()
+        .send_traced("FHIR Subscription create")
     {
         Ok(resp) if resp.status().is_success() => {
             let location = resp
@@ -106,7 +107,7 @@ pub fn delete_subscription(url: &str, auth: &HttpAuth) -> Result<(), String> {
     let client = build_http_client(Duration::from_secs(10), auth);
     client
         .delete(url)
-        .send()
+        .send_traced("FHIR Subscription delete")
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -129,7 +130,7 @@ pub fn reactivate_subscription(url: &str, auth: &HttpAuth) -> Result<(), String>
         .put(url)
         .header("Content-Type", "application/fhir+json")
         .json(&body)
-        .send()
+        .send_traced("FHIR Subscription update")
     {
         Ok(resp) if resp.status().is_success() => Ok(()),
         Ok(resp) => {
@@ -229,7 +230,7 @@ fn parse_subscription_bundle(bundle: &Value, base: &str) -> Vec<SubscriptionInfo
 /// transport/HTTP/parse failure. Used for status refresh and capability checks.
 pub fn get_fhir_json(url: &str, auth: &HttpAuth) -> Result<Value, String> {
     let client = build_http_client(Duration::from_secs(10), auth);
-    let resp = match client.get(url).send() {
+    let resp = match client.get(url).send_traced("FHIR GET") {
         Ok(r) => r,
         Err(e) => {
             let hint = https_mismatch_hint(url, &e);

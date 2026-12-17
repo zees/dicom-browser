@@ -2,8 +2,9 @@
 
 Status: **in progress** (proposed 2026-10-27; updated 2026-12-16: OTLP audit
 transport, decision 11, building on [plan 86](plan-86-tracing-otlp.md)).
-Steps 1 and 2 are implemented (2026-12-16), apart from the parts moved to
-step 3. See *Implementation notes* at the end.
+Steps 1 and 2 are implemented (2026-12-16), and step 3 is implemented
+together with plan 86 step 2 (2026-12-17), apart from the events listed as
+still open. See *Implementation notes* at the end.
 
 ## Goal
 
@@ -445,6 +446,78 @@ rev. 20.2 §3.20.4.1.2. These corrections apply to the plan text above:
   - connection list changes: `Config::save`;
   - ATNA mode switched and audit settings changed: `audit::reconfigure`;
   - queue overflow: the sender.
+
+## Implementation notes (step 3, 2026-12-17)
+
+Code values were checked against PS3.15 A.5.3.4 (Export), A.5.3.7 (Instances
+Transferred) and A.5.3.10 (Query), and against CID 402/404/405.
+
+- **Query (110112).** It is audited at the wire, after the answer:
+  - C-FIND in `cfind.rs`: the streamed find and `raw_find_with_grace`. The
+    object's ID is the SOP class. `ParticipantObjectQuery` holds the
+    identifier, encoded in Explicit VR Little Endian, which is the
+    TransferSyntax detail. The encoding happens only when audit is on.
+  - QIDO-RS (`qido.rs`), the raw query (`raw_query.rs`) and FHIR searches
+    (`fhir/client.rs`, only when there are query parameters). PS3.15 Note 2
+    allows non-DICOM queries: the object's ID is the URL without its query
+    string, and `ParticipantObjectQuery` is the full URL. These have no
+    TransferSyntax detail.
+  - **Not audited:** the DICOMweb changes feed (`changes.rs`) and FHIR paging
+    (`get_json_url`). They are follow-ups of a query that was already
+    audited.
+  - Roles: this application is the Source (110153), the archive is the
+    Destination (110152).
+- **Instances Transferred (110104).**
+  - `AuditingBackend` (`backend/auditing_backend.rs`) wraps every backend
+    in `build_backend`. Retrieves are reported as received (action C), stores
+    as sent (action R).
+  - When ATNA mode is off, it reads no headers and reports nothing.
+  - Patient, study and SOP class come from the object in hand. For file
+    paths, they come from a header read that stops at Series Instance UID.
+  - A shard store (`store_shard`) matches each outcome to its instance by
+    InstanceNumber, in order. On a fatal error, the remaining handed-over
+    instances are reported as failed.
+  - A cache hit is not a transfer: `CachingBackend` sits outside the
+    decorator.
+- **Aggregation differs from §4.** There is one global aggregator
+  (`audit/transfers.rs`), not a `Drop` per backend:
+  - It groups by direction, peer and patient. A message is sent after 5 s
+    idle, or every 1000 instances.
+  - A background thread flushes it, and `main.rs` flushes it again at exit,
+    before Application Stop.
+  - Outcome: Success; Minor failure when some instances failed; Serious
+    failure when none succeeded. The SOPClass counts include only the
+    instances that were transferred.
+- **Export (110106).**
+  - **Folders.** Every filesystem backend is wrapped in the Media role
+    (`AuditingBackend::wrap_folder`), so any store into a folder is an
+    Export to the folder's `file://` URI. Reads from a folder are not
+    audited.
+  - **ZIP and `.dwz`.** `zip_writer::run_zip` reports each file it writes,
+    with the ZIP's path as the destination.
+  - **The anonymizer** reports its *source* files, with Anonymized=true.
+    The destination is the folder root or the ZIP path. Its ZIP call passes
+    `audit=false`, so the de-identified copies are not reported again.
+    Replacing the originals is not an export.
+  - The media participant has role 110154, MediaType 110037 (URI), and
+    UserIsRequestor=false.
+  - The same 5 s aggregation applies: one message per destination lists
+    every patient and study.
+- **Schema details:**
+  - The study object's `ParticipantObjectName` is the Study Instance UID,
+    because the schema needs Name or Query.
+  - A missing patient ID or name is written as `UNKNOWN`.
+  - `NetworkAccessPointTypeCode` is 2 for an IP address and 1 for a host
+    name.
+- **Not audited, because no instance passes through this application:**
+  Send-RS, and a C-MOVE to a third node.
+- **HTTPS Node Authentication.** `dicomweb/http.rs` `SendTraced` replaces
+  `.send()` at every DICOMweb and FHIR request site. A certificate failure
+  raises the Security Alert through `tls::audit_node_authentication_failure`
+  (`backend/tls/audit.rs`), which DIMSE now uses too. It is rate-limited to
+  once per peer per 60 s.
+- **Still open:** Study Deleted (110105), attribute edits (Instances Accessed,
+  action U) and viewing (`audit_viewing`).
 
 ## Out of scope (explicitly)
 

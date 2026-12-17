@@ -2,7 +2,10 @@
 //! of the app and its dependencies reach it through `LogTracer`, which
 //! `try_init` installs. Each sink has its own filter ([`filter`]).
 
+mod context;
 mod filter;
+
+pub use context::TraceContext;
 
 use std::fs;
 use std::path::PathBuf;
@@ -27,7 +30,18 @@ const LOG_MIN_KEEP: usize = 20;
 
 type BoxedLayer<S> = Box<dyn Layer<S> + Send + Sync + 'static>;
 
-/// The session-file layer: plain text (RFC 3339 UTC time, level, span
+/// Local wall-clock time with its UTC offset, RFC 3339 with microseconds
+/// (`2026-12-17T14:03:07.123456+01:00`): readable next to the user's clock,
+/// and still unambiguous across a DST change or when a log is shared.
+struct LocalTime;
+
+impl fmt::time::FormatTime for LocalTime {
+    fn format_time(&self, w: &mut fmt::format::Writer<'_>) -> std::fmt::Result {
+        write!(w, "{}", chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.6f%:z"))
+    }
+}
+
+/// The session-file layer: plain text (RFC 3339 local time, level, span
 /// context, target, message), written line by line without buffering so the
 /// last lines before a crash are on disk (plan-86 decision 2).
 ///
@@ -39,7 +53,10 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
     W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
 {
-    let layer = fmt::layer().with_writer(writer).with_ansi(false);
+    let layer = fmt::layer()
+        .with_writer(writer)
+        .with_ansi(false)
+        .with_timer(LocalTime);
     match rust_log.map(EnvFilter::try_new) {
         Some(Ok(env)) => (layer.with_filter(env).boxed(), false),
         rejected => (
@@ -150,6 +167,7 @@ pub fn init_cli(verbose: bool) {
             fmt::layer()
                 .with_writer(std::io::stderr)
                 .with_ansi(false)
+                .with_timer(LocalTime)
                 .with_filter(filter::cli(level)),
         )
         .try_init();
@@ -160,6 +178,7 @@ fn init_stderr_fallback(level: LogLevel) {
         .with(
             fmt::layer()
                 .with_writer(std::io::stderr)
+                .with_timer(LocalTime)
                 .with_filter(filter::file(level.to_level_filter())),
         )
         .try_init();

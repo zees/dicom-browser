@@ -12,6 +12,7 @@ mod store_gate;
 mod stow;
 mod wado;
 
+use crate::backend::dicomweb::http::SendTraced as _;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
@@ -232,7 +233,7 @@ pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
     if let Ok(resp) = client
         .request(reqwest::Method::OPTIONS, base)
         .header("Accept", "application/dicom+json")
-        .send()
+        .send_traced("echo OPTIONS")
     {
         let status = resp.status().as_u16();
         if status < 500 {
@@ -242,14 +243,14 @@ pub fn echo(config: &DicomWebConfig) -> Result<String, String> {
 
     // 2. Try a known health path.
     let health_url = format!("{base}/health");
-    if let Ok(resp) = client.get(&health_url).send()
+    if let Ok(resp) = client.get(&health_url).send_traced("echo health")
         && resp.status().is_success()
     {
         return Ok(format!("GET /health -> HTTP {}", resp.status().as_u16()));
     }
 
     // 3. Fall back to HEAD on the base URL.
-    match client.head(base).send() {
+    match client.head(base).send_traced("echo HEAD") {
         Ok(resp) if resp.status().as_u16() < 500 => {
             Ok(format!("HEAD -> HTTP {}", resp.status().as_u16()))
         }
@@ -274,7 +275,7 @@ pub fn query_capabilities(config: &DicomWebConfig) -> Result<CapabilitiesResult,
     let resp = client
         .request(reqwest::Method::OPTIONS, base)
         .header("Accept", "application/dicom+json")
-        .send()
+        .send_traced("capabilities")
         .map_err(|e| format!("OPTIONS request failed: {}", reqwest_error_chain(&e)))?;
     let status = resp.status().as_u16();
     let allow_header = resp
