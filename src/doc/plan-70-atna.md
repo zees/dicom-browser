@@ -4,8 +4,9 @@ Status: **in progress** (proposed 2026-10-27; updated 2026-12-16: OTLP audit
 transport, decision 11, building on [plan 86](plan-86-tracing-otlp.md)).
 Steps 1 and 2 are implemented (2026-12-16). Step 3 is implemented together
 with plan 86 step 2 (2026-12-17), apart from the events listed as still
-open. Steps 4 and 6 are implemented (2026-12-17). See *Implementation notes*
-at the end.
+open. Steps 4, 6 and 7 are implemented (2026-12-17). Step 5 (C-MOVE SCP
+over TLS) is open: until it lands, ATNA mode refuses C-MOVE retrieval. See
+*Implementation notes* at the end.
 
 ## Goal
 
@@ -621,6 +622,32 @@ Transferred) and A.5.3.10 (Query), and against CID 402/404/405.
   - one sender run: kept after a 503, kept after a 200 rejecting a record,
     drained in one request once the collector accepts;
   - the Test path.
+
+## Implementation notes (step 7, 2026-12-17)
+
+- **Options corrected.** ITI TF-1 rev. 20.0 Table 9.2-1 has no TLS 1.3 floor
+  option. The Integration Statement claims Secure Application with *STX: TLS
+  1.2 Floor using BCP195*, *ATX: TLS Syslog* and *ATX: UDP Syslog*. TF-1
+  requires at least one STX option of a Secure Application and leaves the
+  choice open.
+- **C-MOVE in ATNA mode.** Writing §8.3 showed a gap: a TLS DIMSE connection
+  with `retrieve_method = "c_move"` was admitted, and its transient SCP
+  accepts plain TCP. `Connection::atna_violation` now refuses it (a
+  send-only destination never retrieves and passes), as §3 foresaw for a
+  blocked step 5. Step 5 lifts the rule once the SCP speaks TLS.
+- **Syslog exporter names confirmed.** The collector-contrib syslog exporter
+  README lists the attributes the OTLP records carry (`appname`, `hostname`,
+  `msg_id`, `priority`, `proc_id`, `version`) and takes MSG from a `message`
+  attribute, never from the body. The example pipeline fills it with a
+  transform processor and sets `enable_octet_counting` for RFC 5425 framing.
+- **Where:** `doc/ihe-integration-statement.md` (new, linked from
+  `doc/index.md`), DCS §6.6 (the `[atna]` table, and the log kept apart from
+  the audit trail), DCS §8.1–8.7 (ATNA mode, NTP, the listeners, pinned
+  expiry, the audit profiles, `audit_queue.db` and `settings.toml` at
+  rest), and `doc/main_window.md` (the ATNA / Audit page and the status bar
+  badge).
+- **Vendor** in the Integration Statement is left for the publisher to fill
+  in.
 
 ## Out of scope (explicitly)
 

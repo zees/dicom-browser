@@ -377,6 +377,7 @@ The status bar spans the full width at the bottom of the window.
 |---|---|
 | Left | Current status message — e.g. *Ready*, *Connecting…*, *Retrieving…* |
 | Right | Active backend name — e.g. *Filesystem Backend*, *DIMSE Backend*, *DICOMweb Backend* |
+| Right | **Audit** badge, only while [ATNA mode](#atna--audit) is on or audit messages are still waiting: grey when all is well, orange (*Audit: n queued*) while messages wait for an unreachable repository, red (*Audit: n dropped*) once any were dropped because the queue was full. Its tooltip names the repository state |
 
 ---
 
@@ -384,9 +385,30 @@ The status bar spans the full width at the bottom of the window.
 
 ### Settings Dialog
 
-Opened from **File → Settings…**. Application-level settings, grouped in tabs along the left edge: **General** (log level and log folder, splash screen, tab bar position, FHIR webhook port), **Downloads** (download store layout), **Query** (query check-in interval, C-FIND character set), **Image** (interpolation, orientation figure, cursor readout, missing-slice filling), **Preview** (Series Overview thumbnails and caching, remembered archive views, and the [image cache](#cached-images)), **Series Overview** (the view and timeline density a patient's Series Overview opens with), **Contour**, **3D** (surface smoothing and the bone surfaces — see [3D Pane](mpr_viewer.md#3d-pane)) and **Text Colors**. Most changes apply immediately to open viewers; the log level takes effect on the next launch.
+Opened from **File → Settings…**. Application-level settings, grouped in tabs along the left edge: **General** (log level and log folder, splash screen, tab bar position, FHIR webhook port), **Downloads** (download store layout), **Query** (query check-in interval, C-FIND character set), **Image** (interpolation, orientation figure, cursor readout, missing-slice filling), **Preview** (Series Overview thumbnails and caching, remembered archive views, and the [image cache](#cached-images)), **Series Overview** (the view and timeline density a patient's Series Overview opens with), **Contour**, **Dose**, **3D** (surface smoothing and the bone surfaces — see [3D Pane](mpr_viewer.md#3d-pane)), **Text Colors**, **ATNA / Audit** (below) and **Telemetry** (optional export of the log and operation traces to an OpenTelemetry collector). Most changes apply immediately to open viewers; the log level and Telemetry take effect on the next launch.
 
 **Store layout (Downloads).** On the **Downloads** tab, sets the folder structure the tree's [**Download…**](context_menus.md#download) action writes: *Patient / Study / Series folders* (default), *Patient folder*, or *Flat (all files in root)* — the same three choices a file system connection offers, using the same naming. It applies to every download, including one into a folder that is also a saved connection; a connection's own **Store layout** (below) governs data *sent* into that connection, not downloads.
+
+#### ATNA / Audit
+
+For sites that run an IHE ATNA audit trail. With **ATNA mode** ticked, the browser records who queried, retrieved, stored or exported which patient's data, and sends these audit messages to the site's Audit Record Repository. It also connects only to archives over mutually authenticated TLS:
+
+- a DIMSE connection needs *DIMSE over TLS* and a client certificate, and must retrieve with C-GET (C-MOVE is refused);
+- a DICOMweb or FHIR connection needs an `https://` address and a client certificate;
+- FHIR subscriptions are not monitored (the webhook listener stays closed).
+
+A connection that does not qualify is refused with a message saying why; the [Connection Settings dialog](#connection-settings-dialog) shows the same message above its edit form. Folders are not affected.
+
+The page holds:
+
+- **Transport:** *Syslog over TLS* (the usual choice), *Syslog over UDP* (unprotected, for repositories that only listen on UDP), or *OTLP/HTTP to a collector* (for sites whose OpenTelemetry collector forwards the messages; not an IHE transport).
+- **Repository host** and **Port** for syslog, or the **Collector endpoint** (an `https://` URL) for OTLP.
+- **Client certificate** and **key**: the identity presented to the repository, as for connections.
+- **Audit source ID**, **Enterprise site ID**, **Syslog MSGID** and **Queue limit**; the defaults suit most repositories.
+
+Problems with the settings are listed in orange under the fields while ATNA mode is on. **Test** sends one test message with the settings as entered, applied or not, and reports the result. The line at the bottom shows the audit trail as it runs now: whether ATNA mode is on, whether the repository is reachable, and how many messages are queued.
+
+Messages are kept in `audit_queue.db` in the configuration folder until the repository has them, so an outage loses nothing; the file names patients. If the repository stays unreachable until the queue limit is reached, the oldest messages are dropped, the status bar badge turns red, and the drop is reported to the repository once it is back. Switching ATNA mode on or off, and changing these settings while it is on, is itself recorded. The full list of recorded events is in the [IHE Integration Statement](ihe-integration-statement.md).
 
 ### Connection Settings Dialog
 

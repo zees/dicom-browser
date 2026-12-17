@@ -18,6 +18,7 @@ DICOM Browser is a desktop application for navigating, inspecting, and visualisi
 | [Viewers](viewers.md) | Structured Report, Dose Reference, and MLC viewers |
 | [MPR Viewer](mpr_viewer.md) | Multi-planar reconstruction viewer in full detail |
 | [MetaImage Manifest](metaimage_manifest.md) | The JSON file that gives `.mha` / `.mhd` files their patients, studies and DICOM attributes |
+| [IHE Integration Statement](ihe-integration-statement.md) | The ATNA claim (Secure Application): node authentication, the audit trail and its events, known limitations |
 
 ---
 

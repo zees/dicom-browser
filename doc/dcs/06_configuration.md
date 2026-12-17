@@ -124,4 +124,21 @@ Not implemented.
 
 ## 6.6 Configuration of Audit Trail – Syslog
 
-Not implemented. Logging is performed to a file in the `logs/` folder of the configuration directory through the `tracing` framework (debug builds also echo warnings to stderr). The `RUST_LOG` environment variable, when set, replaces the configured log level with a per-target filter (e.g. `RUST_LOG=dicom_ul=debug`). Log entries include timestamps, log level, operation name, peer address, and relevant UIDs. They are not in the PS3.15 Audit Message format and are not sent to a syslog server. With a collector configured (6.1, `[telemetry]`), the same records and the operation spans are also exported over OTLP/HTTP; the export is best-effort and drops records when the collector cannot keep up.
+The audit trail (IHE ATNA, see 8.4.6 and the IHE Integration Statement) is configured in the `[atna]` table of `settings.toml` (Settings → ATNA / Audit). Changes apply when the dialog is applied, without a restart. While ATNA mode is on, every change is itself audited (Security Configuration), and switching the mode on or off is audited as Audit Recording Started or Stopped.
+
+| Parameter | Config Key | Type | Default | Description |
+|-----------|------------|------|---------|-------------|
+| ATNA mode | `enabled` | bool | `false` | Record an audit trail, and admit only mutually authenticated TLS connections (8.4.2). Off: no audit message is written |
+| Transport | `transport` | string | `"tls"` | `"tls"` (syslog over TLS, RFC 5425), `"udp"` (syslog over UDP, RFC 5426, unprotected) or `"otlp"` (OTLP/HTTP to an OpenTelemetry collector; not an IHE transport, see the Integration Statement) |
+| Repository host / port | `arr_host`, `arr_port` | string, integer | —, `6514` | Audit Record Repository for the syslog transports. The page proposes 6514 for TLS and 514 for UDP |
+| Collector endpoint | `otlp_endpoint` | string | — | Base URL of the collector for `"otlp"`; records go to `/v1/logs` under it. Must be `https://`, even for `localhost`. Independent of `[telemetry]` (6.1) |
+| Client certificate / key | `tls_client_cert`, `tls_client_key` | string | — | PEM identity presented to the repository or collector, with the same rules as for connections (6.2.7). Required for `"tls"` and `"otlp"` |
+| Audit source ID | `audit_source_id` | string | workstation name | AuditSourceIdentification/@AuditSourceID |
+| Enterprise site ID | `enterprise_site_id` | string | — | AuditSourceIdentification/@AuditEnterpriseSiteID |
+| Syslog MSGID | `msgid` | string | `"IHE+RFC-3881"` | MSGID of every syslog message, as ITI TF-2 prescribes; configurable for repositories that expect another value |
+| Queue limit | `queue_cap` | integer | `100000` | Messages kept while the repository is unreachable. Beyond it the oldest are dropped, and the drop is reported in the trail once the repository is reachable |
+| Audit viewing | `audit_viewing` | bool | `false` | Reserved: viewing is not audited yet |
+
+Messages wait in `audit_queue.db` in the configuration directory until the repository has them (8.7.3). The settings page has a **Test** button that sends one Application Activity message with the settings as entered, without going through the queue, and shows the state of the running audit trail. The status bar shows an *Audit* badge while ATNA mode is on: grey when all is well, orange while messages wait for an unreachable repository, red once any were dropped.
+
+The application log is separate from the audit trail. It is written to a file in the `logs/` folder of the configuration directory through the `tracing` framework (debug builds also echo warnings to stderr). The `RUST_LOG` environment variable, when set, replaces the configured log level with a per-target filter (e.g. `RUST_LOG=dicom_ul=debug`). Log entries include timestamps, log level, operation name, peer address, and relevant UIDs. They are not in the PS3.15 audit message format, are never sent to the audit repository, and are not filtered into or out of the audit trail by the log level. With a collector configured (6.1, `[telemetry]`), the same records and the operation spans are also exported over OTLP/HTTP; the export is best-effort and drops records when the collector cannot keep up.

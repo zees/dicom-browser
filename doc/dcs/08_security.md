@@ -4,6 +4,8 @@
 
 The DICOM Browser supports encrypted transport for all network connections using TLS. DICOM-TLS (PS3.15) is supported for DIMSE connections; HTTPS is supported for DICOMweb connections. Both use the `rustls` library (memory-safe Rust, no OpenSSL). Mutual TLS (client certificate authentication) is supported per connection for DIMSE, DICOMweb and FHIR. The transient C-MOVE SCP and the FHIR webhook listener accept plain connections only (8.3).
 
+**ATNA mode** (Settings → ATNA / Audit, 6.6) makes the browser an IHE ATNA Secure Application: it records an audit trail of PHI access and sends it to an Audit Record Repository (8.4.6), and it admits only mutually authenticated TLS connections (8.4.2). The claim is detailed in the IHE Integration Statement (`doc/ihe-integration-statement.md`).
+
 Optional JWT Bearer token authentication can be configured per-connection: for DIMSE via User Identity Negotiation (PS3.7 D.3.3.7), and for DICOMweb via HTTP `Authorization: Bearer` headers.
 
 ## 8.2 External Network Requirements
@@ -12,7 +14,8 @@ Optional JWT Bearer token authentication can be configured per-connection: for D
 - For DICOM-TLS: the server's certificate must be trusted by the browser's certificate store (OS trust store plus the user-managed `trusted_certs.pem` bundle).
 - For DICOM-TLS with mutual authentication: the client certificate and its private key must be available to the browser as PEM files, and the issuing CA must be trusted by the peer.
 - For HTTPS: standard PKI trust chains apply; custom CA certificates can be added via the in-application trust workflow.
-- No time synchronization (NTP) requirement is enforced by the browser.
+- No time synchronization (NTP) requirement is enforced by the browser. In ATNA mode the audit messages carry the workstation clock's time, so the operating system must keep it synchronised (IHE Consistent Time); the browser does not check.
+- In ATNA mode: the Audit Record Repository must be reachable over TCP (syslog over TLS, default port 6514) or UDP (default port 514), or the OpenTelemetry collector over HTTPS, and must trust the audit client certificate.
 
 ## 8.3 TCP Port Configuration
 
@@ -26,6 +29,8 @@ By default, the browser listens only on a loopback port used to hand files to an
 | All outbound connections | — | Peer's port | — | Via address field |
 
 Neither network listener uses TLS or authenticates the caller. They should only be reachable from the peers that need them (the PACS that performs the C-MOVE, and the FHIR server that sends notifications).
+
+In ATNA mode neither network listener is opened: a DIMSE connection that retrieves with C-MOVE is refused (use C-GET), and FHIR subscriptions are not monitored. Switching ATNA mode on closes a running webhook listener. Only the loopback single-instance port remains.
 
 ## 8.4 DICOM Security Profiles Support
 
@@ -51,7 +56,9 @@ The browser supports the following PS3.15 Annex B profiles for DIMSE connections
 
 **Cipher suites:** Delegated to `rustls` defaults; known-weak suites (RC4, 3DES, NULL cipher, anonymous cipher) are not offered.
 
-**Certificate verification:** Server certificates are verified against the OS native trust store combined with the user-managed PEM bundle (`~/.config/dicom_browser/trusted_certs.pem`). Certificates can be imported via the in-application trust workflow, which fetches the server's certificate chain, shows the leaf certificate's details, and adds it to the PEM bundle on user confirmation.
+**Certificate verification:** Server certificates are verified against the OS native trust store combined with the user-managed PEM bundle (`~/.config/dicom_browser/trusted_certs.pem`). Certificates can be imported via the in-application trust workflow, which fetches the server's certificate chain, shows the leaf certificate's details, and adds it to the PEM bundle on user confirmation. A pinned certificate replaces the chain-of-trust check, not the validity period: an expired or not-yet-valid server certificate is refused even when pinned.
+
+**ATNA mode:** every DIMSE connection must use TLS and present a client certificate; a connection that does not is refused before any association is attempted, with a message naming the setting. The same holds for C-ECHO.
 
 **Client certificates:** Supported per connection (mutual TLS). When `tls_client_cert` is configured, the browser presents that certificate chain whenever the peer sends a TLS CertificateRequest. The certificate chain is read from a PEM file (leaf first); the private key is read from `tls_client_key`, or from the certificate file itself when that setting is absent. Only unencrypted PKCS#8, PKCS#1 and SEC1 keys are accepted — encrypted keys and PKCS#12 (`.pfx`/`.p12`) archives must be converted to PEM first. The configuration stores file paths only; no key material is written to `connections.toml`.
 
@@ -275,7 +282,17 @@ Not implemented.
 
 ### 8.4.6 Additional DICOM Security Profiles
 
-Not implemented. In particular, the Audit Trail Message Format Profile and the Audit Trail Message Transmission Profiles (syslog) are not supported (see 6.6).
+In ATNA mode (6.6) the browser supports:
+
+| Profile | Support |
+|---------|---------|
+| Audit Trail Message Format Profile (PS3.15 A.5) | Yes |
+| Audit Trail Message Transmission Profile – SYSLOG-TLS | Yes (RFC 5425, mutually authenticated, default port 6514) |
+| Audit Trail Message Transmission Profile – SYSLOG-UDP | Yes (RFC 5426, unprotected) |
+
+The audited events — application start and stop, queries, instances transferred, exports, and security alerts for node authentication failures and security, network and audit configuration changes — are listed with their codes in the IHE Integration Statement (`doc/ihe-integration-statement.md`). Deletions, attribute edits and viewing are not audited yet. Messages are kept in a local queue until sent (8.7.3), so a repository outage loses nothing until the configured queue limit is reached; a drop is reported in the trail itself.
+
+As a site-specific alternative outside these profiles, the messages can be sent over OTLP/HTTPS to an OpenTelemetry collector that forwards them (6.6).
 
 ## 8.5 User Identity Negotiation Support
 
@@ -292,6 +309,7 @@ The transient C-MOVE SCP does not examine User Identity sub-items in inbound A-A
 - HTTPS (TLS 1.2/1.3 via `rustls`) is supported for all DICOMweb connections.
 - HTTP Bearer token authentication is supported per-connection. When `jwt_token` is configured, all DICOMweb requests include an `Authorization: Bearer <token>` header.
 - Certificate trust for HTTPS uses the same combined OS + user-managed PEM bundle as DIMSE-TLS.
+- In ATNA mode, every DICOMweb and FHIR URL must be `https://` and the connection must present a client certificate; every HTTP client is built HTTPS-only, so a redirect to plain HTTP is not followed. Certificate failures are audited (Security Alert, Node Authentication).
 - Client certificates (mutual TLS) are supported per connection for DICOMweb and FHIR. When `tls_client_cert` is configured, the certificate is presented whenever the server sends a TLS CertificateRequest; it is never sent to a server that does not ask for one. The PEM format restrictions listed in 8.4.2 apply equally here.
 - A client configured with a certificate follows redirects only within the host of the request it came from. A cross-host redirect is not followed, so neither the client certificate nor the bearer token is presented to a host the original request did not name.
 - A FHIR connection's credentials — bearer token and client certificate — are reused for the DICOMweb endpoint discovered through `ImagingStudy.endpoint`, and for FHIR subscription and webhook requests.
@@ -306,7 +324,7 @@ Not applicable (media services not implemented).
 
 ### 8.7.2 Network Security
 
-No AE title or IP allowlisting. The browser connects only to explicitly configured peers. The transient C-MOVE SCP and the FHIR webhook listener accept connections from any remote address (8.3).
+No AE title or IP allowlisting. The browser connects only to explicitly configured peers. The transient C-MOVE SCP and the FHIR webhook listener accept connections from any remote address (8.3); in ATNA mode neither is opened.
 
 No firewall rules are configured by the browser; port access control is the responsibility of the operating system and network infrastructure.
 
@@ -324,6 +342,8 @@ The browser keeps the following data in the configuration directory. The directo
 | `recent_items.db`, `workspaces/` | Recently opened items and saved workspaces (UIDs, labels) | Yes |
 | `logs/` | Operation logs with peer addresses and UIDs; at `debug`/`trace` level also attribute values | Possibly |
 | `deidentification-reports/` | PDF run reports of Strict de-identification runs that the output could not take, or whose ZIP archive could not be written (8.4.4.11). Names the operator and the written instances by their new UIDs; names no original UID | Operator name |
+| `settings.toml` | Application settings, including the audit (`[atna]`) and diagnostics export (`[telemetry]`) settings. Certificate settings are file paths only; extra telemetry HTTP headers are stored in plain text | Possibly credentials (telemetry headers) |
+| `audit_queue.db` | Audit messages not yet sent to the repository (ATNA mode). The messages name patients, studies and peers. Created only once ATNA mode has been switched on | Yes |
 | `trusted_certs.pem` | Trusted server certificates | No |
 
 Retrieved instances are not otherwise written to disk, except for temporary folders used for exports, which are cleaned up afterwards. Files are only kept permanently where the user asks for them (Trans-Move, Download, ZIP, anonymizer).
@@ -337,4 +357,6 @@ The browser logs all outbound association events, DIMSE commands, and HTTP reque
 - **What it carries.** Log messages are sent as written, so anything the log file contains at the export's level also reaches the collector, including UIDs. Span attributes carry only connection names, hosts, AE titles, operation names, counts, SOP classes and status codes; no patient demographics and no study, series or instance UIDs. Every record names the application, its version, the workstation's host name and a random per-process ID; it never names the operating-system user.
 - **Transport.** TLS is required (`https://`), with the same certificate trust as connections (8.2) and an optional client certificate; plain `http://` is accepted only for a collector on the same machine. Configured extra headers are stored in plain text in `settings.toml`.
 - **Reliability.** The export is best-effort: records are held in bounded memory queues and dropped when the collector is unreachable or slow, and at exit the browser waits at most 2 seconds for them. The log file remains the complete record.
-- **Not audit.** Audit messages (ATNA) never travel on this path.
+- **Not audit.** Audit messages (ATNA) never travel on this path, even when the audit trail itself uses the OTLP transport (6.6): that has its own endpoint, queue and acknowledgement.
+
+**Audit trail (ATNA mode).** See 8.4.6 and 6.6. The audit trail is independent of the log: the log level neither suppresses nor adds audit messages.

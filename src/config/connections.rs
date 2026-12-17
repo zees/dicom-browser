@@ -590,6 +590,12 @@ impl Connection {
             _ if self.client_identity_paths().is_none() => {
                 "it needs a client certificate (mutual TLS): set one for this connection"
             }
+            // The transient C-MOVE SCP accepts plain, unauthenticated TCP
+            // (plan-70 §3, step 5): instances would arrive outside ITI-19.
+            Connection::Dimse(c) if c.retrieve_method == RetrieveMethod::CMove && !c.send_only => {
+                "C-MOVE retrieval receives over a listener without TLS: switch the retrieve \
+                 method to C-GET"
+            }
             _ => return None,
         };
         Some(format!(
@@ -1003,6 +1009,18 @@ mod tests {
         let mut by_scheme = DimseConfig::new("dimses://PACS@host:2762");
         by_scheme.tls_client_cert = cert.clone();
         assert_eq!(refused(Connection::Dimse(by_scheme)), None);
+        // The C-MOVE listener is not TLS-capable yet; a send-only
+        // destination never retrieves, so it needs none.
+        dimse.retrieve_method = RetrieveMethod::CMove;
+        assert!(
+            refused(Connection::Dimse(dimse.clone()))
+                .unwrap()
+                .contains("C-GET")
+        );
+        dimse.send_only = true;
+        assert_eq!(refused(Connection::Dimse(dimse.clone())), None);
+        dimse.retrieve_method = RetrieveMethod::CGet;
+        dimse.send_only = false;
         // A blank path is no identity.
         dimse.tls_client_cert = Some("  ".to_owned());
         assert!(refused(Connection::Dimse(dimse)).is_some());
