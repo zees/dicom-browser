@@ -38,11 +38,13 @@ tests on a CT whose every voxel value is known.
 - Interpolating shapes between contour planes. The phantom is the stack of
   slabs the contours describe (§3.2). Treatment planning systems differ
   here too; slabs are the definition the source contours support exactly.
-- Point ROIs, open contours, and contour sets whose planes are not parallel
-  (§3.1): reported and skipped.
+- **Point ROIs** (isocentre, markers): ignored, not listed, no warning.
+- Open contours, and contour sets whose planes are not parallel (§3.1):
+  reported and skipped.
 - Bone, air cavities or lungs that no ROI describes. Inside the External
   there is only what the structure set has.
-- De-identification of the *shape*: defacing the External. See §2.3 and §11.
+- **Defacing** the External. Whether the face stays in the test data is the
+  user's decision about their source, not this feature's.
 
 ---
 
@@ -112,15 +114,16 @@ pub enum Material { RoiOnly, Tissue(Tissue), FixedHu(f32) }
 
 ### 2.3 Patient data
 
-The phantom is derived from patient data, unlike the procedural kinds. A
-head External is a face surface, and the ROI layout identifies too.
+The phantom is derived from patient data, unlike the procedural kinds.
+What shapes go in (a face included) is the user's choice; the feature
+makes sure no other patient data does.
 
 - Nothing from the source's patient, study or series modules is copied
   (names, IDs, dates, descriptions, institution, operators). The export
   writes the phantom export settings' identity, as for every kind.
 - Copied: ROI names, interpreted types, colours and geometry. Nothing else.
-- The tab shows a fixed notice: "Derived from a patient's structure set:
-  the shapes may identify the patient. Not anonymous data."
+- The tab shows a fixed notice: "Derived from a patient's structure set.
+  Not anonymous data."
 - The recipe file contains the source's SOP Instance UID. The save dialog
   says so.
 - Logs (plan 86): counts, ROI counts and plane counts only. No UIDs, no ROI
@@ -316,8 +319,7 @@ and PTV.
 
 ```
 Structure set: "<Structure Set Label>"         [Rebuild from source]
-  ⚠ Derived from a patient's structure set: the shapes may identify the
-    patient. Not anonymous data.
+  ⚠ Derived from a patient's structure set. Not anonymous data.
   Body   Skin [2.0] mm   Fat [6.0] mm   Core [Soft tissue ▾]
   ─────────────────────────────────────────────────────────────────────
    ✓  Name        Type      Material            Prec.  Dose (Gy)
@@ -327,7 +329,7 @@ Structure set: "<Structure Set Label>"         [Rebuild from source]
   [✓] Brainstem   ORGAN     White matter    ▾   [▲▼]   [0.00]
   [ ] Couch       SUPPORT   −400 HU         ▾   [▲▼]   [0.00]
   ─────────────────────────────────────────────────────────────────────
-  Warnings: "Marker_1: no closed contours, skipped" …
+  Warnings: "Ring_PTV: open contours only, skipped" …
 ```
 
 - The material combo offers *ROI only*, every `Tissue`, and *Fixed HU…*.
@@ -417,24 +419,20 @@ All on structure sets built in code: no clinical file, no fixture path.
 - **Slabs, no interpolation** between contour planes (§1.2, §3.2).
 - **Even-odd for every closed contour,** whatever the declared type
   (§2.4).
-- **Recipe references, does not embed** the contours (§2.2). Revisit in
-  §11.
+- **Recipe references, does not embed** the contours (§2.2).
 - **No demographics carried over** (§2.3).
+- **No defacing.** Keeping the face or not is up to the user (§1.2).
+- **Point ROIs are dropped** (§1.2).
 
 ---
 
-## 11. Open points
+## 11. Later
 
-1. **Embedding the contours** in the recipe would make it self-contained
-   and reproducible elsewhere, at the cost of a file that carries the
+1. **Embedding the contours** in the recipe: self-contained and
+   reproducible elsewhere, at the cost of a file that carries the
    patient's shapes. An explicit "embed source contours" option with its
-   own warning is possible; not in v1.
-2. **Defacing**: cropping the External in front of the face (an option on
-   head sets). It would make the result less identifying but changes the
-   test data. Needs a decision on what "face" means geometrically.
-3. **Shape-based interpolation** between planes, as an option, for
-   phantoms with coarse contour spacing.
-4. **Procedural interior** (the cranial head fitted into the External):
+   own warning. Not in v1.
+2. **Shape-based interpolation** between planes, as an option, for
+   phantoms with coarse contour spacing. Maybe.
+3. **Procedural interior** (the cranial head fitted into the External):
    the non-goal of §1.2, as its own plan.
-5. **Point ROIs** (isocentre, markers) could become RT Plan isocentres or
-   fiducial markers in the CT. Not in v1.
