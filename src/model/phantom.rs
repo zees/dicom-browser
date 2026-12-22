@@ -6,6 +6,7 @@
 
 use ::phantom::anatomy::MetastasisMode;
 use ::phantom::geometric::GEOMETRY_VERSION;
+use ::phantom::structures::STRUCTURES_VERSION;
 use ::phantom::glam::{DMat3, DVec3};
 use ::phantom::{
     Aabb, Anatomy, CtParams, GeometricPhantom, Grid, Kernel, Phantom, PhantomParams, RoiMask,
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::image_volume::ImageVolume;
+use super::phantom_structures::StructurePhantom;
 use super::structures::{SegMask, Structure3D, StructureGeometry, StructureSource};
 
 /// ROIs shown when a phantom opens; the rest start hidden so the viewer does
@@ -455,6 +457,9 @@ pub enum PhantomKind {
     Cranial(PhantomParams),
     /// A box body with geometric inserts (plan-61 §5, after virtual-ct).
     Geometric(GeometricPhantom),
+    /// The ROIs of an RT Structure Set: its External as the body, the rest
+    /// as inserts (plan-90).
+    Structures(StructurePhantom),
 }
 
 impl Default for PhantomKind {
@@ -468,6 +473,7 @@ impl PhantomKind {
         match self {
             PhantomKind::Cranial(_) => KindTag::Cranial,
             PhantomKind::Geometric(_) => KindTag::Geometric,
+            PhantomKind::Structures(_) => KindTag::Structures,
         }
     }
 }
@@ -478,26 +484,34 @@ pub enum KindTag {
     Cranial,
     Abdominal,
     Geometric,
+    Structures,
 }
 
 impl KindTag {
-    pub const ALL: [KindTag; 3] = [KindTag::Cranial, KindTag::Abdominal, KindTag::Geometric];
+    pub const ALL: [KindTag; 4] = [
+        KindTag::Cranial,
+        KindTag::Abdominal,
+        KindTag::Geometric,
+        KindTag::Structures,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             KindTag::Cranial => "Cranial",
             KindTag::Abdominal => "Abdominal",
             KindTag::Geometric => "Geometric",
+            KindTag::Structures => "Structure set",
         }
     }
 
     /// A new recipe of this kind with the kind's defaults; `None` for a
-    /// kind this build cannot make yet.
+    /// kind this build cannot make yet, or one that needs a source (a
+    /// structure set, plan-90 §2.1).
     pub fn new_recipe(self, seed: u64) -> Option<PhantomRecipe> {
         match self {
             KindTag::Cranial => Some(PhantomRecipe::from_seed(seed)),
             KindTag::Geometric => Some(PhantomRecipe::geometric(GeometricPhantom::default())),
-            KindTag::Abdominal => None,
+            KindTag::Abdominal | KindTag::Structures => None,
         }
     }
 }
@@ -605,12 +619,37 @@ impl PhantomRecipe {
         }
     }
 
+    /// A phantom made from a structure set, with the anatomical kinds' CT
+    /// defaults (texture, blur, noise).
+    pub fn structures(s: StructurePhantom) -> Self {
+        Self {
+            kind: PhantomKind::Structures(s),
+            ..Self::default()
+        }
+    }
+
+    /// The structure-set part, for a structure-based recipe.
+    pub fn structures_part(&self) -> Option<&StructurePhantom> {
+        match &self.kind {
+            PhantomKind::Structures(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn structures_mut(&mut self) -> Option<&mut StructurePhantom> {
+        match &mut self.kind {
+            PhantomKind::Structures(s) => Some(s),
+            _ => None,
+        }
+    }
+
     /// The window the preview opens with and the export writes first:
     /// brain for a head, the materials' range for a geometric phantom.
     pub fn window(&self) -> (f64, f64) {
         match &self.kind {
             PhantomKind::Cranial(_) => (40.0, 80.0),
             PhantomKind::Geometric(g) => g.window(),
+            PhantomKind::Structures(_) => (40.0, 400.0),
         }
     }
 
@@ -623,6 +662,9 @@ impl PhantomRecipe {
                 let (c, w) = g.window();
                 vec![(c, w, "PHANTOM")]
             }
+            PhantomKind::Structures(_) => {
+                vec![(40.0, 400.0, "SOFT TISSUE"), (400.0, 2000.0, "BONE")]
+            }
         }
     }
 
@@ -631,6 +673,7 @@ impl PhantomRecipe {
         match &self.kind {
             PhantomKind::Cranial(_) => "Phantom head CT",
             PhantomKind::Geometric(_) => "Geometric phantom",
+            PhantomKind::Structures(_) => "Phantom from a structure set",
         }
     }
 
@@ -639,7 +682,7 @@ impl PhantomRecipe {
     pub fn body_part(&self) -> Option<&'static str> {
         match &self.kind {
             PhantomKind::Cranial(_) => Some("HEAD"),
-            PhantomKind::Geometric(_) => None,
+            PhantomKind::Geometric(_) | PhantomKind::Structures(_) => None,
         }
     }
 
@@ -655,7 +698,7 @@ impl PhantomRecipe {
     pub fn initially_visible(&self, key: &str) -> bool {
         match &self.kind {
             PhantomKind::Cranial(_) => INITIALLY_VISIBLE.contains(&key),
-            PhantomKind::Geometric(_) => true,
+            PhantomKind::Geometric(_) | PhantomKind::Structures(_) => true,
         }
     }
 
@@ -665,7 +708,7 @@ impl PhantomRecipe {
         match (&self.kind, self.dicom_name()) {
             (PhantomKind::Cranial(_), Some(name)) => name,
             (PhantomKind::Cranial(p), None) => format!("Phantom {}", p.seed),
-            (PhantomKind::Geometric(_), _) => self.title(),
+            (PhantomKind::Geometric(_) | PhantomKind::Structures(_), _) => self.title(),
         }
     }
 
@@ -674,10 +717,14 @@ impl PhantomRecipe {
     pub fn default_patient_name(&self) -> String {
         match &self.kind {
             PhantomKind::Cranial(p) => default_patient_name(p.seed),
-            PhantomKind::Geometric(_) => {
+            PhantomKind::Geometric(_) | PhantomKind::Structures(_) => {
+                let fallback = match self.kind {
+                    PhantomKind::Geometric(_) => "GEOMETRIC",
+                    _ => "STRUCTURES",
+                };
                 let name: String = self
                     .dicom_name()
-                    .unwrap_or_else(|| "GEOMETRIC".to_owned())
+                    .unwrap_or_else(|| fallback.to_owned())
                     .chars()
                     .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
                     .map(|c| {
@@ -698,7 +745,9 @@ impl PhantomRecipe {
     pub fn default_patient_id(&self) -> String {
         match &self.kind {
             PhantomKind::Cranial(p) => default_patient_id(p.seed),
-            PhantomKind::Geometric(_) => format!("PH-{}", self.phantom_fingerprint()),
+            PhantomKind::Geometric(_) | PhantomKind::Structures(_) => {
+                format!("PH-{}", self.phantom_fingerprint())
+            }
         }
     }
 
@@ -706,7 +755,7 @@ impl PhantomRecipe {
     /// moves nothing in the anatomy), `O` for a geometric phantom.
     pub fn default_patient_sex(&self) -> String {
         match &self.kind {
-            PhantomKind::Cranial(_) => String::new(),
+            PhantomKind::Cranial(_) | PhantomKind::Structures(_) => String::new(),
             PhantomKind::Geometric(_) => "O".to_owned(),
         }
     }
@@ -728,6 +777,7 @@ impl PhantomRecipe {
             PhantomKind::Geometric(g) => g
                 .visible()
                 .any(|(_, s)| s.kind.is_valid() && s.dose_gy > 0.0),
+            PhantomKind::Structures(s) => s.has_targets(),
         }
     }
 
@@ -735,15 +785,44 @@ impl PhantomRecipe {
     pub fn seed(&self) -> u64 {
         match &self.kind {
             PhantomKind::Cranial(p) => p.seed,
-            PhantomKind::Geometric(_) => 0,
+            PhantomKind::Geometric(_) | PhantomKind::Structures(_) => 0,
         }
     }
 
-    /// Build the phantom: its tree, extent and warnings. Cheap; no render.
-    pub fn build(&self) -> Phantom {
+    /// Build the phantom: its tree, extent and warnings; no render. Fails
+    /// for a structure-based recipe whose source is not attached or has no
+    /// External (plan-90 §2.2).
+    pub fn try_build(&self) -> Result<Phantom, String> {
+        self.try_build_reporting(&mut |_, _| {})
+    }
+
+    /// [`try_build`](Self::try_build), calling `progress(done, total)` as it
+    /// goes where the kind reports it (the structure-based one, whose build
+    /// takes a while).
+    pub fn try_build_reporting(
+        &self,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<Phantom, String> {
         match &self.kind {
-            PhantomKind::Cranial(p) => Anatomy::build(p),
-            PhantomKind::Geometric(g) => g.build(),
+            PhantomKind::Cranial(p) => Ok(Anatomy::build(p)),
+            PhantomKind::Geometric(g) => Ok(g.build()),
+            PhantomKind::Structures(s) => s.build_reporting(progress),
+        }
+    }
+
+    /// [`try_build`](Self::try_build) for a recipe that cannot fail.
+    #[cfg(test)]
+    pub fn build(&self) -> Phantom {
+        self.try_build().expect("the test recipe builds")
+    }
+
+    /// The phantom's extent: what [`try_build`](Self::try_build)'s
+    /// `bounds()` gives, without building a structure-based one, which is
+    /// costly (plan-90 §8).
+    pub fn bounds(&self) -> Result<Aabb, String> {
+        match &self.kind {
+            PhantomKind::Structures(s) => s.bounds(),
+            _ => self.try_build().map(|p| p.bounds()),
         }
     }
 
@@ -755,6 +834,9 @@ impl PhantomRecipe {
                 fov_mm: HEAD_FOV_MM,
             },
             PhantomKind::Geometric(_) => GridLayout::Centred,
+            PhantomKind::Structures(s) => GridLayout::Anchored {
+                fov_mm: s.fov_mm(),
+            },
         }
     }
 
@@ -783,6 +865,7 @@ impl PhantomRecipe {
         match &self.kind {
             PhantomKind::Cranial(p) => format!("anatomy v{}", p.version),
             PhantomKind::Geometric(g) => format!("geometry v{}", g.version),
+            PhantomKind::Structures(s) => format!("structures v{}", s.version),
         }
     }
 
@@ -820,6 +903,8 @@ impl PhantomRecipe {
                 window: None,
                 ..g.clone()
             }),
+            // The resolved source is not saved; its hash is.
+            PhantomKind::Structures(s) => serde_json::to_vec(s),
         }
         .unwrap_or_default();
         hex::encode(&Sha256::digest(&json)[..8])
@@ -846,6 +931,10 @@ impl PhantomRecipe {
             (_, Some(name)) => name,
             (PhantomKind::Cranial(p), None) => format!("Phantom seed {}", p.seed),
             (PhantomKind::Geometric(_), None) => "Geometric phantom".to_owned(),
+            (PhantomKind::Structures(s), None) if !s.source.label.trim().is_empty() => {
+                format!("Phantom from {}", s.source.label.trim())
+            }
+            (PhantomKind::Structures(_), None) => "Structure set phantom".to_owned(),
         }
     }
 
@@ -866,6 +955,7 @@ impl PhantomRecipe {
             None => match &self.kind {
                 PhantomKind::Cranial(p) => format!("phantom_seed_{}", p.seed),
                 PhantomKind::Geometric(_) => "phantom_geometric".to_owned(),
+                PhantomKind::Structures(_) => "phantom_structures".to_owned(),
             },
         }
     }
@@ -887,6 +977,13 @@ impl PhantomRecipe {
                 let old = g.version;
                 (old != GEOMETRY_VERSION).then(|| {
                     g.version = GEOMETRY_VERSION;
+                    old
+                })
+            }
+            PhantomKind::Structures(s) => {
+                let old = s.version;
+                (old != STRUCTURES_VERSION).then(|| {
+                    s.version = STRUCTURES_VERSION;
                     old
                 })
             }
@@ -1065,11 +1162,14 @@ pub fn to_image_volume(hu: &Volume<i16>) -> ImageVolume {
     )
 }
 
-/// RT ROI Interpreted Type of a phantom ROI: the body outline, a metastasis
-/// (a target, plan 60), a structure with a dose prescribed to it (plan-61
-/// §7.5) or an organ.
-pub fn interpreted_type(info: &StructureInfo) -> &'static str {
-    if info.key == "external" {
+/// RT ROI Interpreted Type of a phantom ROI: the one it carries (a
+/// structure-based phantom's source type, plan-90 §4.3), else the body
+/// outline, a metastasis (a target, plan 60), a structure with a dose
+/// prescribed to it (plan-61 §7.5) or an organ.
+pub fn interpreted_type(info: &StructureInfo) -> &str {
+    if let Some(t) = &info.interpreted_type {
+        t
+    } else if info.key == "external" {
         "EXTERNAL"
     } else if info.target {
         "GTV"

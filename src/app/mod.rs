@@ -32,6 +32,7 @@ mod object_download;
 mod pdf_external;
 mod pdf_open;
 mod phantom_export;
+mod phantom_source;
 mod phantom_worker;
 mod query_browser;
 mod query_library;

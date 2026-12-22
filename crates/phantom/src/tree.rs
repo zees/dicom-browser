@@ -63,6 +63,20 @@ pub struct StructureInfo {
     /// (plan-61 §7.5); `None` when it gets none. Geometric shapes have one.
     #[serde(default)]
     pub dose_gy: Option<f32>,
+    /// Whether it paints its label into the label volume. An ROI-only
+    /// structure (plan-90 §4.1, a PTV) does not: its id never appears
+    /// there, and its ROI is its own shape ([`RoiRule::Own`]).
+    #[serde(default = "yes")]
+    pub paints: bool,
+    /// RT ROI Interpreted Type to export, when the phantom knows it (a
+    /// structure-based phantom copies its source's, plan-90 §4.3); `None`:
+    /// the exporter derives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpreted_type: Option<String>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Which voxels an ROI holds.
@@ -117,7 +131,7 @@ pub trait Field: Send + Sync {
 
 /// How much deeper than its dependants need a node's value stays exact:
 /// room for the culling's largest balls (a brick of 8 slices of 5 mm).
-const CULLING_DEPTH_MM: f32 = 24.0;
+pub(crate) const CULLING_DEPTH_MM: f32 = 24.0;
 
 /// Spacing of the [`BoundGrid`]s the tree builds, mm.
 const BOUND_GRID_MM: f32 = 3.0;
@@ -136,6 +150,8 @@ pub struct Node {
     roi_rule: RoiRule,
     hu: Option<f32>,
     dose_gy: Option<f32>,
+    paints: bool,
+    interpreted_type: Option<String>,
     shape: Shape,
     children: Vec<Node>,
 }
@@ -160,6 +176,8 @@ impl Node {
             roi_rule: RoiRule::Subtree,
             hu: None,
             dose_gy: None,
+            paints: true,
+            interpreted_type: None,
             shape: Shape::Own(sdf),
             children: Vec::new(),
         }
@@ -236,6 +254,28 @@ impl Node {
         self
     }
 
+    /// Mark as a treatment target (GTV, CTV, PTV) without claiming a TG-263
+    /// name, as [`target`](Self::target) does.
+    pub fn treatment_target(mut self, yes: bool) -> Self {
+        self.target = yes;
+        self
+    }
+
+    /// The RT ROI Interpreted Type to export; empty: none (derived).
+    pub fn interpreted_type(mut self, t: impl Into<String>) -> Self {
+        let t: String = t.into();
+        self.interpreted_type = (!t.trim().is_empty()).then(|| t.trim().to_owned());
+        self
+    }
+
+    /// Whether it paints its label (default). `false`: an ROI only, which
+    /// no label volume ever holds. Only for a top-level own-shape ROI
+    /// ([`own_roi`](Self::own_roi)) without children.
+    pub fn paints(mut self, yes: bool) -> Self {
+        self.paints = yes;
+        self
+    }
+
     pub fn child(mut self, c: Node) -> Self {
         self.children.push(c);
         self
@@ -301,31 +341,55 @@ impl Built {
 
 /// The evaluated tree.
 pub struct StructureTree {
+    /// The top-level nodes that paint, in sibling order.
     roots: Vec<Built>,
+    /// Top-level ROI-only nodes ([`Node::paints`]): never in a label
+    /// descent, only in [`own_shape`](Self::own_shape).
+    roi_only: Vec<Built>,
     infos: Vec<StructureInfo>,
 }
 
 impl StructureTree {
     /// Assign ids in depth-first order and precompute bounds.
     pub fn build(roots: Vec<Node>) -> Self {
-        Self::build_with(roots, true)
+        Self::build_with(roots, true, &mut |_, _| {})
+    }
+
+    /// [`build`](Self::build), calling `progress(done, total)` after each
+    /// top-level node: building their bound grids is the slow part.
+    pub fn build_reporting(roots: Vec<Node>, progress: &mut dyn FnMut(usize, usize)) -> Self {
+        Self::build_with(roots, true, progress)
     }
 
     /// Without the [`BoundGrid`]s: the same labels, only slower. For
     /// checking exactly that.
     #[cfg(test)]
     pub(crate) fn build_unaccelerated(roots: Vec<Node>) -> Self {
-        Self::build_with(roots, false)
+        Self::build_with(roots, false, &mut |_, _| {})
     }
 
-    fn build_with(roots: Vec<Node>, accelerate: bool) -> Self {
+    fn build_with(
+        roots: Vec<Node>,
+        accelerate: bool,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Self {
         let mut infos = Vec::new();
         let mut part_of = Vec::new();
         let mut cache = accelerate.then(GridCache::default);
-        let roots = roots
+        let total = roots.len();
+        // Ids depth-first over all of them, then the ROI-only ones set aside.
+        let (roots, roi_only): (Vec<_>, Vec<_>) = roots
             .into_iter()
-            .map(|n| Self::build_node(n, None, &mut infos, &mut part_of, cache.as_mut()))
-            .collect();
+            .enumerate()
+            .map(|(i, n)| {
+                let paints = n.paints;
+                let b = Self::build_node(n, None, &mut infos, &mut part_of, cache.as_mut());
+                progress(i + 1, total);
+                (paints, b)
+            })
+            .partition(|(paints, _)| *paints);
+        let roots = roots.into_iter().map(|(_, b)| b).collect();
+        let roi_only = roi_only.into_iter().map(|(_, b)| b).collect();
         for (id, key) in part_of {
             let other = infos
                 .iter()
@@ -334,7 +398,11 @@ impl StructureTree {
                 .id;
             infos[id as usize - 1].part_of = Some(other);
         }
-        Self { roots, infos }
+        Self {
+            roots,
+            roi_only,
+            infos,
+        }
     }
 
     fn build_node(
@@ -349,6 +417,11 @@ impl StructureTree {
             n.roi_rule == RoiRule::Subtree
                 || (parent.is_none() && matches!(n.shape, Shape::Own(_))),
             "{}: an own-shape ROI needs a top-level node with a shape of its own",
+            n.key
+        );
+        assert!(
+            n.paints || (n.roi && n.roi_rule == RoiRule::Own && n.children.is_empty()),
+            "{}: only a top-level own-shape ROI without children may paint nothing",
             n.key
         );
         if let Some(key) = &n.part_of {
@@ -368,6 +441,8 @@ impl StructureTree {
             roi_rule: n.roi_rule,
             hu: n.hu,
             dose_gy: n.dose_gy,
+            paints: n.paints,
+            interpreted_type: n.interpreted_type,
         });
         let (bbox, inv_lipschitz) = match (&n.shape, parent) {
             (Shape::Own(sdf), _) => (
@@ -449,7 +524,10 @@ impl StructureTree {
             n.id = map(n.id);
             n.children.iter_mut().for_each(|c| walk(c, map));
         }
-        self.roots.iter_mut().for_each(|n| walk(n, &map));
+        self.roots
+            .iter_mut()
+            .chain(&mut self.roi_only)
+            .for_each(|n| walk(n, &map));
         for info in &mut self.infos {
             info.id = map(info.id);
             info.parent = info.parent.map(map);
@@ -463,7 +541,11 @@ impl StructureTree {
     /// `p` is inside it, by the sign [`label_at`](Self::label_at) uses, and
     /// the box outside which it is not. `None` for any other structure.
     pub fn own_shape(&self, id: StructureId) -> Option<(impl Fn(Vec3) -> bool + '_, Aabb)> {
-        let n = self.roots.iter().find(|n| n.id == id)?;
+        let n = self
+            .roots
+            .iter()
+            .chain(&self.roi_only)
+            .find(|n| n.id == id)?;
         match &n.shape {
             Shape::Own(sdf) => Some((move |p: Vec3| sdf.eval_clamped(p, n.clamp) < 0.0, n.bbox)),
             _ => None,
@@ -479,9 +561,12 @@ impl StructureTree {
         (id as usize).checked_sub(1).and_then(|i| self.infos.get(i))
     }
 
-    /// Box around every top-level structure.
+    /// Box around every top-level structure, ROI-only ones included.
     pub fn bounds(&self) -> Aabb {
-        self.roots.iter().fold(Aabb::EMPTY, |b, n| b.union(&n.bbox))
+        self.roots
+            .iter()
+            .chain(&self.roi_only)
+            .fold(Aabb::EMPTY, |b, n| b.union(&n.bbox))
     }
 
     /// The structure at `p`.

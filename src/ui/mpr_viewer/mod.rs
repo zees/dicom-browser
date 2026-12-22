@@ -130,6 +130,10 @@ pub struct MprViewer {
 
     /// Progress of the background volume build: `(slices_done, total_slices)`.
     pub build_progress: Option<(usize, usize)>,
+    /// What a generated volume's build is doing ("Step 2 of 3: rendering
+    /// the CT"), shown instead of "Building volume…"; see
+    /// [`set_build_stage`](Self::set_build_stage).
+    build_stage: Option<String>,
 
     // ── Patient demographics (displayed in the info pane) ────────────────────
     pub patient: PatientInfo,
@@ -351,6 +355,7 @@ impl MprViewer {
             ],
             pending: PendingVolumeMeta::default(),
             build_progress: None,
+            build_stage: None,
             building: false,
             has_gray_frames: false,
             placeholder_tex: None,

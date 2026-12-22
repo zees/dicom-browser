@@ -7,17 +7,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 
 use egui::RichText;
-use phantom::{Grid, Kernel, Supersample};
+use phantom::glam::Vec3;
+use phantom::{Aabb, Grid, Kernel, Supersample};
+
+use log::debug;
 
 use crate::model::phantom::{
     ExportGeometry, ExportGrid, GridLayout, GridPreset, KindTag, MAX_CUSTOM_LENGTH_MM,
     MAX_NAME_FORM_CHARS, MIN_CUSTOM_SPACING_MM, PhantomDefinition, PhantomExportSettings,
     PhantomRecipe, StructureSetProfile,
 };
+use crate::model::phantom_structures::{ResolvedStructureSet, StructurePhantom};
 
 mod cranial;
 mod geometric;
 mod metastases;
+mod structures;
 
 /// Seeds the dice draws stay below this, so names like `PHANTOM^SEED_123456`
 /// stay short. Any `u64` can still be typed in.
@@ -32,6 +37,18 @@ pub enum PhantomRequest {
     Preview(Box<PhantomRecipe>),
     /// Render the recipe and write it as a DICOM CT series.
     Export(Box<PhantomExportRequest>),
+    /// Find and read the structure set with this SOP Instance UID: a loaded
+    /// recipe's source (plan-90 §2.2).
+    FindSource(String),
+}
+
+/// What the phantom form does with a structure set read for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourcePurpose {
+    /// *Create Phantom from Structure Set…*: a new recipe with the defaults.
+    NewRecipe,
+    /// The source of a recipe that has none attached (a loaded one).
+    Attach,
 }
 
 use super::export_job::DestinationKind;
@@ -72,6 +89,9 @@ pub struct PhantomTab {
     export_cancel: Arc<AtomicBool>,
     cranial: cranial::CranialForm,
     geometric: geometric::GeometricForm,
+    structures: structures::StructuresForm,
+    /// A loaded recipe's source to look for, asked of the app next frame.
+    find_source: Option<String>,
     /// The export's image grid as the form shows it, with what it was
     /// computed from; rebuilt when recipe or export grid change.
     export_grid_cache: Option<(String, Grid)>,
@@ -106,6 +126,8 @@ impl PhantomTab {
             export_cancel: Arc::new(AtomicBool::new(false)),
             cranial: Default::default(),
             geometric: Default::default(),
+            structures: Default::default(),
+            find_source: None,
             export_grid_cache: None,
         }
     }
@@ -169,6 +191,60 @@ impl PhantomTab {
         self.recipe.title()
     }
 
+    /// A structure set is being read for this form.
+    pub fn reading_source(&mut self) {
+        self.structures.reading = true;
+        self.structures.error = None;
+    }
+
+    /// A structure set read for this form (plan-90 §2.1): a new recipe from
+    /// it, or the source of the recipe waiting for it.
+    pub fn source_ready(
+        &mut self,
+        purpose: SourcePurpose,
+        result: Result<Arc<ResolvedStructureSet>, String>,
+    ) {
+        self.structures.reading = false;
+        let resolved = match result {
+            Ok(r) => r,
+            Err(e) => {
+                self.structures.error = Some(e);
+                return;
+            }
+        };
+        match purpose {
+            SourcePurpose::NewRecipe => {
+                let defaults = (
+                    self.recipe.default_patient_name(),
+                    self.recipe.default_patient_id(),
+                    self.recipe.default_patient_sex(),
+                );
+                self.adopt(PhantomRecipe::structures(StructurePhantom::from_source(
+                    resolved,
+                )));
+                self.follow_patient_defaults(defaults);
+                self.status = None;
+            }
+            SourcePurpose::Attach => {
+                // The shown recipe, or a stashed one, that waits for it.
+                let waiting = std::iter::once(&mut self.recipe)
+                    .chain(self.other_kinds.iter_mut())
+                    .filter_map(|r| r.structures_mut())
+                    .find(|s| {
+                        s.resolved.is_none() && s.source.sop_instance_uid == resolved.sop_instance_uid
+                    });
+                match waiting {
+                    Some(s) => {
+                        if let Err(e) = s.attach(resolved) {
+                            self.structures.error = Some(e);
+                        }
+                    }
+                    None => debug!("[PHANTOM] no recipe waits for the structure set read"),
+                }
+            }
+        }
+    }
+
     pub fn show_inline(&mut self, ui: &mut egui::Ui) -> Option<PhantomRequest> {
         let defaults = (
             self.recipe.default_patient_name(),
@@ -185,14 +261,21 @@ impl PhantomTab {
         if let Some(p) = self.recipe.cranial() {
             self.cranial.poll(p, ui.ctx());
         }
-        let mut request = None;
+        let mut request = self.find_source.take().map(PhantomRequest::FindSource);
         egui::ScrollArea::vertical()
             .id_salt("phantom_tab")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong("Generate Phantom");
-                    ui.weak("Synthetic CT — not patient data");
+                    if self.recipe.structures_part().is_some() {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            "Synthetic CT from a patient's structure set — not anonymous data",
+                        );
+                    } else {
+                        ui.weak("Synthetic CT — not patient data");
+                    }
                 });
                 ui.add_space(4.0);
 
@@ -201,7 +284,11 @@ impl PhantomTab {
                 egui::CollapsingHeader::new(section_title(ui, "Phantom", ""))
                     .id_salt("phantom_section_phantom")
                     .default_open(true)
-                    .show(ui, |ui| self.phantom_section(ui));
+                    .show(ui, |ui| {
+                        if let Some(r) = self.phantom_section(ui) {
+                            request = Some(r);
+                        }
+                    });
                 let ct = section_title(ui, "CT rendering", &self.ct_summary());
                 egui::CollapsingHeader::new(ct)
                     .id_salt("phantom_section_ct")
@@ -216,9 +303,17 @@ impl PhantomTab {
                     });
 
                 ui.separator();
+                let buildable = self
+                    .recipe
+                    .structures_part()
+                    .is_none_or(|s| s.resolved.is_some());
                 if ui
-                    .button(RichText::new("▶ Preview").strong())
+                    .add_enabled(
+                        buildable,
+                        egui::Button::new(RichText::new("▶ Preview").strong()),
+                    )
                     .on_hover_text("Render the phantom and open it in a new viewer tab")
+                    .on_disabled_hover_text("The source structure set is not available")
                     .clicked()
                 {
                     request = Some(PhantomRequest::Preview(Box::new(self.recipe.clone())));
@@ -257,11 +352,15 @@ impl PhantomTab {
     }
 
     /// *Phantom*: kind, name and the kind's own form.
-    fn phantom_section(&mut self, ui: &mut egui::Ui) {
+    fn phantom_section(&mut self, ui: &mut egui::Ui) -> Option<PhantomRequest> {
         ui.weak(match self.recipe.kind.tag() {
             KindTag::Geometric => {
                 "What the volume contains: a body and shapes you place, each with \
                  its CT value."
+            }
+            KindTag::Structures => {
+                "What the volume contains: the structure set's External as the body, \
+                 its ROIs as tissues or as ROIs only."
             }
             _ => {
                 "What the volume contains: an anatomy drawn from the seed, which \
@@ -277,10 +376,19 @@ impl PhantomTab {
         if let Some(g) = self.recipe.geometric_mut() {
             self.geometric.show(ui, g);
         }
+        let mut request = None;
+        let tissues = self.recipe.ct.tissues.clone();
+        if let Some(s) = self.recipe.structures_mut() {
+            request = self
+                .structures
+                .show(ui, s, &tissues)
+                .map(|structures::Request::FindSource(uid)| PhantomRequest::FindSource(uid));
+        }
         if let Some(seed) = new_seed {
             self.set_seed(seed);
             self.status = None;
         }
+        request
     }
 
     /// The *CT rendering* settings in a line, for the collapsed header:
@@ -314,13 +422,23 @@ impl PhantomTab {
         ui.horizontal(|ui| {
             ui.label("Kind");
             for tag in KindTag::ALL {
-                let available = tag.new_recipe(0).is_some();
+                // A structure-based recipe needs a source: there is one only
+                // when this form was given one.
+                let available = tag.new_recipe(0).is_some()
+                    || current == tag
+                    || self.other_kinds.iter().any(|r| r.kind.tag() == tag);
                 let response = ui
                     .add_enabled(
                         available,
                         egui::Button::selectable(current == tag, tag.label()),
                     )
-                    .on_disabled_hover_text("Not available yet");
+                    .on_disabled_hover_text(match tag {
+                        KindTag::Structures => {
+                            "Made from an RT Structure Set: right-click one in the \
+                             browser tree, Create Phantom from Structure Set…"
+                        }
+                        _ => "Not available yet",
+                    });
                 if response.clicked() {
                     chosen = Some(tag);
                 }
@@ -482,6 +600,12 @@ impl PhantomTab {
         self.status = Some(PhantomDefinition::from_json(&text).map(|mut def| {
             let upgraded = def.recipe.upgrade_model();
             let now = def.recipe.model_version();
+            // Its contours are not in it: look its source up (plan-90 §2.2).
+            self.find_source = def
+                .recipe
+                .structures_part()
+                .map(|s| s.source.sop_instance_uid.clone());
+            self.structures.error = None;
             self.adopt(def.recipe);
             self.export = def.export;
             let mut msg = format!("Loaded {}.", path.display());
@@ -510,7 +634,15 @@ impl PhantomTab {
     /// *Tools → Phantom Definition → Save Recipe…*: the phantom and its
     /// export settings.
     pub fn save_recipe(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+        let mut dialog = rfd::FileDialog::new();
+        if self.recipe.structures_part().is_some() {
+            // Plan-90 §2.3: say what of the patient's data goes in the file.
+            dialog = dialog.set_title(
+                "Save Recipe (it holds the source structure set's SOP Instance UID \
+                 and ROI names)",
+            );
+        }
+        let Some(path) = dialog
             .set_file_name(format!("{}.json", self.recipe.file_stem()))
             .add_filter("Phantom recipe", &["json"])
             .save_file()
@@ -930,7 +1062,12 @@ impl PhantomTab {
             .as_ref()
             .is_none_or(|(k, _)| *k != key)
         {
-            let bounds = self.recipe.build().bounds();
+            // Without a phantom to measure (a structure set not attached),
+            // a 100 mm cube stands in until there is one.
+            let bounds = self
+                .recipe
+                .bounds()
+                .unwrap_or_else(|_| Aabb::around(Default::default(), Vec3::splat(50.0)));
             let grid = self.recipe.grids(&self.export, &bounds).1;
             self.export_grid_cache = Some((key, grid));
         }
@@ -1061,4 +1198,68 @@ fn kernel_label(k: Kernel) -> &'static str {
 
 pub(super) fn random_seed() -> u64 {
     uuid::Uuid::new_v4().as_u64_pair().0 % DICE_SEEDS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::phantom_structures::tests::source;
+
+    fn resolved() -> Arc<ResolvedStructureSet> {
+        Arc::new(ResolvedStructureSet::resolve(&source()).unwrap())
+    }
+
+    #[test]
+    fn a_read_structure_set_becomes_the_shown_recipe() {
+        let mut form = PhantomTab::new();
+        let cranial = form.recipe.clone();
+        form.reading_source();
+        form.source_ready(SourcePurpose::NewRecipe, Ok(resolved()));
+        assert!(!form.structures.reading);
+        let s = form.recipe.structures_part().expect("a structures recipe");
+        assert!(s.resolved.is_some());
+        // The cranial one waits in the stash, and the kind can be switched
+        // back and forth.
+        assert_eq!(form.other_kinds, vec![cranial]);
+        form.switch_kind(KindTag::Cranial);
+        form.switch_kind(KindTag::Structures);
+        assert!(form.recipe.structures_part().unwrap().resolved.is_some());
+        // The export's patient follows the new recipe.
+        assert_eq!(form.export.patient_id, form.recipe.default_patient_id());
+    }
+
+    #[test]
+    fn a_loaded_recipe_gets_its_source_attached() {
+        let mut form = PhantomTab::new();
+        form.source_ready(SourcePurpose::NewRecipe, Ok(resolved()));
+        let made = form.recipe.clone();
+        // As after a load: the same recipe without its source.
+        let def = PhantomDefinition {
+            recipe: made.clone(),
+            export: form.export.clone(),
+        };
+        let loaded = PhantomDefinition::from_json(&def.to_json()).unwrap().recipe;
+        assert!(loaded.structures_part().unwrap().resolved.is_none());
+        form.adopt(loaded);
+        form.source_ready(SourcePurpose::Attach, Ok(resolved()));
+        assert_eq!(form.recipe, made);
+        assert!(form.structures.error.is_none());
+    }
+
+    #[test]
+    fn a_changed_or_missing_source_is_reported() {
+        let mut form = PhantomTab::new();
+        form.source_ready(SourcePurpose::NewRecipe, Ok(resolved()));
+        let s = form.recipe.structures_mut().unwrap();
+        s.resolved = None;
+        s.source.contour_hash ^= 1;
+        form.source_ready(SourcePurpose::Attach, Ok(resolved()));
+        assert!(form.recipe.structures_part().unwrap().resolved.is_none());
+        assert!(form.structures.error.as_deref().unwrap().contains("changed"));
+
+        form.reading_source();
+        assert!(form.structures.error.is_none());
+        form.source_ready(SourcePurpose::Attach, Err("not in the index".to_owned()));
+        assert_eq!(form.structures.error.as_deref(), Some("not in the index"));
+    }
 }

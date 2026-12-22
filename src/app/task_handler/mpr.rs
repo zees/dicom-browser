@@ -212,6 +212,14 @@ impl DicomBrowserApp {
         }
     }
 
+    pub(super) fn on_mpr_build_stage(&mut self, tab_id: TabId, label: String) {
+        if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
+            && let TabContent::Mpr { viewer, .. } = &mut tab.content
+        {
+            viewer.set_build_stage(label);
+        }
+    }
+
     pub(super) fn on_mpr_volume_ready(&mut self, tab_id: TabId, volume: ImageVolume) {
         if let Some(tab) = tab_mut(&mut self.instance_tabs, tab_id)
             && let TabContent::Mpr {

@@ -75,4 +75,34 @@ impl Tissue {
     pub fn index(self) -> usize {
         self as usize
     }
+
+    /// The tissue's name for a form: "Cancellous bone".
+    pub fn label(self) -> &'static str {
+        match self {
+            Tissue::Air => "Air",
+            Tissue::Fat => "Fat",
+            Tissue::Csf => "CSF",
+            Tissue::WhiteMatter => "White matter",
+            Tissue::GrayMatter => "Grey matter",
+            Tissue::DeepGrayMatter => "Deep grey matter",
+            Tissue::Blood => "Blood",
+            Tissue::Muscle => "Muscle",
+            Tissue::Skin => "Skin",
+            Tissue::Fibrous => "Fibrous tissue",
+            Tissue::Vitreous => "Vitreous",
+            Tissue::Lens => "Lens",
+            Tissue::Cartilage => "Cartilage",
+            Tissue::Disc => "Intervertebral disc",
+            Tissue::CancellousBone => "Cancellous bone",
+            Tissue::CorticalBone => "Cortical bone",
+            Tissue::Enamel => "Enamel",
+            Tissue::SoftTissue => "Soft tissue",
+            Tissue::FattyGland => "Fatty gland",
+            Tissue::Thyroid => "Thyroid",
+            Tissue::Tumor => "Tumour",
+            Tissue::Necrosis => "Necrosis",
+            Tissue::Hemorrhage => "Haemorrhage",
+            Tissue::Edema => "Oedema",
+        }
+    }
 }

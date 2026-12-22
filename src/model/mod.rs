@@ -15,6 +15,7 @@ pub mod patient_position;
 pub mod pdf_doc;
 pub mod pdf_text;
 pub mod phantom;
+pub mod phantom_structures;
 pub mod radial_series;
 pub mod raw_frame;
 pub mod registration_graph;

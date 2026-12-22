@@ -7,6 +7,7 @@
 //! shift happens in exactly one place.
 
 use crate::dicomhelper::read::prim_str;
+use crate::model::phantom_structures::{SourceContour, SourceRoi, SourceStructureSet};
 use crate::model::{
     ContourGeometricType, ContourGeometry, ContourSamplingMetadata, RoiSummary, RtImageRef,
     RtStructDetail, SamplingGeometry, SamplingGeometrySource, Structure3D, StructureGeometry,
@@ -181,6 +182,46 @@ pub(crate) fn structures_from_rtstruct_standalone(obj: &DefaultDicomObject) -> V
         });
     }
     out
+}
+
+/// The structure set as a structure-based phantom's source (plan-90 §2.1):
+/// every ROI with its contours in patient mm, whatever they reference. An
+/// ROI without a Referenced ROI Number gets one past every real one, so it
+/// still has a key.
+pub(crate) fn phantom_source(obj: &DefaultDicomObject) -> SourceStructureSet {
+    let parsed = parse_rtstruct_with(obj, true);
+    let rois = parsed
+        .structures
+        .into_iter()
+        .enumerate()
+        .map(|(i, st)| {
+            let roi_number = st.roi_number.unwrap_or_else(|| {
+                debug!("RTSTRUCT: ROI without a number, given {}", 1_000_000 + i);
+                1_000_000 + i as i32
+            });
+            let [r, g, b, _] = st.color.to_array();
+            SourceRoi {
+                roi_number,
+                name: st.name,
+                interpreted_type: st.interpreted_type,
+                color: [r, g, b],
+                contours: st
+                    .contours
+                    .into_iter()
+                    .map(|c| SourceContour {
+                        geometric_type: c.geometric_type,
+                        points: c.points_patient_mm,
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    SourceStructureSet {
+        sop_instance_uid: parsed.sop_uid,
+        label: parsed.ss_label,
+        rois,
+        image_positions: Vec::new(),
+    }
 }
 
 /// Synthesize an axial `SamplingGeometry` from a stack of contours: identity
@@ -644,5 +685,63 @@ fn parse_roi_color(roi_item: &InMemDicomObject) -> Option<Color32> {
         Some(Color32::from_rgb(vals[0], vals[1], vals[2]))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod phantom_source_tests {
+    use std::sync::Arc;
+
+    use phantom::{Grid, render_labels, roi_masks};
+
+    use super::phantom_source;
+    use crate::app::rtstruct_to_seg::tests::{coarse, phantom_export};
+    use crate::model::phantom::{PhantomExportSettings, PhantomRecipe};
+    use crate::model::phantom_structures::{ResolvedStructureSet, StructurePhantom};
+
+    /// Plan-90 S3: the cranial phantom's own RT Structure Set (4 mm, contours
+    /// on the CT planes) read back as a structure-based phantom gives every
+    /// ROI's mask again, voxel for voxel, on the same grid: each contour
+    /// holds exactly its mask's pixel centres (plan-58 §7.3), and each slab
+    /// is its plane's even-odd region.
+    #[test]
+    fn a_phantom_structure_set_rebuilds_its_masks() {
+        let settings = PhantomExportSettings {
+            deterministic_uids: true,
+            ..PhantomExportSettings::for_seed(3)
+        };
+        let export = phantom_export(&settings, coarse);
+        let src = phantom_source(&export.rtstruct);
+        let resolved = Arc::new(ResolvedStructureSet::resolve(&src).unwrap());
+        assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+        assert_eq!(resolved.contours.frame.n, phantom::glam::DVec3::Z);
+        assert!(resolved.contours.planes.len() <= export.ct.len());
+
+        let recipe = PhantomRecipe::structures(StructurePhantom::from_source(resolved));
+        let rebuilt = recipe.try_build().unwrap();
+        let cranial = PhantomRecipe::from_seed(3).build();
+        let grid: Grid = coarse(&recipe, &cranial);
+
+        let source_labels = render_labels(&cranial, &grid, None).unwrap();
+        let source_masks = roi_masks(&source_labels, cranial.structures());
+        let labels = render_labels(&rebuilt, &grid, None).unwrap();
+        let masks = rebuilt.roi_masks(&labels);
+        let by_name = |p: &phantom::Phantom, id: u16| p.tree().info(id).unwrap().name.clone();
+        let mut compared = 0;
+        for m in &source_masks {
+            let name = by_name(&cranial, m.id);
+            let Some(r) = masks.iter().find(|r| by_name(&rebuilt, r.id) == name) else {
+                panic!("{name}: not rebuilt");
+            };
+            assert_eq!(
+                (r.min, r.dims, &r.occupancy),
+                (m.min, m.dims, &m.occupancy),
+                "{name}: {} voxels rebuilt, {} in the source",
+                r.voxel_count(),
+                m.voxel_count()
+            );
+            compared += 1;
+        }
+        assert!(compared > 20, "only {compared} ROIs");
     }
 }

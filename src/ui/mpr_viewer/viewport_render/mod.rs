@@ -111,10 +111,14 @@ impl MprViewer {
             let bar_h = 20.0_f32;
             let bar_rect = Rect::from_center_size(rect.center(), Vec2::new(bar_w, bar_h));
 
+            let stage = self.build_stage.as_deref().unwrap_or("Building volume…");
             match self.build_progress {
                 Some((done, total)) if total > 0 => {
                     let fraction = done as f32 / total as f32;
-                    let label_text = format!("Building volume… {done} / {total}");
+                    let label_text = match &self.build_stage {
+                        Some(stage) => format!("{stage} {:.0} %", fraction * 100.0),
+                        None => format!("Building volume… {done} / {total}"),
+                    };
                     ui.put(bar_rect, egui::ProgressBar::new(fraction).text(label_text));
                 }
                 _ => {
@@ -126,7 +130,7 @@ impl MprViewer {
                     painter.text(
                         rect.center() + Vec2::new(0.0, 8.0),
                         Align2::CENTER_TOP,
-                        "Building volume…",
+                        stage,
                         FontId::proportional(12.0),
                         Color32::GRAY,
                     );

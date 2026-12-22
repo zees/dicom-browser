@@ -60,8 +60,8 @@ impl DicomBrowserApp {
     }
 
     /// *Tools → Phantom Definition → Generate Phantom…*: focus the phantom
-    /// form, or open one.
-    pub(super) fn open_phantom_tab(&mut self) {
+    /// form, or open one. Returns its tab.
+    pub(super) fn open_phantom_tab(&mut self) -> TabId {
         let existing = self
             .instance_tabs
             .iter()
@@ -80,6 +80,7 @@ impl DicomBrowserApp {
         });
         self.active_tab = idx;
         self.show_viewer = true;
+        self.instance_tabs[idx].id
     }
 
     /// Open an MPR tab for `recipe` and start rendering into it. The same
@@ -217,10 +218,60 @@ pub(super) fn render_into_tab(
     cancel: Arc<AtomicBool>,
 ) {
     let started = Instant::now();
-    let phantom = recipe.build();
+    // Step 1: the shapes. Only the structure-based kind reports progress,
+    // and it is the one that takes long (a bound grid per contour stack).
+    wctx.send(TaskResult::MprBuildStage {
+        tab_id,
+        label: "Step 1 of 2: building the shapes…".to_owned(),
+    });
+    let mut shown_step = 0;
+    let mut report_build = |done: usize, total: usize| {
+        let step = done * PROGRESS_STEPS / total.max(1);
+        if step > shown_step {
+            shown_step = step;
+            wctx.send(TaskResult::MprBuildProgress {
+                tab_id,
+                done: step,
+                total: PROGRESS_STEPS,
+            });
+        }
+    };
+    let built = recipe.try_build_reporting(&mut report_build);
+    let build_time = started.elapsed();
+    if cancel.load(Ordering::Relaxed) {
+        info!("[PHANTOM] tab {tab_id} closed, build dropped");
+        return;
+    }
+    let phantom = match built {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("[PHANTOM] not built: {e}");
+            wctx.send(TaskResult::SeriesViewerError {
+                tab_id,
+                error: format!("Phantom not built: {e}"),
+            });
+            return;
+        }
+    };
     let grid = recipe.internal_grid(&phantom.bounds());
-    for w in phantom.warnings() {
-        warn!("[PHANTOM] {w}");
+    if recipe.structures_part().is_some() {
+        // They name the source's ROIs: free text from a patient's data,
+        // which logs never carry (plan-90 §2.3).
+        // The tab shows them instead.
+        let warnings = phantom.warnings();
+        if !warnings.is_empty() {
+            warn!("[PHANTOM] {} build warning(s)", warnings.len());
+            let mut message = format!("{} ROI warning(s) while building the phantom", warnings.len());
+            for w in warnings {
+                message += "\n";
+                message += w;
+            }
+            wctx.send(TaskResult::SeriesViewerWarning { tab_id, message });
+        }
+    } else {
+        for w in phantom.warnings() {
+            warn!("[PHANTOM] {w}");
+        }
     }
     info!(
         "[PHANTOM] seed {} on {:?} ({:.1} M voxels), recipe {}",
@@ -230,6 +281,15 @@ pub(super) fn render_into_tab(
         recipe.fingerprint()
     );
 
+    // Step 2: the CT.
+    wctx.send(TaskResult::MprBuildStage {
+        tab_id,
+        label: format!(
+            "Step 2 of 2: rendering the CT ({:.1} M voxels)…",
+            grid.len() as f64 / 1e6
+        ),
+    });
+    let render_started = Instant::now();
     let shown = AtomicUsize::new(0);
     let progress = |fraction: f32| {
         if cancel.load(Ordering::Relaxed) {
@@ -262,7 +322,7 @@ pub(super) fn render_into_tab(
             return;
         }
     };
-    let rendered = started.elapsed();
+    let render_time = render_started.elapsed();
 
     let (wc, ww) = recipe.window();
     wctx.send(TaskResult::SeriesViewerWl { tab_id, wc, ww });
@@ -271,6 +331,8 @@ pub(super) fn render_into_tab(
         volume: to_image_volume(&out.hu),
     });
 
+    // The CT shows now; the ROIs follow.
+    let masks_started = Instant::now();
     let label = recipe.tab_label();
     let source = StructureSource {
         modality: "PHANTOM".to_owned(),
@@ -287,8 +349,11 @@ pub(super) fn render_into_tab(
         label,
     });
     info!(
-        "[PHANTOM] tab {tab_id}: rendered in {:.1} s, ready in {:.1} s",
-        rendered.as_secs_f64(),
+        "[PHANTOM] tab {tab_id}: shapes {:.1} s, CT {:.1} s, ROI masks {:.1} s, \
+         ready in {:.1} s",
+        build_time.as_secs_f64(),
+        render_time.as_secs_f64(),
+        masks_started.elapsed().as_secs_f64(),
         started.elapsed().as_secs_f64()
     );
 }

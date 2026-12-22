@@ -665,7 +665,13 @@ pub(super) fn run_export(
     };
 
     progress("Rendering", 0.0);
-    let phantom = recipe.build();
+    let phantom = match recipe.try_build() {
+        Ok(p) => p,
+        Err(e) => {
+            report(ExportEvent::Failed(format!("Phantom: {e}")));
+            return;
+        }
+    };
     let (internal, grid) = recipe.grids(&settings, &phantom.bounds());
     let on_render = |f: f32| {
         if cancel.load(Ordering::Relaxed) {

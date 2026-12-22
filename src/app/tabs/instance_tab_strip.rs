@@ -49,6 +49,9 @@ pub(in crate::app) enum TabAction {
     PhantomPreview(Box<crate::model::phantom::PhantomRecipe>),
     /// Render a phantom and export it as DICOM (plan-58 §7).
     PhantomExport(Box<crate::ui::phantom_tab::PhantomExportRequest>),
+    /// The phantom form needs a saved recipe's structure set (plan-90 §2.2):
+    /// look it up by SOP Instance UID and read it.
+    PhantomFindSource { tab_idx: usize, sop_uid: String },
     /// A trace tab's request: *Open in browser*, *Save as…*, start/stop a
     /// live capture (plan-65).
     Trace {

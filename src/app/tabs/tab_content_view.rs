@@ -327,6 +327,12 @@ pub(super) fn show_active_tab_content(
                     Some(PhantomRequest::Export(request)) => {
                         actions.push(TabAction::PhantomExport(request));
                     }
+                    Some(PhantomRequest::FindSource(sop_uid)) => {
+                        actions.push(TabAction::PhantomFindSource {
+                            tab_idx: active,
+                            sop_uid,
+                        });
+                    }
                     None => {}
                 }
             }

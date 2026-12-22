@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use crate::aabb::Aabb;
 use crate::bound_grid::{BoundGrid, GridCache};
+use crate::contour_stack::ContourStack;
 use crate::noise::NoiseSpec;
 
 #[derive(Clone, Debug)]
@@ -114,6 +115,9 @@ pub enum Sdf {
     /// Mirror-symmetric about the `x = 0` (midsagittal) plane: `inner` is
     /// evaluated at `(|x|, y, z)`. Build the left (+x) half, get both.
     MirrorX(Box<Sdf>),
+    /// Planar contours as a stack of slabs, in their plane frame
+    /// (plan-90 §3.3). Shared: the data can be large.
+    ContourStack(Arc<ContourStack>),
 }
 
 /// An operand of a union or a subtraction with its bounding box, so the
@@ -201,6 +205,8 @@ impl Sdf {
             | Sdf::Transform { inner, .. }
             | Sdf::MirrorX(inner) => inner.cost() + 1,
             Sdf::Displace { inner, .. } | Sdf::WarpX { inner, .. } => inner.cost() + 5,
+            // Bucketed edge lookups over several slabs: worth a bound grid.
+            Sdf::ContourStack(_) => ACCELERATE_COST,
         }
     }
 
@@ -524,6 +530,7 @@ impl Sdf {
                 inner, to_local, ..
             } => inner.eval(to_local.transform_point3(p)),
             Sdf::MirrorX(inner) => inner.eval(Vec3::new(p.x.abs(), p.y, p.z)),
+            Sdf::ContourStack(s) => s.eval(p),
         }
     }
 
@@ -628,6 +635,7 @@ impl Sdf {
                 inner, to_local, ..
             } => inner.eval_clamped(to_local.transform_point3(p), c),
             Sdf::MirrorX(inner) => inner.eval_clamped(Vec3::new(p.x.abs(), p.y, p.z), c),
+            Sdf::ContourStack(s) => s.eval_clamped(p, c),
             _ => self.eval(p).max(-c),
         }
     }
@@ -644,7 +652,8 @@ impl Sdf {
             | Sdf::CappedCone { .. }
             | Sdf::Torus { .. }
             | Sdf::HalfSpace { .. }
-            | Sdf::NoiseSheet { .. } => 1.0,
+            | Sdf::NoiseSheet { .. }
+            | Sdf::ContourStack(_) => 1.0,
             Sdf::Union(v) => v.iter().map(|p| p.sdf.lipschitz()).fold(1.0, f32::max),
             Sdf::Intersection(v) => v.iter().map(Sdf::lipschitz).fold(1.0, f32::max),
             // The polynomial smooth min is a convex combination of its
@@ -741,6 +750,7 @@ impl Sdf {
                 );
                 b.union(&m)
             }
+            Sdf::ContourStack(s) => s.bbox(),
         }
     }
 }
@@ -966,14 +976,60 @@ mod tests {
                 .offset(-3.0)
                 .smooth_union(Sdf::ellipsoid(-c, Vec3::new(10.0, 20.0, 8.0)), 6.0)
                 .displace(NoiseSpec::fbm(2, 0.1, 2), 1.5),
+            contour_stack(),
+            contour_stack().offset(-2.0),
         ]
+    }
+
+    /// A tilted stack of an octagon with a square hole on some planes, a
+    /// plane skipped, and a small clamp so the cap shows.
+    fn contour_stack() -> Sdf {
+        use crate::contour_stack::{ContourStackInput, PlaneFrame, RoiContours};
+        let octagon: Vec<[f64; 2]> = (0..8)
+            .map(|i| {
+                let t = (i as f64 + 0.5) * std::f64::consts::TAU / 8.0;
+                [20.0 * t.cos(), 14.0 * t.sin()]
+            })
+            .collect();
+        let hole = vec![[-4.0, -4.0], [4.0, -4.0], [4.0, 4.0], [-4.0, 4.0]];
+        let planes: Vec<f64> = vec![-16.0, -12.0, -9.0, -5.0, 0.0, 3.0, 6.0, 10.0, 15.0];
+        let loops_per_plane = (0..planes.len())
+            .filter(|&k| k != 5)
+            .map(|k| {
+                let mut ls = vec![octagon.clone()];
+                if (2..7).contains(&k) {
+                    ls.push(hole.clone());
+                }
+                (k, ls)
+            })
+            .collect();
+        ContourStackInput {
+            frame: PlaneFrame::new(
+                glam::DVec3::new(0.3, -0.2, 1.0),
+                glam::DVec3::new(2.0, 1.0, -1.0),
+            )
+            .unwrap(),
+            planes,
+            single_plane_mm: 1.0,
+            rois: vec![RoiContours { loops_per_plane }],
+        }
+        .shapes(12.0)
+        .remove(0)
     }
 
     #[test]
     fn lipschitz_bounds_hold() {
-        // Frusta: see `frusta_are_lipschitz_one`.
+        // Frusta and contour stacks: see `frusta_are_lipschitz_one` and
+        // `contour_stacks_are_lipschitz_one`.
         let frustum = |s: &Sdf| matches!(s, Sdf::Intersection(v) if v.iter().any(|p| matches!(p, Sdf::HalfSpace { .. })));
-        for s in shapes().into_iter().filter(|s| !frustum(s)) {
+        fn stack(s: &Sdf) -> bool {
+            match s {
+                Sdf::ContourStack(_) => true,
+                Sdf::Transform { inner, .. } | Sdf::Offset(inner, _) => stack(inner),
+                _ => false,
+            }
+        }
+        for s in shapes().into_iter().filter(|s| !frustum(s) && !stack(s)) {
             let g = max_gradient(&s, 45.0);
             assert!(g <= s.lipschitz() * 1.001, "{s:?}: {g} > {}", s.lipschitz());
         }
@@ -1000,6 +1056,30 @@ mod tests {
                     (fa - fb).abs() <= (a - b).length() * 1.0001 + 1e-4,
                     "{a} {b}"
                 );
+            }
+        }
+    }
+
+    /// The same for contour stacks, whose many creases (slab faces, the
+    /// minimum over slabs and edges) fool the gradient estimate too: at
+    /// the estimate's own step and at 3 mm.
+    #[test]
+    fn contour_stacks_are_lipschitz_one() {
+        let mut r = SplitMix64::new(14);
+        for s in [contour_stack(), contour_stack().offset(-2.0)] {
+            for step in [0.02, 3.0] {
+                for a in points(40_000, 15, 45.0) {
+                    let b = a + Vec3::new(
+                        r.range_f32(-step, step),
+                        r.range_f32(-step, step),
+                        r.range_f32(-step, step),
+                    );
+                    let (fa, fb) = (s.eval(a), s.eval(b));
+                    assert!(
+                        (fa - fb).abs() <= (a - b).length() * 1.0001 + 2e-5,
+                        "{a} {b}: {fa} {fb}"
+                    );
+                }
             }
         }
     }

@@ -303,6 +303,14 @@ pub(super) enum TaskResult {
     PdfExternalOpened {
         result: Result<String, String>,
     },
+    /// A structure set read and resolved for the phantom form `tab_id`
+    /// (plan-90 §2.1), or why it could not be.
+    PhantomSourceReady {
+        tab_id: TabId,
+        /// What the form does with it.
+        purpose: crate::ui::phantom_tab::SourcePurpose,
+        result: Result<std::sync::Arc<crate::model::phantom_structures::ResolvedStructureSet>, String>,
+    },
     /// Initial window/level determined for a series viewer tab.
     SeriesViewerWl {
         tab_id: TabId,
@@ -400,6 +408,12 @@ pub(super) enum TaskResult {
         tab_id: TabId,
         done:    usize,
         total:   usize,
+    },
+    /// A generated volume's build (a phantom) moved to the stage `label`;
+    /// `MprBuildProgress` then counts that stage.
+    MprBuildStage {
+        tab_id: TabId,
+        label: String,
     },
     /// Volume build finished on a background thread; ready to apply to the MPR viewer.
     MprVolumeReady {

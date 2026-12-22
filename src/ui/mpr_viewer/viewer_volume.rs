@@ -179,10 +179,19 @@ impl MprViewer {
         self.iop().unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
     }
 
+    /// A volume that is generated rather than loaded (a phantom) has reached
+    /// `stage`: the placeholder names it, and its progress starts over.
+    pub fn set_build_stage(&mut self, stage: String) {
+        self.building = true;
+        self.build_stage = Some(stage);
+        self.build_progress = None;
+    }
+
     /// Apply a completed volume (built off-thread) and re-centre the cursor.
     pub fn apply_volume(&mut self, volume: ImageVolume) {
         self.building = false;
         self.build_progress = None;
+        self.build_stage = None;
         self.cursor = Cursor3D::centered(
             volume.cols() as u32,
             volume.rows() as u32,

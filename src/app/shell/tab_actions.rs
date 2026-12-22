@@ -180,6 +180,11 @@ impl DicomBrowserApp {
                 TabAction::PhantomExport(request) => {
                     self.start_phantom_export(*request, ui.ctx());
                 }
+                TabAction::PhantomFindSource { tab_idx, sop_uid } => {
+                    if let Some(tab_id) = self.instance_tabs.get(tab_idx).map(|t| t.id) {
+                        self.find_phantom_source(tab_id, sop_uid);
+                    }
+                }
                 TabAction::Trace { tab_idx, action } => {
                     if let Some(tab_id) = self.instance_tabs.get(tab_idx).map(|t| t.id) {
                         self.handle_trace_action(tab_id, action);

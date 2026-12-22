@@ -114,8 +114,7 @@ impl CodeMap {
 fn tg263() -> &'static HashMap<String, StructureInfo> {
     static TABLE: OnceLock<HashMap<String, StructureInfo>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        crate::model::phantom::PhantomRecipe::from_seed(1)
-            .build()
+        ::phantom::Anatomy::build(&::phantom::PhantomParams::from_seed(1))
             .structures()
             .iter()
             .filter(|s| s.roi && s.tg263 && !s.target)

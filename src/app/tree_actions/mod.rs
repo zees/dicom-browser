@@ -151,6 +151,9 @@ impl DicomBrowserApp {
                 TreeAction::ViewRtStructureSet(pi, si, ri, ii) => {
                     self.view_rt_structure_set(pi, si, ri, ii);
                 }
+                TreeAction::PhantomFromStructureSet(pi, si, ri, ii) => {
+                    self.phantom_from_structure_set(pi, si, ri, ii);
+                }
                 TreeAction::ViewSegmentation(pi, si, ri, _ii) => {
                     self.view_segmentation(pi, si, ri);
                 }

@@ -427,6 +427,9 @@ pub enum TreeAction {
     ViewRegistration(usize, usize, usize, usize),
     /// User selected "View RT Structure Set" on an RTSTRUCT instance.
     ViewRtStructureSet(usize, usize, usize, usize),
+    /// *Create Phantom from Structure Set…* on an RTSTRUCT instance
+    /// (plan-90 §2.1).
+    PhantomFromStructureSet(usize, usize, usize, usize),
     /// User selected "View Segmentation" on a SEG instance. Opens the whole
     /// SEG series (all instances) plus the resolved source images in MPR.
     ViewSegmentation(usize, usize, usize, usize),
@@ -1359,6 +1362,17 @@ pub fn instance_menu(
     if crate::backend::is_rtstruct(modality) {
         if ui.button("View RT Structure Set").clicked() {
             actions.push(TreeAction::ViewRtStructureSet(pi, si, ri, ii));
+            ui.close();
+        }
+        if ui
+            .button("Create Phantom from Structure Set...")
+            .on_hover_text(
+                "A synthetic CT built from this structure set's External and \
+                 ROIs, in the phantom form",
+            )
+            .clicked()
+        {
+            actions.push(TreeAction::PhantomFromStructureSet(pi, si, ri, ii));
             ui.close();
         }
         ui.separator();

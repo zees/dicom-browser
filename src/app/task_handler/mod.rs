@@ -117,6 +117,11 @@ impl DicomBrowserApp {
                 TaskResult::ExternalOpenPaths { paths, focus } => {
                     self.on_external_open_paths(paths, focus, ui)
                 }
+                TaskResult::PhantomSourceReady {
+                    tab_id,
+                    purpose,
+                    result,
+                } => self.phantom_source_ready(tab_id, purpose, result),
                 TaskResult::PdfExternalOpened { result } => {
                     self.status = match result {
                         Ok(msg) => msg,
@@ -325,6 +330,9 @@ impl DicomBrowserApp {
                     done,
                     total,
                 } => self.on_mpr_build_progress(tab_id, done, total),
+                TaskResult::MprBuildStage { tab_id, label } => {
+                    self.on_mpr_build_stage(tab_id, label)
+                }
                 TaskResult::MprVolumeReady { tab_id, volume } => {
                     self.on_mpr_volume_ready(tab_id, volume)
                 }
