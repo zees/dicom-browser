@@ -1,9 +1,8 @@
 # Plan 90 — Structure-based phantom kind
 
-Status: **S1–S4 implemented** (2026-12-22), see §12. S4 awaits the
-manual check (§9 items 1–5). **S5–S7 planned next** (§13): defacing on by
-default, no fat around air cavities, and a skull from the procedural head
-bent onto the patient's organs. A new phantom kind next to the
+Status: **S1–S5 implemented** (S5: 2026-12-23), see §12. S4 and S5 await
+the manual check (§9 items 1–5, 9–10). **S6–S7 planned next** (§13): a skull
+from the procedural head bent onto the patient's organs. A new phantom kind next to the
 cranial and geometric ones (plan 61). Its anatomy comes from an existing RT
 Structure Set instead of a procedure: the External is the body, the targets
 and organs are inserts.
@@ -621,6 +620,39 @@ All on structure sets built in code: no clinical file, no fixture path.
     (stash, kind switching, export patient following); a loaded recipe
     gets its source attached and equals the one made; a changed source
     and a failed read are reported.
+- **S5:** `RoiContours::filled` (`contour_stack.rs`), `Deface` /
+  `DefacePlane` and the changed `body_node` (`structures.rs`).
+  `STRUCTURES_VERSION = 2`: an External with holes builds differently, also
+  from an old recipe.
+  - **Layers:** with holes or a face cut, `body_fat` (or `body_core`) is no
+    longer an inset of the External node but has its own shape, the filled,
+    uncut External offset inwards. The External node clips it. Without
+    either, the tree is the old, cheaper inset chain.
+  - "Bare core" holds for a cavity wall deeper than skin + fat below the
+    outer surface. Nearer to it, the outer surface's own layers reach the
+    wall. A cavity that is open to the outside within a plane (a nostril's
+    slice) is outer surface there, not a hole.
+  - **Keyhole contours:** a hole reached through a channel of no width in
+    one single loop is a hole too. A loop is cut where it passes a point
+    twice (1 µm grid) before the nesting test. A channel with a real
+    width is not recognised.
+  - **Departure from §13.2, the cut:** not a subtraction at the root but an
+    intersection of the External node with the half-space. Every ROI lies
+    behind the plane by construction, so nothing else needs cutting, and the
+    model interior (S6) will be clipped as the External's child. The
+    External's ROI is cut with it. The phantom's bounds end at the cut.
+  - The cut is placed by the ROIs' boxes, kept in `ResolvedRoi::bounds`, so
+    the form shows the deciding ROI and the depth removed without touching
+    the contours. For an oblique set the box is a little larger than the ROI:
+    the cut then lies slightly further forward, never through an ROI.
+  - The form warns when the cut removes nothing.
+  - Cost: `structures_cost` now also measures an External with a cavity on
+    every plane, without and with the cut. Build / 2 mm render: plain 1.3 /
+    1.6 s, cavity 2.9 / 2.3 s, cavity and cut 2.9 / 2.3 s; cranial seed 0
+    renders in 2.1 s. The machine was about 2.8 × slower than for S2's
+    figures (cranial 0.74 s then), so compare within this row only: the
+    second surface doubles the build, and the render stays within §8's
+    2 × cranial.
 
 ---
 

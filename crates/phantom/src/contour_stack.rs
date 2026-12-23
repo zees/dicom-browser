@@ -20,12 +20,13 @@
 //! Closed contours on one plane combine by **even-odd (XOR)**, whatever
 //! their declared type: an overlap of two loops is a hole.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use glam::{Affine3A, DVec3, Mat3, Vec2, Vec3};
+use glam::{Affine3A, DVec2, DVec3, Mat3, Vec2, Vec3};
 
 use crate::aabb::Aabb;
-use crate::contour::Loop;
+use crate::contour::{Loop, inside, signed_area};
 use crate::rng::mix64;
 use crate::sdf::Sdf;
 
@@ -129,10 +130,16 @@ impl ContourStackInput {
 
     /// ROI `roi`'s shape in patient space (see [`shapes`](Self::shapes)).
     pub fn shape(&self, roi: usize, cap_mm: f32) -> Sdf {
+        self.shape_of(&self.rois[roi], cap_mm)
+    }
+
+    /// The shape of `contours`, loops on this input's planes, in patient
+    /// space.
+    pub fn shape_of(&self, contours: &RoiContours, cap_mm: f32) -> Sdf {
         let slabs = slab_bounds(&self.planes, self.single_plane_mm);
         Sdf::contour_stack(ContourStack::new(
             &slabs,
-            &self.rois[roi].loops_per_plane,
+            &contours.loops_per_plane,
             cap_mm,
         ))
         .transformed(self.frame.to_world())
@@ -180,6 +187,113 @@ impl ContourStackInput {
                 })
             })
     }
+}
+
+impl RoiContours {
+    /// The contours with every hole filled: per plane, only the loops that
+    /// lie in no other loop (plan-90 §13.1). An island inside a hole goes
+    /// with it. A hole cut out by a *keyhole* contour, one loop that reaches
+    /// the hole through a channel of no width, counts as a hole too. `None`
+    /// when there is no hole: the filled contours are these.
+    pub fn filled(&self) -> Option<RoiContours> {
+        let mut by_plane: std::collections::BTreeMap<usize, Vec<Loop>> = Default::default();
+        for (k, ls) in &self.loops_per_plane {
+            let split = ls.iter().filter(|l| l.len() >= 3).flat_map(split_at_touching);
+            by_plane.entry(*k).or_default().extend(split);
+        }
+        let mut any_hole = false;
+        let loops_per_plane = by_plane
+            .into_iter()
+            .map(|(k, ls)| {
+                let boxes: Vec<_> = ls.iter().map(loop_box).collect();
+                let outer: Vec<Loop> = (0..ls.len())
+                    .filter(|&a| {
+                        !(0..ls.len()).any(|b| {
+                            b != a
+                                && box_within(&boxes[a], &boxes[b])
+                                && loop_within(&ls[a], &ls[b])
+                        })
+                    })
+                    .map(|a| ls[a].clone())
+                    .collect();
+                any_hole |= outer.len() < ls.len();
+                (k, outer)
+            })
+            .collect();
+        any_hole.then_some(RoiContours { loops_per_plane })
+    }
+}
+
+/// Points of a loop closer than this are one point, mm.
+const TOUCH_MM: f64 = 1e-3;
+
+/// `l` cut into loops that pass no point twice, with the same even-odd
+/// region: a keyhole contour becomes its outline and its hole. Parts without
+/// an area (the channel) are dropped.
+fn split_at_touching(l: &Loop) -> Vec<Loop> {
+    let key = |p: &[f64; 2]| p.map(|v| (v / TOUCH_MM).round() as i64);
+    let mut out = Vec::new();
+    let mut path: Loop = Vec::new();
+    let mut at: HashMap<[i64; 2], usize> = HashMap::new();
+    let mut emit = |part: Loop| {
+        if part.len() >= 3 && signed_area(&part).abs() > TOUCH_MM * TOUCH_MM {
+            out.push(part);
+        }
+    };
+    for p in l {
+        if let Some(&i) = at.get(&key(p)) {
+            let part = path.split_off(i);
+            for q in &part {
+                at.remove(&key(q));
+            }
+            emit(part);
+        }
+        at.insert(key(p), path.len());
+        path.push(*p);
+    }
+    emit(path);
+    out
+}
+
+fn loop_box(l: &Loop) -> [[f64; 2]; 2] {
+    l.iter().fold([[f64::INFINITY; 2], [f64::NEG_INFINITY; 2]], |[lo, hi], p| {
+        [
+            [lo[0].min(p[0]), lo[1].min(p[1])],
+            [hi[0].max(p[0]), hi[1].max(p[1])],
+        ]
+    })
+}
+
+fn box_within(a: &[[f64; 2]; 2], b: &[[f64; 2]; 2]) -> bool {
+    (0..2).all(|i| a[0][i] >= b[0][i] - TOUCH_MM && a[1][i] <= b[1][i] + TOUCH_MM)
+}
+
+/// Whether loop `a` lies inside loop `b`; it may touch it, but not all along.
+fn loop_within(a: &Loop, b: &Loop) -> bool {
+    let on_edge = |p: &[f64; 2]| {
+        let p = DVec2::from(*p);
+        (0..b.len()).any(|i| {
+            let (s, e) = (DVec2::from(b[i]), DVec2::from(b[(i + 1) % b.len()]));
+            let d = e - s;
+            let t = ((p - s).dot(d) / d.length_squared().max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+            (p - s - d * t).length() <= 2.0 * TOUCH_MM
+        })
+    };
+    let mut strictly = false;
+    for p in a {
+        // Points inside are the common case; the edge test only for the
+        // others, until one is known to be strictly inside.
+        let is_inside = inside(std::slice::from_ref(b), p[0], p[1]);
+        if is_inside && strictly {
+            continue;
+        }
+        let edge = on_edge(p);
+        if !is_inside && !edge {
+            return false;
+        }
+        strictly |= is_inside && !edge;
+    }
+    strictly
 }
 
 /// One ROI as a stack of slab prisms, in its plane frame.
@@ -640,7 +754,6 @@ impl Sdf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contour::inside;
     use crate::rng::SplitMix64;
 
     fn square(c: [f64; 2], half: f64) -> Loop {
@@ -871,6 +984,39 @@ mod tests {
                 "{a} {b}: {fa} {fb}"
             );
         }
+    }
+
+    #[test]
+    fn filled_contours_keep_only_the_outer_loops() {
+        let on = |loops: Vec<Loop>| RoiContours {
+            loops_per_plane: loops.into_iter().map(|l| (0, vec![l])).collect(),
+        };
+        let outer = square([0.0, 0.0], 20.0);
+        let second = square([60.0, 0.0], 5.0);
+        let hole = square([0.0, 0.0], 10.0);
+        let island = square([0.0, 0.0], 4.0);
+        let filled = on(vec![island, hole.clone(), outer.clone(), second.clone()]).filled();
+        assert_eq!(
+            filled.unwrap().loops_per_plane,
+            vec![(0, vec![outer.clone(), second.clone()])]
+        );
+        // Side by side, overlapping or doubled loops are no holes.
+        assert!(on(vec![outer.clone(), second]).filled().is_none());
+        assert!(on(vec![outer.clone(), square([15.0, 0.0], 20.0)]).filled().is_none());
+        assert!(on(vec![outer.clone(), outer.clone()]).filled().is_none());
+        // A hole that touches the outline is still one.
+        assert!(on(vec![outer.clone(), square([10.0, 0.0], 10.0)]).filled().is_some());
+
+        // The same hole as a keyhole: in through a channel from a corner.
+        let mut keyhole = vec![outer[0]];
+        keyhole.extend([hole[0], hole[3], hole[2], hole[1], hole[0]]);
+        keyhole.extend(&outer[..]);
+        assert!(!inside(std::slice::from_ref(&keyhole), 0.0, 0.0));
+        let filled = on(vec![keyhole]).filled().expect("a hole");
+        let ls = &filled.loops_per_plane[0].1;
+        assert_eq!(ls.len(), 1);
+        assert!(inside(ls, 0.0, 0.0) && inside(ls, 15.0, 0.0));
+        assert_eq!(signed_area(&ls[0]).abs(), 1600.0);
     }
 
     #[test]

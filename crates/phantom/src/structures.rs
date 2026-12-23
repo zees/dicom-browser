@@ -8,10 +8,14 @@
 //!  ├─ …
 //!  ├─ ROI with the lowest precedence
 //!  ├─ ROI-only ROIs                        (paint nothing)
-//!  └─ external      (skin)
-//!      └─ body_fat  (inset by the skin)
-//!          └─ body_core (inset by the fat)
+//!  └─ external      (skin; without what the face cut removes)
+//!      └─ body_fat  (deeper than the skin)
+//!          └─ body_core (deeper than the fat)
 //! ```
+//!
+//! Skin and fat are measured from the body's outer surface (plan-90 §13.1):
+//! the External with its holes filled and before the face cut. The wall of
+//! an air cavity and the face of the cut are bare core.
 //!
 //! As in the geometric kind (plan-61 §5.3), every ROI keeps its whole shape
 //! (`RoiRule::Own`), and the label at a point is the highest-precedence ROI
@@ -36,8 +40,9 @@ use crate::tree::{CULLING_DEPTH_MM, Node, StructureTree};
 /// Bumped whenever a change to this code changes the phantom built from an
 /// existing recipe.
 ///
-/// 1: plan-90 S2.
-pub const STRUCTURES_VERSION: u32 = 1;
+/// 1: plan-90 S2. 2: no skin or fat around the External's holes; the face
+/// cut (plan-90 S5).
+pub const STRUCTURES_VERSION: u32 = 2;
 
 /// Key of the subcutaneous fat layer under the External's skin.
 pub const FAT_KEY: &str = "body_fat";
@@ -95,6 +100,63 @@ impl BodyLayers {
     }
 }
 
+/// Whether and where the face is cut off (plan-90 §13.2).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Deface {
+    pub enabled: bool,
+    /// Distance from the foremost included ROI to the cut, mm.
+    pub margin_mm: f32,
+}
+
+impl Default for Deface {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            margin_mm: 5.0,
+        }
+    }
+}
+
+/// The face cut: a plane across the patient's anterior axis (−y in DICOM
+/// patient coordinates). The body in front of it is removed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DefacePlane {
+    /// The ROI that decides the position: the foremost included one.
+    pub roi: usize,
+    /// The body keeps `y > y_mm`.
+    pub y_mm: f32,
+    /// How far the External reached in front of the plane, mm; 0: the plane
+    /// lies in front of the body and removes nothing.
+    pub removed_mm: f32,
+}
+
+impl Deface {
+    /// Where the cut lies: the margin in front of the foremost of `rois`
+    /// (index and box of every included ROI but the External), so each of
+    /// them stays whole. `None` when switched off, or without an ROI to
+    /// place it by.
+    pub fn plane(
+        &self,
+        external: &Aabb,
+        rois: impl IntoIterator<Item = (usize, Aabb)>,
+    ) -> Option<DefacePlane> {
+        if !self.enabled {
+            return None;
+        }
+        let (roi, front) = rois
+            .into_iter()
+            .filter(|(_, b)| !b.is_empty())
+            .map(|(i, b)| (i, b.min.y))
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let y_mm = front - self.margin_mm.max(0.0);
+        Some(DefacePlane {
+            roi,
+            y_mm,
+            removed_mm: (y_mm - external.min.y).max(0.0),
+        })
+    }
+}
+
 /// One ROI of the source, as the phantom uses it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoiSpec {
@@ -123,6 +185,7 @@ pub struct StructuresSpec {
     /// Index of the External in `rois`.
     pub external: usize,
     pub body: BodyLayers,
+    pub deface: Deface,
     pub rois: Vec<RoiSpec>,
     /// CT value outside the External, HU.
     pub background_hu: f32,
@@ -151,7 +214,7 @@ pub fn build_reporting(
     spec: &StructuresSpec,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<Phantom, BuildError> {
-    let bounds = bounds(spec)?;
+    let (bounds, cut) = extent(spec)?;
     let included: Vec<usize> = (0..spec.rois.len())
         .filter(|&i| i != spec.external && spec.rois[i].include)
         .collect();
@@ -164,7 +227,20 @@ pub fn build_reporting(
     let external = spec.contours.shape(spec.external, cap);
     let mut warnings = Vec::new();
     let mut keys = vec![BODY_KEY.to_owned()];
-    let (body, layer_keys) = body_node(&spec.rois[spec.external], &spec.body, external.clone());
+    // The layers' surface, where it is not the body's own: holes filled, the
+    // face still on.
+    let filled = (spec.body.depth_mm() > 0.0)
+        .then(|| spec.contours.rois[spec.external].filled())
+        .flatten()
+        .map(|c| spec.contours.shape_of(&c, cap));
+    let (shape, surface) = match cut {
+        Some(y) => (
+            external.clone().intersect(Sdf::half_space(Vec3::NEG_Y, -y)),
+            Some(filled.unwrap_or_else(|| external.clone())),
+        ),
+        None => (external.clone(), filled),
+    };
+    let (body, layer_keys) = body_node(&spec.rois[spec.external], &spec.body, shape, surface);
     keys.extend(layer_keys);
 
     let mut inserts: Vec<(i32, usize, Node)> = Vec::new();
@@ -222,6 +298,12 @@ pub fn build_reporting(
 /// The extent of the phantom [`build`] makes of `spec`, the same box, for
 /// far less work: no shape is built.
 pub fn bounds(spec: &StructuresSpec) -> Result<Aabb, BuildError> {
+    Ok(extent(spec)?.0)
+}
+
+/// [`bounds`], and the `y` in front of which the face cut removes the body,
+/// if it removes anything.
+fn extent(spec: &StructuresSpec) -> Result<(Aabb, Option<f32>), BuildError> {
     let n = spec.rois.len();
     if spec.contours.rois.len() != n {
         return Err(BuildError::Mismatch {
@@ -236,17 +318,32 @@ pub fn bounds(spec: &StructuresSpec) -> Result<Aabb, BuildError> {
     if external.is_empty() {
         return Err(BuildError::ExternalEmpty);
     }
-    let bounds = spec
-        .rois
-        .iter()
-        .enumerate()
-        .filter(|(i, r)| *i != spec.external && r.include)
-        .fold(external, |b, (i, _)| b.union(&spec.contours.roi_box(i)));
-    Ok(bounds.grow(MARGIN_MM))
+    let boxes: Vec<(usize, Aabb)> = (0..n)
+        .filter(|&i| i != spec.external && spec.rois[i].include)
+        .map(|i| (i, spec.contours.roi_box(i)))
+        .collect();
+    let mut bounds = boxes.iter().fold(external, |b, (_, r)| b.union(r));
+    let cut = spec
+        .deface
+        .plane(&external, boxes)
+        .filter(|p| p.removed_mm > 0.0)
+        .map(|p| p.y_mm);
+    if let Some(y) = cut {
+        // Every ROI lies behind the cut: nothing is left in front of it.
+        bounds.min.y = y;
+    }
+    Ok((bounds.grow(MARGIN_MM), cut))
 }
 
-/// The External with its layers, and the layers' keys in order.
-fn body_node(roi: &RoiSpec, layers: &BodyLayers, shape: Sdf) -> (Node, Vec<String>) {
+/// The External with its layers, and the layers' keys in order. The layers
+/// are measured from `surface`; `None`: from `shape` itself, which is
+/// cheaper.
+fn body_node(
+    roi: &RoiSpec,
+    layers: &BodyLayers,
+    shape: Sdf,
+    mut surface: Option<Sdf>,
+) -> (Node, Vec<String>) {
     let core = match layers.core {
         Material::RoiOnly => Material::Tissue(Tissue::SoftTissue),
         m => m,
@@ -265,7 +362,13 @@ fn body_node(roi: &RoiSpec, layers: &BodyLayers, shape: Sdf) -> (Node, Vec<Strin
     for w in (1..chain.len()).rev() {
         let (key, name, m, _) = chain[w];
         let by = chain[w - 1].3;
-        let mut node = with_material(Node::inset(key, name, tissue_of(m), by), m);
+        // The outermost layer below the surface starts from it; the ones
+        // below that are insets of their parent either way.
+        let node = match (w == 1).then(|| surface.take()).flatten() {
+            Some(s) => Node::new(key, name, tissue_of(m), s.offset(-by)),
+            None => Node::inset(key, name, tissue_of(m), by),
+        };
+        let mut node = with_material(node, m);
         if let Some(c) = inner.take() {
             node = node.child(c);
         }
@@ -321,6 +424,11 @@ mod tests {
     use crate::grid::Grid;
     use crate::tree::{OUTSIDE, StructureId};
     use glam::{DVec3, Vec3};
+
+    const OFF: Deface = Deface {
+        enabled: false,
+        margin_mm: 5.0,
+    };
 
     fn square(c: [f64; 2], half: f64) -> Loop {
         vec![
@@ -395,6 +503,7 @@ mod tests {
             },
             external: 4,
             body: BodyLayers::default(),
+            deface: OFF,
             rois: vec![
                 RoiSpec {
                     target: true,
@@ -528,11 +637,108 @@ mod tests {
         assert_eq!(counts[0], counts[1], "precedence changes no ROI");
     }
 
+    /// [`spec`] with an air cavity of 24 mm around (−30, 0) on every plane
+    /// within 20 mm, with an island of 12 mm in it.
+    fn with_cavity() -> StructuresSpec {
+        let mut s = spec();
+        let zs = planes();
+        for (k, ls) in &mut s.contours.rois[4].loops_per_plane {
+            if zs[*k].abs() <= 20.0 {
+                ls.push(square([-30.0, 0.0], 12.0));
+                ls.push(square([-30.0, 0.0], 6.0));
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn cavities_are_lined_with_core_not_fat() {
+        for deface in [OFF, Deface::default()] {
+            let mut s = with_cavity();
+            s.deface = deface;
+            let p = build(&s).unwrap();
+            let at = |x: f32, y: f32, z: f32| p.tree().label_at(Vec3::new(x, y, z));
+            assert_eq!(at(-30.0, 9.0, 0.0), OUTSIDE, "the cavity is air");
+            let core = id(&p, CORE_KEY);
+            for d in [0.5, 3.0, 7.0] {
+                assert_eq!(at(-30.0, 12.0 + d, 0.0), core, "{d} mm into its side wall");
+                assert_eq!(at(-30.0, 9.0, 21.0 + d), core, "{d} mm into its roof");
+            }
+            assert_eq!(at(-30.0, 5.5, 0.0), core, "the island has no skin or fat");
+            // The outer surface keeps its layers.
+            assert_eq!(at(-59.0, 0.0, 0.0), id(&p, BODY_KEY));
+            assert_eq!(at(-55.0, 0.0, 0.0), id(&p, FAT_KEY));
+            assert_eq!(at(-51.0, 0.0, 0.0), core);
+        }
+    }
+
+    #[test]
+    fn the_face_cut_spares_every_included_roi() {
+        // The foremost included ROI is the PTV, a 20 mm ball: its box ends
+        // at its largest circle, on the plane z = 0.
+        let mut s = spec();
+        s.deface = Deface::default();
+        let whole = build(&spec()).unwrap();
+        let p = build(&s).unwrap();
+        let grid = Grid::iso(&whole.bounds(), 2.0);
+        let labels = render_labels(&p, &grid, None).unwrap();
+        for j in 0..grid.ny() {
+            let y = grid.center_f32(0.0, j as f32, 0.0).y;
+            let body = (0..grid.nz())
+                .flat_map(|k| (0..grid.nx()).map(move |i| (i, k)))
+                .any(|(i, k)| labels.get(i, j, k) != OUTSIDE);
+            assert_eq!(body, y > -25.0 && y < 60.0, "y = {y}");
+        }
+        // The face of the cut is bare core.
+        assert_eq!(
+            p.tree().label_at(Vec3::new(0.0, -24.5, 30.0)),
+            id(&p, CORE_KEY)
+        );
+        assert_eq!(p.bounds().min.y, -25.0 - MARGIN_MM);
+
+        // Every ROI but the External is what it was; the External is cut.
+        let masks = p.roi_masks(&labels);
+        let before = whole.roi_masks(&render_labels(&whole, &grid, None).unwrap());
+        assert_eq!(masks.len(), before.len());
+        for (a, b) in masks.iter().zip(&before) {
+            if a.id == id(&p, BODY_KEY) {
+                assert!(a.voxel_count() < b.voxel_count());
+            } else {
+                assert_eq!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn only_included_rois_place_the_face_cut() {
+        let cut = |s: &StructuresSpec| extent(s).unwrap().1;
+        let mut s = spec();
+        s.deface = Deface::default();
+        assert_eq!(cut(&s), Some(-25.0), "the ROI left out at y = −45 does not count");
+        s.rois[6].include = true;
+        assert_eq!(cut(&s), Some(-50.0));
+        s.deface.margin_mm = 20.0;
+        assert_eq!(cut(&s), None, "in front of the body");
+        assert_eq!(extent(&s).unwrap().0, extent(&StructuresSpec { deface: OFF, ..s }).unwrap().0);
+        let mut s = spec();
+        s.deface = Deface::default();
+        for (i, r) in s.rois.iter_mut().enumerate() {
+            r.include = i == s.external;
+        }
+        assert_eq!(cut(&s), None, "no ROI to place it by");
+    }
+
     #[test]
     fn culled_labels_equal_the_full_descent() {
-        let p = build(&spec()).unwrap();
+        for (mut s, deface) in [(spec(), false), (with_cavity(), false), (with_cavity(), true)] {
+            s.deface.enabled = deface;
+            culled_equals_full(&build(&s).unwrap());
+        }
+    }
+
+    fn culled_equals_full(p: &Phantom) {
         let grid = Grid::iso(&p.bounds(), 1.5);
-        let labels = render_labels(&p, &grid, None).unwrap();
+        let labels = render_labels(p, &grid, None).unwrap();
         for k in 0..grid.nz() {
             for j in 0..grid.ny() {
                 for i in 0..grid.nx() {
@@ -605,12 +811,10 @@ mod tests {
             },
             external: 0,
             body: BodyLayers::default(),
+            deface: OFF,
             rois: specs,
             background_hu: -1000.0,
         };
-        let t = Instant::now();
-        let p = build(&spec).unwrap();
-        let built = t.elapsed();
         let render = |p: &Phantom| {
             let grid = Grid::iso(&p.bounds(), 2.0);
             let t = Instant::now();
@@ -619,16 +823,33 @@ mod tests {
                 .unwrap();
             (t.elapsed(), grid.len())
         };
-        let (rs, ns) = render(&p);
+        // As is; with a cavity on every plane; and with the face cut too.
+        let mut cavity = spec.clone();
+        for (k, ls) in &mut cavity.contours.rois[0].loops_per_plane {
+            ls.push(ellipse([0.0, -20.0], 6.0, 5.0, 60, *k as f64));
+        }
+        let cut = StructuresSpec {
+            deface: Deface::default(),
+            ..cavity.clone()
+        };
+        for (what, s) in [("plain", &spec), ("cavity", &cavity), ("cut", &cut)] {
+            let t = Instant::now();
+            let p = build(s).unwrap();
+            let built = t.elapsed();
+            let (rs, ns) = render(&p);
+            println!("{what}: build {built:?}, 2 mm render {rs:?} ({ns} voxels)");
+        }
         let cranial = Anatomy::build(&PhantomParams::from_seed(0));
         let (rc, nc) = render(&cranial);
-        println!("structures: build {built:?}, 2 mm render {rs:?} ({ns} voxels)");
         println!("cranial:    2 mm render {rc:?} ({nc} voxels)");
     }
 
     #[test]
     fn bounds_are_the_built_phantoms() {
-        let s = spec();
+        let mut s = spec();
+        s.deface = Deface::default();
+        assert_eq!(bounds(&s).unwrap(), build(&s).unwrap().bounds());
+        s.deface = OFF;
         assert_eq!(bounds(&s).unwrap(), build(&s).unwrap().bounds());
         for i in 0..s.contours.rois.len() {
             assert_eq!(s.contours.roi_box(i), s.contours.shape(i, 20.0).bbox(), "ROI {i}");

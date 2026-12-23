@@ -74,8 +74,8 @@ impl StructuresForm {
             } else if ui
                 .button("Reset to defaults")
                 .on_hover_text(
-                    "Every ROI's inclusion, name, material, precedence and dose, and the \
-                     body layers, back to what the structure set suggests",
+                    "Every ROI's inclusion, name, material, precedence and dose, the \
+                     body layers and the face cut, back to what the structure set suggests",
                 )
                 .clicked()
             {
@@ -93,6 +93,7 @@ impl StructuresForm {
 
         super::subsection(ui, "Body", "the External, from its surface inwards");
         body_row(ui, s, tissues);
+        face_row(ui, s);
 
         let included = s.rois.iter().filter(|r| r.include).count();
         super::subsection(
@@ -244,6 +245,50 @@ fn body_row(ui: &mut egui::Ui, s: &mut StructurePhantom, tissues: &TissueTable) 
                 .suffix(" HU"),
         )
         .on_hover_text("CT value outside the External");
+    });
+}
+
+/// The face cut: on or off, its margin, and what decides where it lies.
+fn face_row(ui: &mut egui::Ui, s: &mut StructurePhantom) {
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut s.deface.enabled, "Remove the face")
+            .on_hover_text(
+                "Cut the body off in front of the foremost included ROI. Every \
+                 included ROI stays whole.",
+            );
+        if !s.deface.enabled {
+            return;
+        }
+        ui.label("Margin");
+        ui.add(
+            egui::DragValue::new(&mut s.deface.margin_mm)
+                .range(0.0..=100.0)
+                .speed(0.1)
+                .max_decimals(1)
+                .suffix(" mm"),
+        )
+        .on_hover_text("Distance from the foremost included ROI to the cut");
+        match s.deface_plane() {
+            Some((p, name)) if p.removed_mm > 0.0 => {
+                ui.weak(format!(
+                    "{:.0} mm removed; the cut lies in front of {name}",
+                    p.removed_mm
+                ));
+            }
+            Some((_, name)) => {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("⚠ Nothing is removed: {name} reaches the front of the body"),
+                );
+            }
+            None if s.resolved.is_some() => {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "⚠ Nothing is removed: no included ROI to place the cut by",
+                );
+            }
+            None => {}
+        }
     });
 }
 

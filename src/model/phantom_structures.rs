@@ -15,7 +15,7 @@ use ::phantom::contour::{Loop, inside, signed_area};
 use ::phantom::contour_stack::{ContourStackInput, PlaneFrame, RoiContours, slab_bounds};
 use ::phantom::glam::DVec3;
 use ::phantom::structures::{
-    self, BodyLayers, Material, RoiSpec, STRUCTURES_VERSION, StructuresSpec,
+    self, BodyLayers, Deface, DefacePlane, Material, RoiSpec, STRUCTURES_VERSION, StructuresSpec,
 };
 use ::phantom::{Aabb, Phantom, Tissue};
 use serde::{Deserialize, Serialize};
@@ -78,6 +78,8 @@ pub struct ResolvedRoi {
     pub color: [u8; 3],
     /// Even-odd area times slab thickness: for the default precedence.
     pub volume_mm3: f64,
+    /// Its shape's box, patient mm: places the face cut without the contours.
+    pub bounds: Aabb,
 }
 
 /// A source structure set turned into the phantom crate's input. Only ROIs
@@ -157,6 +159,7 @@ impl ResolvedStructureSet {
                 interpreted_type: roi.interpreted_type.trim().to_uppercase(),
                 color: roi.color,
                 volume_mm3: 0.0,
+                bounds: Aabb::EMPTY,
             });
         }
         let hash = u64::from_le_bytes(hasher.finalize()[..8].try_into().expect("8 bytes"));
@@ -236,20 +239,22 @@ impl ResolvedStructureSet {
             per_roi[roi].loops_per_plane.push((nearest(&planes, d), vec![l]));
         }
         let slabs = slab_bounds(&planes, SINGLE_PLANE_MM);
-        for (roi, contours) in rois.iter_mut().zip(&per_roi) {
-            roi.volume_mm3 = volume(contours, &slabs);
+        let contours = ContourStackInput {
+            frame,
+            planes,
+            single_plane_mm: SINGLE_PLANE_MM,
+            rois: per_roi,
+        };
+        for (i, roi) in rois.iter_mut().enumerate() {
+            roi.volume_mm3 = volume(&contours.rois[i], &slabs);
+            roi.bounds = contours.roi_box(i);
         }
         Ok(Self {
             sop_instance_uid: src.sop_instance_uid.clone(),
             label: src.label.clone(),
             hash,
             rois,
-            contours: ContourStackInput {
-                frame,
-                planes,
-                single_plane_mm: SINGLE_PLANE_MM,
-                rois: per_roi,
-            },
+            contours,
             warnings,
         })
     }
@@ -338,6 +343,9 @@ pub struct StructurePhantom {
     pub version: u32,
     pub source: SourceRef,
     pub body: BodyLayers,
+    /// The face cut. A recipe from before it existed has none.
+    #[serde(default = "no_deface")]
+    pub deface: Deface,
     /// In source ROI order.
     pub rois: Vec<RoiSetting>,
     /// CT value outside the External, HU.
@@ -347,6 +355,13 @@ pub struct StructurePhantom {
     pub resolved: Option<Arc<ResolvedStructureSet>>,
 }
 
+fn no_deface() -> Deface {
+    Deface {
+        enabled: false,
+        ..Deface::default()
+    }
+}
+
 /// Two recipes are the same when everything saved is, and they have the
 /// same source attached (or none).
 impl PartialEq for StructurePhantom {
@@ -354,6 +369,7 @@ impl PartialEq for StructurePhantom {
         self.version == o.version
             && self.source == o.source
             && self.body == o.body
+            && self.deface == o.deface
             && self.rois == o.rois
             && self.background_hu == o.background_hu
             && self.resolved.as_ref().map(|r| r.hash) == o.resolved.as_ref().map(|r| r.hash)
@@ -434,6 +450,7 @@ impl StructurePhantom {
                 label: resolved.label.clone(),
             },
             body: BodyLayers::default(),
+            deface: Deface::default(),
             rois,
             background_hu: -1000.0,
             resolved: Some(resolved),
@@ -457,6 +474,26 @@ impl StructurePhantom {
     /// the first named External or Body.
     pub fn external(&self) -> Option<usize> {
         find_external(self.rois.iter().map(|r| (r.name.as_str(), r.interpreted_type.as_str())))
+    }
+
+    /// Where the face is cut, and the name of the ROI that decides it: as
+    /// the build does it, from the boxes alone. `None` when it is off, or
+    /// without a source, an External or an ROI to place it by.
+    pub fn deface_plane(&self) -> Option<(DefacePlane, &str)> {
+        let resolved = self.resolved.as_ref()?;
+        let external = self.rois[self.external()?].roi_number;
+        let bounds = |number| {
+            let r = resolved.rois.iter().find(|r| r.roi_number == number)?;
+            Some(r.bounds)
+        };
+        let rois = self
+            .rois
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.include && r.roi_number != external)
+            .filter_map(|(i, r)| Some((i, bounds(r.roi_number)?)));
+        let plane = self.deface.plane(&bounds(external)?, rois)?;
+        Some((plane, &self.rois[plane.roi].name))
     }
 
     /// The phantom crate's input; fails without a source or an External.
@@ -509,6 +546,7 @@ impl StructurePhantom {
             contours: resolved.contours.clone(),
             external: external.ok_or("the External has no closed contours")?,
             body: self.body,
+            deface: self.deface,
             rois,
             background_hu: self.background_hu,
         })
@@ -537,8 +575,7 @@ impl StructurePhantom {
     pub fn fov_mm(&self) -> f64 {
         let size = self.resolved.as_ref().and_then(|r| {
             let number = self.rois[self.external()?].roi_number;
-            let i = r.rois.iter().position(|x| x.roi_number == number)?;
-            let b = r.contours.roi_box(i);
+            let b = r.rois.iter().find(|x| x.roi_number == number)?.bounds;
             (!b.is_empty()).then(|| b.size())
         });
         match size {
@@ -842,6 +879,44 @@ pub(crate) mod tests {
         s.attach(r).unwrap();
         assert_eq!(back, recipe);
         assert!(back.try_build().is_ok());
+    }
+
+    #[test]
+    fn the_face_cut_is_on_by_default_and_named() {
+        let r = Arc::new(ResolvedStructureSet::resolve(&source()).unwrap());
+        let mut s = StructurePhantom::from_source(r);
+        assert!(s.deface.enabled);
+        // Brain reaches y = −40, the External −50; Couch is not included.
+        let (plane, name) = s.deface_plane().unwrap();
+        assert_eq!((name, plane.y_mm, plane.removed_mm), ("Brain", -45.0, 5.0));
+        let phantom = s.build().unwrap();
+        assert_eq!(phantom.tree().label_at(Vec3::new(0.0, -45.5, 20.0)), 0);
+        assert_ne!(phantom.tree().label_at(Vec3::new(0.0, -44.5, 20.0)), 0);
+
+        s.rois.iter_mut().find(|r| r.name == "Brain").unwrap().include = false;
+        assert_eq!(s.deface_plane().unwrap().1, "PTV");
+        s.deface.enabled = false;
+        assert!(s.deface_plane().is_none());
+    }
+
+    #[test]
+    fn a_recipe_from_before_the_face_cut_keeps_the_face() {
+        let r = Arc::new(ResolvedStructureSet::resolve(&source()).unwrap());
+        let recipe = PhantomRecipe::structures(StructurePhantom::from_source(r));
+        let def = PhantomDefinition {
+            export: PhantomExportSettings::for_recipe(&recipe),
+            recipe,
+        };
+        let mut json: serde_json::Value = serde_json::from_str(&def.to_json()).unwrap();
+        fn drop_deface(v: &mut serde_json::Value) -> bool {
+            let Some(o) = v.as_object_mut() else {
+                return false;
+            };
+            o.remove("deface").is_some() || o.values_mut().any(drop_deface)
+        }
+        assert!(drop_deface(&mut json));
+        let back = PhantomDefinition::from_json(&json.to_string()).unwrap().recipe;
+        assert!(!back.structures_part().unwrap().deface.enabled);
     }
 
     #[test]

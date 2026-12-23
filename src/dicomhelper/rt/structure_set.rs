@@ -717,7 +717,10 @@ mod phantom_source_tests {
         assert_eq!(resolved.contours.frame.n, phantom::glam::DVec3::Z);
         assert!(resolved.contours.planes.len() <= export.ct.len());
 
-        let recipe = PhantomRecipe::structures(StructurePhantom::from_source(resolved));
+        let mut structures = StructurePhantom::from_source(resolved);
+        // The External is compared too: whole.
+        structures.deface.enabled = false;
+        let recipe = PhantomRecipe::structures(structures);
         let rebuilt = recipe.try_build().unwrap();
         let cranial = PhantomRecipe::from_seed(3).build();
         let grid: Grid = coarse(&recipe, &cranial);
