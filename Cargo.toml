@@ -68,6 +68,12 @@ gethostname = "1.1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Files opened from Finder arrive as an Apple Event, not argv (macos_open.rs).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSObject", "NSString", "NSURL"] }
+
 [target.'cfg(windows)'.build-dependencies]
 ico = "0.6.0"
 image = "0.25.10"

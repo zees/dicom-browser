@@ -9,7 +9,7 @@ There are two ways to get traffic into it:
 | Source | Menu | Needs |
 |---|---|---|
 | A capture file (`.pcap` / `.pcapng`) recorded elsewhere — tcpdump, Wireshark, a customer site | **Tools → DICOM Trace → Open Capture File…** | nothing: no privileges, no extra software, every platform |
-| Live capture on a network interface of this computer | **Tools → DICOM Trace → Live Capture…** | libpcap (Linux) or Npcap (Windows) plus capture rights — see [Requirements for live capture](#requirements-for-live-capture) |
+| Live capture on a network interface of this computer | **Tools → DICOM Trace → Live Capture…** | libpcap (Linux, built into macOS) or Npcap (Windows) plus capture rights — see [Requirements for live capture](#requirements-for-live-capture) |
 
 > **Captures contain patient data.** Every C-STORE, WADO-RS retrieve and query response carries the identifying attributes of the objects, and an association request may carry a user name or password. Handle capture files and exports like any other identifiable DICOM data.
 
@@ -63,8 +63,7 @@ Decoding runs in the background; the tab fills while it runs (*decoding…* in t
 Analysing a file needs no libpcap, no Npcap and no administrator rights. It is the way to go for:
 
 - traffic recorded on another machine — a modality, a PACS server, a customer site;
-- macOS, where live capture is not available;
-- Linux machines where you don't want to grant the browser capture rights.
+- Linux or macOS machines where you don't want to grant capture rights.
 
 ### Recording a capture elsewhere
 
@@ -85,13 +84,13 @@ Choose **Tools → DICOM Trace → Live Capture…**. The menu item tells you wh
 | Menu item | Meaning |
 |---|---|
 | disabled, *Checking for libpcap / Npcap…* | The browser is still checking at startup. |
-| disabled, hover text says what to install | No libpcap / Npcap was found. Install it (see below); the menu checks again the next time you open **Tools** (at most every 5 seconds), so no restart is needed. |
-| enabled, *Capture rights are missing; the tab explains how to grant them* | Linux: libpcap is there, but the browser may not capture. The tab shows the exact command to fix it. |
+| disabled, hover text says what to install | No libpcap / Npcap was found. Install it (see below; on macOS libpcap is built in, so the text says it could not be loaded and shows why); the menu checks again the next time you open **Tools** (at most every 5 seconds), so no restart is needed. |
+| enabled, *Capture rights are missing; the tab explains how to grant them* | libpcap is there, but the browser may not capture. Linux: the tab shows the exact command to fix it. macOS: the tab explains how to install ChmodBPF (no command). |
 | enabled, *Capture DICOM traffic on a network interface (libpcap version …)* | Ready. |
 
 The live trace tab has a setup bar above the usual trace view:
 
-- **Interface** — the capture device, shown with its description and addresses (*[down]* when it is not up). On Linux the default is **any** (all interfaces at once); otherwise the first interface that is up and not loopback. Choose the loopback interface (`lo` on Linux, *Npcap Loopback Adapter* on Windows) to see traffic between programs on this computer. **⟳** refreshes the list.
+- **Interface** — the capture device, shown with its description and addresses (*[down]* when it is not up). On Linux the default is **any** (all interfaces at once); otherwise the first interface that is up and not loopback. On macOS the wired or Wi-Fi interface is usually `en0`; the list also shows many virtual interfaces (`utun…`, `awdl0`, `llw0`, `anpi…`, `bridge0`). Choose the loopback interface (`lo` on Linux, `lo0` on macOS, *Npcap Loopback Adapter* on Windows) to see traffic between programs on this computer. **⟳** refreshes the list.
 - **Settings…** — the *Capture settings* window:
   - **Hosts** — up to two IP addresses (`A ↔ B`). Empty means any host. Names are not accepted, only IP addresses.
   - **Ports** — comma- or space-separated; **Defaults** restores the default list (see above). Empty captures all TCP ports.
@@ -172,7 +171,16 @@ Notes:
 
 ### macOS
 
-**Live capture is not available on macOS.** Opening capture files works: record the traffic with the built-in `tcpdump` (`sudo tcpdump -i en0 -s 0 -w dicom.pcap 'tcp port 104'`, or `-i lo0` for local connections) or with Wireshark, and open the file with **Tools → DICOM Trace → Open Capture File…**.
+> Live capture on macOS is new and not yet verified end to end on a Mac (plan-66 phase B). Opening capture files works regardless.
+
+**1. libpcap** — built into macOS; nothing to install. The browser loads `/usr/lib/libpcap.A.dylib` (then `/usr/lib/libpcap.dylib`, then a Homebrew `libpcap` under `/opt/homebrew` or `/usr/local`). If none loads, the menu says so with the loader's error.
+
+**2. Capture rights** — capturing needs read and write access to the packet-capture devices `/dev/bpf*`, which macOS gives only to root. Install **ChmodBPF**, which ships with [Wireshark](https://www.wireshark.org) (*Install ChmodBPF.pkg* in the Wireshark disk image): it puts the devices in the group `access_bpf` at every boot and adds you to that group. Then **log out and back in**, so the new group membership applies, and click **Check again**.
+
+Notes:
+
+- The tab offers no command to copy: a one-off `sudo chmod o+rw /dev/bpf*` would give every local user capture access and is lost at the next reboot.
+- **Do not run the browser with sudo** to get around this. If you don't want to install ChmodBPF, record the traffic with the built-in `tcpdump` (`sudo tcpdump -i en0 -s 0 -w dicom.pcap 'tcp port 104'`, or `-i lo0` for local connections) and open the file with **Tools → DICOM Trace → Open Capture File…**.
 
 ---
 
@@ -265,7 +273,8 @@ Reports and CSV files never contain user identity or credential values. Packet e
 
 | Symptom | Cause and fix |
 |---|---|
-| *Live Capture…* is disabled: "Live capture needs libpcap …" / "… needs Npcap" | Install the capture library ([Linux](#linux), [Windows](#windows)). On macOS live capture is not available. |
+| *Live Capture…* is disabled: "Live capture needs libpcap …" / "… needs Npcap" | Install the capture library ([Linux](#linux), [Windows](#windows)). On [macOS](#macos) libpcap is built in; the text shows why it could not be loaded. |
+| The tab asks for ChmodBPF instead of showing the interface list | macOS capture rights are missing: install ChmodBPF (it ships with Wireshark), log out and back in, then **Check again**. |
 | The tab shows the `setcap` command instead of the interface list | Linux capture rights are missing. Click **Grant rights…** and then **Restart now**, or run the command yourself (**Copy command**) and restart the browser. Needed again after every update of the binary. |
 | *Start* fails with "Npcap refused access …" / "access denied" | Npcap was installed for administrators only. Reinstall without *Restrict Npcap driver's access to Administrators only*. |
 | *Start* fails: "The interface … no longer exists" / "is down" | The adapter went away (VPN, docking station, Wi-Fi). Click **⟳** and pick another interface. |

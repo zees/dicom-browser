@@ -56,19 +56,48 @@ pub fn library() -> Result<Arc<PcapLib>, String> {
     }
 }
 
-const NOT_INSTALLED: &str = if cfg!(windows) {
-    "Live capture needs Npcap (npcap.com). Opening capture files works without it."
-} else {
-    "Live capture needs libpcap (package libpcap0.8 or libpcap). Opening capture files works \
-     without it."
-};
+const NOT_INSTALLED: &str = not_installed_for(Platform::NATIVE);
+
+/// The platforms whose capture guidance differs (plan-66 §2: texts take the
+/// platform as a value, so every platform's text is tested on every host).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Linux,
+    Windows,
+    MacOs,
+}
+
+impl Platform {
+    #[cfg(windows)]
+    pub const NATIVE: Platform = Platform::Windows;
+    #[cfg(target_os = "macos")]
+    pub const NATIVE: Platform = Platform::MacOs;
+    /// Linux, and any other unix (unchanged from before plan-66).
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub const NATIVE: Platform = Platform::Linux;
+}
+
+/// Why no capture library loaded; [`library`] appends the raw load errors.
+const fn not_installed_for(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Windows => {
+            "Live capture needs Npcap (npcap.com). Opening capture files works without it."
+        }
+        Platform::Linux => {
+            "Live capture needs libpcap (package libpcap0.8 or libpcap). Opening capture files \
+             works without it."
+        }
+        Platform::MacOs => "libpcap is part of macOS but could not be loaded.",
+    }
+}
 
 /// Whether live capture can work here (plan-65 §6.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveAvailability {
     /// No libpcap/Npcap could be loaded.
     Unavailable { reason: String },
-    /// Linux: the library is there, the process lacks `CAP_NET_RAW`.
+    /// The library is there, the process may not capture: Linux lacks
+    /// `CAP_NET_RAW`, macOS lacks access to `/dev/bpf*`.
     NeedsRights { version: String, hint: String },
     Available {
         version: String,
@@ -112,37 +141,72 @@ fn lacks_capture_rights() -> bool {
         .is_some_and(|caps| caps & (1 << 13) == 0)
 }
 
+/// macOS: read/write access to `/dev/bpf0` (Wireshark's ChmodBPF grants it
+/// to the `access_bpf` group). Root has it.
+#[cfg(target_os = "macos")]
+fn lacks_capture_rights() -> bool {
+    ffi::lacks_bpf_access()
+}
+
 /// Elsewhere there is no way to tell without trying (Windows admin-only
 /// Npcap surfaces at *Start*).
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn lacks_capture_rights() -> bool {
     false
 }
 
-/// The capture-rights guidance with the exact command for this binary.
+/// The capture-rights guidance for this platform and binary.
 pub fn rights_hint() -> String {
-    if cfg!(windows) {
-        return "Npcap refused access. If it was installed with “Restrict Npcap driver's access \
-                to Administrators only”, reinstall it without that option, or start the \
-                browser as administrator."
-            .to_owned();
+    rights_hint_for(Platform::NATIVE, &current_exe_text())
+}
+
+/// The command that grants capture rights to this binary, where one is
+/// offered (Linux only).
+pub fn rights_command() -> Option<String> {
+    rights_command_for(Platform::NATIVE, &current_exe_text())
+}
+
+/// The capture-rights guidance on `platform` for the binary `exe`.
+pub fn rights_hint_for(platform: Platform, exe: &str) -> String {
+    match platform {
+        Platform::Windows => "Npcap refused access. If it was installed with “Restrict Npcap \
+                              driver's access to Administrators only”, reinstall it without that \
+                              option, or start the browser as administrator."
+            .to_owned(),
+        Platform::Linux => format!(
+            "Live capture needs the capture capabilities on the browser binary. Run once:\n\n{}\n\n\
+             A rebuild or update of the binary removes them again. Don't run the browser as root.",
+            setcap_command_for(exe)
+        ),
+        // No command: a one-off `sudo chmod o+rw /dev/bpf*` gives every local
+        // user capture access and is lost at reboot (plan-66 M3).
+        Platform::MacOs => "Live capture needs access to the packet-capture devices \
+                            (/dev/bpf*). Install ChmodBPF, which ships with Wireshark, then log \
+                            out and back in (group membership). Don't run the browser with sudo."
+            .to_owned(),
     }
-    format!(
-        "Live capture needs the capture capabilities on the browser binary. Run once:\n\n{}\n\n\
-         A rebuild or update of the binary removes them again. Don't run the browser as root.",
-        setcap_command()
-    )
+}
+
+/// The command that grants capture rights on `platform` to the binary `exe`.
+pub fn rights_command_for(platform: Platform, exe: &str) -> Option<String> {
+    match platform {
+        Platform::Linux => Some(setcap_command_for(exe)),
+        Platform::Windows | Platform::MacOs => None,
+    }
 }
 
 /// The file capabilities live capture needs (Linux).
 const CAPTURE_CAPS: &str = "cap_net_raw,cap_net_admin+eip";
 
-/// `sudo setcap cap_net_raw,cap_net_admin+eip <current exe>`.
-pub fn setcap_command() -> String {
-    let exe = std::env::current_exe()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "/path/to/dicom_browser".to_owned());
+/// `sudo setcap cap_net_raw,cap_net_admin+eip '<exe>'`.
+fn setcap_command_for(exe: &str) -> String {
     format!("sudo setcap {CAPTURE_CAPS} '{exe}'")
+}
+
+fn current_exe_text() -> String {
+    std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "/path/to/dicom_browser".to_owned())
 }
 
 /// Linux: sets the capture capabilities on the browser binary through
@@ -487,6 +551,45 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert!(msg.contains("setcap cap_net_raw,cap_net_admin+eip"));
         }
+        if cfg!(target_os = "macos") {
+            assert!(msg.contains("ChmodBPF") && !msg.contains("setcap"));
+        }
+    }
+
+    #[test]
+    fn rights_texts_per_platform() {
+        let exe = "/opt/dicom browser/dicom_browser";
+        let mac = rights_hint_for(Platform::MacOs, exe);
+        assert!(mac.contains("ChmodBPF") && mac.contains("/dev/bpf*"));
+        assert!(!mac.contains("setcap") && !mac.contains(exe));
+        assert_eq!(rights_command_for(Platform::MacOs, exe), None);
+
+        // Linux and Windows: the texts from before plan-66.
+        assert_eq!(
+            rights_command_for(Platform::Linux, exe).as_deref(),
+            Some("sudo setcap cap_net_raw,cap_net_admin+eip '/opt/dicom browser/dicom_browser'")
+        );
+        assert_eq!(
+            rights_hint_for(Platform::Linux, exe),
+            "Live capture needs the capture capabilities on the browser binary. Run once:\n\n\
+             sudo setcap cap_net_raw,cap_net_admin+eip '/opt/dicom browser/dicom_browser'\n\n\
+             A rebuild or update of the binary removes them again. Don't run the browser as root."
+        );
+        assert_eq!(rights_command_for(Platform::Windows, exe), None);
+        assert_eq!(
+            rights_hint_for(Platform::Windows, exe),
+            "Npcap refused access. If it was installed with “Restrict Npcap driver's access to \
+             Administrators only”, reinstall it without that option, or start the browser as \
+             administrator."
+        );
+    }
+
+    #[test]
+    fn not_installed_texts_per_platform() {
+        let mac = not_installed_for(Platform::MacOs);
+        assert!(mac.contains("part of macOS") && !mac.contains("package"));
+        assert!(not_installed_for(Platform::Linux).contains("libpcap0.8"));
+        assert!(not_installed_for(Platform::Windows).contains("npcap.com"));
     }
 
     #[test]
@@ -507,7 +610,12 @@ mod tests {
         let a = probe();
         eprintln!("{a:?}");
         if let LiveAvailability::NeedsRights { hint, .. } = a {
-            assert!(hint.contains("setcap"));
+            if cfg!(target_os = "linux") {
+                assert!(hint.contains("setcap"));
+            }
+            if cfg!(target_os = "macos") {
+                assert!(hint.contains("ChmodBPF"));
+            }
         }
     }
 }

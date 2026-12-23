@@ -1,0 +1,119 @@
+#!/bin/bash
+# Runs as root after the new "DICOM Browser.app" payload. Ported from midst-editor's
+# installer/pkg-scripts/postinstall (its issue 16).
+#
+# It checks that the new app is really in place, and if it is not, moves the app the preinstall
+# kept back to its own name.
+#
+# In place means: $3/Applications/DICOM Browser.app is a directory (not a symlink) whose Info.plist
+# says CFBundleIdentifier nz.co.sjstargetedsolutions.dicom-browser and a CFBundleShortVersionString
+# equal, byte for byte, to the expected-version file beside this script, which
+# tools/macos/build_pkg.sh writes from the package's own version. This catches a payload that
+# Installer skipped while still reporting success (Midst 0.9.4).
+#
+# In place: writes the version to $record.installed and exits 0. The opt-in delete
+# (installer/remove-previous/postinstall) deletes nothing unless that file names the app now in place.
+#
+# Not in place:
+#   - the app is missing: the kept app (from $record.restore) is moved back, only onto a free name; exit 1.
+#   - something else is at that name: nothing is moved onto it. Both paths are named; exit 1.
+# Either way it never deletes anything.
+#
+# Not covered: if the payload aborts outright, no postinstall runs and the older app stays under its
+# versioned name ("DICOM Browser <version>.app"). Nothing is lost; it must be renamed back by hand.
+#
+# $3 is the target volume. Tests pass a scratch directory as $3 and set INSTALLER_TEMP.
+set -euo pipefail
+
+say() { echo "DICOM Browser postinstall: $*"; }
+fail() {
+  echo "DICOM Browser postinstall: FAILED: $*" >&2
+  exit 1
+}
+
+bundle_id=nz.co.sjstargetedsolutions.dicom-browser
+apps="${3%/}/Applications"
+new="$apps/DICOM Browser.app"
+[ -n "${INSTALLER_TEMP:-}" ] || fail "INSTALLER_TEMP is not set, so the app kept cannot be found"
+record="$INSTALLER_TEMP/$bundle_id.previous-apps"
+restore="$record.restore"
+installed="$record.installed"
+expected_file="$(dirname "$0")/expected-version"
+
+if [ -f "$installed" ] && [ ! -L "$installed" ]; then
+  say "already checked in this install ($installed exists); changing nothing"
+  exit 0
+fi
+
+# These set $value rather than print it: $(...) strips every trailing newline, so "26.12.1\n"
+# would compare equal to "26.12.1".
+read_exact() { # <file>: sets $value to its bytes exactly, or returns 1
+  value=$(cat -- "$1" && printf x) || return 1
+  value=${value%x}
+}
+
+plist_value() { # <key>: sets $value to the new app's value as the plist holds it, or returns 1
+  value=$(plutil -extract "$1" raw -o - "$new/Contents/Info.plist" && printf x) || return 1
+  value=${value%x}
+  value=${value%$'\n'}
+}
+
+kept_list() { # names every kept path in the record, for a message
+  local orig kept
+  while IFS=$'\t' read -r orig kept || [ -n "$orig" ]; do
+    if [ -n "$orig" ]; then printf ' %s' "$kept"; fi
+  done < "$restore"
+}
+
+{ [ -f "$restore" ] && [ ! -L "$restore" ]; } || fail "no record of the app kept ($restore), so nothing can be moved back"
+
+if [ -e "$new" ] || [ -L "$new" ]; then
+  if ! read_exact "$expected_file" || [ -z "$value" ]; then
+    fail "cannot read the expected version ($expected_file); $new and the kept app are left as they are:$(kept_list)"
+  fi
+  expected=$value
+  why=""
+  if [ -L "$new" ] || [ ! -d "$new" ]; then
+    why="it is not a directory"
+  elif ! plist_value CFBundleIdentifier || [ "$value" != "$bundle_id" ]; then
+    why="it is not DICOM Browser (CFBundleIdentifier)"
+  elif ! plist_value CFBundleShortVersionString || [ "$value" != "$expected" ]; then
+    why="it is not version $expected"
+  fi
+  if [ -z "$why" ]; then
+    printf '%s' "$expected" > "$installed" || fail "the new DICOM Browser is in place, but $installed could not be written"
+    say "DICOM Browser $expected is in place"
+    exit 0
+  fi
+  fail "$new is there but $why, so nothing is moved onto it; the app kept is left as it is:$(kept_list)"
+fi
+
+# The new app is missing: move the kept app back to its own name.
+problems=0
+while IFS=$'\t' read -r orig kept || [ -n "$orig" ]; do
+  [ -n "$orig" ] || continue
+  to="$apps/$orig"
+  if [ "$orig" != "DICOM Browser.app" ]; then
+    echo "DICOM Browser postinstall: not moving $kept back: \"$orig\" is not a name the preinstall renames" >&2
+    problems=1
+  elif [ "$(dirname -- "$kept")" != "$apps" ]; then
+    echo "DICOM Browser postinstall: not moving $kept back: it is not directly in $apps" >&2
+    problems=1
+  elif ! { [ -e "$kept" ] || [ -L "$kept" ]; }; then
+    echo "DICOM Browser postinstall: cannot move $kept back to $to: $kept is not there" >&2
+    problems=1
+  elif [ -e "$to" ] || [ -L "$to" ]; then
+    echo "DICOM Browser postinstall: cannot move $kept back: $to is taken" >&2
+    problems=1
+  elif ! mv -- "$kept" "$to" || ! { [ -e "$to" ] || [ -L "$to" ]; } || [ -e "$kept" ] || [ -L "$kept" ]; then
+    echo "DICOM Browser postinstall: could not move $kept back to $to" >&2
+    problems=1
+  else
+    echo "DICOM Browser postinstall: moved $(basename -- "$kept") back to $orig" >&2
+  fi
+done < "$restore"
+
+if [ "$problems" = 0 ]; then
+  fail "the new DICOM Browser was not installed ($new is missing); the app kept, if any, was moved back"
+fi
+fail "the new DICOM Browser was not installed ($new is missing), and the app kept could not be moved back (above)"

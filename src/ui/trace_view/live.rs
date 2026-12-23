@@ -160,37 +160,44 @@ impl LiveState {
             }
             Some(LiveAvailability::NeedsRights { version, hint }) => {
                 ui.label(RichText::new(hint).color(warn));
-                ui.horizontal(|ui| match &self.grant {
-                    Grant::Idle | Grant::Failed(_) => {
-                        if ui
-                            .button("Grant rights…")
-                            .on_hover_text(
-                                "Run the command with your password (pkexec), then restart \
-                                 the browser",
-                            )
-                            .clicked()
-                        {
-                            self.grant = Grant::Asking;
-                            action = Some(TraceAction::GrantRights);
+                // *Grant rights…* and *Copy command* only where there is a
+                // command (Linux); macOS has none (plan-66 M3).
+                let command = live::rights_command();
+                if command.is_some() {
+                    ui.horizontal(|ui| match &self.grant {
+                        Grant::Idle | Grant::Failed(_) => {
+                            if ui
+                                .button("Grant rights…")
+                                .on_hover_text(
+                                    "Run the command with your password (pkexec), then restart \
+                                     the browser",
+                                )
+                                .clicked()
+                            {
+                                self.grant = Grant::Asking;
+                                action = Some(TraceAction::GrantRights);
+                            }
                         }
-                    }
-                    Grant::Asking => {
-                        ui.add(egui::Spinner::new());
-                        ui.label("Waiting for authorization…");
-                    }
-                    Grant::Granted => {
-                        ui.label("Rights granted; they apply from the next start.");
-                        if ui.button("Restart now").clicked() {
-                            action = Some(TraceAction::Restart);
+                        Grant::Asking => {
+                            ui.add(egui::Spinner::new());
+                            ui.label("Waiting for authorization…");
                         }
-                    }
-                });
+                        Grant::Granted => {
+                            ui.label("Rights granted; they apply from the next start.");
+                            if ui.button("Restart now").clicked() {
+                                action = Some(TraceAction::Restart);
+                            }
+                        }
+                    });
+                }
                 if let Grant::Failed(e) = &self.grant {
                     ui.label(RichText::new(e).color(error));
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Copy command").clicked() {
-                        ui.ctx().copy_text(live::setcap_command());
+                    if let Some(command) = command
+                        && ui.button("Copy command").clicked()
+                    {
+                        ui.ctx().copy_text(command);
                     }
                     if ui.button("Check again").clicked() {
                         action = Some(TraceAction::Reprobe);
@@ -210,9 +217,12 @@ impl LiveState {
         }
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).color(error));
-            // A permission-denied Start carries the rights hint (Linux).
-            let command = live::setcap_command();
-            if e.contains(&command) && ui.button("Copy command").clicked() {
+            // A permission-denied Start carries the rights hint (with a
+            // command on Linux only).
+            if let Some(command) = live::rights_command()
+                && e.contains(&command)
+                && ui.button("Copy command").clicked()
+            {
                 ui.ctx().copy_text(command);
             }
         }

@@ -767,7 +767,7 @@ fn replace_via_recycle_bin(
     final_path: &Path,
 ) -> Result<(), String> {
     replace_discarding(obj, original, final_path, &|p| {
-        trash::delete(p).map_err(|e| e.to_string())
+        crate::backend::delete::move_to_recycle_bin(p).map_err(|e| e.to_string())
     })
 }
 

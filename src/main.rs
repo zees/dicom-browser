@@ -10,6 +10,8 @@ pub mod dicomhelper;
 mod instance_cache;
 mod instance_ref_from;
 mod logging;
+#[cfg(target_os = "macos")]
+mod macos_open;
 mod markdown_pdf;
 pub mod model;
 mod os_identity;
@@ -207,7 +209,9 @@ fn main() -> eframe::Result<()> {
                 .map(|(left, right)| vec![PathBuf::from(left), PathBuf::from(right)])
         });
 
+    // On macOS the initial `None` is always replaced (macos_open below).
     #[allow(unused_mut)]
+    #[cfg_attr(target_os = "macos", allow(unused_assignments))]
     let mut ipc_rx: Option<std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>> = None;
     #[allow(unused_mut)]
     let mut single_instance_guard: Option<single_instance::SingleInstanceGuard> = None;
@@ -236,6 +240,16 @@ fn main() -> eframe::Result<()> {
     std::thread::spawn(logging::clean_old_logs);
 
     let _single_instance_guard = single_instance_guard;
+
+    // macOS: files opened from Finder arrive as an Apple Event. Installed
+    // before the event loop starts, so a launch-time open isn't missed.
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if macos_open::install(tx) {
+            ipc_rx = Some(rx);
+        }
+    }
 
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../icon/dicom_browser_logo.png"))
         .expect("Failed to load application icon");

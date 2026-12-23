@@ -35,10 +35,68 @@ pub(crate) const PCAP_ERROR_PROMISC_PERM_DENIED: c_int = -11;
 pub(crate) const PCAP_WARNING_PROMISC_NOTSUP: c_int = 2;
 
 const AF_INET: u16 = 2;
-#[cfg(windows)]
-const AF_INET6: u16 = 23;
-#[cfg(not(windows))]
-const AF_INET6: u16 = 10;
+/// `sizeof(struct sockaddr_in)`.
+const SOCKADDR_IN_LEN: usize = 16;
+/// `sizeof(struct sockaddr_in6)`: the most of a `sockaddr` ever read.
+const SOCKADDR_IN6_LEN: usize = 28;
+
+/// How a `struct sockaddr` begins on a platform (plan-66 M2). A value, not a
+/// struct definition, so every layout is tested on every host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "only NATIVE is built outside tests")
+)]
+pub(crate) enum SockaddrLayout {
+    /// `sa_family: u16`; `AF_INET6` = 10.
+    Linux,
+    /// `sa_family: u16`; `AF_INET6` = 23.
+    Windows,
+    /// `sa_len: u8, sa_family: u8`; `AF_INET6` = 30 (macOS; other BSDs share
+    /// the header but not that value).
+    Bsd,
+}
+
+impl SockaddrLayout {
+    #[cfg(windows)]
+    pub(crate) const NATIVE: SockaddrLayout = SockaddrLayout::Windows;
+    #[cfg(target_os = "macos")]
+    pub(crate) const NATIVE: SockaddrLayout = SockaddrLayout::Bsd;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub(crate) const NATIVE: SockaddrLayout = SockaddrLayout::Linux;
+
+    fn af_inet6(self) -> u16 {
+        match self {
+            SockaddrLayout::Linux => 10,
+            SockaddrLayout::Windows => 23,
+            SockaddrLayout::Bsd => 30,
+        }
+    }
+
+    /// The address family from the first two bytes of a `sockaddr`.
+    fn family(self, header: [u8; 2]) -> u16 {
+        match self {
+            SockaddrLayout::Bsd => u16::from(header[1]),
+            SockaddrLayout::Linux | SockaddrLayout::Windows => u16::from_ne_bytes(header),
+        }
+    }
+
+    /// How many bytes of the `sockaddr` starting with `header` may be read.
+    /// BSD: `sa_len`, clamped to 2..=28 (the header itself up to a
+    /// `sockaddr_in6`). Others: 28 for `AF_INET6`, else 16.
+    pub(crate) fn sockaddr_len(self, header: [u8; 2]) -> usize {
+        match self {
+            SockaddrLayout::Bsd => usize::from(header[0]).clamp(2, SOCKADDR_IN6_LEN),
+            SockaddrLayout::Linux | SockaddrLayout::Windows => {
+                if self.family(header) == self.af_inet6() {
+                    SOCKADDR_IN6_LEN
+                } else {
+                    SOCKADDR_IN_LEN
+                }
+            }
+        }
+    }
+}
 
 static COMPILE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -93,17 +151,17 @@ struct PcapIf {
 #[repr(C)]
 struct PcapAddr {
     next: *mut PcapAddr,
-    addr: *mut Sockaddr,
-    netmask: *mut Sockaddr,
-    broadaddr: *mut Sockaddr,
-    dstaddr: *mut Sockaddr,
+    addr: *mut SockaddrOpaque,
+    netmask: *mut SockaddrOpaque,
+    broadaddr: *mut SockaddrOpaque,
+    dstaddr: *mut SockaddrOpaque,
 }
 
-/// Generic `struct sockaddr`; `sa_family` is a `u16` on Linux and Windows.
+/// A `struct sockaddr`, read as bytes through [`SockaddrLayout`]: no Rust
+/// struct claims a layout that is wrong on some target.
 #[repr(C)]
-struct Sockaddr {
-    sa_family: u16,
-    sa_data: [u8; 14],
+struct SockaddrOpaque {
+    _opaque: [u8; 0],
 }
 
 /// Opaque to us; zero-initialised, filled by `pcap_compile`.
@@ -208,7 +266,22 @@ pub(crate) struct Stats {
 
 /// Library file names, most specific first. Absolute paths only on Windows:
 /// a bare `wpcap.dll` would be searched next to the exe first (DLL planting).
+/// macOS: absolute paths, the system library first (a hardened-runtime build
+/// can only load that one). From macOS 11 it lives only in the dyld shared
+/// cache, so it isn't checked on disk: `dlopen` decides (plan-66 M1).
 fn candidates() -> Vec<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        [
+            "/usr/lib/libpcap.A.dylib",
+            "/usr/lib/libpcap.dylib",
+            "/opt/homebrew/opt/libpcap/lib/libpcap.dylib",
+            "/usr/local/opt/libpcap/lib/libpcap.dylib",
+        ]
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect()
+    }
     #[cfg(windows)]
     {
         let mut buf = [0u16; 260];
@@ -229,7 +302,7 @@ fn candidates() -> Vec<std::path::PathBuf> {
             system.join("wpcap.dll"),
         ]
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         ["libpcap.so.1", "libpcap.so.0.8", "libpcap.so"]
             .iter()
@@ -300,20 +373,50 @@ fn errbuf_text(buf: &[c_char; PCAP_ERRBUF_SIZE]) -> String {
 }
 
 /// Decodes an `AF_INET`/`AF_INET6` address from the bytes of a `sockaddr`
-/// (family in native byte order, addresses in network byte order).
-pub(crate) fn decode_sockaddr(bytes: &[u8]) -> Option<IpAddr> {
-    let family = u16::from_ne_bytes([*bytes.first()?, *bytes.get(1)?]);
-    match family {
-        AF_INET => {
-            let a: [u8; 4] = bytes.get(4..8)?.try_into().ok()?;
-            Some(IpAddr::V4(Ipv4Addr::from(a)))
+/// laid out as `layout` (a u16 family in native byte order, or BSD's
+/// `sa_len` + u8 family; addresses in network byte order). BSD: a record
+/// whose `sa_len` is shorter than its family's struct yields `None`.
+pub(crate) fn decode_sockaddr(bytes: &[u8], layout: SockaddrLayout) -> Option<IpAddr> {
+    let header = [*bytes.first()?, *bytes.get(1)?];
+    let family = layout.family(header);
+    let bytes = match layout {
+        SockaddrLayout::Bsd => {
+            let need = match family {
+                AF_INET => SOCKADDR_IN_LEN,
+                f if f == layout.af_inet6() => SOCKADDR_IN6_LEN,
+                _ => return None,
+            };
+            if usize::from(header[0]) < need {
+                return None;
+            }
+            bytes.get(..need)?
         }
-        AF_INET6 => {
-            let a: [u8; 16] = bytes.get(8..24)?.try_into().ok()?;
-            Some(IpAddr::V6(Ipv6Addr::from(a)))
-        }
-        _ => None,
+        SockaddrLayout::Linux | SockaddrLayout::Windows => bytes,
+    };
+    if family == AF_INET {
+        let a: [u8; 4] = bytes.get(4..8)?.try_into().ok()?;
+        Some(IpAddr::V4(Ipv4Addr::from(a)))
+    } else if family == layout.af_inet6() {
+        let a: [u8; 16] = bytes.get(8..24)?.try_into().ok()?;
+        Some(IpAddr::V6(Ipv6Addr::from(a)))
+    } else {
+        None
     }
+}
+
+/// macOS: whether this process lacks read/write access to `/dev/bpf0`
+/// (plan-66 M3). A permission check only: the device isn't opened, so a busy
+/// `bpf0` doesn't matter. `false` when the device is missing (*Start* then
+/// reports).
+#[cfg(target_os = "macos")]
+pub(crate) fn lacks_bpf_access() -> bool {
+    const BPF0: &CStr = c"/dev/bpf0";
+    // SAFETY: a NUL-terminated path that outlives the call; access() only
+    // reads it.
+    if unsafe { libc::access(BPF0.as_ptr(), libc::R_OK | libc::W_OK) } == 0 {
+        return false;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT)
 }
 
 impl PcapLib {
@@ -406,16 +509,18 @@ impl PcapLib {
                 // SAFETY: as above.
                 let addr = unsafe { &*a };
                 if !addr.addr.is_null() {
-                    // SAFETY: a sockaddr of the size its family implies:
-                    // read the family first, then that many bytes.
-                    let family = unsafe { (*addr.addr).sa_family };
-                    let len = if family == AF_INET6 {
-                        28
-                    } else {
-                        std::mem::size_of::<Sockaddr>()
-                    };
+                    let layout = SockaddrLayout::NATIVE;
+                    // SAFETY: a non-null sockaddr from libpcap, alive until
+                    // freealldevs; every layout's header (u16 family, or
+                    // sa_len + family) is 2 bytes. Byte-aligned read.
+                    let header = unsafe { std::ptr::read(addr.addr as *const [u8; 2]) };
+                    let len = layout.sockaddr_len(header);
+                    // SAFETY: `len` bytes of that sockaddr. BSD: at most its
+                    // own sa_len (or the 2 header bytes already read), never
+                    // more than 28. Linux/Windows: the size its family
+                    // implies (sockaddr_in6 = 28, other families ≥ 16).
                     let bytes = unsafe { std::slice::from_raw_parts(addr.addr as *const u8, len) };
-                    addresses.extend(decode_sockaddr(bytes));
+                    addresses.extend(decode_sockaddr(bytes, layout));
                 }
                 a = addr.next;
             }
@@ -684,7 +789,6 @@ mod tests {
             assert_eq!(size_of::<PcapAddr>(), 40);
             assert_eq!(size_of::<BpfProgram>(), 16);
         }
-        assert_eq!(size_of::<Sockaddr>(), 16);
         assert_eq!(
             offset_of!(PcapPkthdr, len),
             offset_of!(PcapPkthdr, caplen) + 4
@@ -693,18 +797,82 @@ mod tests {
 
     #[test]
     fn sockaddr_decoding() {
+        let v6_addr = "fe80::1".parse::<Ipv6Addr>().unwrap().octets();
+        // Linux and Windows: u16 family, AF_INET6 = 10 / 23.
+        for (layout, af_inet6) in [
+            (SockaddrLayout::Linux, 10u16),
+            (SockaddrLayout::Windows, 23),
+        ] {
+            let mut v4 = [0u8; 16];
+            v4[..2].copy_from_slice(&AF_INET.to_ne_bytes());
+            v4[4..8].copy_from_slice(&[192, 168, 1, 7]);
+            assert_eq!(
+                decode_sockaddr(&v4, layout),
+                Some("192.168.1.7".parse().unwrap())
+            );
+            assert_eq!(layout.sockaddr_len([v4[0], v4[1]]), 16);
+            let mut v6 = [0u8; 28];
+            v6[..2].copy_from_slice(&af_inet6.to_ne_bytes());
+            v6[8..24].copy_from_slice(&v6_addr);
+            assert_eq!(
+                decode_sockaddr(&v6, layout),
+                Some("fe80::1".parse().unwrap())
+            );
+            assert_eq!(layout.sockaddr_len([v6[0], v6[1]]), 28);
+            let mut other = [0u8; 16];
+            other[..2].copy_from_slice(&17u16.to_ne_bytes()); // AF_PACKET
+            assert_eq!(decode_sockaddr(&other, layout), None);
+            assert_eq!(decode_sockaddr(&[2], layout), None);
+            // A BSD record is not an address here.
+            assert_eq!(decode_sockaddr(&[16, 2, 0, 0, 1, 2, 3, 4], layout), None);
+        }
+
+        // BSD (macOS): sa_len, u8 family, AF_INET6 = 30.
+        let bsd = SockaddrLayout::Bsd;
         let mut v4 = [0u8; 16];
-        v4[..2].copy_from_slice(&AF_INET.to_ne_bytes());
-        v4[4..8].copy_from_slice(&[192, 168, 1, 7]);
-        assert_eq!(decode_sockaddr(&v4), Some("192.168.1.7".parse().unwrap()));
+        v4[..8].copy_from_slice(&[16, 2, 0x2b, 0x67, 10, 0, 0, 5]);
+        assert_eq!(decode_sockaddr(&v4, bsd), Some("10.0.0.5".parse().unwrap()));
+        assert_eq!(bsd.sockaddr_len([v4[0], v4[1]]), 16);
         let mut v6 = [0u8; 28];
-        v6[..2].copy_from_slice(&AF_INET6.to_ne_bytes());
-        v6[8..24].copy_from_slice(&"fe80::1".parse::<Ipv6Addr>().unwrap().octets());
-        assert_eq!(decode_sockaddr(&v6), Some("fe80::1".parse().unwrap()));
-        let mut other = [0u8; 16];
-        other[..2].copy_from_slice(&17u16.to_ne_bytes()); // AF_PACKET
-        assert_eq!(decode_sockaddr(&other), None);
-        assert_eq!(decode_sockaddr(&[2]), None);
+        v6[..2].copy_from_slice(&[28, 30]);
+        v6[8..24].copy_from_slice(&v6_addr);
+        assert_eq!(decode_sockaddr(&v6, bsd), Some("fe80::1".parse().unwrap()));
+        assert_eq!(bsd.sockaddr_len([v6[0], v6[1]]), 28);
+        // AF_LINK (sockaddr_dl, sa_len 20): not an IP address.
+        let mut link = [0u8; 20];
+        link[..2].copy_from_slice(&[20, 18]);
+        assert_eq!(decode_sockaddr(&link, bsd), None);
+        assert_eq!(bsd.sockaddr_len([20, 18]), 20);
+        // Truncated: sa_len 8 with AF_INET is shorter than a sockaddr_in.
+        let truncated = [8, 2, 0, 0, 192, 168, 1, 7];
+        assert_eq!(decode_sockaddr(&truncated, bsd), None);
+        assert_eq!(bsd.sockaddr_len([8, 2]), 8);
+        // Truncated AF_INET6 (sa_len 24 < 28), even with the bytes present.
+        let mut short6 = v6;
+        short6[0] = 24;
+        assert_eq!(decode_sockaddr(&short6, bsd), None);
+        // A Linux AF_INET6 header read as BSD: family 0, not an address.
+        assert_eq!(decode_sockaddr(&[10, 0, 0, 0], bsd), None);
+        // sa_len is clamped to 2..=28 for the read.
+        assert_eq!(bsd.sockaddr_len([0, 2]), 2);
+        assert_eq!(bsd.sockaddr_len([1, 2]), 2);
+        assert_eq!(bsd.sockaddr_len([255, 18]), 28);
+        assert_eq!(decode_sockaddr(&[0, 2], bsd), None);
+        assert_eq!(decode_sockaddr(&[16], bsd), None);
+        // sa_len claims 16 but fewer bytes were read: no out-of-range access.
+        assert_eq!(decode_sockaddr(&v4[..8], bsd), None);
+    }
+
+    #[test]
+    fn native_sockaddr_layout() {
+        let expected = if cfg!(windows) {
+            SockaddrLayout::Windows
+        } else if cfg!(target_os = "macos") {
+            SockaddrLayout::Bsd
+        } else {
+            SockaddrLayout::Linux
+        };
+        assert_eq!(SockaddrLayout::NATIVE, expected);
     }
 
     /// Exercises the real library where one is installed; no-op otherwise.

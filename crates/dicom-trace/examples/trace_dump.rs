@@ -2,6 +2,8 @@
 //!
 //! `cargo run -p dicom-trace --example trace_dump -- capture.pcapng [port...]`
 //! `cargo run -p dicom-trace --example trace_dump -- --live <interface> <seconds> [bpf filter]`
+//! `cargo run -p dicom-trace --example trace_dump -- --list` (live-capture
+//! availability and the capture interfaces; opens nothing)
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -10,8 +12,8 @@ use dicom_trace::describe::{
     describe_abort, describe_reject, describe_status, pc_result_name, uid_name,
 };
 use dicom_trace::{
-    Budget, Direction, EventKind, LiveConfig, LiveSource, PcapFileSource, TraceConfig,
-    TraceSession, TraceStore, decode_all,
+    Budget, Direction, EventKind, LiveAvailability, LiveConfig, LiveSource, PcapFileSource,
+    TraceConfig, TraceSession, TraceStore, decode_all, live,
 };
 
 fn fail(msg: impl std::fmt::Display) -> ! {
@@ -25,11 +27,16 @@ fn main() {
         None => {
             eprintln!(
                 "usage: trace_dump <capture.pcap[ng]> [extra DICOM port...]\n       \
-                 trace_dump --live <interface> <seconds> [bpf filter]"
+                 trace_dump --live <interface> <seconds> [bpf filter]\n       \
+                 trace_dump --list"
             );
             std::process::exit(2);
         }
-        Some("--live") => live(&args[1..]),
+        Some("--list") => {
+            list();
+            return;
+        }
+        Some("--live") => live_capture(&args[1..]),
         Some(path) => {
             let mut cfg = TraceConfig::default();
             cfg.dicom_ports
@@ -44,7 +51,50 @@ fn main() {
     print(&store);
 }
 
-fn live(args: &[String]) -> TraceStore {
+/// What the trace tab sees: `probe()` and `interfaces()`. Needs no rights.
+fn list() {
+    match live::probe() {
+        LiveAvailability::Unavailable { reason } => println!("Unavailable: {reason}"),
+        LiveAvailability::NeedsRights { version, hint } => {
+            println!("NeedsRights ({version}): {hint}");
+        }
+        LiveAvailability::Available { version, warning } => {
+            println!("Available ({version})");
+            if let Some(w) = warning {
+                println!("warning: {w}");
+            }
+        }
+    }
+    match live::interfaces() {
+        Ok(list) => {
+            println!("{} interfaces:", list.len());
+            for i in list {
+                let flags = [
+                    (i.up, "up"),
+                    (i.running, "running"),
+                    (i.loopback, "loopback"),
+                ]
+                .iter()
+                .filter(|(on, _)| *on)
+                .map(|(_, f)| *f)
+                .collect::<Vec<_>>()
+                .join(",");
+                let addrs: Vec<String> = i.addresses.iter().map(ToString::to_string).collect();
+                println!(
+                    "  {:<16} [{flags}] {}{}",
+                    i.name,
+                    addrs.join(" "),
+                    i.description
+                        .map(|d| format!("  ({d})"))
+                        .unwrap_or_default()
+                );
+            }
+        }
+        Err(e) => println!("interfaces: {e}"),
+    }
+}
+
+fn live_capture(args: &[String]) -> TraceStore {
     let (Some(interface), Some(secs)) = (args.first(), args.get(1).and_then(|s| s.parse().ok()))
     else {
         fail("--live needs <interface> <seconds>");

@@ -469,8 +469,9 @@ platforms and are easy to get silently wrong:
   overrun our buffer; read only the first three.
 - `pcap_if_t` / `pcap_addr_t`: a linked list of `sockaddr` pointers. Decode
   `AF_INET`/`AF_INET6` by hand. The values differ: `AF_INET6` is 10 on Linux and
-  23 on Windows. `sa_family` is `u16` on both targets (the BSD `sa_len` layout
-  is out of scope because macOS isn't a target). Copy everything into owned
+  23 on Windows. `sa_family` is `u16` on both targets. macOS (BSD `sa_len`
+  layout, `AF_INET6` = 30) is added by plan-66
+  (`plan-66-macos-live-capture.md`). Copy everything into owned
   `Interface` values, then `pcap_freealldevs` immediately.
 - `struct bpf_program`: opaque to us. Allocate it zeroed, pass it to
   `pcap_compile`/`pcap_setfilter`, and always `pcap_freecode` it (RAII guard).
@@ -548,6 +549,8 @@ Nothing in P0–P2 depends on it.
   (`setcap cap_net_raw,cap_net_admin+eip …/dicom_browser`). The guidance shows
   that exact command for the running binary's path, and notes that a rebuild
   drops the capability.
+- **macOS**: see plan-66 §3.3 (access to `/dev/bpf*` through Wireshark's
+  ChmodBPF; no command is offered).
 - Never suggest running the GUI as root.
 
 ### 6.3 Availability at startup and in the menu
@@ -796,7 +799,7 @@ Crate (`crates/dicom-trace/src/source/`):
 | Path | Role |
 |---|---|
 | `live/ffi.rs` | The only `unsafe` module (the crate is `#![deny(unsafe_code)]`). `PcapLib` (load, symbols, `pcap_init` UTF-8, `interfaces`, `check_filter` on a dead handle, `open`), `PcapHandle` (`Send`, not `Sync`; poll-based read on unix, read timeout on Windows; `stats`; close on drop). Layout and `sockaddr` tests per target; a load/list/compile test that is a no-op without libpcap |
-| `live/mod.rs` | `library()` (success cached in a `OnceLock`, failures retried after 5 s), `probe()` → `LiveAvailability`, `rights_hint`/`setcap_command`, `build_filter`, `parse_ports`, `check_filter`, activation error mapping, and `LiveSource` (opens the interface **on its capture thread**, bounded channel of 8192 packets, counts our drops and `pcap_stats` kernel/interface drops) |
+| `live/mod.rs` | `library()` (success cached in a `OnceLock`, failures retried after 5 s), `probe()` → `LiveAvailability`, `rights_hint`/`setcap_command` (plan-66: `rights_command() -> Option<String>`), `build_filter`, `parse_ports`, `check_filter`, activation error mapping, and `LiveSource` (opens the interface **on its capture thread**, bounded channel of 8192 packets, counts our drops and `pcap_stats` kernel/interface drops) |
 | `mod.rs` | `PacketSource::next() -> Next { Packet, Idle, End }` and `dropped()`: a quiet interface yields `Idle` every 100 ms, so *Stop* and batching stay responsive |
 
 App: *Tools ▸ DICOM Trace ▸ Live Capture…* (gated by the startup probe,

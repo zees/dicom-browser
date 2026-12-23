@@ -1,0 +1,83 @@
+#!/bin/bash
+# Runs as root only when the user ticks "Delete the DICOM Browser that's already installed", after
+# the new app is installed. Ported from midst-editor's installer/remove-previous/postinstall.
+#
+# It PERMANENTLY deletes the older app that the preinstall renamed in this same install, and nothing
+# else: every path must come from that record, sit directly in Applications and carry a name the
+# preinstall gives a kept app: "DICOM Browser <version>.app" or "DICOM Browser (version unknown).app",
+# optionally followed by " (N)" for N from 2 to 99, where <version> matches ^[0-9][0-9A-Za-z.+-]*$.
+# "DICOM Browser.app" itself is refused whatever the record says.
+#
+# It deletes nothing unless the new app is in place AND the app's postinstall checked it there:
+# $record.installed must exist and name exactly the version of the DICOM Browser.app now in place.
+# That does not depend on the order Installer runs the two packages in; run first, this refuses.
+# Anything unexpected exits 1, which Installer reports as a failure; the new app stays installed
+# and the older one stays where it is.
+#
+# $3 is the target volume. Tests pass a scratch directory as $3 and set INSTALLER_TEMP.
+set -euo pipefail
+
+say() { echo "DICOM Browser remove-previous: $*"; }
+fail() {
+  echo "DICOM Browser remove-previous: FAILED: $*" >&2
+  exit 1
+}
+
+kept_name() { # <file name>: succeeds only for a name the preinstall gives a kept app
+  local stem=${1%.app} lower
+  [ "$stem.app" = "$1" ] || return 1
+  lower=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  [ "$lower" != "dicom browser.app" ] || return 1
+  if [[ "$stem" =~ ^(.*)\ \(([2-9]|[1-9][0-9])\)$ ]]; then stem=${BASH_REMATCH[1]}; fi
+  [[ "$stem" =~ ^DICOM\ Browser\ \(version\ unknown\)$ ]] && return 0
+  [[ "$stem" =~ ^DICOM\ Browser\ [0-9][0-9A-Za-z.+-]*$ ]]
+}
+
+bundle_id=nz.co.sjstargetedsolutions.dicom-browser
+apps="${3%/}/Applications"
+new="$apps/DICOM Browser.app"
+[ -n "${INSTALLER_TEMP:-}" ] || fail "INSTALLER_TEMP is not set, so the app kept cannot be found"
+record="$INSTALLER_TEMP/$bundle_id.previous-apps"
+
+[ -f "$record" ] || fail "no record of the app kept ($record), so nothing is deleted"
+
+[ ! -L "$new" ] || fail "$new is a symlink, so the older version is kept"
+new_id=$(plutil -extract CFBundleIdentifier raw -o - "$new/Contents/Info.plist") \
+  || fail "cannot read $new/Contents/Info.plist, so the older version is kept"
+[ "$new_id" = "$bundle_id" ] || fail "$new is not DICOM Browser ($new_id), so the older version is kept"
+
+# The version the app's postinstall checked, and the version in place, both read byte for byte.
+installed="$record.installed"
+{ [ -f "$installed" ] && [ ! -L "$installed" ]; } \
+  || fail "the new app was not checked in this install ($installed is missing), so the older version is kept"
+checked=$(cat -- "$installed" && printf x) || fail "cannot read $installed, so the older version is kept"
+checked=${checked%x}
+new_version=$(plutil -extract CFBundleShortVersionString raw -o - "$new/Contents/Info.plist" && printf x) \
+  || fail "cannot read the version of $new, so the older version is kept"
+new_version=${new_version%x}
+new_version=${new_version%$'\n'}
+{ [ -n "$checked" ] && [ "$checked" = "$new_version" ]; } \
+  || fail "$installed says ${checked:-nothing}, but $new is ${new_version:-unversioned}, so the older version is kept"
+
+# An empty record deletes nothing, and says so.
+if ! grep -q . "$record"; then
+  say "no older DICOM Browser was kept in this install, so nothing was deleted"
+  exit 0
+fi
+
+while IFS= read -r kept || [ -n "$kept" ]; do
+  [ -n "$kept" ] || continue
+  name=$(basename -- "$kept")
+  [ "$(dirname -- "$kept")" = "$apps" ] || fail "refusing to delete $kept: it is not directly in $apps"
+  kept_name "$name" || fail "refusing to delete $kept: not a kept older DICOM Browser"
+  if [ -L "$kept" ]; then
+    rm -f -- "$kept" || fail "could not delete $kept"
+  elif [ -d "$kept" ]; then
+    rm -rf -- "$kept" || fail "could not delete $kept"
+  else
+    fail "$kept is no longer there, or is not an app"
+  fi
+  if [ -e "$kept" ] || [ -L "$kept" ]; then fail "$kept is still there after deleting it"; fi
+  say "deleted $name"
+done < "$record"
+exit 0

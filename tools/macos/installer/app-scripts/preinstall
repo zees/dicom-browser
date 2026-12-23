@@ -1,0 +1,105 @@
+#!/bin/bash
+# Runs as root before the new "DICOM Browser.app" is written to /Applications.
+# Ported from midst-editor's installer/pkg-scripts/preinstall (its issue 16).
+#
+# Any "DICOM Browser.app" already in Applications is KEPT, renamed with its own version, so the new
+# one can be installed without writing over it: "DICOM Browser.app" becomes
+# "DICOM Browser <version>.app". This happens whatever is inside it, at any version, even the one
+# being installed. Keeping an app is recoverable; writing over it is not.
+#
+# The version (CFBundleShortVersionString) goes into a file name, so it is used only if it matches
+# ^[0-9][0-9A-Za-z.+-]*$. Otherwise, or if it cannot be read, the kept name is
+# "DICOM Browser (version unknown).app". A name already taken gets " (2)", " (3)" ... " (99)";
+# with none of those free the script fails.
+#
+# The package must NOT be version-checked (tools/macos/check_pkg_not_version_checked.sh): with
+# Installer's version check on, Installer decides to skip the payload when a newer app is in place
+# BEFORE this script runs, so after the rename nothing is installed and Installer still reports
+# success (Midst 0.9.4).
+#
+# Records, all in $INSTALLER_TEMP (new for each install):
+#   nz.co.sjstargetedsolutions.dicom-browser.previous-apps          one kept path per line; the
+#       opt-in "Delete the DICOM Browser that's already installed" choice deletes exactly these.
+#   ....previous-apps.restore    "<original name><TAB><kept path>", so the postinstall can move the
+#       kept app back if the new one is not in place.
+#   ....previous-apps.done       written last; a second run in the same install does nothing.
+#
+# Only the first run in an install acts (Midst #353/#397: Installer can run a preinstall twice; a
+# second run after the payload would rename the NEW app aside). A record without the .done marker
+# means an earlier run stopped part-way, so this run refuses.
+#
+# If anything fails, the script exits 1 and Installer stops before the new app is written. It never
+# deletes anything and never moves an app onto an existing name.
+#
+# $3 is the target volume. Tests pass a scratch directory as $3 and set INSTALLER_TEMP.
+set -euo pipefail
+
+say() { echo "DICOM Browser preinstall: $*"; }
+fail() {
+  echo "DICOM Browser preinstall: FAILED: $*" >&2
+  exit 1
+}
+
+apps="${3%/}/Applications"
+[ -n "${INSTALLER_TEMP:-}" ] || fail "INSTALLER_TEMP is not set, so the apps kept could not be recorded"
+record="$INSTALLER_TEMP/nz.co.sjstargetedsolutions.dicom-browser.previous-apps"
+restore="$record.restore"
+done_marker="$record.done"
+
+if [ -e "$done_marker" ] || [ -L "$done_marker" ]; then
+  { [ -f "$done_marker" ] && [ ! -L "$done_marker" ]; } || fail "$done_marker exists but is not a plain file"
+  say "already ran to completion in this install ($done_marker exists); renaming nothing"
+  exit 0
+fi
+if [ -e "$record" ] || [ -L "$record" ]; then
+  fail "$record exists but an earlier run in this install did not finish; refusing to continue"
+fi
+if [ -e "$restore" ] || [ -L "$restore" ]; then
+  fail "$restore exists, but $record did not"
+fi
+# Create both records before anything moves, so a record we cannot write stops the install while
+# the old app is still where it was.
+: > "$record" || fail "could not create $record"
+: > "$restore" || fail "could not create $restore"
+
+version_of() { # <app>: prints its version if it is safe in a file name, or returns 1
+  local v
+  # "x" keeps trailing newlines that $(...) would strip ("1\n" must not pass as "1"); then exactly
+  # the one newline plutil adds is removed. plutil's own error, if any, goes to the install log.
+  v=$(plutil -extract CFBundleShortVersionString raw -o - "$1/Contents/Info.plist" && printf x) || return 1
+  v=${v%x}
+  v=${v%$'\n'}
+  [[ "$v" =~ ^[0-9][0-9A-Za-z.+-]*$ ]] || return 1
+  printf '%s\n' "$v"
+}
+
+free_name() { # <stem>: prints the first unused "<stem>.app", "<stem> (2).app" ... "<stem> (99).app"
+  local n=1 name="$apps/$1.app"
+  while [ -e "$name" ] || [ -L "$name" ]; do
+    n=$((n + 1))
+    [ "$n" -le 99 ] || return 1
+    name="$apps/$1 ($n).app"
+  done
+  printf '%s\n' "$name"
+}
+
+current="$apps/DICOM Browser.app"
+if [ -e "$current" ] || [ -L "$current" ]; then
+  if version=$(version_of "$current"); then
+    stem="DICOM Browser $version"
+  else
+    stem="DICOM Browser (version unknown)"
+  fi
+  to=$(free_name "$stem") || fail "no free name for $current: \"$stem.app\" and \"$stem (2..99).app\" are all taken"
+  mv -- "$current" "$to" || fail "could not rename $current to $to"
+  if ! { [ -e "$to" ] || [ -L "$to" ]; } || [ -e "$current" ] || [ -L "$current" ]; then
+    fail "renaming $current to $to did not take effect"
+  fi
+  printf '%s\n' "$to" >> "$record" || fail "renamed $current to $to, but could not record it"
+  printf '%s\t%s\n' "DICOM Browser.app" "$to" >> "$restore" || fail "renamed $current to $to, but could not record how to restore it"
+  say "kept the older DICOM Browser.app as $(basename -- "$to")"
+fi
+
+# Only now is this install's preservation complete.
+: > "$done_marker" || fail "kept everything, but could not write $done_marker"
+exit 0

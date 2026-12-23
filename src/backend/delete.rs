@@ -14,6 +14,27 @@
 
 use crate::backend::BackendError;
 
+/// Move one file to the OS recycle bin.
+///
+/// On macOS the `trash` crate's default asks Finder over Apple Events, which
+/// fails with "Not authorised to send Apple events to Finder" (-1743) unless the
+/// user has granted Automation permission, and always fails without a console
+/// (CI, launchd). `NSFileManager` needs no permission; the cost is that Finder's
+/// "Put Back" is not offered for the item.
+pub fn move_to_recycle_bin(path: impl AsRef<std::path::Path>) -> Result<(), trash::Error> {
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        let mut ctx = trash::TrashContext::default();
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+        ctx.delete(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        trash::delete(path)
+    }
+}
+
 /// A single instance that is a candidate for deletion, carrying enough metadata
 /// to render the confirmation tree without touching the (often lazily-unloaded)
 /// in-memory patient model.

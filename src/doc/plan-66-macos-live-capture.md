@@ -1,6 +1,6 @@
 # Plan 66 — DICOM Trace: live capture on macOS
 
-Status: **proposed**. Extends plan-65 (`plan-65-dicom-trace.md`), whose §6.1.3
+Status: **phase A implemented** (M1, M2, M3, M6, M7, `trace_dump --list`); phases B and C open. Extends plan-65 (`plan-65-dicom-trace.md`), whose §6.1.3
 scoped macOS out ("the BSD `sa_len` layout is out of scope because macOS isn't a
 target"). This plan makes `crates/dicom-trace` live capture work on macOS
 (Apple Silicon and Intel). It also marks which steps can be done and tested on the

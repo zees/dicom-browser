@@ -152,7 +152,7 @@ impl DeleteCapable for FilesystemBackend {
             for (idx, target) in checked.iter().enumerate() {
                 let sop = &target.sop_instance_uid;
                 match file_path_for_sop_in_root(conn, sop, &root, None)? {
-                    Some(path) => match trash::delete(&path) {
+                    Some(path) => match crate::backend::delete::move_to_recycle_bin(&path) {
                         Ok(()) => {
                             report.deleted.push(sop.clone());
                             to_purge.push(sop.clone());
